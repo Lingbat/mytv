@@ -1,0 +1,30 @@
+{
+  "name": "mytv-cloudflare-live",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Private live-TV web app on Cloudflare Workers with a same-origin HLS relay.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:temporary": "wrangler deploy --temporary",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "vendor:sync": "node scripts/sync-vendor.mjs",
+    "default:generate": "node scripts/generate-default-source.mjs"
+  },
+  "dependencies": {
+    "hls.js": "1.7.5"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@types/node": "^26.0.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.176.0"
+  }
+}
+

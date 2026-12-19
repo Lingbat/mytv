@@ -1,0 +1,160 @@
+{
+  "channels": 431,
+  "urls": 578,
+  "groups": [
+    {
+      "group": "央视频道",
+      "channels": 25
+    },
+    {
+      "group": "卫视频道",
+      "channels": 40
+    },
+    {
+      "group": "港澳台",
+      "channels": 37
+    },
+    {
+      "group": "电影频道",
+      "channels": 9
+    },
+    {
+      "group": "影视轮播",
+      "channels": 74
+    },
+    {
+      "group": "纪录频道",
+      "channels": 2
+    },
+    {
+      "group": "少儿频道",
+      "channels": 12
+    },
+    {
+      "group": "体育频道",
+      "channels": 6
+    },
+    {
+      "group": "音乐频道",
+      "channels": 3
+    },
+    {
+      "group": "特色频道",
+      "channels": 5
+    },
+    {
+      "group": "地方频道",
+      "channels": 191
+    },
+    {
+      "group": "北京频道",
+      "channels": 1
+    },
+    {
+      "group": "上海频道",
+      "channels": 2
+    },
+    {
+      "group": "重庆频道",
+      "channels": 1
+    },
+    {
+      "group": "吉林频道",
+      "channels": 1
+    },
+    {
+      "group": "浙江频道",
+      "channels": 10
+    },
+    {
+      "group": "安徽频道",
+      "channels": 1
+    },
+    {
+      "group": "福建频道",
+      "channels": 2
+    },
+    {
+      "group": "广东频道",
+      "channels": 4
+    },
+    {
+      "group": "广西频道",
+      "channels": 2
+    },
+    {
+      "group": "四川频道",
+      "channels": 1
+    },
+    {
+      "group": "甘肃频道",
+      "channels": 2
+    }
+  ],
+  "hosts": 138,
+  "top_hosts": [
+    [
+      "live.metshop.top",
+      70
+    ],
+    [
+      "63.141.230.178",
+      45
+    ],
+    [
+      "l.cztvcloud.com",
+      44
+    ],
+    [
+      "38.75.136.137",
+      39
+    ],
+    [
+      "107.150.60.122",
+      34
+    ],
+    [
+      "ali-m-l.cztv.com",
+      29
+    ],
+    [
+      "shangyan-livod-cdn.cmsrict.com",
+      27
+    ],
+    [
+      "cdn3.indevs.in",
+      12
+    ],
+    [
+      "198.204.228.26",
+      10
+    ],
+    [
+      "jwcdnqx.hebyun.com.cn",
+      10
+    ],
+    [
+      "stream5.jlntv.cn",
+      10
+    ],
+    [
+      "satellitepull.cnr.cn",
+      10
+    ],
+    [
+      "38.64.72.148",
+      9
+    ],
+    [
+      "stream8.jlntv.cn",
+      9
+    ],
+    [
+      "stream.hrbtv.net",
+      7
+    ]
+  ],
+  "multi_url_channels": 87,
+  "source": "fresh",
+  "bytes": 96067
+}
