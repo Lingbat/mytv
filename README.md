@@ -1,8 +1,11 @@
 # MyTV Cloudflare Live
 
-私人使用的直播电视 Web 应用：Cloudflare Worker 提供认证、管理、签名播放和
-HLS 同源代理，Workers Static Assets 提供单页 HTML 前端，D1 保存用户、会话、
-直播源和限额设置。v1 只做直播，数据模型已预留 `vod` 类型和 adapter 字段。
+私人使用的直播电视 Web 应用：Cloudflare Pages（`_worker.js` 高级模式 +
+Pages 静态资产）提供单页前端、认证、管理、签名播放和 HLS 同源代理，D1 保存
+用户、会话、直播源和限额设置。v1 只做直播，数据模型已预留 `vod` 类型和 adapter 字段。
+
+生产站点：<https://mytv-live.pages.dev>（`*.pages.dev` 在本次测试网络中可直连，
+不依赖 VPN）。旧 Worker 部署保留为回退/兼容入口。
 
 > 这是个人自用项目，不提供公开注册。第三方直播源可能涉及版权/条款问题；
 > 请保持私人访问，不要公开分享或商用。
@@ -30,9 +33,9 @@ HLS 同源代理，Workers Static Assets 提供单页 HTML 前端，D1 保存用
 
 ```text
 Browser
-  ├─ GET /, /assets/*  → Workers Static Assets（SPA 壳，无敏感数据）
-  ├─ /api/*             → Worker API（认证/管理/目录/签发播放 token）
-  └─ GET /p/<token>     → Worker HLS proxy → 上游直播 CDN
+  ├─ GET /, /assets/*  → Pages 静态资产（SPA 壳，无敏感数据）
+  ├─ /api/*             → `_worker.js` API（认证/管理/目录/签发播放 token）
+  └─ GET /p/<token>     → `_worker.js` HLS proxy → 上游直播 CDN
                                 │
 D1: users, sessions, sources, source_channels, usage_daily, playback_leases,
     settings, audit_log
@@ -52,7 +55,7 @@ D1: users, sessions, sources, source_channels, usage_daily, playback_leases,
 - **R2 暂缓**：v1 把源文本快照保存在 D1（应用限制 1 MiB），这符合交接文档
   “可选 R2”的范围；后续版本可以把 `source_contents` 切换到 R2。
 - 静态壳和 JS 是公开的；所有用户、频道目录、源、签播和代理 API 都要求登录，
-  管理 API 还在 Worker 端逐请求校验 `role=admin`。
+  管理 API 还在服务端逐请求校验 `role=admin`。
 
 ## 项目结构
 
@@ -73,11 +76,14 @@ D1: users, sessions, sources, source_channels, usage_daily, playback_leases,
 ├── migrations/0001_init.sql     # D1 schema + 默认设置
 ├── tests/                       # vitest 单测 / 本地集成检查
 ├── scripts/                     # 默认源/依赖文件生成脚本
+│   └── build-pages.mjs          # 把 src/worker 与 public 构建成 dist/pages
 ├── docs/
 │   ├── handoff/                 # 原始交接文档
 │   ├── source-audit/            # 历史选源/验证证据
 │   └── architecture.md          # 实现契约
-├── wrangler.jsonc
+├── wrangler.jsonc               # 当前 Pages 项目配置（D1 等绑定）
+├── wrangler.worker.jsonc        # 旧 Worker 回退入口的独立配置
+├── dist/pages/                  # 构建产物（_worker.js + 静态资产），已忽略
 └── package.json
 ```
 
@@ -107,41 +113,53 @@ npm run dev
 - `SETUP_CODE` 只在系统还没有任何用户时有效；首位管理员创建后自动失效。
 - `.dev.vars`、`.wrangler/`、`.wrangler-config/`、`.cache/`、`node_modules/`
   都被 `.gitignore` 忽略，不能提交。
-- `wrangler.jsonc` 中 D1 的 `database_id` 初始是占位 UUID，只用于本地
-  Miniflare 数据库；`db:migrate:local` 不需要真实 Cloudflare 账号。
+- `wrangler.jsonc` 是 Cloudflare Pages 配置，`npm run dev` 会先构建
+  `dist/pages/` 再运行 `wrangler pages dev`；`db:migrate:local` 使用本地 D1，
+  不需要真实 Cloudflare 账号。
 - 如果本机 Wrangler 报日志目录权限错误，可把 `WRANGLER_LOG_PATH` 指向
   项目内可写文件；使用隔离配置时可把 `XDG_CONFIG_HOME` 指向项目内目录。
 
 ## 部署到 Cloudflare
 
-### 正式账号
+### 正式账号（Cloudflare Pages）
 
 ```bash
 npx wrangler login
+npx wrangler pages project create mytv-live --production-branch main
+# 这个仓库的 wrangler.jsonc 已绑定现有 D1；全新账号请先创建 D1 并替换 database_id
 npx wrangler d1 create mytv-cloudflare-live
-# 把输出中的 database_id 写入 wrangler.jsonc
+# 把输出中的 database_id 写入 wrangler.jsonc（可加 --location apac）
 npm run db:migrate:remote
 
-npx wrangler secret put SETUP_CODE
-npx wrangler secret put SIGNING_SECRET
-npx wrangler secret put ENCRYPTION_SECRET
+npx wrangler pages secret put SETUP_CODE --project-name mytv-live
+npx wrangler pages secret put SIGNING_SECRET --project-name mytv-live
+npx wrangler pages secret put ENCRYPTION_SECRET --project-name mytv-live
 npm run deploy
 ```
 
-正式公网使用建议绑定自有域名：默认 `*.workers.dev` 在中国大陆可能不可用。
+`npm run deploy` 执行 `build:pages`（esbuild 打包 `_worker.js` 并复制 `public/`），
+再运行 `wrangler pages deploy dist/pages --project-name mytv-live --branch main`。
+生产默认域名为 <https://mytv-live.pages.dev>；本机本次实测可不用 VPN 直接打开。
+如后续需要绑定自有域名，可在 Pages 项目的 Custom domains 中添加。
 
-### 无账号的临时预览（AI agent 部署）
-
-Wrangler 4.102+ 支持临时预览账号：
+旧 Worker 部署配置保存在 `wrangler.worker.jsonc`，可用：
 
 ```bash
-npx wrangler deploy --temporary
+npm run deploy:worker
+```
+
+### Worker 临时预览（仅旧入口参考）
+
+Wrangler 4.102+ 支持临时预览账号；如果要部署旧的 Worker 入口：
+
+```bash
+npx wrangler deploy --temporary --config wrangler.worker.jsonc
 ```
 
 临时部署 60 分钟内有效并输出 Claim URL。用 `wrangler d1 create` 创建临时账号
 的 D1 后更新 `database_id`，应用迁移、配置 secrets 并重新部署。最终用户打开
 Claim URL 登录/注册 Cloudflare 即可把临时账号转正并保留部署。本文档的
-`docs/deployment.md` 记录本次实际部署的 URL、claim 状态和测试结果。
+`docs/deployment.md` 记录本次实际部署的 URL、Pages 绑定和测试结果。
 
 必需 secrets：
 
@@ -153,7 +171,7 @@ Claim URL 登录/注册 Cloudflare 即可把临时账号转正并保留部署。
 
 ## 管理员操作
 
-- 登录管理员后访问 `/admin`；普通用户访问会被 Worker 的 403 拒绝。
+- 登录管理员后访问 `/admin`；普通用户访问会被服务端的 403 拒绝。
 - 用户：新建用户（普通/管理员）、启用/禁用、修改角色、重置密码。禁用/重置/
   角色变化会撤销目标用户的 session 和播放租约。
 - 直播源：添加 URL、粘贴文本或上传 M3U/TXT 文件；先预览解析结果（频道数、
@@ -173,17 +191,17 @@ npm run typecheck
 npm test
 ```
 
-本地 Worker 启动且数据库为空时，还可跑完整的 HTTP 冒烟：
+本地 Pages 预览启动且数据库为空时，还可跑完整的 HTTP 冒烟：
 
 ```bash
 npm run smoke
 # 对远端空库：
-# SMOKE_BASE_URL=https://<worker-url> SMOKE_SETUP_CODE=... SMOKE_ADMIN_PASSWORD=... npm run smoke
+# SMOKE_BASE_URL=https://mytv-live.pages.dev SMOKE_SETUP_CODE=... SMOKE_ADMIN_PASSWORD=... npm run smoke
 ```
 
 `smoke` 覆盖：首次 setup、登录/错误密码/角色校验、431 频道目录、CSRF、签名与
-防篡改、Worker 经手播放列表/分片（CCTV-1、CCTV-5、湖南卫视、海南卫视，其中
-海南验证线路回退）、租约复用与并发限制、日预算、代理总开关、用户禁用/重置
+防篡改、Pages `_worker.js` 经手播放列表/分片（CCTV-1、CCTV-5、CCTV-13、
+CCTV-4；本地额外验证过湖南卫视与海南备用线路）、租约复用与并发限制、日预算、代理总开关、用户禁用/重置
 密码撤销会话、源预览/添加/默认切换/禁用、设置/审计/登出。
 
 完整的手工验收清单见 `docs/handoff/Cloudflare网页版-v1-交接.md` 第 9 节。
@@ -198,6 +216,9 @@ npm run smoke
 - Cloudflare 的出口 IP/地区可能被某些上游 403 或限速；需线上实测。视频分片
   经过 Worker 会占用请求预算：4–6 秒分片约 1,200–1,800 请求/小时/观看者，
   2 秒分片约 3,600 请求/小时/观看者。默认每日预算为全局 90,000、个人 50,000。
+- 当前默认源中的 `CCTV-5+` 只有一条 `38.75.136.137:98` 上游，Cloudflare
+  出口访问该线路失败（返回 502），而 CCTV-1/CCTV-5 等频道实测可播；
+  可在管理员源管理中添加其它 CCTV-5+ 来源作为回退。
 - v1 的日请求计数使用 D1，会对每个代理请求读写一次；适合私人小规模使用，
   大并发/多用户需要切到 Durable Object 或重做计数聚合。
 - v1 暂不实现 R2 快照、转码、公开注册、跨设备同步。

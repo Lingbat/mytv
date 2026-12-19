@@ -5,14 +5,17 @@ product requirements are in [`handoff/Cloudflare网页版-v1-交接.md`](handoff
 
 ## Runtime
 
-- One Cloudflare Worker: `src/worker/index.ts`
+- Cloudflare Pages project (`mytv-live`), advanced mode `_worker.js`: built from
+  `src/worker/index.ts` by `scripts/build-pages.mjs`
 - Static SPA: `public/index.html` + `public/assets/app.js` + `styles.css` +
   local `hls.js`
 - D1 binding: `DB`
 - Static-assets binding: `ASSETS`
 - Secrets: `SETUP_CODE`, `SIGNING_SECRET`, `ENCRYPTION_SECRET`
-- Worker-first routes: `/api/*` and `/p/*`; every other URL is served by
-  Workers Static Assets with SPA fallback.
+- `_worker.js` handles `/api/*` and `/p/*`; every other URL falls back to
+  the Pages `ASSETS` binding with SPA fallback. `public/_headers` still applies.
+- `wrangler.jsonc` is the Pages project config; the legacy Worker config is
+  preserved separately as `wrangler.worker.jsonc`.
 
 No raw upstream URL may be sent to the browser, included in a public channel
 list, or placed in `public/`. The default M3U lives in `src/data/` only.

@@ -1,14 +1,8 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "mytv-cloudflare-live",
-  "main": "src/worker/index.ts",
+  "name": "mytv-live",
+  "pages_build_output_dir": "./dist/pages",
   "compatibility_date": "2026-12-19",
-  "assets": {
-    "directory": "./public",
-    "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/p/*"]
-  },
   "d1_databases": [
     {
       "binding": "DB",
@@ -16,8 +10,5 @@
       "database_id": "bd7f9d8e-66be-46a6-a382-664451b86682",
       "migrations_dir": "migrations"
     }
-  ],
-  "observability": {
-    "enabled": true
-  }
+  ]
 }

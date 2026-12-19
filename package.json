@@ -3,11 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Private live-TV web app on Cloudflare Workers with a same-origin HLS relay.",
+  "description": "Private live-TV web app on Cloudflare Pages with a same-origin HLS relay.",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "deploy:temporary": "wrangler deploy --temporary",
+    "dev": "npm run build:pages && wrangler pages dev --port 8787",
+    "build:pages": "node scripts/build-pages.mjs",
+    "deploy": "npm run build:pages && wrangler pages deploy dist/pages --project-name mytv-live --branch main --commit-dirty=true",
+    "deploy:worker": "wrangler deploy --config wrangler.worker.jsonc",
+    "deploy:worker:temporary": "wrangler deploy --temporary --config wrangler.worker.jsonc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -23,6 +25,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261217.1",
     "@types/node": "^26.0.0",
+    "esbuild": "0.28.2",
     "typescript": "7.1.2",
     "vitest": "5.1.2",
     "wrangler": "4.176.0"
