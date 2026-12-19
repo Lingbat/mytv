@@ -1,13 +1,13 @@
 # Cloudflare 部署记录
 
-最后更新：2026-12-20 00:15（Asia/Shanghai）
+最后更新：2026-12-20 00:47（Asia/Shanghai）
 
 ## 当前生产部署（Cloudflare Pages）
 
 - 生产 URL：**<https://mytv-live.pages.dev>**
 - Cloudflare Pages 项目：`mytv-live`
 - 生产分支：`main`
-- 最新生产部署：`e8b74cfa-0bda-4590-9870-6127681252bb`
+- 最新生产部署：`500f4a52-03c0-41c2-85ac-cd82d0e6825a`
 - 配置：`wrangler.jsonc`（`pages_build_output_dir: ./dist/pages`）
 - 构建：`npm run build:pages` → `dist/pages/`（`_worker.js` + 静态文件）
 - 部署：`npm run deploy` → `wrangler pages deploy dist/pages --project-name mytv-live --branch main`
@@ -47,6 +47,31 @@ API。Pages 默认域名作为当前主入口；旧 Worker 仍保留为兼容/�
   `npm run deploy:worker` 可部署；`wrangler.jsonc` 已改为 Pages 配置。
 - PBKDF2 修复后的旧 Worker 版本：`ab55de47-b278-418c-bd65-d8af100bcb3f`。
 - 旧 Worker 的 `workers.dev` 域名在当前网络需要系统代理；新 Pages 默认域名不需要。
+
+## 备用线路回退修复（00:47）
+
+用户提供的失败 token 解码后是 `ci=7, li=1`，对应 **CCTV-7 国防军事的第 2 条
+备用线路**，不是第 1 条线路。该备用上游 `74.91.26.218:82` 在本机和 Cloudflare
+都连接失败；而同频道第 1 条线路在无代理 Chrome 中可正常播放
+（`readyState=4`、1920×1080）。
+
+现象的原因是：主线路出现一次瞬时网络/分片失败后，前端直接切到后续备用线路；
+该频道的备用线路已失效，于是最终显示“线路均不可用”。复现与修复：
+
+- 在真实 Pages 环境用原会话日志确认了 CCTV-7 第 1 条线路可播，以及第 2/3
+  条均 502。
+- `public/assets/app.js` 增加最多一轮回退重试：一轮内所有线路都失败且存在
+  网络/媒体类失败时，等待 800ms 后从第 1 条线路再尝试一次；`unsupported`
+  编解码失败不进行无意义循环。
+- 本地 Pages 预览用 Playwright 主动中断第 1 条线路：`/api/play` 的
+  `lineIndex` 顺序为 `0 → 1 → 2 → 0`，最终 `playing`。
+- 重新部署后的 Pages（版本 `500f4a52-03c0-41c2-85ac-cd82d0e6825a`）同样
+  在 Playwright 中断主线路后按 `0 → 1 → 2 → 0` 重试并进入 `playing`
+  （`readyState=4`、`currentTime` 前进、1920×1080）。
+- 用户端请刷新 `/live`（获取新 `app.js`），再点击频道重试。
+
+注意：如果某频道所有线路本来都不可达（例如只有 1 条线路的 `CCTV-5+`），
+重试也不会使其变成可播；需要更换可用源。
 
 ## 频道播放诊断（CCTV-5+）
 

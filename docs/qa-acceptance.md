@@ -1,6 +1,6 @@
 # v1 QA / 验收记录
 
-最后更新：2026-12-20 00:20（Asia/Shanghai）。线上部署位于 `Animated Cover` 的
+最后更新：2026-12-20 00:47（Asia/Shanghai）。线上部署位于 `Animated Cover` 的
 Cloudflare 账号。
 
 ## 自动化检查
@@ -46,6 +46,19 @@ Cloudflare 账号。
   或在后台源管理替换线路。
 - 同类限制也出现在 `湖南卫视`（之前 Worker 阶段 3 条线路均 502）；本地网络
   可播。默认源并不保证所有上游在所有出口地区可用。
+
+### 备用线路回退修复与遥测
+
+- 用户贴出的 token 解码为 `ci=7, li=1`：频道为 CCTV-7 国防军事，线路下标 1
+  是第 2/3 条备用线路（`74.91.26.218:82`），该上游本机和 Cloudflare 均失败。
+- 使用同一用户会话、无代理 Chrome 实测：CCTV-7 第 1 条线路可播放，
+  `readyState=4`、1920×1080；第 2/3 条返回 502。因此失败的 token 不能代表
+  主线路不可用，而是主线路瞬时失败后前端落入了已失效备用线路。
+- `app.js` 现已在一轮内全部线路失败后（非 `unsupported`）自动等待 800ms
+  从第 1 条线路再试一轮。本地 Pages + 真实 Pages 均用 Playwright 主动中断
+  第 1 条线路验证：`/api/play` 的 lineIndex 顺序 `0 → 1 → 2 → 0`，最终
+  `playing`；真实 Pages 的视频为 `1920x1080`、`readyState=4`。
+- 最新 Pages 生产部署：`500f4a52-03c0-41c2-85ac-cd82d0e6825a`。
 
 ## PBKDF2 运行时回归
 

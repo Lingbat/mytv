@@ -838,6 +838,8 @@ function createPlaybackController(options) {
   let softMedia = 0;
   let unsupportedFailures = 0;
   let otherFailures = 0;
+  let linePass = 0;
+  const MAX_LINE_PASSES = 2;
 
   function setStatus(text, state) {
     elements.status.textContent = text;
@@ -1230,6 +1232,21 @@ function createPlaybackController(options) {
       void fetchAndStart(g, lineIndex, leaseId, token);
       return;
     }
+    // A one-off network/segment hiccup on the primary line should not leave
+    // the player stuck on a dead backup line.  After all lines failed, make
+    // one bounded retry pass from the primary line before giving up.
+    if (otherFailures > 0 && linePass + 1 < MAX_LINE_PASSES) {
+      linePass += 1;
+      lineIndex = 0;
+      paintHeader();
+      setStatus('线路均加载失败，正在重新尝试线路 1/' + lineCount + '…', 'loading');
+      const token = attempt;
+      window.setTimeout(() => {
+        if (g !== gen || token !== attempt || disposed || finished) return;
+        void fetchAndStart(g, 0, leaseId, token);
+      }, 800);
+      return;
+    }
     let message;
     if (otherFailures === 0 && unsupportedFailures > 0) {
       message = '该频道暂不支持播放：当前浏览器无法播放该频道的线路格式。';
@@ -1414,6 +1431,7 @@ function createPlaybackController(options) {
     softMedia = 0;
     unsupportedFailures = 0;
     otherFailures = 0;
+    linePass = 0;
     elements.empty.hidden = true;
     elements.eyebrow.textContent = '正在连接';
     paintHeader();
@@ -1468,6 +1486,7 @@ function createPlaybackController(options) {
     softMedia = 0;
     unsupportedFailures = 0;
     otherFailures = 0;
+    linePass = 0;
     if (oldLease) void releaseLeaseById(oldLease);
     if (onActiveChannel) onActiveChannel(null);
     showIdleDefaults();
