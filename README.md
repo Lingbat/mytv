@@ -16,7 +16,8 @@ HLS 同源代理，Workers Static Assets 提供单页 HTML 前端，D1 保存用
 - 播放地址全部走 Worker 同源签名代理：前端拿不到真实上游 URL
 - HLS 主/媒体清单、分片、`EXT-X-KEY`、`EXT-X-MAP`、`EXT-X-MEDIA`、
   `EXT-X-I-FRAME-STREAM-INF` 地址重写
-- 自建账号、PBKDF2-SHA256 密码哈希、HttpOnly 会话 Cookie、CSRF 防护
+- 自建账号、PBKDF2-SHA256（100,000 次，Workers WebCrypto 上限）密码哈希、
+  HttpOnly 会话 Cookie、CSRF 防护
 - 首个管理员只能通过一次性 `SETUP_CODE` 初始化，没有默认密码
 - 管理员：用户新建/启停/角色/重置密码、直播源新增/预览/启停/默认/优先级/
   刷新/替换文本、代理开关和预算设置、审计日志

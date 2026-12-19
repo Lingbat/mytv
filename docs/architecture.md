@@ -54,7 +54,11 @@ Auth is an HttpOnly `mytv_session` cookie and the session row in D1.
   cookie and revokes that session + its leases.
 - `GET /api/me` (auth) → `{user, csrfToken, expiresAt}`.
 
-Use PBKDF2-SHA256 with a random 16-byte salt and at least 210,000 iterations.
+Use PBKDF2-SHA256 with a random 16-byte salt and **100,000 iterations** —
+Cloudflare Workers WebCrypto supports at most 100,000 PBKDF2 iterations. Do not
+raise this limit based on local Node/Wrangler results; keep the dummy timing hash
+at the same iteration count. A corrupted/higher-iteration stored hash must be
+rejected rather than passed to `deriveBits` at the edge.
 Store hash format: `pbkdf2_sha256$<iterations>$<salt-b64url>$<hash-b64url>`.
 Never log passwords or hashes. Reject empty users, role other than
 `admin|user`, passwords shorter than 12 or longer than 128.

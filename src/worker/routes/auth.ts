@@ -45,9 +45,13 @@ import {
  * Unknown paths return null; wrong methods on an owned path throw 405.
  */
 
-/** A syntactically valid hash used only to equalize timing for unknown usernames. */
+/**
+ * A valid 100,000-iteration hash used only to equalize timing for unknown
+ * usernames. It must stay at the Workers WebCrypto PBKDF2 limit; higher
+ * iteration counts throw at the edge.
+ */
 const DUMMY_PASSWORD_HASH =
-  "pbkdf2_sha256$210000$NqglndRb8sljtFL5aHuB6g$AA7ohElE2808kAx-DDmoRKuHziKP3l2ANoCRXdpxQgQ";
+  "pbkdf2_sha256$100000$jf6tZFk8LHwqXCGK8z1G9A$OmGCLdPg57drtaPhCl3xrks5INaFVBEg-jJ_uXFmk3g";
 
 const AUTH_BODY_LIMIT = 8_192;
 

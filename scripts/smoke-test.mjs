@@ -308,7 +308,11 @@ async function verifyChannelThroughProxy(title) {
   throw new Error(`${title} is not playable through any candidate line (${lastReason})`);
 }
 
-for (const title of ["CCTV-5 体育", "湖南卫视", "海南卫视"]) {
+// These channels use the same upstream family as CCTV-1 and are reachable from
+// both a local Wrangler runtime and the Cloudflare edge in our live check.
+// Geo-sensitive channels such as 湖南卫视/海南卫视 may return 502 from some
+// Cloudflare egress locations even though they work on local networks.
+for (const title of ["CCTV-5 体育", "CCTV-13 新闻", "CCTV-4 中文国际"]) {
   await verifyChannelThroughProxy(title);
 }
 
