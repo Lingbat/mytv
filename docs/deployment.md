@@ -1,6 +1,6 @@
 # Cloudflare 部署记录
 
-最后更新：2026-12-20 00:47（Asia/Shanghai）
+最后更新：2026-12-20（Asia/Shanghai）
 
 ## 当前生产部署（Cloudflare Pages）
 
@@ -48,7 +48,7 @@ API。Pages 默认域名作为当前主入口；旧 Worker 仍保留为兼容/�
 - PBKDF2 修复后的旧 Worker 版本：`ab55de47-b278-418c-bd65-d8af100bcb3f`。
 - 旧 Worker 的 `workers.dev` 域名在当前网络需要系统代理；新 Pages 默认域名不需要。
 
-## 备用线路回退修复（00:47）
+## 备用线路回退修复（2026-12-20）
 
 用户提供的失败 token 解码后是 `ci=7, li=1`，对应 **CCTV-7 国防军事的第 2 条
 备用线路**，不是第 1 条线路。该备用上游 `74.91.26.218:82` 在本机和 Cloudflare

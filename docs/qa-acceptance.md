@@ -1,6 +1,6 @@
 # v1 QA / 验收记录
 
-最后更新：2026-12-20 00:47（Asia/Shanghai）。线上部署位于 `Animated Cover` 的
+最后更新：2026-12-20（Asia/Shanghai）。线上部署位于 `Animated Cover` 的
 Cloudflare 账号。
 
 ## 自动化检查

@@ -12,6 +12,21 @@ Pages 静态资产）提供单页前端、认证、管理、签名播放和 HLS 
 
 ![直播页：CCTV-1 播放中](docs/screenshots/live-playing.png)
 
+## 给分析 Agent 的快照摘要（2026-12-20）
+
+- 当前生产地址：<https://mytv-live.pages.dev>（Cloudflare Pages 项目 `mytv-live`）；
+  最近生产部署 `500f4a52-03c0-41c2-85ac-cd82d0e6825a`。
+- 这是一个可直接阅读/测试的源码快照；`npm install` 后可运行 typecheck、单测、
+  本地 Pages 预览与冒烟脚本。压缩包不包含 `node_modules/`、`.git/`、secrets
+  或本机状态。
+- 近期关键修复：PBKDF2 迭代上限 100,000；Pages `_worker.js` 迁移；主线路瞬时
+  失败后回退重试一轮；token 篡改测试去 flake。
+- 已知问题：**部分默认直播源在 Cloudflare 出口不可达**（如 CCTV-5+ 唯一线路、
+  CCTV-7 第 2/3 条备用线路），不是登录/前端整体故障；具体证据与需要分析的
+  风险见 [docs/analysis-handoff.md](docs/analysis-handoff.md)。
+- 建议首先阅读：`docs/architecture.md`、`docs/deployment.md`、
+  `docs/qa-acceptance.md`、`src/worker/index.ts`、`public/assets/app.js`。
+
 ## 功能
 
 - 鼠标操作的直播页：分组、搜索、频道列表、收藏、音量、静音、全屏
@@ -139,7 +154,7 @@ npm run deploy
 ```
 
 `npm run deploy` 执行 `build:pages`（esbuild 打包 `_worker.js` 并复制 `public/`），
-再运行 `wrangler pages deploy dist/pages --project-name mytv-live --branch main`。
+再运行 `wrangler pages deploy dist/pages --project-name mytv-live --branch main --commit-dirty=true`。
 生产默认域名为 <https://mytv-live.pages.dev>；本机本次实测可不用 VPN 直接打开。
 如后续需要绑定自有域名，可在 Pages 项目的 Custom domains 中添加。
 
@@ -226,6 +241,7 @@ CCTV-4；本地额外验证过湖南卫视与海南备用线路）、租约复�
 
 ## 相关文档
 
+- [分析交接（给其他 Agent）](docs/analysis-handoff.md)
 - [实现契约与 API](docs/architecture.md)
 - [部署记录与 Cloudflare 访问状态](docs/deployment.md)
 - [QA / 验收记录](docs/qa-acceptance.md)
