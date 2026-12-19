@@ -1,0 +1,19 @@
+{
+  "name": "MyTV 私人云直播",
+  "short_name": "MyTV",
+  "description": "私人使用的直播 Web 应用（仅限获授权的账号）",
+  "lang": "zh-CN",
+  "start_url": "/live",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#070b11",
+  "theme_color": "#0a0e14",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+import type { Env } from "./env";
+import { handleError, HttpError, assertSameOrigin } from "./lib/http";
+import { authRoutes } from "./routes/auth";
+import { adminUsersRoutes } from "./routes/admin-users";
+import { sourcesRoutes } from "./routes/sources";
+import { liveRoutes } from "./routes/live";
+import { playbackRoutes } from "./routes/playback";
+import { proxyRoutes } from "./routes/proxy";
+
+type RouteHandler = (
+  request: Request,
+  env: Env,
+  pathname: string,
+) => Promise<Response | null>;
+
+const API_ROUTES: RouteHandler[] = [
+  authRoutes,
+  adminUsersRoutes,
+  sourcesRoutes,
+  liveRoutes,
+  playbackRoutes,
+];
+
+function normalizedPath(pathname: string): string {
+  if (pathname.length > 1) {
+    const trimmed = pathname.replace(/\/+$/, "");
+    return trimmed || "/";
+  }
+  return pathname;
+}
+
+function isMutating(method: string): boolean {
+  return method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const pathname = normalizedPath(url.pathname);
+
+    try {
+      if (pathname.startsWith("/api/")) {
+        // Same-origin is an extra CSRF layer; handlers also enforce the
+        // session-bound CSRF token for authenticated mutations.
+        if (isMutating(request.method.toUpperCase())) assertSameOrigin(request);
+        for (const handler of API_ROUTES) {
+          const response = await handler(request, env, pathname);
+          if (response) return response;
+        }
+        throw new HttpError(404, "not_found", "接口不存在");
+      }
+
+      if (pathname === "/p" || pathname.startsWith("/p/")) {
+        const response = await proxyRoutes(request, env, pathname);
+        if (response) return response;
+        throw new HttpError(404, "not_found", "播放地址不存在");
+      }
+
+      // In production Workers Static Assets handles these requests unless
+      // run_worker_first matches an API/proxy path. This fallback keeps local
+      // previews and direct asset binding calls working the same way.
+      return env.ASSETS.fetch(request);
+    } catch (error) {
+      return handleError(error);
+    }
+  },
+} satisfies ExportedHandler<Env>;

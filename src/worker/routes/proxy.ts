@@ -1,0 +1,257 @@
+import type { Env } from "../env";
+import { HttpError } from "../lib/http";
+import { requireAuth } from "../lib/session";
+import { getSettings } from "../lib/settings";
+import {
+  bodyLooksLikePlaylist,
+  buildUpstreamHeaders,
+  guessMediaContentType,
+  isClearlyMediaType,
+  readTextLimited,
+  sanitizeUpstreamHeaders,
+} from "../lib/upstream";
+import { rewriteHlsPlaylist } from "../lib/hls";
+import { consumeDailyRequest, LEASE_IDLE_TTL_MS } from "../lib/playback-limits";
+import {
+  CHILD_TOKEN_TTL_MS,
+  createPlaybackToken,
+  verifyPlaybackToken,
+  type PlaybackResourceKind,
+} from "../lib/token";
+
+/**
+ * Same-origin playback proxy: `GET|HEAD /p/<token>`.
+ *
+ * The token is the only source of the upstream resource; no URL is accepted
+ * from the path/query. HLS playlists are rewritten to fresh child tokens and
+ * everything else is streamed straight through without buffering the body.
+ */
+
+const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
+
+interface LeaseRow {
+  id: string;
+  user_id: string;
+  session_hash: string;
+  expires_at: number;
+}
+
+function upstreamUnavailable(): HttpError {
+  return new HttpError(502, "upstream_unavailable", "上游线路暂不可用");
+}
+
+function invalidPlaylist(message = "上游返回的播放列表无效或为空"): HttpError {
+  return new HttpError(502, "invalid_playlist", message);
+}
+
+function isClearlyPlaylistUrl(kind: PlaybackResourceKind, url: string): boolean {
+  if (kind === "hls") return true;
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith(".m3u8");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Handle a `/p/<token>` request. Throws HttpError for every failure; messages
+ * are readable Chinese and never contain an upstream URL.
+ */
+export async function proxyRoutes(
+  request: Request,
+  env: Env,
+  pathname: string,
+): Promise<Response | null> {
+  if (pathname !== "/p" && !pathname.startsWith("/p/")) return null;
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    throw new HttpError(405, "method_not_allowed", "请求方法不支持");
+  }
+  const token = pathname.startsWith("/p/") ? pathname.slice(3) : "";
+  if (!token || token.includes("/")) {
+    throw new HttpError(404, "not_found", "播放地址不存在");
+  }
+
+  // 1. Live cookie session (also rejects disabled users and expired sessions).
+  const auth = await requireAuth(request, env);
+
+  // 2. Signed token: HMAC, expiry, and encrypted upstream resource.
+  const { payload, resource } = await verifyPlaybackToken(env, token);
+  if (payload.uid !== auth.user.id || payload.sid !== auth.sessionHash) {
+    throw new HttpError(
+      403,
+      "token_mismatch",
+      "播放凭据与当前登录状态不匹配，请重新获取播放地址",
+    );
+  }
+
+  // 3. Lease must exist, belong to this user + session, and be live. Note the
+  //    lease may have been repointed to another line/channel since signing
+  //    (the SPA reuses one lease for fallback), so the token's sv/ci/li are
+  //    informational here; session + lease + expiry still bound its lifetime.
+  const now = Date.now();
+  const lease = await env.DB.prepare(
+    `SELECT id, user_id, session_hash, expires_at
+     FROM playback_leases WHERE id = ? LIMIT 1`,
+  )
+    .bind(payload.lid)
+    .first<LeaseRow>();
+  if (
+    !lease ||
+    lease.user_id !== auth.user.id ||
+    lease.session_hash !== auth.sessionHash ||
+    Number(lease.expires_at) <= now
+  ) {
+    throw new HttpError(403, "lease_invalid", "播放会话已失效，请重新获取播放地址");
+  }
+  // 4. Admin proxy switch.
+  const settings = await getSettings(env);
+  if (!settings.proxyEnabled) {
+    throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
+  }
+
+  // 5. Count and atomically enforce daily per-user + global budgets. Every
+  //    valid proxy request (playlist, segment, key, HEAD) counts once.
+  await consumeDailyRequest(env, auth.user.id, settings, now);
+
+  // 6. Renew the idle lease on every valid request (never past session expiry).
+  const renewedExpiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
+  const renewed = await env.DB.prepare(
+    `UPDATE playback_leases SET last_seen_at = ?, expires_at = ?
+     WHERE id = ? AND user_id = ? AND session_hash = ? AND expires_at > ?`,
+  )
+    .bind(now, renewedExpiresAt, payload.lid, auth.user.id, auth.sessionHash, now)
+    .run();
+  if ((renewed.meta.changes ?? 0) === 0) {
+    throw new HttpError(403, "lease_invalid", "播放会话已失效，请重新获取播放地址");
+  }
+
+  // 7. Fetch upstream. Range is forwarded only for non-playlist resources so
+  //    a partial playlist body can never be mistaken for a full one.
+  const rangeHeader = isClearlyPlaylistUrl(resource.kind, resource.url)
+    ? null
+    : request.headers.get("range");
+  let upstream: Response;
+  try {
+    upstream = await fetch(resource.url, {
+      method,
+      headers: buildUpstreamHeaders(resource.headers, rangeHeader),
+      redirect: "follow",
+    });
+  } catch {
+    throw upstreamUnavailable();
+  }
+  if (!upstream.ok) {
+    try {
+      await upstream.body?.cancel();
+    } catch {
+      // Ignore cancellation errors on an error response.
+    }
+    throw upstreamUnavailable();
+  }
+
+  const finalUrlText = upstream.url || resource.url;
+  let finalUrl: URL;
+  try {
+    finalUrl = new URL(finalUrlText);
+  } catch {
+    finalUrl = new URL(resource.url);
+  }
+  const contentType = upstream.headers.get("content-type") || "";
+
+  // 8. Decide whether this is an HLS playlist. URL/content-type/kind are the
+  //    cheap signals; otherwise peek at a tiny prefix (never the whole body).
+  let isPlaylist =
+    resource.kind === "hls" ||
+    finalUrl.pathname.toLowerCase().endsWith(".m3u8") ||
+    contentType.toLowerCase().includes("mpegurl");
+  if (
+    !isPlaylist &&
+    method === "GET" &&
+    upstream.body &&
+    !isClearlyMediaType(contentType)
+  ) {
+    isPlaylist = await bodyLooksLikePlaylist(upstream);
+  }
+
+  if (isPlaylist) {
+    const headers = new Headers();
+    headers.set("content-type", "application/vnd.apple.mpegurl; charset=utf-8");
+    headers.set("cache-control", "no-store");
+    headers.set("x-content-type-options", "nosniff");
+    if (method === "HEAD") {
+      // No body to rewrite; report the playlist content type and length-less 200.
+      return new Response(null, { status: 200, headers });
+    }
+
+    let text: string;
+    try {
+      text = await readTextLimited(upstream, MAX_PLAYLIST_BYTES);
+    } catch {
+      throw invalidPlaylist("上游返回的播放列表无效或过大");
+    }
+    if (!text.replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")) {
+      throw invalidPlaylist();
+    }
+
+    const childHeaders = sanitizeUpstreamHeaders(resource.headers);
+    let rewritten: string;
+    try {
+      rewritten = await rewriteHlsPlaylist(
+        text,
+        finalUrl.toString(),
+        async (resolvedUrl, kindHint) => {
+          const child = await createPlaybackToken(env, {
+            userId: payload.uid,
+            sessionHash: payload.sid,
+            leaseId: payload.lid,
+            versionId: payload.sv,
+            channelIndex: payload.ci,
+            lineIndex: payload.li,
+            sessionExpiresAt: auth.session.expires_at,
+            ttlMs: CHILD_TOKEN_TTL_MS,
+            kind: "child",
+            resource: {
+              url: resolvedUrl,
+              headers: childHeaders,
+              kind: kindHint as PlaybackResourceKind,
+            },
+          });
+          return `/p/${child.token}`;
+        },
+      );
+    } catch (error) {
+      // Missing server secrets (503) and session expiry (401) must stay as-is;
+      // a malformed/oversized child URI makes the upstream playlist invalid.
+      if (error instanceof HttpError && (error.status === 503 || error.status === 401)) {
+        throw error;
+      }
+      throw invalidPlaylist();
+    }
+    return new Response(rewritten, { status: 200, headers });
+  }
+
+  // 9. Not a playlist: stream the upstream body untouched. Only a small
+  //    allowlist of response headers is exposed; no upstream URL ever is.
+  const out = new Headers();
+  out.set("content-type", contentType || guessMediaContentType(finalUrl.pathname));
+  out.set("cache-control", "no-store");
+  out.set("x-content-type-options", "nosniff");
+  const contentRange = upstream.headers.get("content-range");
+  if (contentRange) out.set("content-range", contentRange);
+  const acceptRanges = upstream.headers.get("accept-ranges");
+  if (acceptRanges) out.set("accept-ranges", acceptRanges);
+  // Content-Length is only safe when the body was not transformed/decoded.
+  if (!upstream.headers.get("content-encoding")) {
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength && /^\d+$/.test(contentLength)) {
+      out.set("content-length", contentLength);
+    }
+  }
+  // HEAD responses never carry a body, regardless of what a (misbehaving)
+  // upstream returned for the HEAD request.
+  return new Response(method === "HEAD" ? null : upstream.body, {
+    status: upstream.status,
+    headers: out,
+  });
+}

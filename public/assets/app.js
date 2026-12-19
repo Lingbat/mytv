@@ -1,0 +1,3809 @@
+/* ==========================================================================
+ * MyTV · 私人云直播 — 原生 ES module 单页应用
+ *
+ * - History API 路由：/login /setup /live /admin（无 hash）
+ * - API 鉴权：同源 HttpOnly cookie + 内存中的 CSRF token（绝不写入 localStorage）
+ * - 所有 API / 用户数据均通过 textContent / DOM API 渲染，不拼接 HTML
+ * ========================================================================== */
+
+const APP_NAME = 'MyTV';
+
+/* ------------------------------- 基础工具 ------------------------------- */
+
+const byId = (id, root = document) => root.querySelector('#' + id);
+
+/**
+ * 创建元素的小工具。
+ * attrs: class / text / dataset / on / 普通属性（true 表示布尔属性）。
+ * 子节点中的字符串以文本节点追加，永远不会被当作 HTML 解析。
+ */
+function h(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === 'class') {
+        node.className = value;
+      } else if (key === 'text') {
+        node.textContent = String(value);
+      } else if (key === 'dataset') {
+        for (const [dk, dv] of Object.entries(value)) {
+          if (dv !== null && dv !== undefined) node.dataset[dk] = String(dv);
+        }
+      } else if (key === 'on') {
+        for (const [eventName, handler] of Object.entries(value)) {
+          node.addEventListener(eventName, handler);
+        }
+      } else if (value === true) {
+        node.setAttribute(key, '');
+      } else {
+        node.setAttribute(key, String(value));
+      }
+    }
+  }
+  appendChildren(node, children);
+  return node;
+}
+
+function appendChildren(node, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+}
+
+function fromTemplate(id) {
+  const tpl = document.getElementById(id);
+  if (!tpl || !(tpl instanceof HTMLTemplateElement)) {
+    throw new Error('缺少页面模板：' + id);
+  }
+  const element = tpl.content.firstElementChild;
+  if (!element) throw new Error('页面模板为空：' + id);
+  return element.cloneNode(true);
+}
+
+function clearInvalid(inputs) {
+  for (const input of inputs) {
+    if (input) input.removeAttribute('aria-invalid');
+  }
+}
+
+function markInvalid(input) {
+  if (input) input.setAttribute('aria-invalid', 'true');
+}
+
+function setFormError(el, message) {
+  if (!el) return;
+  el.textContent = message ? String(message) : '';
+  el.hidden = !message;
+}
+
+function normalizePath(pathname) {
+  let p = pathname || '/';
+  if (p.length > 1) p = p.replace(/\/+$/, '');
+  return p || '/';
+}
+
+function clampNumber(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function formatNumber(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0';
+  return Math.round(n).toLocaleString('zh-CN');
+}
+
+function toDate(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    const ms = value < 1e12 ? value * 1000 : value;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) return toDate(numeric);
+    const d = new Date(trimmed);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  return null;
+}
+
+let dateTimeFormatter = null;
+try {
+  dateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+} catch {
+  dateTimeFormatter = null;
+}
+
+function formatDateTime(value) {
+  const d = toDate(value);
+  if (!d) return '—';
+  if (dateTimeFormatter) {
+    try { return dateTimeFormatter.format(d); } catch { /* fall through */ }
+  }
+  return d.toLocaleString();
+}
+
+function formatSourceFormat(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (raw === 'm3u' || raw === 'm3u8') return 'M3U';
+  if (raw === 'txt') return 'TXT';
+  return raw ? raw.toUpperCase() : '—';
+}
+
+function inputKindLabel(value) {
+  switch (value) {
+    case 'url': return '远程 URL';
+    case 'text': return '粘贴文本';
+    case 'upload': return '上传文件';
+    case 'builtin': return '内置种子';
+    default: return value ? String(value) : '未知';
+  }
+}
+
+function lastStatusLabel(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  switch (raw.toLowerCase()) {
+    case '': return '未刷新';
+    case 'ok': case 'success': case 'ready': return '成功';
+    case 'error': case 'failed': case 'fail': return '失败';
+    case 'pending': case 'refreshing': return '处理中';
+    default: return raw;
+  }
+}
+
+function roleLabel(role) {
+  if (role === 'admin') return '管理员';
+  if (role === 'user') return '普通用户';
+  return role ? String(role) : '未知';
+}
+
+function initialOf(value) {
+  const chars = Array.from(String(value || '').trim());
+  return chars.length ? chars[0].toUpperCase() : '?';
+}
+
+function shortId(value) {
+  const s = String(value || '');
+  return s.length > 16 ? s.slice(0, 10) + '…' + s.slice(-4) : s || '—';
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MiB';
+}
+
+function safeLogoUrl(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  try {
+    const url = new URL(trimmed, window.location.origin);
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.href;
+  } catch { /* invalid URL */ }
+  return '';
+}
+
+/* ------------------------------- 偏好（localStorage） ------------------------------- */
+
+const PREFS_KEY = 'mytv-web:v1:prefs';
+const PREFS_VERSION = 1;
+
+function defaultPrefs() {
+  return {
+    version: PREFS_VERSION,
+    favorites: [],
+    lastSourceId: null,
+    lastChannelKey: null,
+    volume: 1,
+    muted: false,
+  };
+}
+
+function loadPrefs() {
+  const base = defaultPrefs();
+  try {
+    const raw = window.localStorage.getItem(PREFS_KEY);
+    if (!raw) return base;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return base;
+    if (Array.isArray(parsed.favorites)) {
+      const unique = new Set();
+      for (const item of parsed.favorites) {
+        if (typeof item === 'string' && item && !unique.has(item)) unique.add(item);
+      }
+      base.favorites = Array.from(unique);
+    }
+    if (typeof parsed.lastSourceId === 'string' && parsed.lastSourceId) base.lastSourceId = parsed.lastSourceId;
+    if (typeof parsed.lastChannelKey === 'string' && parsed.lastChannelKey) base.lastChannelKey = parsed.lastChannelKey;
+    if (typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)) {
+      base.volume = Math.min(1, Math.max(0, parsed.volume));
+    }
+    if (typeof parsed.muted === 'boolean') base.muted = parsed.muted;
+    // 未知的历史版本字段会被忽略，只读取已知且类型正确的字段。
+    return base;
+  } catch {
+    return base;
+  }
+}
+
+const prefs = loadPrefs();
+
+function savePrefs() {
+  try {
+    prefs.version = PREFS_VERSION;
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // localStorage 不可用（隐私模式 / 配额满）时静默降级为本次会话内有效。
+  }
+}
+
+function channelKeyOf(channel) {
+  return String(channel && channel.group !== undefined ? channel.group : '') + '::' +
+    String(channel && channel.title !== undefined ? channel.title : '');
+}
+
+/* ------------------------------- 全局状态 ------------------------------- */
+
+let setupRequired = null;
+let authState = { user: null, csrfToken: null, expiresAt: null };
+let viewCleanup = null;
+let bootToken = 0;
+let logoutInFlight = false;
+
+function clearAuth() {
+  authState = { user: null, csrfToken: null, expiresAt: null };
+}
+
+function applyAuthPayload(data) {
+  if (!data || typeof data !== 'object' || !data.user || typeof data.user !== 'object' ||
+      typeof data.csrfToken !== 'string' || !data.csrfToken) {
+    throw new ApiError(0, 'invalid_response', '服务端返回了无法识别的登录信息，请稍后重试。');
+  }
+  authState = {
+    user: data.user,
+    csrfToken: data.csrfToken,
+    expiresAt: data.expiresAt !== undefined ? data.expiresAt : null,
+  };
+}
+
+function cleanupView() {
+  const fn = viewCleanup;
+  viewCleanup = null;
+  if (typeof fn === 'function') {
+    try { fn(); } catch { /* 忽略清理异常，避免阻塞路由 */ }
+  }
+}
+
+/* ------------------------------- 全局 Toast ------------------------------- */
+
+function showToast(message, kind = 'info') {
+  const container = document.getElementById('toast-root');
+  if (!container) return;
+  const toast = h('div', {
+    class: 'toast is-' + kind,
+    role: kind === 'error' ? 'alert' : 'status',
+  }, String(message));
+  container.append(toast);
+  window.setTimeout(() => {
+    toast.classList.add('is-leaving');
+    window.setTimeout(() => toast.remove(), 240);
+  }, 4200);
+}
+
+/* ------------------------------- API 客户端 ------------------------------- */
+
+const STATUS_FALLBACK = {
+  400: '请求参数有误，请检查后重试。',
+  401: '登录已失效，请重新登录。',
+  403: '没有权限执行此操作。',
+  404: '请求的资源不存在。',
+  405: '请求方法不支持。',
+  409: '操作发生冲突，请刷新后重试。',
+  413: '提交的内容过大。',
+  429: '请求过于频繁或已达用量上限，请稍后再试。',
+  500: '服务器内部错误，请稍后重试。',
+  502: '服务暂时不可用，请稍后重试。',
+  503: '服务暂时不可用，请稍后重试。',
+  504: '服务暂时不可用，请稍后重试。',
+};
+
+const PUBLIC_AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/setup']);
+
+class ApiError extends Error {
+  constructor(status, code, message, details) {
+    super(message || '请求失败');
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/**
+ * 统一请求封装。
+ * - 同源 cookie 自动携带（credentials: 'same-origin'）
+ * - 非 GET 调用（login/setup 除外）自动附加内存中的 X-CSRF-Token
+ * - 非 2xx 统一抛出 ApiError（message 为服务端 error.message，或中文兜底）
+ * - 401 默认清理登录状态并回登录页
+ */
+async function apiRequest(path, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const redirectOn401 = options.redirectOn401 !== false;
+  const headers = { Accept: 'application/json' };
+  const init = { method, credentials: 'same-origin', headers };
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(options.body);
+  }
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' &&
+      !PUBLIC_AUTH_PATHS.has(path) && authState.csrfToken) {
+    headers['X-CSRF-Token'] = authState.csrfToken;
+  }
+
+  let response;
+  try {
+    response = await fetch(path, init);
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    throw new ApiError(0, 'network_error', '网络连接失败，请检查网络后重试。');
+  }
+
+  let data = null;
+  try {
+    if (response.status !== 204) {
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.includes('json')) {
+        data = await response.json();
+      } else {
+        const text = await response.text();
+        if (text) {
+          try { data = JSON.parse(text); } catch { data = null; }
+        }
+      }
+    }
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const errObj = (data && typeof data === 'object' && data.error && typeof data.error === 'object')
+      ? data.error : {};
+    const message = (typeof errObj.message === 'string' && errObj.message.trim())
+      ? errObj.message.trim()
+      : (STATUS_FALLBACK[response.status] || '请求失败（HTTP ' + response.status + '），请稍后重试。');
+    if (response.status === 401 && redirectOn401) handleUnauthorized();
+    throw new ApiError(
+      response.status,
+      typeof errObj.code === 'string' ? errObj.code : 'http_error',
+      message,
+      errObj.details,
+    );
+  }
+
+  return data === null ? {} : data;
+}
+
+function handleUnauthorized() {
+  if (!authState.user && location.pathname === '/login') return;
+  cleanupView();
+  clearAuth();
+  if (setupRequired) return;
+  history.replaceState(null, '', '/login');
+  renderRoute();
+}
+
+/* ------------------------------- Boot / 路由 ------------------------------- */
+
+const appRoot = document.getElementById('app');
+
+function renderBootScreen(text, isError = false, retry = null) {
+  const brand = h('div', { class: 'boot-brand' },
+    h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, h('span', { class: 'brand-tri' })),
+    h('span', {}, APP_NAME),
+  );
+  const children = [brand, h('p', { class: 'boot-title' }, isError ? '暂时无法连接到服务' : (text || '正在加载…'))];
+  if (isError) {
+    children.push(h('p', {}, text || '请检查网络后重试。'));
+    if (retry) {
+      const button = h('button', { type: 'button', class: 'btn btn-soft' }, '重试');
+      button.addEventListener('click', () => { button.disabled = true; retry(); });
+      children.push(h('div', { class: 'boot-actions' }, button));
+    }
+  } else {
+    children.push(h('span', { class: 'spinner', 'aria-hidden': 'true' }));
+  }
+  appRoot.replaceChildren(h('div', {
+    class: 'boot-screen', role: isError ? 'alert' : 'status', 'aria-live': 'polite',
+  }, ...children));
+}
+
+function renderBootFailure(message) {
+  renderBootScreen(message || '无法连接到服务，请稍后重试。', true, () => { void boot(); });
+}
+
+async function boot() {
+  const token = ++bootToken;
+  cleanupView();
+  setupRequired = null;
+  clearAuth();
+  renderBootScreen('正在加载…');
+
+  let status;
+  try {
+    status = await apiRequest('/api/auth/setup-status', { redirectOn401: false });
+  } catch (err) {
+    if (token !== bootToken) return;
+    renderBootFailure(err && err.message ? err.message : '无法连接到服务，请稍后重试。');
+    return;
+  }
+  if (token !== bootToken) return;
+  setupRequired = Boolean(status && status.setupRequired);
+
+  if (!setupRequired) {
+    try {
+      const me = await apiRequest('/api/me', { redirectOn401: false });
+      if (token !== bootToken) return;
+      applyAuthPayload(me);
+    } catch (err) {
+      if (token !== bootToken) return;
+      if (err instanceof ApiError && err.status === 401) {
+        clearAuth();
+      } else {
+        renderBootFailure(err && err.message ? err.message : '无法加载登录状态，请稍后重试。');
+        return;
+      }
+    }
+  }
+
+  if (token !== bootToken) return;
+  renderRoute();
+}
+
+function navigate(path, options = {}) {
+  const target = typeof path === 'string' && path.startsWith('/') ? path : '/live';
+  const current = location.pathname + location.search + location.hash;
+  if (current === target) {
+    renderRoute();
+    return;
+  }
+  if (options.replace) history.replaceState(null, '', target);
+  else history.pushState(null, '', target);
+  if (!options.preserveScroll) window.scrollTo(0, 0);
+  renderRoute();
+}
+
+function renderRoute() {
+  cleanupView();
+  if (setupRequired === null) return; // boot 仍在进行，完成后会再次调用
+
+  let path = normalizePath(location.pathname);
+  if (path !== location.pathname) history.replaceState(null, '', path);
+
+  if (setupRequired) {
+    if (path !== '/setup') history.replaceState(null, '', '/setup');
+    renderSetupPage();
+    return;
+  }
+
+  if (!authState.user || !authState.csrfToken) {
+    if (path !== '/login') history.replaceState(null, '', '/login');
+    renderLoginPage();
+    return;
+  }
+
+  if (path === '/login' || path === '/setup') {
+    history.replaceState(null, '', '/live');
+    renderLivePage();
+    return;
+  }
+  if (path === '/admin') {
+    if (authState.user.role === 'admin') renderAdminPage();
+    else renderForbiddenPage();
+    return;
+  }
+  if (path !== '/live') {
+    history.replaceState(null, '', '/live');
+  }
+  renderLivePage();
+}
+
+/* ------------------------------- 顶栏 / 退出 ------------------------------- */
+
+function renderTopbar(active) {
+  const bar = fromTemplate('tpl-topbar');
+  const user = authState.user;
+
+  const chip = byId('topbar-user', bar);
+  if (user) {
+    const username = typeof user.username === 'string' && user.username ? user.username : '用户';
+    chip.replaceChildren(
+      h('span', { class: 'user-avatar', 'aria-hidden': 'true' }, initialOf(username)),
+      h('span', { class: 'user-name' }, username),
+      h('span', {
+        class: 'role-badge ' + (user.role === 'admin' ? 'role-admin' : 'role-user'),
+        title: '当前角色',
+      }, roleLabel(user.role)),
+    );
+    chip.title = username + ' · ' + roleLabel(user.role);
+  } else {
+    chip.hidden = true;
+  }
+
+  const adminLink = byId('nav-admin', bar);
+  if (adminLink) {
+    if (user && user.role === 'admin') adminLink.hidden = false;
+    else adminLink.remove();
+  }
+
+  const liveLink = byId('nav-live', bar);
+  if (active === 'live' && liveLink) {
+    liveLink.classList.add('is-active');
+    liveLink.setAttribute('aria-current', 'page');
+  }
+  if (active === 'admin' && adminLink && adminLink.isConnected) {
+    adminLink.classList.add('is-active');
+    adminLink.setAttribute('aria-current', 'page');
+  }
+
+  const logoutBtn = byId('logout-btn', bar);
+  if (logoutBtn) logoutBtn.addEventListener('click', handleLogoutClick);
+  return bar;
+}
+
+function finishLogout() {
+  cleanupView();
+  clearAuth();
+  if (location.pathname !== '/login') history.replaceState(null, '', '/login');
+  renderRoute();
+}
+
+async function handleLogoutClick(event) {
+  if (logoutInFlight) return;
+  logoutInFlight = true;
+  const button = event.currentTarget;
+  const previousLabel = button.textContent;
+  button.disabled = true;
+  button.textContent = '退出中…';
+  try {
+    await apiRequest('/api/auth/logout', { method: 'POST', redirectOn401: false });
+    finishLogout();
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      finishLogout();
+    } else {
+      showToast('退出登录失败：' + (err && err.message ? err.message : '请稍后重试'), 'error');
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = previousLabel;
+      }
+    }
+  } finally {
+    logoutInFlight = false;
+  }
+}
+
+/* ------------------------------- 登录 / 初始化页面 ------------------------------- */
+
+function authLayoutTitle(text) {
+  document.title = text + ' · ' + APP_NAME;
+}
+
+function renderLoginPage() {
+  authLayoutTitle('登录');
+  const root = fromTemplate('tpl-login');
+  appRoot.replaceChildren(root);
+  const form = byId('login-form', root);
+  const usernameInput = byId('login-username', root);
+  const passwordInput = byId('login-password', root);
+  const submitBtn = byId('login-submit', root);
+  const errorEl = byId('login-error', root);
+  let busy = false;
+
+  function fail(message, focusEl) {
+    setFormError(errorEl, message);
+    if (focusEl) focusEl.focus();
+  }
+
+  function setBusy(on) {
+    busy = on;
+    submitBtn.disabled = on;
+    submitBtn.textContent = on ? '登录中…' : '登录';
+    if (on) form.setAttribute('aria-busy', 'true');
+    else form.removeAttribute('aria-busy');
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    setFormError(errorEl, '');
+    clearInvalid([usernameInput, passwordInput]);
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
+    if (!username) {
+      markInvalid(usernameInput);
+      fail('请输入用户名。', usernameInput);
+      return;
+    }
+    if (!password) {
+      markInvalid(passwordInput);
+      fail('请输入密码。', passwordInput);
+      return;
+    }
+    setBusy(true);
+    try {
+      const data = await apiRequest('/api/auth/login', {
+        method: 'POST',
+        body: { username, password },
+        redirectOn401: false,
+      });
+      applyAuthPayload(data);
+      setupRequired = false;
+      navigate('/live', { replace: true });
+    } catch (err) {
+      if (!root.isConnected) return;
+      setBusy(false);
+      const message = err && err.message ? err.message : '登录失败，请稍后重试。';
+      setFormError(errorEl, message);
+      passwordInput.focus();
+      passwordInput.select();
+    }
+  });
+
+  try { usernameInput.focus(); } catch { /* ignore */ }
+}
+
+function renderSetupPage() {
+  authLayoutTitle('初始化');
+  const root = fromTemplate('tpl-setup');
+  appRoot.replaceChildren(root);
+  const form = byId('setup-form', root);
+  const codeInput = byId('setup-code', root);
+  const usernameInput = byId('setup-username', root);
+  const passwordInput = byId('setup-password', root);
+  const confirmInput = byId('setup-confirm', root);
+  const submitBtn = byId('setup-submit', root);
+  const errorEl = byId('setup-error', root);
+  const refreshBtn = byId('setup-refresh-status', root);
+  let busy = false;
+  let refreshing = false;
+
+  function setBusy(on) {
+    busy = on;
+    submitBtn.disabled = on;
+    submitBtn.textContent = on ? '正在创建管理员…' : '创建管理员并进入';
+    if (on) form.setAttribute('aria-busy', 'true');
+    else form.removeAttribute('aria-busy');
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    setFormError(errorEl, '');
+    clearInvalid([codeInput, usernameInput, passwordInput, confirmInput]);
+    const setupCode = codeInput.value.trim();
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
+    const confirm = confirmInput.value;
+
+    if (!setupCode) {
+      markInvalid(codeInput);
+      setFormError(errorEl, '请输入初始化码。');
+      codeInput.focus();
+      return;
+    }
+    if (!username) {
+      markInvalid(usernameInput);
+      setFormError(errorEl, '请输入管理员用户名。');
+      usernameInput.focus();
+      return;
+    }
+    if (password.length < 12) {
+      markInvalid(passwordInput);
+      setFormError(errorEl, '密码至少需要 12 个字符。');
+      passwordInput.focus();
+      return;
+    }
+    if (password.length > 128) {
+      markInvalid(passwordInput);
+      setFormError(errorEl, '密码不能超过 128 个字符。');
+      passwordInput.focus();
+      return;
+    }
+    if (confirm !== password) {
+      markInvalid(confirmInput);
+      setFormError(errorEl, '两次输入的密码不一致，请重新确认。');
+      confirmInput.focus();
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const data = await apiRequest('/api/auth/setup', {
+        method: 'POST',
+        body: { setupCode, username, password },
+        redirectOn401: false,
+      });
+      applyAuthPayload(data);
+      setupRequired = false;
+      navigate('/live', { replace: true });
+    } catch (err) {
+      if (!root.isConnected) return;
+      setBusy(false);
+      setFormError(errorEl, err && err.message ? err.message : '初始化失败，请稍后重试。');
+    }
+  });
+
+  refreshBtn.addEventListener('click', async () => {
+    if (refreshing || busy) return;
+    refreshing = true;
+    refreshBtn.disabled = true;
+    setFormError(errorEl, '');
+    try {
+      const status = await apiRequest('/api/auth/setup-status', { redirectOn401: false });
+      if (status && status.setupRequired) {
+        setFormError(errorEl, '仍需要初始化：请填写初始化码并创建管理员账号。');
+        if (refreshBtn.isConnected) refreshBtn.disabled = false;
+      } else {
+        await boot();
+      }
+    } catch (err) {
+      setFormError(errorEl, err && err.message ? err.message : '刷新状态失败，请稍后重试。');
+      if (refreshBtn.isConnected) refreshBtn.disabled = false;
+    } finally {
+      refreshing = false;
+    }
+  });
+
+  try { codeInput.focus(); } catch { /* ignore */ }
+}
+
+/* ------------------------------- 播放控制器 ------------------------------- */
+
+function parseExpiry(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) return numeric < 1e12 ? numeric * 1000 : numeric;
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+function sendStopKeepalive(lease) {
+  if (!lease) return;
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (authState.csrfToken) headers['X-CSRF-Token'] = authState.csrfToken;
+    void fetch('/api/play/stop', {
+      method: 'POST',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers,
+      body: JSON.stringify({ leaseId: lease }),
+    }).catch(() => {});
+  } catch {
+    // 页面正在卸载时忽略网络错误。
+  }
+}
+
+/**
+ * 单标签页播放控制器。
+ * - 同一时间只保留一个播放租约；切换频道时把旧 leaseId 传给 /api/play 复用
+ * - HLS 失败自动尝试下一条线路；progressive 用原生 <video>
+ * - 到期前 ~60 秒用相同 channelId/lineIndex/leaseId 续期并重载地址
+ */
+function createPlaybackController(options) {
+  const video = options.video;
+  const elements = options.elements;
+  const getSourceName = typeof options.getSourceName === 'function' ? options.getSourceName : () => '';
+  const onActiveChannel = typeof options.onActiveChannel === 'function' ? options.onActiveChannel : null;
+
+  let disposed = false;
+  let gen = 0;
+  let attempt = 0;
+  let channel = null;
+  let lineIndex = 0;
+  let lineCount = 0;
+  let leaseId = null;
+  let kind = null;
+  let url = null;
+  let expiresAt = 0;
+  let hls = null;
+  let strategy = null;
+  let mediaActive = false;
+  let finished = false;
+  let wantPlaying = false;
+  let renewTimer = null;
+  let watchdogTimer = null;
+  let renewing = false;
+  let softNet = 0;
+  let softMedia = 0;
+  let unsupportedFailures = 0;
+  let otherFailures = 0;
+
+  function setStatus(text, state) {
+    elements.status.textContent = text;
+    elements.statusRow.dataset.state = state || 'idle';
+  }
+
+  function displayName() {
+    return channel ? (channel.title || channel.name || '未命名频道') : '未命名频道';
+  }
+
+  function lineLabel() {
+    return '线路 ' + (lineCount > 0 ? Math.min(lineIndex + 1, lineCount) + '/' + lineCount : '—');
+  }
+
+  function paintHeader() {
+    if (!channel) return;
+    elements.title.textContent = displayName();
+    const group = channel.group || '未分组';
+    const sourceName = getSourceName() || '';
+    elements.meta.textContent = sourceName ? group + ' · ' + sourceName : String(group);
+    elements.badge.textContent = lineCount > 0 ? lineLabel() : '无可用线路';
+  }
+
+  function clearRenewTimer() {
+    if (renewTimer !== null) {
+      window.clearTimeout(renewTimer);
+      renewTimer = null;
+    }
+  }
+
+  function clearWatchdog() {
+    if (watchdogTimer !== null) {
+      window.clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  function startWatchdog(g, a) {
+    clearWatchdog();
+    watchdogTimer = window.setTimeout(() => {
+      watchdogTimer = null;
+      if (g !== gen || a !== attempt || disposed || finished || !mediaActive) return;
+      if (video.readyState < 2) failCurrentLine(g, a, 'timeout');
+    }, 30000);
+  }
+
+  function getHlsCtor() {
+    const ctor = window.Hls;
+    if (!ctor) return null;
+    try {
+      if (typeof ctor.isSupported === 'function' && ctor.isSupported()) return ctor;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  function canPlayNativeHls() {
+    try {
+      return Boolean(
+        typeof video.canPlayType === 'function' &&
+        (video.canPlayType('application/vnd.apple.mpegurl') ||
+          video.canPlayType('application/x-mpegURL')),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function desiredStrategyFor(kindValue) {
+    if (kindValue === 'progressive') return 'progressive';
+    if (getHlsCtor()) return 'hls';
+    if (canPlayNativeHls()) return 'native';
+    return 'none';
+  }
+
+  function destroyMedia() {
+    mediaActive = false;
+    clearWatchdog();
+    const instance = hls;
+    hls = null;
+    strategy = null;
+    if (instance) {
+      try { instance.destroy(); } catch { /* ignore */ }
+    }
+    try { video.pause(); } catch { /* ignore */ }
+    try {
+      video.removeAttribute('src');
+      video.load();
+    } catch { /* ignore */ }
+  }
+
+  function showIdleDefaults() {
+    elements.eyebrow.textContent = '等待播放';
+    elements.title.textContent = '选择一个频道开始观看';
+    elements.meta.textContent = '频道会从这里开始播放，线路失败时自动尝试下一条。';
+    elements.badge.textContent = '未开始';
+    elements.empty.hidden = false;
+    setStatus('点击频道开始播放', 'idle');
+  }
+
+  function showIdle() {
+    if (channel) return;
+    showIdleDefaults();
+  }
+
+  function showRestored(channelValue) {
+    if (channel || !channelValue) return;
+    elements.empty.hidden = false;
+    elements.eyebrow.textContent = '上次观看';
+    elements.title.textContent = channelValue.title || channelValue.name || '未命名频道';
+    elements.meta.textContent = String(channelValue.group || '未分组') + ' · 点击播放继续观看';
+    elements.badge.textContent = '未开始';
+    setStatus('已恢复上次观看的频道，点击频道或“播放”开始（不会自动播放）。', 'idle');
+  }
+
+  function hint(text) {
+    if (!channel) setStatus(text, 'idle');
+  }
+
+  /* ----------------------------- 租约 / 播放请求 ----------------------------- */
+
+  async function releaseLeaseById(id) {
+    if (!id) return;
+    try {
+      await apiRequest('/api/play/stop', { method: 'POST', body: { leaseId: id } });
+    } catch {
+      // 401 已由 apiRequest 统一处理；其余错误在清理场景下忽略。
+    }
+  }
+
+  async function dropLeaseSilently() {
+    const id = leaseId;
+    leaseId = null;
+    clearRenewTimer();
+    if (id) await releaseLeaseById(id);
+  }
+
+  function requestPlay(channelId, index, reuseLease) {
+    const body = { channelId, lineIndex: index };
+    if (reuseLease) body.leaseId = reuseLease;
+    return apiRequest('/api/play', { method: 'POST', body });
+  }
+
+  function applyGrant(resp) {
+    if (!resp || typeof resp !== 'object') return false;
+    if (typeof resp.leaseId !== 'string' || !resp.leaseId) return false;
+    if (typeof resp.url !== 'string' || !resp.url) return false;
+    let safeUrl = '';
+    try {
+      const parsed = new URL(resp.url, window.location.origin);
+      if (parsed.origin === window.location.origin &&
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+        safeUrl = parsed.pathname + parsed.search;
+      }
+    } catch {
+      return false;
+    }
+    if (!safeUrl) return false;
+    leaseId = resp.leaseId;
+    if (Number.isInteger(resp.lineIndex) && resp.lineIndex >= 0) lineIndex = resp.lineIndex;
+    if (Number.isInteger(resp.lineCount) && resp.lineCount >= 0) lineCount = resp.lineCount;
+    kind = typeof resp.kind === 'string' ? resp.kind : 'unknown';
+    url = safeUrl;
+    const parsedExpiry = parseExpiry(resp.expiresAt);
+    expiresAt = parsedExpiry > 0 ? parsedExpiry : Date.now() + 55 * 60 * 1000;
+    paintHeader();
+    scheduleRenewal();
+    return true;
+  }
+
+  function readablePlayRequestError(err, targetLine) {
+    const message = err && err.message ? err.message : '无法获取播放地址，请稍后重试。';
+    const total = Math.max(1, lineCount);
+    return '无法播放（线路 ' + (targetLine + 1) + '/' + total + '）：' + message;
+  }
+
+  function finishFailure(g, message) {
+    if (g !== gen || disposed) return;
+    attempt += 1;
+    finished = true;
+    mediaActive = false;
+    wantPlaying = false;
+    clearRenewTimer();
+    clearWatchdog();
+    destroyMedia();
+    const id = leaseId;
+    leaseId = null;
+    if (id) void releaseLeaseById(id);
+    elements.eyebrow.textContent = '无法播放';
+    if (channel) paintHeader();
+    setStatus(message, 'error');
+  }
+
+  function finishUnsupported(g, message) {
+    if (g !== gen || disposed) return;
+    attempt += 1;
+    finished = true;
+    mediaActive = false;
+    wantPlaying = false;
+    clearRenewTimer();
+    clearWatchdog();
+    destroyMedia();
+    const id = leaseId;
+    leaseId = null;
+    if (id) void releaseLeaseById(id);
+    elements.eyebrow.textContent = '无法播放';
+    if (channel) paintHeader();
+    setStatus(message, 'error');
+  }
+
+  async function fetchAndStart(g, targetLine, reuseLease, token) {
+    if (g !== gen || disposed || token !== attempt || !channel) return;
+    let effectiveLease = reuseLease || null;
+    let resp;
+    try {
+      try {
+        resp = await requestPlay(channel.id, targetLine, effectiveLease);
+      } catch (err) {
+        // 旧租约失效/冲突时：释放它并用无 leaseId 的方式重新申请一次。
+        if (err instanceof ApiError && effectiveLease &&
+            (err.status === 404 || err.status === 409) &&
+            g === gen && !disposed && token === attempt) {
+          if (leaseId === effectiveLease) leaseId = null;
+          await releaseLeaseById(effectiveLease);
+          if (g !== gen || disposed || token !== attempt) return;
+          effectiveLease = null;
+          resp = await requestPlay(channel.id, targetLine, null);
+        } else {
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (g !== gen || disposed || token !== attempt) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      await dropLeaseSilently();
+      if (g !== gen || disposed || token !== attempt) return;
+      finishFailure(g, readablePlayRequestError(err, targetLine));
+      return;
+    }
+    if (g !== gen || disposed || token !== attempt) return;
+    if (!applyGrant(resp)) {
+      finishFailure(g, '播放地址无效：服务端返回了无法识别的播放信息，请稍后重试。');
+      return;
+    }
+    startMedia(g, token);
+  }
+
+  /* ----------------------------- 线路加载 / 回退 ----------------------------- */
+
+  function tryPlay(g, a) {
+    if (g !== gen || a !== attempt || disposed || finished) return;
+    let promise;
+    try {
+      promise = video.play();
+    } catch (err) {
+      handlePlayRejection(err, g, a);
+      return;
+    }
+    if (promise && typeof promise.then === 'function') {
+      promise.catch((err) => handlePlayRejection(err, g, a));
+    }
+  }
+
+  function handlePlayRejection(err, g, a) {
+    if (g !== gen || a !== attempt || disposed || finished) return;
+    const name = err && err.name ? err.name : '';
+    if (name === 'NotAllowedError') {
+      wantPlaying = true;
+      setStatus('浏览器阻止了自动播放，请点击播放器上的“播放”按钮继续。', 'paused');
+      return;
+    }
+    if (name === 'AbortError') return;
+    if (name === 'NotSupportedError') {
+      failCurrentLine(g, a, 'unsupported');
+      return;
+    }
+    setStatus('无法开始播放：' + ((err && err.message) || '未知错误'), 'error');
+  }
+
+  function startMedia(g, a) {
+    if (g !== gen || a !== attempt || disposed || !channel) return;
+    softNet = 0;
+    softMedia = 0;
+    mediaActive = true;
+    finished = false;
+    elements.eyebrow.textContent = '正在连接';
+    elements.empty.hidden = true;
+    paintHeader();
+
+    const chosen = desiredStrategyFor(kind);
+    if (chosen === 'none') {
+      strategy = null;
+      failCurrentLine(g, a, 'unsupported');
+      return;
+    }
+    strategy = chosen;
+    setStatus('正在加载 · ' + lineLabel() + '…', 'loading');
+    startWatchdog(g, a);
+
+    if (chosen === 'hls') {
+      const HlsCtor = getHlsCtor();
+      if (!HlsCtor) {
+        strategy = null;
+        failCurrentLine(g, a, 'unsupported');
+        return;
+      }
+      let instance;
+      try {
+        instance = new HlsCtor({
+          enableWorker: true,
+          lowLatencyMode: false,
+          backBufferLength: 90,
+          maxBufferLength: 30,
+          capLevelToPlayerSize: true,
+          startLevel: -1,
+        });
+      } catch {
+        strategy = null;
+        failCurrentLine(g, a, 'unsupported');
+        return;
+      }
+      hls = instance;
+      instance.on(HlsCtor.Events.ERROR, (_event, data) => handleHlsError(g, a, instance, data));
+      instance.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+        if (g !== gen || a !== attempt || hls !== instance || finished || disposed) return;
+        if (wantPlaying) tryPlay(g, a);
+      });
+      try {
+        instance.loadSource(url);
+        instance.attachMedia(video);
+      } catch {
+        if (hls === instance) hls = null;
+        strategy = null;
+        try { instance.destroy(); } catch { /* ignore */ }
+        failCurrentLine(g, a, 'unsupported');
+        return;
+      }
+      return;
+    }
+
+    // progressive，或 Hls 不可用时 Safari 的原生 HLS：使用 <video src>
+    try {
+      video.src = url;
+      video.load();
+    } catch {
+      failCurrentLine(g, a, 'media');
+      return;
+    }
+    if (wantPlaying) tryPlay(g, a);
+  }
+
+  function handleHlsError(g, a, instance, data) {
+    if (g !== gen || a !== attempt || instance !== hls || finished || disposed) return;
+    if (!data) return;
+    const HlsCtor = window.Hls;
+    const errorTypes = HlsCtor && HlsCtor.ErrorTypes ? HlsCtor.ErrorTypes : {};
+    const networkType = errorTypes.NETWORK_ERROR || 'networkError';
+    const mediaType = errorTypes.MEDIA_ERROR || 'mediaError';
+    if (data.fatal) {
+      failCurrentLine(g, a, data.type === networkType ? 'network' : data.type === mediaType ? 'media' : 'other');
+      return;
+    }
+    if (data.type === networkType) {
+      // 非 fatal 的网络错误：最多尝试 startLoad 两次，避免死循环。
+      if (softNet < 2) {
+        softNet += 1;
+        try { instance.startLoad(); } catch { /* ignore */ }
+      }
+    } else if (data.type === mediaType) {
+      if (softMedia < 1) {
+        softMedia += 1;
+        try { instance.recoverMediaError(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function failCurrentLine(g, a, reason) {
+    if (g !== gen || a !== attempt || finished || disposed || !channel) return;
+    attempt += 1; // 使本次线路的其它事件回调失效
+    const failedNumber = lineIndex + 1;
+    if (reason === 'unsupported') unsupportedFailures += 1;
+    else otherFailures += 1;
+    destroyMedia();
+    if (lineIndex + 1 < lineCount) {
+      lineIndex += 1;
+      paintHeader();
+      setStatus('线路 ' + failedNumber + ' 加载失败，正在尝试线路 ' + (lineIndex + 1) + '/' + lineCount + '…', 'loading');
+      const token = attempt;
+      void fetchAndStart(g, lineIndex, leaseId, token);
+      return;
+    }
+    let message;
+    if (otherFailures === 0 && unsupportedFailures > 0) {
+      message = '该频道暂不支持播放：当前浏览器无法播放该频道的线路格式。';
+    } else {
+      message = '线路均不可用：已尝试 ' + lineCount + ' 条线路，请稍后重试或切换频道。';
+    }
+    finishFailure(g, message);
+  }
+
+  /* ----------------------------- 续期 ----------------------------- */
+
+  function scheduleRenewal() {
+    clearRenewTimer();
+    if (finished || !leaseId || !channel || disposed) return;
+    const now = Date.now();
+    let delay = expiresAt - now - 60000;
+    if (delay < 5000) {
+      delay = Math.max(1000, Math.min(30000, Math.floor((expiresAt - now) / 2)));
+    }
+    delay = Math.max(1000, Math.min(delay, 2000000000));
+    const g = gen;
+    renewTimer = window.setTimeout(() => {
+      renewTimer = null;
+      if (g === gen && !disposed) void renewLease(g);
+    }, delay);
+  }
+
+  function reloadMediaSource(newUrl) {
+    const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const resume = wantPlaying;
+    try {
+      video.src = newUrl;
+      video.load();
+    } catch {
+      failCurrentLine(gen, attempt, 'media');
+      return;
+    }
+    if (currentTime > 0.5) {
+      video.addEventListener('loadedmetadata', () => {
+        try { video.currentTime = currentTime; } catch { /* ignore */ }
+      }, { once: true });
+    }
+    if (resume) tryPlay(gen, attempt);
+  }
+
+  function handleRenewalError(g, err) {
+    if (g !== gen || disposed) return;
+    if (err instanceof ApiError && err.status === 401) return;
+    const retriable = !(err instanceof ApiError) || err.status === 0 || err.status >= 500;
+    const remaining = expiresAt - Date.now();
+    if (retriable && remaining > 15000) {
+      clearRenewTimer();
+      const delay = Math.max(2000, Math.min(15000, remaining - 10000));
+      renewTimer = window.setTimeout(() => {
+        renewTimer = null;
+        if (g === gen && !disposed) void renewLease(g);
+      }, delay);
+      return;
+    }
+    finishFailure(g, '播放授权续期失败：' + ((err && err.message) || '请重新点击频道重试') + '。');
+  }
+
+  async function renewLease(g) {
+    if (g !== gen || disposed || finished || !leaseId || !channel) return;
+    if (renewing) return;
+    renewing = true;
+    const chId = channel.id;
+    const li = lineIndex;
+    try {
+      let resp;
+      try {
+        resp = await requestPlay(chId, li, leaseId);
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 404 || err.status === 409) &&
+            g === gen && !disposed && !finished) {
+          const oldLease = leaseId;
+          leaseId = null;
+          await releaseLeaseById(oldLease);
+          if (g !== gen || disposed || finished) return;
+          resp = await requestPlay(chId, li, null);
+        } else {
+          throw err;
+        }
+      }
+      if (g !== gen || disposed || finished) return;
+      const previousStrategy = strategy;
+      if (!applyGrant(resp)) {
+        finishFailure(g, '播放授权续期失败：服务端返回了无效的播放信息，请重新点击频道。');
+        return;
+      }
+      if (!mediaActive || finished) return;
+      const desired = desiredStrategyFor(kind);
+      if (desired === 'none') {
+        finishFailure(g, '该频道暂不支持播放。');
+        return;
+      }
+      if (desired === 'hls' && previousStrategy === 'hls' && hls) {
+        try { hls.loadSource(url); } catch { failCurrentLine(g, attempt, 'media'); }
+      } else if ((desired === 'progressive' && previousStrategy === 'progressive') ||
+                 (desired === 'native' && previousStrategy === 'native')) {
+        reloadMediaSource(url);
+      } else {
+        attempt += 1;
+        destroyMedia();
+        startMedia(g, attempt);
+      }
+    } catch (err) {
+      if (g !== gen || disposed) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      handleRenewalError(g, err);
+    } finally {
+      renewing = false;
+    }
+  }
+
+  /* ----------------------------- 视频事件 ----------------------------- */
+
+  function onCanPlay() {
+    if (mediaActive) clearWatchdog();
+  }
+
+  function onPlay() {
+    wantPlaying = true;
+  }
+
+  function onPlaying() {
+    clearWatchdog();
+    wantPlaying = true;
+    if (disposed || finished || !mediaActive || !channel) return;
+    elements.eyebrow.textContent = '正在播放';
+    paintHeader();
+    setStatus('正在播放：' + displayName() + ' · ' + lineLabel(), 'playing');
+  }
+
+  function onWaiting() {
+    if (disposed || finished || !mediaActive || !channel) return;
+    setStatus('正在缓冲 · ' + lineLabel() + '…', 'loading');
+  }
+
+  function onPause() {
+    if (disposed || finished || !mediaActive || !channel) return;
+    if (video.ended) return;
+    wantPlaying = false;
+    setStatus('已暂停 · ' + lineLabel(), 'paused');
+  }
+
+  function onEnded() {
+    if (disposed || finished || !mediaActive || !channel) return;
+    wantPlaying = false;
+    setStatus('播放已结束。可重新点击频道或“播放”按钮重试。', 'idle');
+  }
+
+  function onVideoError() {
+    if (disposed || finished || !mediaActive || !channel) return;
+    failCurrentLine(gen, attempt, 'media');
+  }
+
+  video.addEventListener('loadeddata', onCanPlay);
+  video.addEventListener('canplay', onCanPlay);
+  video.addEventListener('play', onPlay);
+  video.addEventListener('playing', onPlaying);
+  video.addEventListener('waiting', onWaiting);
+  video.addEventListener('pause', onPause);
+  video.addEventListener('ended', onEnded);
+  video.addEventListener('error', onVideoError);
+
+  /* ----------------------------- 对外方法 ----------------------------- */
+
+  async function playChannel(nextChannel) {
+    if (disposed || !nextChannel) return;
+    const g = ++gen;
+    attempt += 1;
+    clearRenewTimer();
+    clearWatchdog();
+    destroyMedia();
+    channel = nextChannel;
+    lineIndex = 0;
+    lineCount = Number.isInteger(nextChannel.lineCount) ? Math.max(0, nextChannel.lineCount) : 0;
+    finished = false;
+    wantPlaying = true;
+    softNet = 0;
+    softMedia = 0;
+    unsupportedFailures = 0;
+    otherFailures = 0;
+    elements.empty.hidden = true;
+    elements.eyebrow.textContent = '正在连接';
+    paintHeader();
+    setStatus('正在请求播放地址 · ' + lineLabel() + '…', 'loading');
+    if (onActiveChannel) onActiveChannel(channel.id);
+    if (lineCount <= 0) {
+      finishUnsupported(g, '该频道暂不支持播放（目录中没有可用线路）。');
+      return;
+    }
+    const token = attempt;
+    await fetchAndStart(g, 0, leaseId, token);
+  }
+
+  function togglePlay() {
+    if (!channel) return 'no-channel';
+    if (finished || !mediaActive) {
+      void playChannel(channel);
+      return 'restarted';
+    }
+    if (video.ended) {
+      wantPlaying = true;
+      void playChannel(channel);
+      return 'restarted';
+    }
+    if (video.paused) {
+      wantPlaying = true;
+      tryPlay(gen, attempt);
+      return 'played';
+    }
+    wantPlaying = false;
+    try { video.pause(); } catch { /* ignore */ }
+    return 'paused';
+  }
+
+  function reset() {
+    gen += 1;
+    attempt += 1;
+    clearRenewTimer();
+    clearWatchdog();
+    finished = false;
+    wantPlaying = false;
+    destroyMedia();
+    const oldLease = leaseId;
+    leaseId = null;
+    channel = null;
+    lineIndex = 0;
+    lineCount = 0;
+    kind = null;
+    url = null;
+    expiresAt = 0;
+    softNet = 0;
+    softMedia = 0;
+    unsupportedFailures = 0;
+    otherFailures = 0;
+    if (oldLease) void releaseLeaseById(oldLease);
+    if (onActiveChannel) onActiveChannel(null);
+    showIdleDefaults();
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    gen += 1;
+    attempt += 1;
+    clearRenewTimer();
+    clearWatchdog();
+    finished = true;
+    wantPlaying = false;
+    destroyMedia();
+    const l = leaseId;
+    leaseId = null;
+    if (l) sendStopKeepalive(l);
+  }
+
+  showIdleDefaults();
+
+  return {
+    playChannel,
+    togglePlay,
+    reset,
+    dispose,
+    hint,
+    showRestored,
+    showIdle,
+    hasChannel: () => Boolean(channel),
+    getChannel: () => channel,
+    getActiveChannelId: () => (channel ? channel.id : null),
+    getLeaseId: () => leaseId,
+  };
+}
+
+/* ------------------------------- 直播页 ------------------------------- */
+
+const FAVORITES_FILTER = '__favorites__';
+
+function makeStatePanel(spec) {
+  const kind = spec.kind || 'empty';
+  const children = [];
+  if (kind === 'loading') {
+    children.push(h('span', { class: 'spinner', 'aria-hidden': 'true' }));
+  }
+  if (spec.title) children.push(h('p', { class: 'state-title' }, spec.title));
+  if (spec.detail) children.push(h('p', {}, spec.detail));
+  if (typeof spec.retry === 'function') {
+    const button = h('button', { type: 'button', class: 'btn btn-soft btn-sm' }, spec.retryLabel || '重试');
+    button.addEventListener('click', () => { button.disabled = true; spec.retry(); });
+    children.push(button);
+  }
+  const attrs = { class: 'state-panel' + (kind === 'error' ? ' is-error' : '') };
+  if (kind === 'error') attrs.role = 'alert';
+  return h('div', attrs, ...children);
+}
+
+function renderLivePage() {
+  document.title = '直播 · ' + APP_NAME;
+  const root = fromTemplate('tpl-live');
+  const topbarSlot = root.querySelector('[data-topbar-slot]');
+  if (topbarSlot) topbarSlot.replaceWith(renderTopbar('live'));
+  appRoot.replaceChildren(root);
+
+  const els = {
+    sourceSelect: byId('source-select', root),
+    sourceMeta: byId('source-meta', root),
+    groupNav: byId('group-nav', root),
+    channelList: byId('channel-list', root),
+    search: byId('channel-search', root),
+    searchClear: byId('channel-search-clear', root),
+    resultCount: byId('channel-result-count', root),
+    video: byId('video-player', root),
+    playerPanel: byId('player-panel', root),
+    playerEmpty: byId('player-empty', root),
+    status: byId('player-status', root),
+    statusRow: byId('player-status-row', root),
+    nowTitle: byId('now-playing-title', root),
+    nowMeta: byId('now-playing-meta', root),
+    nowBadge: byId('now-playing-line', root),
+    nowEyebrow: byId('now-playing-eyebrow', root),
+    playBtn: byId('player-play', root),
+    muteBtn: byId('player-mute', root),
+    volume: byId('player-volume', root),
+    fullscreenBtn: byId('player-fullscreen', root),
+  };
+  const video = els.video;
+
+  let disposed = false;
+  const abort = new AbortController();
+  const signal = abort.signal;
+
+  let sources = [];
+  let channels = [];
+  let groups = [];
+  let channelById = new Map();
+  let channelsByGroup = new Map();
+  let selectedSourceId = null;
+  let selectedGroup = null; // null = 全部；FAVORITES_FILTER = 收藏；其它 = 分组名
+  let searchRaw = '';
+  let searchQuery = '';
+  let sourceName = '';
+  let lastChannelKey = prefs.lastChannelKey || null;
+  let restoredChannel = null;
+  let sourceSeq = 0;
+  let catalogSeq = 0;
+  let catalogLoaded = false;
+  let listRenderQueued = false;
+  const favoriteSet = new Set(prefs.favorites);
+
+  const playback = createPlaybackController({
+    video,
+    elements: {
+      title: els.nowTitle,
+      meta: els.nowMeta,
+      badge: els.nowBadge,
+      status: els.status,
+      statusRow: els.statusRow,
+      empty: els.playerEmpty,
+      eyebrow: els.nowEyebrow,
+    },
+    getSourceName: () => sourceName,
+    onActiveChannel: (id) => updateActiveChannel(id),
+  });
+
+  viewCleanup = () => {
+    disposed = true;
+    abort.abort();
+    playback.dispose();
+  };
+
+  /* ----------------------------- 播放器控制条 ----------------------------- */
+
+  function syncTransportUi() {
+    const paused = video.paused || video.ended;
+    els.playBtn.textContent = paused ? '播放' : '暂停';
+    els.playBtn.setAttribute('aria-label', paused ? '播放' : '暂停');
+    els.muteBtn.textContent = video.muted ? '取消静音' : '静音';
+    els.muteBtn.setAttribute('aria-pressed', String(Boolean(video.muted)));
+    let volume = Number(video.volume);
+    if (!Number.isFinite(volume)) volume = 1;
+    const pct = Math.round(Math.min(1, Math.max(0, volume)) * 100);
+    els.volume.value = String(pct);
+    els.volume.style.setProperty('--vol', pct + '%');
+    els.volume.setAttribute('aria-valuetext', pct + '%');
+    const fullscreen = document.fullscreenElement === els.playerPanel ||
+      document.webkitFullscreenElement === els.playerPanel;
+    els.fullscreenBtn.textContent = fullscreen ? '退出全屏' : '全屏';
+    els.fullscreenBtn.setAttribute('aria-label', fullscreen ? '退出全屏' : '进入全屏');
+    els.fullscreenBtn.setAttribute('aria-pressed', String(fullscreen));
+  }
+
+  try {
+    video.volume = clampNumber(prefs.volume, 0, 1, 1);
+    video.muted = Boolean(prefs.muted);
+  } catch { /* ignore */ }
+
+  video.addEventListener('volumechange', () => {
+    const volume = Number(video.volume);
+    if (Number.isFinite(volume)) prefs.volume = Math.min(1, Math.max(0, volume));
+    prefs.muted = Boolean(video.muted);
+    savePrefs();
+    syncTransportUi();
+  });
+  video.addEventListener('play', syncTransportUi);
+  video.addEventListener('pause', syncTransportUi);
+  video.addEventListener('ended', syncTransportUi);
+  video.addEventListener('loadedmetadata', syncTransportUi);
+  document.addEventListener('fullscreenchange', syncTransportUi, { signal });
+  document.addEventListener('webkitfullscreenchange', syncTransportUi, { signal });
+
+  els.playBtn.addEventListener('click', () => {
+    const result = playback.togglePlay();
+    if (result === 'no-channel') {
+      if (restoredChannel) activateChannel(restoredChannel);
+      else playback.hint('请先从左侧选择一个频道。');
+    }
+  });
+
+  els.muteBtn.addEventListener('click', () => {
+    video.muted = !video.muted;
+    if (!video.muted && video.volume === 0) {
+      try { video.volume = 0.5; } catch { /* ignore */ }
+    }
+  });
+
+  els.volume.addEventListener('input', () => {
+    const raw = Number(els.volume.value);
+    if (!Number.isFinite(raw)) return;
+    const next = Math.min(100, Math.max(0, raw)) / 100;
+    try {
+      video.volume = next;
+      if (next > 0 && video.muted) video.muted = false;
+    } catch { /* ignore */ }
+  });
+
+  function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        const exit = document.exitFullscreen || document.webkitExitFullscreen;
+        if (typeof exit === 'function') {
+          const result = exit.call(document);
+          if (result && typeof result.catch === 'function') result.catch(() => {});
+        }
+        return;
+      }
+      const request = els.playerPanel.requestFullscreen || els.playerPanel.webkitRequestFullscreen;
+      if (typeof request !== 'function') {
+        showToast('当前浏览器不支持全屏。', 'error');
+        return;
+      }
+      const result = request.call(els.playerPanel);
+      if (result && typeof result.catch === 'function') {
+        result.catch((err) => {
+          showToast('无法进入全屏：' + ((err && err.message) || '浏览器拒绝了该操作'), 'error');
+        });
+      }
+    } catch (err) {
+      showToast('无法进入全屏：' + ((err && err.message) || '浏览器拒绝了该操作'), 'error');
+    }
+  }
+  els.fullscreenBtn.addEventListener('click', toggleFullscreen);
+
+  // 页面被真正卸载/离开时尽力释放租约（keepalive + 当前 CSRF）。
+  window.addEventListener('pagehide', (event) => {
+    if (!event.persisted) playback.dispose();
+  }, { signal });
+
+  /* ----------------------------- 列表 / 分组渲染 ----------------------------- */
+
+  function updateActiveChannel(id) {
+    const items = els.channelList.querySelectorAll('.channel-item');
+    for (const item of items) {
+      const on = id !== null && item.dataset.channelId === id;
+      item.classList.toggle('is-active', on);
+      if (on) item.classList.remove('is-last');
+      const button = item.querySelector('.channel-main');
+      if (button) {
+        if (on) button.setAttribute('aria-current', 'true');
+        else button.removeAttribute('aria-current');
+      }
+    }
+  }
+
+  function makeGroupButton(kind, label, count, pressed, icon) {
+    const attrs = {
+      type: 'button',
+      class: 'group-btn' + (kind === 'favorites' ? ' is-favorites' : ''),
+      'data-group-kind': kind,
+      'aria-pressed': String(Boolean(pressed)),
+    };
+    if (kind === 'group') attrs['data-group-name'] = label;
+    const children = [];
+    if (icon) children.push(h('span', { class: 'group-icon', 'aria-hidden': 'true' }, icon));
+    children.push(h('span', { class: 'group-name' }, label));
+    children.push(h('span', { class: 'group-count' }, formatNumber(count)));
+    return h('button', attrs, ...children);
+  }
+
+  function renderGroupNav() {
+    const scrollTop = els.groupNav.scrollTop;
+    const frag = document.createDocumentFragment();
+    frag.append(makeGroupButton('all', '全部', channels.length, selectedGroup === null, ''));
+    let favoriteCount = 0;
+    for (const ch of channels) {
+      if (favoriteSet.has(channelKeyOf(ch))) favoriteCount += 1;
+    }
+    frag.append(makeGroupButton('favorites', '收藏', favoriteCount, selectedGroup === FAVORITES_FILTER, '★'));
+    for (const g of groups) {
+      const name = String(g.name);
+      const count = Number.isFinite(Number(g.count))
+        ? Number(g.count)
+        : (channelsByGroup.get(name) || []).length;
+      frag.append(makeGroupButton('group', name, count, selectedGroup === name, ''));
+    }
+    els.groupNav.replaceChildren(frag);
+    els.groupNav.scrollTop = scrollTop;
+  }
+
+  function buildChannelItem(ch) {
+    const key = channelKeyOf(ch);
+    const title = String(ch.title || ch.name || '未命名频道');
+    const secondary = ch.name && ch.name !== title ? String(ch.name) : '';
+    const activeId = playback.getActiveChannelId();
+    const isActive = activeId !== null && activeId === ch.id;
+    const isLast = !isActive && key === lastChannelKey;
+    const item = h('div', {
+      class: 'channel-item' + (isActive ? ' is-active' : '') + (isLast ? ' is-last' : ''),
+      'data-channel-id': String(ch.id),
+      'data-channel-key': key,
+    });
+
+    const logoWrap = h('span', { class: 'channel-logo', 'aria-hidden': 'true' },
+      h('span', { class: 'channel-logo-ph' }, initialOf(title)));
+    const logoUrl = safeLogoUrl(ch.logo);
+    if (logoUrl) {
+      const img = h('img', { src: logoUrl, alt: '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
+      img.addEventListener('error', () => { img.remove(); }, { once: true });
+      logoWrap.append(img);
+    }
+
+    const text = h('span', { class: 'channel-text' },
+      h('span', { class: 'channel-title' }, title));
+    if (secondary) text.append(h('span', { class: 'channel-sub' }, secondary));
+
+    const side = h('span', { class: 'channel-side' });
+    if (ch.group) {
+      side.append(h('span', { class: 'channel-group-tag', title: '分组：' + String(ch.group) }, String(ch.group)));
+    }
+    side.append(h('span', { class: 'channel-lines' }, formatNumber(ch.lineCount) + ' 线路'));
+
+    const mainButton = h('button', {
+      type: 'button',
+      class: 'channel-main',
+      'data-action': 'play-channel',
+      'data-channel-id': String(ch.id),
+      title: '播放 ' + title,
+      'aria-label': '播放 ' + title + (ch.group ? '（' + ch.group + '）' : ''),
+    }, logoWrap, text, side);
+    if (isActive) mainButton.setAttribute('aria-current', 'true');
+
+    const favoriteOn = favoriteSet.has(key);
+    const favLabel = (favoriteOn ? '取消收藏 ' : '收藏 ') + title;
+    const favButton = h('button', {
+      type: 'button',
+      class: 'fav-btn',
+      'data-action': 'favorite',
+      'data-fav-key': key,
+      'data-fav-title': title,
+      'aria-pressed': String(favoriteOn),
+      'aria-label': favLabel,
+      title: favLabel,
+    }, favoriteOn ? '★' : '☆');
+
+    item.append(mainButton, favButton);
+    return item;
+  }
+
+  function buildGroupHeading(name, count) {
+    return h('div', { class: 'channel-group-heading' },
+      h('span', { class: 'channel-group-name' }, name),
+      h('span', { class: 'channel-group-count' }, formatNumber(count) + ' 个频道'));
+  }
+
+  function renderChannelList() {
+    if (!catalogLoaded || disposed) return;
+    const total = channels.length;
+    const tokens = searchQuery ? searchQuery.split(/\s+/).filter(Boolean) : [];
+    const matchesSearch = (ch) => {
+      if (!tokens.length) return true;
+      const haystack = (String(ch.title || '') + ' ' + String(ch.name || '') + ' ' + String(ch.group || '')).toLowerCase();
+      return tokens.every((token) => haystack.includes(token));
+    };
+
+    let base = channels;
+    if (selectedGroup === FAVORITES_FILTER) {
+      base = channels.filter((ch) => favoriteSet.has(channelKeyOf(ch)));
+    } else if (selectedGroup !== null) {
+      base = channels.filter((ch) => String(ch.group || '未分组') === selectedGroup);
+    }
+    const matched = tokens.length ? base.filter(matchesSearch) : base;
+    const frag = document.createDocumentFragment();
+    let shown = 0;
+
+    if (!total) {
+      frag.append(makeStatePanel({
+        kind: 'empty',
+        title: '该直播源没有频道',
+        detail: '请联系管理员检查直播源内容，或切换到其它直播源。',
+      }));
+    } else if (!matched.length) {
+      if (!tokens.length && selectedGroup === FAVORITES_FILTER) {
+        frag.append(makeStatePanel({
+          kind: 'empty',
+          title: '还没有收藏的频道',
+          detail: '点击频道右侧的 ☆ 即可收藏；收藏只保存在此浏览器。',
+        }));
+      } else if (!tokens.length && selectedGroup !== null) {
+        frag.append(makeStatePanel({
+          kind: 'empty',
+          title: '该分组暂无频道',
+          detail: '切换其它分组，或搜索全部频道。',
+        }));
+      } else {
+        frag.append(makeStatePanel({
+          kind: 'empty',
+          title: '没有找到匹配的频道',
+          detail: '没有与“' + searchRaw + '”匹配的频道或分组，试试更短的关键词或切换分组。',
+        }));
+      }
+    } else if (!tokens.length && selectedGroup === null && groups.length) {
+      // “全部”且没有搜索时按分组呈现，便于快速浏览。
+      const usedNames = new Set();
+      for (const g of groups) {
+        const name = String(g.name);
+        const list = channelsByGroup.get(name) || [];
+        if (!list.length) continue;
+        usedNames.add(name);
+        frag.append(buildGroupHeading(name, list.length));
+        for (const ch of list) frag.append(buildChannelItem(ch));
+        shown += list.length;
+      }
+      const leftover = channels.filter((ch) => !usedNames.has(String(ch.group || '未分组')));
+      if (leftover.length) {
+        frag.append(buildGroupHeading('其他', leftover.length));
+        for (const ch of leftover) frag.append(buildChannelItem(ch));
+        shown += leftover.length;
+      }
+      if (!shown) {
+        for (const ch of channels) frag.append(buildChannelItem(ch));
+        shown = total;
+      }
+    } else {
+      for (const ch of matched) frag.append(buildChannelItem(ch));
+      shown = matched.length;
+    }
+
+    els.channelList.replaceChildren(frag);
+
+    if (!total) {
+      els.resultCount.textContent = '0 个频道';
+    } else if (tokens.length || selectedGroup !== null) {
+      els.resultCount.textContent = '显示 ' + formatNumber(shown) + ' / ' + formatNumber(total) + ' 个频道';
+    } else {
+      let totalLines = 0;
+      for (const ch of channels) totalLines += Number(ch.lineCount) || 0;
+      els.resultCount.textContent = formatNumber(total) + ' 个频道 · ' + formatNumber(totalLines) + ' 条线路';
+    }
+  }
+
+  function scheduleChannelRender() {
+    if (listRenderQueued) return;
+    listRenderQueued = true;
+    window.requestAnimationFrame(() => {
+      listRenderQueued = false;
+      if (!disposed) renderChannelList();
+    });
+  }
+
+  function syncSearchState() {
+    searchRaw = els.search.value.trim();
+    searchQuery = searchRaw.toLowerCase();
+    els.searchClear.hidden = els.search.value.length === 0;
+  }
+
+  function toggleFavorite(key) {
+    if (!key) return;
+    if (favoriteSet.has(key)) favoriteSet.delete(key);
+    else favoriteSet.add(key);
+    prefs.favorites = Array.from(favoriteSet);
+    savePrefs();
+
+    const buttons = els.channelList.querySelectorAll('button[data-action="favorite"]');
+    for (const button of buttons) {
+      if (button.dataset.favKey !== key) continue;
+      const on = favoriteSet.has(key);
+      button.setAttribute('aria-pressed', String(on));
+      button.textContent = on ? '★' : '☆';
+      const label = (on ? '取消收藏 ' : '收藏 ') + (button.dataset.favTitle || '');
+      button.setAttribute('aria-label', label);
+      button.title = label;
+    }
+    renderGroupNav();
+    if (selectedGroup === FAVORITES_FILTER) renderChannelList();
+  }
+
+  function activateChannel(ch) {
+    if (!ch) return;
+    lastChannelKey = channelKeyOf(ch);
+    prefs.lastChannelKey = lastChannelKey;
+    savePrefs();
+    restoredChannel = null;
+    void playback.playChannel(ch);
+    try {
+      if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 900px)').matches) {
+        els.playerPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    } catch { /* ignore */ }
+  }
+
+  els.groupNav.addEventListener('click', (event) => {
+    const button = event.target instanceof Element ? event.target.closest('button[data-group-kind]') : null;
+    if (!button || !els.groupNav.contains(button)) return;
+    const kind = button.dataset.groupKind;
+    const next = kind === 'all' ? null : kind === 'favorites' ? FAVORITES_FILTER : (button.dataset.groupName || '');
+    if (next === selectedGroup) return;
+    selectedGroup = next;
+    renderGroupNav();
+    renderChannelList();
+    els.channelList.scrollTop = 0;
+  });
+
+  els.channelList.addEventListener('click', (event) => {
+    const button = event.target instanceof Element ? event.target.closest('button[data-action]') : null;
+    if (!button || !els.channelList.contains(button)) return;
+    if (button.dataset.action === 'favorite') {
+      event.preventDefault();
+      toggleFavorite(button.dataset.favKey || '');
+      return;
+    }
+    if (button.dataset.action === 'play-channel') {
+      const ch = channelById.get(button.dataset.channelId || '');
+      if (ch) activateChannel(ch);
+    }
+  });
+
+  els.search.addEventListener('input', () => {
+    syncSearchState();
+    scheduleChannelRender();
+  });
+  els.search.addEventListener('search', () => {
+    // 某些浏览器在原生“清除”时会触发 search 事件。
+    syncSearchState();
+    scheduleChannelRender();
+  });
+  els.searchClear.addEventListener('click', () => {
+    els.search.value = '';
+    syncSearchState();
+    els.search.focus();
+    renderChannelList();
+  });
+
+  els.sourceSelect.addEventListener('change', () => {
+    const next = els.sourceSelect.value;
+    if (!next || next === selectedSourceId) return;
+    selectedSourceId = next;
+    prefs.lastSourceId = next;
+    savePrefs();
+    playback.reset();
+    restoredChannel = null;
+    selectedGroup = null;
+    void loadCatalog(next);
+  });
+
+  /* ----------------------------- 数据加载 ----------------------------- */
+
+  function showSourceLoadError(err) {
+    els.sourceSelect.disabled = true;
+    els.sourceSelect.replaceChildren(new Option('加载失败', ''));
+    els.sourceMeta.textContent = '直播源加载失败';
+    els.resultCount.textContent = '加载失败';
+    els.groupNav.replaceChildren();
+    els.channelList.replaceChildren(makeStatePanel({
+      kind: 'error',
+      title: '无法加载直播源',
+      detail: (err && err.message) || '请稍后重试。',
+      retry: () => { void loadLiveSources(); },
+    }));
+  }
+
+  async function loadLiveSources() {
+    const seq = ++sourceSeq;
+    catalogSeq += 1;
+    catalogLoaded = false;
+    channels = [];
+    groups = [];
+    channelById = new Map();
+    channelsByGroup = new Map();
+    restoredChannel = null;
+
+    els.sourceSelect.disabled = true;
+    els.sourceSelect.replaceChildren(new Option('加载中…', ''));
+    els.sourceMeta.textContent = '正在加载直播源…';
+    els.resultCount.textContent = '加载中…';
+    els.groupNav.replaceChildren(h('p', { class: 'group-state' }, '正在载入分组…'));
+    els.channelList.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在载入直播源…' }));
+
+    let data;
+    try {
+      data = await apiRequest('/api/live/sources');
+    } catch (err) {
+      if (seq !== sourceSeq || disposed) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      showSourceLoadError(err);
+      return;
+    }
+    if (seq !== sourceSeq || disposed) return;
+
+    sources = Array.isArray(data && data.sources)
+      ? data.sources.filter((s) => s && typeof s.id === 'string' && s.id)
+      : [];
+
+    if (!sources.length) {
+      els.sourceSelect.disabled = true;
+      els.sourceSelect.replaceChildren(new Option('暂无可用直播源', ''));
+      els.sourceMeta.textContent = '没有已启用的直播源';
+      els.resultCount.textContent = '0 个频道';
+      els.groupNav.replaceChildren();
+      els.channelList.replaceChildren(makeStatePanel({
+        kind: 'empty',
+        title: '暂无可用直播源',
+        detail: '请联系管理员在管理后台添加并启用直播源。',
+        retry: () => { void loadLiveSources(); },
+        retryLabel: '重新加载',
+      }));
+      return;
+    }
+
+    const defaultSourceId = typeof data.defaultSourceId === 'string' ? data.defaultSourceId : null;
+    const ids = new Set(sources.map((s) => s.id));
+    let chosen = null;
+    if (prefs.lastSourceId && ids.has(prefs.lastSourceId)) chosen = prefs.lastSourceId;
+    if (!chosen && defaultSourceId && ids.has(defaultSourceId)) chosen = defaultSourceId;
+    if (!chosen) chosen = sources[0].id;
+    selectedSourceId = chosen;
+    if (prefs.lastSourceId !== chosen) {
+      prefs.lastSourceId = chosen;
+      savePrefs();
+    }
+
+    const options = [];
+    for (const src of sources) {
+      const label = (src.name || '未命名直播源') + ' · ' + formatNumber(src.channelCount) + ' 个频道' +
+        (src.isDefault ? '（默认）' : '');
+      options.push(new Option(label, src.id));
+    }
+    els.sourceSelect.replaceChildren(...options);
+    els.sourceSelect.value = chosen;
+    els.sourceSelect.disabled = false;
+    await loadCatalog(chosen, { resetGroup: true });
+  }
+
+  function applyCatalog(data, sourceId) {
+    const info = data && data.source && typeof data.source === 'object' ? data.source : {};
+    channels = Array.isArray(data && data.channels)
+      ? data.channels.filter((c) => c && typeof c.id === 'string' && c.id)
+      : [];
+    groups = Array.isArray(data && data.groups)
+      ? data.groups.filter((g) => g && typeof g.name === 'string')
+      : [];
+    channelById = new Map();
+    channelsByGroup = new Map();
+    for (const ch of channels) {
+      if (!channelById.has(ch.id)) channelById.set(ch.id, ch);
+      const groupName = String(ch.group || '未分组');
+      const list = channelsByGroup.get(groupName);
+      if (list) list.push(ch);
+      else channelsByGroup.set(groupName, [ch]);
+    }
+    const matchedSource = sources.find((s) => s.id === sourceId);
+    sourceName = (typeof info.name === 'string' && info.name)
+      ? info.name
+      : (matchedSource && matchedSource.name) || '';
+    els.sourceMeta.textContent = (sourceName || '当前直播源') + ' · ' + formatNumber(channels.length) +
+      ' 个频道 · ' + formatNumber(groups.length) + ' 个分组';
+
+    if (selectedGroup !== null && selectedGroup !== FAVORITES_FILTER &&
+        !groups.some((g) => String(g.name) === selectedGroup)) {
+      selectedGroup = null;
+    }
+    restoredChannel = lastChannelKey
+      ? (channels.find((ch) => channelKeyOf(ch) === lastChannelKey) || null)
+      : null;
+
+    catalogLoaded = true;
+    renderGroupNav();
+    renderChannelList();
+
+    if (!playback.hasChannel()) {
+      if (restoredChannel) playback.showRestored(restoredChannel);
+      else playback.showIdle();
+    }
+  }
+
+  async function loadCatalog(sourceId, options = {}) {
+    const seq = ++catalogSeq;
+    catalogLoaded = false;
+    channels = [];
+    groups = [];
+    channelById = new Map();
+    channelsByGroup = new Map();
+    restoredChannel = null;
+    if (options.resetGroup) selectedGroup = null;
+    els.resultCount.textContent = '正在加载频道…';
+    els.sourceMeta.textContent = '正在加载频道目录…';
+    els.groupNav.replaceChildren(h('p', { class: 'group-state' }, '正在载入分组…'));
+    els.channelList.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在载入频道目录…' }));
+
+    let data;
+    try {
+      data = await apiRequest('/api/live/catalog?sourceId=' + encodeURIComponent(sourceId));
+    } catch (err) {
+      if (seq !== catalogSeq || disposed) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      els.sourceMeta.textContent = '频道目录加载失败';
+      els.resultCount.textContent = '加载失败';
+      els.groupNav.replaceChildren();
+      els.channelList.replaceChildren(makeStatePanel({
+        kind: 'error',
+        title: '无法加载频道目录',
+        detail: (err && err.message) || '请稍后重试。',
+        retry: () => {
+          if (selectedSourceId === sourceId) void loadCatalog(sourceId);
+        },
+      }));
+      return;
+    }
+    if (seq !== catalogSeq || disposed) return;
+    applyCatalog(data, sourceId);
+  }
+
+  syncTransportUi();
+  void loadLiveSources();
+}
+
+/* ------------------------------- 管理后台外壳 ------------------------------- */
+
+function setFeedback(el, message, kind) {
+  if (!el) return;
+  el.textContent = message ? String(message) : '';
+  el.className = 'feedback is-' + (kind || 'info');
+  el.hidden = !message;
+  el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+}
+
+function clearFeedback(el) {
+  if (!el) return;
+  el.hidden = true;
+  el.textContent = '';
+}
+
+function renderForbiddenPage() {
+  document.title = '403 · ' + APP_NAME;
+  const root = fromTemplate('tpl-forbidden');
+  const slot = root.querySelector('[data-topbar-slot]');
+  if (slot) slot.replaceWith(renderTopbar('none'));
+  appRoot.replaceChildren(root);
+}
+
+function renderAdminPage() {
+  document.title = '管理后台 · ' + APP_NAME;
+  const root = fromTemplate('tpl-admin');
+  const slot = root.querySelector('[data-topbar-slot]');
+  if (slot) slot.replaceWith(renderTopbar('admin'));
+  appRoot.replaceChildren(root);
+
+  const panel = byId('admin-panel', root);
+  const tablist = root.querySelector('[role="tablist"]');
+  const tabs = Array.from(root.querySelectorAll('[data-admin-tab]'));
+  const adminState = { tab: 'users' };
+
+  function selectTab(tab) {
+    adminState.tab = tab;
+    for (const button of tabs) {
+      const on = button.dataset.adminTab === tab;
+      button.setAttribute('aria-selected', String(on));
+      button.tabIndex = on ? 0 : -1;
+    }
+    panel.setAttribute('aria-labelledby', 'admin-nav-' + tab);
+    panel.replaceChildren();
+    if (tab === 'users') renderUsersTab(panel);
+    else if (tab === 'sources') renderSourcesTab(panel);
+    else if (tab === 'settings') renderSettingsTab(panel);
+    else if (tab === 'audit') renderAuditTab(panel);
+  }
+
+  for (const button of tabs) {
+    button.addEventListener('click', () => {
+      if (adminState.tab !== button.dataset.adminTab) selectTab(button.dataset.adminTab);
+    });
+  }
+
+  tablist.addEventListener('keydown', (event) => {
+    const keys = ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    const currentIndex = tabs.indexOf(document.activeElement);
+    if (currentIndex < 0) return;
+    event.preventDefault();
+    let nextIndex = currentIndex;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % tabs.length;
+    else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = tabs.length - 1;
+    const next = tabs[nextIndex];
+    if (!next) return;
+    next.focus();
+    if (adminState.tab !== next.dataset.adminTab) selectTab(next.dataset.adminTab);
+  });
+
+  selectTab('users');
+}
+
+/* ------------------------------- 管理 · 用户 ------------------------------- */
+
+function renderUsersTab(panel) {
+  const root = fromTemplate('tpl-admin-users');
+  panel.append(root);
+
+  const feedback = byId('users-feedback', root);
+  const listEl = byId('users-list', root);
+  const refreshBtn = byId('users-refresh-btn', root);
+  const form = byId('user-create-form', root);
+  const usernameInput = byId('user-create-username', root);
+  const passwordInput = byId('user-create-password', root);
+  const roleSelect = byId('user-create-role', root);
+  const submitBtn = byId('user-create-submit', root);
+  const createError = byId('user-create-error', root);
+
+  const dialog = byId('reset-password-dialog', root);
+  const resetForm = byId('reset-password-form', root);
+  const resetUsername = byId('reset-password-username', root);
+  const resetInput = byId('reset-password-input', root);
+  const resetSubmit = byId('reset-password-submit', root);
+  const resetCancel = byId('reset-password-cancel', root);
+  const resetError = byId('reset-password-error', root);
+
+  let users = [];
+  let usersSeq = 0;
+  let actionBusy = false;
+  let createBusy = false;
+  let resetBusy = false;
+  let resetUser = null;
+
+  function renderUserTable() {
+    if (!users.length) {
+      listEl.replaceChildren(makeStatePanel({
+        kind: 'empty',
+        title: '暂无用户',
+        detail: '使用上方表单创建第一个用户。',
+      }));
+      return;
+    }
+    const tbody = document.createDocumentFragment();
+    for (const user of users) {
+      const username = String(user.username || '—');
+      const isSelf = Boolean(authState.user && authState.user.id === user.id);
+      const role = user.role === 'admin' ? 'admin' : 'user';
+      const disabled = Boolean(user.disabled);
+
+      const usernameCell = h('td', {},
+        h('span', { class: 'cell-strong' }, username),
+        isSelf ? h('span', { class: 'cell-sub' }, '当前账号') : null,
+      );
+      const roleCell = h('td', {}, h('span', { class: 'badge ' + (role === 'admin' ? 'is-admin' : 'is-user') }, roleLabel(role)));
+      const statusCell = h('td', {}, h('span', { class: 'badge ' + (disabled ? 'is-off' : 'is-on') }, disabled ? '已禁用' : '正常'));
+      const lastLoginCell = h('td', {},
+        user.lastLoginAt === null || user.lastLoginAt === undefined ? '从未登录' : formatDateTime(user.lastLoginAt));
+      const sessionsCell = h('td', {}, formatNumber(user.activeSessions === undefined ? 0 : user.activeSessions));
+
+      const actionWrap = h('div', { class: 'cell-actions' });
+      actionWrap.append(
+        h('button', {
+          type: 'button',
+          class: 'btn btn-xs ' + (disabled ? 'btn-soft' : 'btn-danger-ghost'),
+          'data-user-action': 'toggle-disabled',
+          'data-user-id': user.id,
+          'aria-label': (disabled ? '启用用户 ' : '禁用用户 ') + username,
+        }, disabled ? '启用' : '禁用'),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-xs',
+          'data-user-action': 'toggle-role',
+          'data-user-id': user.id,
+          'aria-label': (role === 'admin' ? '将 ' + username + ' 设为普通用户' : '将 ' + username + ' 设为管理员'),
+        }, role === 'admin' ? '设为普通用户' : '设为管理员'),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-xs',
+          'data-user-action': 'reset-password',
+          'data-user-id': user.id,
+          'aria-label': '重置用户 ' + username + ' 的密码',
+        }, '重置密码'),
+      );
+
+      tbody.append(h('tr', { 'data-user-id': user.id },
+        usernameCell, roleCell, statusCell, lastLoginCell, sessionsCell,
+        h('td', { class: 'cell-actions-cell' }, actionWrap),
+      ));
+    }
+
+    const thead = h('thead', {}, h('tr', {},
+      h('th', { scope: 'col' }, '用户名'),
+      h('th', { scope: 'col' }, '角色'),
+      h('th', { scope: 'col' }, '状态'),
+      h('th', { scope: 'col' }, '最近登录'),
+      h('th', { scope: 'col' }, '活跃会话'),
+      h('th', { scope: 'col' }, '操作'),
+    ));
+    const table = h('table', { class: 'data-table', id: 'users-table' }, thead, h('tbody', {}, tbody));
+    listEl.replaceChildren(h('div', { class: 'table-scroll' }, table));
+  }
+
+  async function loadUsers() {
+    const seq = ++usersSeq;
+    if (refreshBtn) refreshBtn.disabled = true;
+    listEl.setAttribute('aria-busy', 'true');
+    listEl.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载用户…' }));
+    try {
+      const data = await apiRequest('/api/admin/users');
+      if (seq !== usersSeq || !listEl.isConnected) return;
+      users = Array.isArray(data && data.users)
+        ? data.users.filter((u) => u && typeof u.id === 'string')
+        : [];
+      renderUserTable();
+    } catch (err) {
+      if (seq !== usersSeq || !listEl.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      listEl.replaceChildren(makeStatePanel({
+        kind: 'error',
+        title: '无法加载用户列表',
+        detail: (err && err.message) || '请稍后重试。',
+        retry: () => { void loadUsers(); },
+      }));
+    } finally {
+      listEl.removeAttribute('aria-busy');
+      if (refreshBtn && refreshBtn.isConnected) refreshBtn.disabled = false;
+    }
+  }
+
+  /* ----------------------------- 新建用户 ----------------------------- */
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (createBusy) return;
+    setFormError(createError, '');
+    clearInvalid([usernameInput, passwordInput, roleSelect]);
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
+    const role = roleSelect.value;
+    if (!username) {
+      markInvalid(usernameInput);
+      setFormError(createError, '请输入用户名。');
+      usernameInput.focus();
+      return;
+    }
+    if (password.length < 12) {
+      markInvalid(passwordInput);
+      setFormError(createError, '密码至少需要 12 个字符。');
+      passwordInput.focus();
+      return;
+    }
+    if (password.length > 128) {
+      markInvalid(passwordInput);
+      setFormError(createError, '密码不能超过 128 个字符。');
+      passwordInput.focus();
+      return;
+    }
+    if (role !== 'admin' && role !== 'user') {
+      markInvalid(roleSelect);
+      setFormError(createError, '请选择有效的角色（普通用户或管理员）。');
+      roleSelect.focus();
+      return;
+    }
+
+    createBusy = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = '创建中…';
+    form.setAttribute('aria-busy', 'true');
+    try {
+      await apiRequest('/api/admin/users', { method: 'POST', body: { username, password, role } });
+      if (!root.isConnected) return;
+      form.reset();
+      setFormError(createError, '');
+      setFeedback(feedback, '已创建用户“' + username + '”（' + roleLabel(role) + '）。', 'success');
+      try { usernameInput.focus(); } catch { /* ignore */ }
+      await loadUsers();
+    } catch (err) {
+      if (root.isConnected) {
+        setFormError(createError, (err && err.message) || '创建用户失败，请稍后重试。');
+      }
+    } finally {
+      createBusy = false;
+      if (submitBtn.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '创建用户';
+        form.removeAttribute('aria-busy');
+      }
+    }
+  });
+
+  /* ----------------------------- 重置密码弹窗 ----------------------------- */
+
+  function openResetDialog(user) {
+    resetUser = user;
+    resetUsername.textContent = String(user.username || '该用户');
+    resetInput.value = '';
+    setFormError(resetError, '');
+    clearInvalid([resetInput]);
+    resetSubmit.disabled = false;
+    resetSubmit.textContent = '确认重置';
+    try {
+      if (typeof dialog.showModal === 'function') {
+        if (!dialog.open) dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+    } catch { /* 弹窗已打开或浏览器不支持，忽略 */ }
+    try { resetInput.focus(); } catch { /* ignore */ }
+  }
+
+  resetCancel.addEventListener('click', () => {
+    try { dialog.close(); } catch { dialog.removeAttribute('open'); }
+  });
+  dialog.addEventListener('close', () => {
+    resetUser = null;
+    resetInput.value = '';
+    setFormError(resetError, '');
+    resetBusy = false;
+    if (resetSubmit.isConnected) {
+      resetSubmit.disabled = false;
+      resetSubmit.textContent = '确认重置';
+    }
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog && !resetBusy) {
+      try { dialog.close(); } catch { /* ignore */ }
+    }
+  });
+  resetForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (resetBusy || !resetUser) return;
+    setFormError(resetError, '');
+    clearInvalid([resetInput]);
+    const password = resetInput.value;
+    if (password.length < 12) {
+      markInvalid(resetInput);
+      setFormError(resetError, '密码至少需要 12 个字符。');
+      resetInput.focus();
+      return;
+    }
+    if (password.length > 128) {
+      markInvalid(resetInput);
+      setFormError(resetError, '密码不能超过 128 个字符。');
+      resetInput.focus();
+      return;
+    }
+    const target = resetUser;
+    resetBusy = true;
+    resetSubmit.disabled = true;
+    resetSubmit.textContent = '重置中…';
+    try {
+      await apiRequest('/api/admin/users/' + encodeURIComponent(target.id) + '/reset-password', {
+        method: 'POST',
+        body: { password },
+      });
+      const name = target.username || '该用户';
+      resetInput.value = '';
+      resetUser = null;
+      if (dialog.open) dialog.close();
+      if (root.isConnected) {
+        setFeedback(feedback, '已重置用户“' + name + '”的密码，其现有会话与播放租约已失效。', 'success');
+        await loadUsers();
+      }
+    } catch (err) {
+      if (dialog.open) {
+        setFormError(resetError, (err && err.message) || '重置密码失败，请稍后重试。');
+      }
+    } finally {
+      resetBusy = false;
+      if (resetSubmit.isConnected) {
+        resetSubmit.disabled = false;
+        resetSubmit.textContent = '确认重置';
+      }
+    }
+  });
+
+  /* ----------------------------- 行内操作 ----------------------------- */
+
+  listEl.addEventListener('click', async (event) => {
+    const button = event.target instanceof Element ? event.target.closest('button[data-user-action]') : null;
+    if (!button || !listEl.contains(button)) return;
+    const action = button.dataset.userAction;
+    const id = button.dataset.userId;
+    const user = users.find((u) => u.id === id);
+    if (!user) return;
+    if (action === 'reset-password') {
+      openResetDialog(user);
+      return;
+    }
+    if (actionBusy) return;
+    actionBusy = true;
+    const row = button.closest('tr');
+    const originalLabel = button.textContent;
+    if (row) {
+      for (const b of row.querySelectorAll('button')) b.disabled = true;
+    }
+    button.textContent = action === 'toggle-disabled'
+      ? (user.disabled ? '启用中…' : '禁用中…')
+      : '处理中…';
+    let successMessage = '';
+    try {
+      if (action === 'toggle-disabled') {
+        await apiRequest('/api/admin/users/' + encodeURIComponent(id), {
+          method: 'PATCH',
+          body: { disabled: !user.disabled },
+        });
+        successMessage = user.disabled
+          ? '已启用用户“' + user.username + '”。'
+          : '已禁用用户“' + user.username + '”，其现有会话与播放租约已失效。';
+      } else if (action === 'toggle-role') {
+        const nextRole = user.role === 'admin' ? 'user' : 'admin';
+        await apiRequest('/api/admin/users/' + encodeURIComponent(id), {
+          method: 'PATCH',
+          body: { role: nextRole },
+        });
+        successMessage = '已将用户“' + user.username + '”设为' + roleLabel(nextRole) + '。';
+      } else {
+        return;
+      }
+      if (!root.isConnected) return;
+      setFeedback(feedback, successMessage, 'success');
+      await loadUsers();
+    } catch (err) {
+      if (root.isConnected) {
+        setFeedback(feedback, (err && err.message) || '操作失败，请稍后重试。', 'error');
+      }
+      if (button.isConnected) {
+        button.textContent = originalLabel;
+      }
+      if (row && row.isConnected) {
+        for (const b of row.querySelectorAll('button')) b.disabled = false;
+      }
+    } finally {
+      actionBusy = false;
+    }
+  });
+
+  refreshBtn.addEventListener('click', () => { void loadUsers(); });
+  void loadUsers();
+}
+
+/* ------------------------------- 管理 · 直播源 ------------------------------- */
+
+const MAX_CONTENT_BYTES = 1024 * 1024;
+
+function byteLengthOf(text) {
+  try { return new Blob([text]).size; } catch { return String(text).length * 2; }
+}
+
+function textOf(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+function renderSourcesTab(panel) {
+  const root = fromTemplate('tpl-admin-sources');
+  panel.append(root);
+
+  const feedback = byId('sources-feedback', root);
+  const listEl = byId('sources-list', root);
+  const refreshBtn = byId('sources-refresh-btn', root);
+  const form = byId('source-add-form', root);
+  const nameInput = byId('source-name', root);
+  const priorityInput = byId('source-priority', root);
+  const urlInput = byId('source-url', root);
+  const textInput = byId('source-text', root);
+  const fileInput = byId('source-file', root);
+  const urlField = byId('source-url-field', root);
+  const fileField = byId('source-file-field', root);
+  const textField = byId('source-text-field', root);
+  const fileHint = byId('source-file-hint', root);
+  const addError = byId('source-add-error', root);
+  const previewBtn = byId('source-preview-btn', root);
+  const saveBtn = byId('source-save-btn', root);
+  const saveHint = byId('source-save-hint', root);
+  const previewResult = byId('source-preview-result', root);
+  const fileHintDefault = fileHint.textContent;
+  const saveHintDefault = saveHint.textContent;
+
+  const contentDialog = byId('source-content-dialog', root);
+  const contentForm = byId('source-content-form', root);
+  const contentTitle = byId('source-content-title', root);
+  const contentSub = byId('source-content-sub', root);
+  const contentFile = byId('source-content-file', root);
+  const contentText = byId('source-content-text', root);
+  const contentError = byId('source-content-error', root);
+  const contentCancel = byId('source-content-cancel', root);
+  const contentSubmit = byId('source-content-submit', root);
+
+  let sources = [];
+  let sourcesById = new Map();
+  let listSeq = 0;
+  let sourceBusy = false;
+  let preview = null; // { signature, data }
+  let previewSeq = 0;
+  let previewBusy = false;
+  let saveBusy = false;
+  let readingFile = false;
+  let fileReadSeq = 0;
+  let contentTarget = null;
+  let contentBusy = false;
+  let contentReading = false;
+  let contentReadSeq = 0;
+
+  /* ----------------------------- 新增源表单状态 ----------------------------- */
+
+  function currentKind() {
+    const checked = root.querySelector('input[name="inputKind"]:checked');
+    return checked ? checked.value : 'url';
+  }
+
+  function showAddError(message) {
+    setFormError(addError, message);
+  }
+
+  function hideAddError() {
+    setFormError(addError, '');
+  }
+
+  function signature() {
+    return JSON.stringify({
+      name: nameInput.value.trim(),
+      priority: priorityInput.value.trim(),
+      kind: currentKind(),
+      url: urlInput.value.trim(),
+      text: textInput.value,
+    });
+  }
+
+  function updateAddButtons() {
+    const canSave = Boolean(preview) && preview.signature === signature() &&
+      !previewBusy && !saveBusy && !readingFile;
+    previewBtn.disabled = previewBusy || saveBusy || readingFile;
+    previewBtn.textContent = previewBusy ? '校验中…' : '预览并校验';
+    saveBtn.disabled = !canSave;
+    saveBtn.textContent = saveBusy ? '保存中…' : '保存并启用';
+  }
+
+  function invalidatePreview(message) {
+    preview = null;
+    previewResult.hidden = true;
+    previewResult.replaceChildren();
+    saveHint.textContent = message || '输入已更改，请重新预览并校验。';
+    updateAddButtons();
+  }
+
+  function syncKindFields() {
+    const kind = currentKind();
+    urlField.hidden = kind !== 'url';
+    fileField.hidden = kind !== 'upload';
+    textField.hidden = kind !== 'text' && kind !== 'upload';
+  }
+
+  function collectAddPayload(kind) {
+    const fail = (message, field) => ({ ok: false, message, field });
+    const name = nameInput.value.trim();
+    if (!name) return fail('请输入直播源名称。', nameInput);
+    const priorityRaw = priorityInput.value.trim();
+    const priority = Number(priorityRaw);
+    if (!/^\d+$/.test(priorityRaw) || !Number.isInteger(priority) || priority < 0 || priority > 10000) {
+      return fail('优先级必须是 0–10000 的整数。', priorityInput);
+    }
+    if (kind === 'url') {
+      const remoteUrl = urlInput.value.trim();
+      if (!remoteUrl) return fail('请输入远程 M3U / TXT 地址。', urlInput);
+      let parsed;
+      try {
+        parsed = new URL(remoteUrl);
+      } catch {
+        return fail('请输入有效的 http / https 地址。', urlInput);
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return fail('远程地址只支持 http / https。', urlInput);
+      }
+      return { ok: true, payload: { name, priority, inputKind: 'url', remoteUrl } };
+    }
+    const text = textInput.value;
+    if (!text.trim()) {
+      return fail(
+        kind === 'upload' ? '请选择要上传的 M3U / TXT 文件（或直接在文本框中粘贴内容）。' : '请粘贴直播源内容。',
+        kind === 'upload' ? fileInput : textInput,
+      );
+    }
+    if (byteLengthOf(text) > MAX_CONTENT_BYTES) {
+      return fail('直播源内容超过 1 MiB 限制，请精简后再试。', textInput);
+    }
+    return { ok: true, payload: { name, priority, inputKind: kind, text } };
+  }
+
+  function renderPreviewResult(data) {
+    previewResult.replaceChildren();
+    const format = formatSourceFormat(data && data.format);
+    const channelCount = Number(data && data.channelCount) || 0;
+    const urlCount = Number(data && data.urlCount) || 0;
+
+    previewResult.append(
+      h('div', { class: 'preview-head' },
+        h('h4', { class: 'preview-title' }, '校验通过'),
+        h('span', { class: 'badge is-on' }, '可保存'),
+      ),
+      h('div', { class: 'preview-chips' },
+        h('span', { class: 'chip' }, '格式：' + format),
+        h('span', { class: 'chip' }, '频道数：' + formatNumber(channelCount)),
+        h('span', { class: 'chip' }, '线路数：' + formatNumber(urlCount)),
+      ),
+    );
+
+    const groupsArr = Array.isArray(data && data.groups) ? data.groups : [];
+    const groupsBlock = h('div', { class: 'preview-block' },
+      h('h5', {}, '分组（' + formatNumber(groupsArr.length) + '）'));
+    if (groupsArr.length) {
+      const chips = h('div', { class: 'preview-chips' });
+      for (const group of groupsArr.slice(0, 60)) {
+        const groupName = group && group.name !== undefined && group.name !== null ? String(group.name) : '未分组';
+        chips.append(h('span', { class: 'chip' }, groupName + ' · ' + formatNumber(group && group.count)));
+      }
+      groupsBlock.append(chips);
+      if (groupsArr.length > 60) {
+        groupsBlock.append(h('p', { class: 'field-hint' }, '仅显示前 60 个分组，共 ' + formatNumber(groupsArr.length) + ' 个。'));
+      }
+    } else {
+      groupsBlock.append(h('p', { class: 'field-hint' }, '无分组信息。'));
+    }
+    previewResult.append(groupsBlock);
+
+    const sampleArr = Array.isArray(data && data.sample) ? data.sample : [];
+    const sampleBlock = h('div', { class: 'preview-block' },
+      h('h5', {}, '示例频道（' + formatNumber(sampleArr.length) + '）'));
+    if (sampleArr.length) {
+      const ul = h('ul', { class: 'preview-list' });
+      for (const item of sampleArr.slice(0, 20)) {
+        ul.append(h('li', {},
+          (item && item.group ? String(item.group) : '未分组') + ' · ' +
+          (item && item.title ? String(item.title) : '未命名') + ' · ' +
+          formatNumber(item && item.lineCount) + ' 条线路'));
+      }
+      sampleBlock.append(ul);
+      if (sampleArr.length > 20) {
+        sampleBlock.append(h('p', { class: 'field-hint' }, '仅显示前 20 个示例，共 ' + formatNumber(sampleArr.length) + ' 个。'));
+      }
+    } else {
+      sampleBlock.append(h('p', { class: 'field-hint' }, '没有示例频道。'));
+    }
+    previewResult.append(sampleBlock);
+
+    const warnings = Array.isArray(data && data.warnings)
+      ? data.warnings.map((w) => textOf(w)).filter(Boolean)
+      : [];
+    if (warnings.length) {
+      const box = h('div', { class: 'preview-warnings' }, h('h5', {}, '提示与警告（' + formatNumber(warnings.length) + '）'));
+      const ul = h('ul', {});
+      for (const warning of warnings.slice(0, 20)) ul.append(h('li', {}, warning));
+      box.append(ul);
+      if (warnings.length > 20) {
+        box.append(h('p', { class: 'field-hint' }, '仅显示前 20 条，共 ' + formatNumber(warnings.length) + ' 条。'));
+      }
+      previewResult.append(box);
+    } else {
+      previewResult.append(h('p', { class: 'field-hint' }, '没有警告。'));
+    }
+  }
+
+  function resetAddForm() {
+    form.reset();
+    urlInput.value = '';
+    textInput.value = '';
+    try { fileInput.value = ''; } catch { /* ignore */ }
+    fileReadSeq += 1;
+    readingFile = false;
+    previewSeq += 1;
+    previewBusy = false;
+    preview = null;
+    previewResult.hidden = true;
+    previewResult.replaceChildren();
+    hideAddError();
+    fileHint.textContent = fileHintDefault;
+    saveHint.textContent = saveHintDefault;
+    syncKindFields();
+    updateAddButtons();
+  }
+
+  form.addEventListener('input', (event) => {
+    if (event.target === fileInput) return; // 文件在 change 事件里读取
+    if (event.target && event.target.name === 'inputKind') syncKindFields();
+    hideAddError();
+    invalidatePreview();
+  });
+  form.addEventListener('change', (event) => {
+    if (event.target && event.target.name === 'inputKind') {
+      syncKindFields();
+      hideAddError();
+      invalidatePreview();
+    }
+  });
+
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      fileHint.textContent = fileHintDefault;
+      return;
+    }
+    hideAddError();
+    if (file.size > MAX_CONTENT_BYTES) {
+      try { fileInput.value = ''; } catch { /* ignore */ }
+      showAddError('文件超过 1 MiB 的限制，请换一个更小的 M3U / TXT 文件。');
+      return;
+    }
+    const seq = ++fileReadSeq;
+    readingFile = true;
+    fileHint.textContent = '正在读取 ' + file.name + '…';
+    updateAddButtons();
+    try {
+      const text = await file.text();
+      if (seq !== fileReadSeq || !root.isConnected) return;
+      textInput.value = text;
+      readingFile = false;
+      fileHint.textContent = '已读取 ' + file.name + '（' + formatBytes(file.size) + '）。可继续编辑下方文本。';
+      invalidatePreview('已读取文件，请点击“预览并校验”。');
+    } catch {
+      if (seq !== fileReadSeq) return;
+      readingFile = false;
+      fileHint.textContent = fileHintDefault;
+      showAddError('无法读取所选文件，请确认它是 UTF-8 的 M3U / TXT 文本。');
+    } finally {
+      if (seq === fileReadSeq) {
+        readingFile = false;
+        if (root.isConnected) updateAddButtons();
+      }
+    }
+  });
+
+  previewBtn.addEventListener('click', async () => {
+    if (previewBusy || saveBusy || readingFile) return;
+    hideAddError();
+    const kind = currentKind();
+    const collected = collectAddPayload(kind);
+    if (!collected.ok) {
+      showAddError(collected.message);
+      if (collected.field) {
+        try { collected.field.focus(); } catch { /* ignore */ }
+      }
+      updateAddButtons();
+      return;
+    }
+    const sig = signature();
+    const body = { inputKind: collected.payload.inputKind };
+    if (collected.payload.name) body.name = collected.payload.name;
+    if (kind === 'url') body.remoteUrl = collected.payload.remoteUrl;
+    else body.text = collected.payload.text;
+
+    const seq = ++previewSeq;
+    previewBusy = true;
+    preview = null;
+    previewResult.hidden = true;
+    previewResult.replaceChildren();
+    saveHint.textContent = '正在校验直播源，请稍候…';
+    updateAddButtons();
+    try {
+      const data = await apiRequest('/api/admin/sources/preview', { method: 'POST', body });
+      if (seq !== previewSeq || !root.isConnected) return;
+      if (signature() !== sig) {
+        saveHint.textContent = '输入已更改，本次校验结果已失效；请重新预览并校验。';
+        return;
+      }
+      preview = { signature: sig, data };
+      renderPreviewResult(data);
+      previewResult.hidden = false;
+      saveHint.textContent = '校验通过，可以保存并启用。';
+      hideAddError();
+    } catch (err) {
+      if (seq !== previewSeq || !root.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      if (signature() !== sig) {
+        saveHint.textContent = '输入已更改，本次校验结果已失效；请重新预览并校验。';
+        return;
+      }
+      preview = null;
+      previewResult.hidden = true;
+      previewResult.replaceChildren();
+      saveHint.textContent = '校验失败，请修正输入后重试。';
+      showAddError((err && err.message) || '预览校验失败，请稍后重试。');
+    } finally {
+      if (seq === previewSeq) previewBusy = false;
+      if (root.isConnected) updateAddButtons();
+    }
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    if (saveBusy || previewBusy || readingFile) return;
+    if (!preview || preview.signature !== signature()) {
+      updateAddButtons();
+      saveHint.textContent = '请先预览并校验，通过后才能保存。';
+      return;
+    }
+    hideAddError();
+    const kind = currentKind();
+    const collected = collectAddPayload(kind);
+    if (!collected.ok) {
+      showAddError(collected.message);
+      if (collected.field) {
+        try { collected.field.focus(); } catch { /* ignore */ }
+      }
+      updateAddButtons();
+      return;
+    }
+    const body = {
+      name: collected.payload.name,
+      type: 'live',
+      inputKind: kind,
+      enabled: true,
+      priority: collected.payload.priority,
+    };
+    if (kind === 'url') body.remoteUrl = collected.payload.remoteUrl;
+    else body.text = collected.payload.text;
+
+    const createdName = collected.payload.name;
+    saveBusy = true;
+    updateAddButtons();
+    try {
+      await apiRequest('/api/admin/sources', { method: 'POST', body });
+      if (!root.isConnected) return;
+      resetAddForm();
+      setFeedback(feedback, '已保存并启用直播源“' + createdName + '”。', 'success');
+      await loadSources();
+    } catch (err) {
+      if (!root.isConnected) return;
+      if (!(err instanceof ApiError && err.status === 401)) {
+        showAddError((err && err.message) || '保存直播源失败，请稍后重试。');
+      }
+    } finally {
+      saveBusy = false;
+      if (root.isConnected) updateAddButtons();
+    }
+  });
+
+  /* ----------------------------- 源列表渲染 ----------------------------- */
+
+  function buildSourceCard(source) {
+    const name = String(source.name || '未命名直播源');
+    const versions = Array.isArray(source.versions) ? source.versions.filter((v) => v && typeof v === 'object') : [];
+    const latest = versions.length ? versions[0] : null;
+    const enabled = Boolean(source.enabled);
+    const isDefault = Boolean(source.isDefault);
+
+    const card = h('article', {
+      class: 'source-card' + (isDefault ? ' is-default' : ''),
+      'data-source-id': source.id,
+      'data-testid': 'source-card-' + source.id,
+    });
+
+    const badges = h('div', { class: 'source-badges' },
+      h('span', { class: 'badge' }, '类型：' + (source.type === 'vod' ? '点播' : '直播')),
+      h('span', { class: 'badge badge-muted' }, '输入：' + inputKindLabel(source.inputKind)),
+      h('span', { class: 'badge ' + (enabled ? 'is-on' : 'is-off') }, enabled ? '已启用' : '已停用'),
+      isDefault ? h('span', { class: 'badge is-default' }, '默认源') : null,
+      h('span', { class: 'badge badge-muted' }, '优先级 ' + formatNumber(source.priority)),
+    );
+    card.append(h('div', { class: 'source-card-head' },
+      h('div', { class: 'source-title-wrap' }, h('h3', { class: 'source-name' }, name)),
+      badges,
+    ));
+
+    const stats = h('dl', { class: 'source-stats' });
+    const addStat = (label, value, titleText) => {
+      stats.append(h('div', { class: 'source-stat' },
+        h('dt', {}, label),
+        h('dd', titleText ? { title: String(titleText) } : null, String(value))));
+    };
+    addStat('频道数', formatNumber(source.channelCount));
+    addStat('线路数', formatNumber(source.urlCount));
+    addStat('优先级', formatNumber(source.priority));
+    addStat('最近校验', lastStatusLabel(source.lastStatus), source.lastStatus ? '原始状态：' + source.lastStatus : '');
+    if (latest) {
+      addStat('最近版本', formatSourceFormat(latest.format) + ' · ' + formatDateTime(latest.createdAt), latest.id || '');
+    } else {
+      addStat('最近版本', source.versionId ? '版本 ' + shortId(source.versionId) : '暂无版本');
+    }
+    addStat('版本数', formatNumber(versions.length || (source.versionId ? 1 : 0)));
+    card.append(stats);
+
+    if (source.lastError) {
+      card.append(h('p', { class: 'source-error', role: 'note' }, '最近错误：' + textOf(source.lastError)));
+    }
+    if (source.remoteUrl) {
+      card.append(h('p', { class: 'source-note' }, '远程地址：',
+        h('code', { class: 'inline-code', title: String(source.remoteUrl) }, String(source.remoteUrl))));
+    }
+
+    if (versions.length) {
+      const details = h('details', { class: 'versions-details' },
+        h('summary', {}, '版本历史（' + formatNumber(versions.length) + '）'));
+      const list = h('ol', { class: 'versions-list' });
+      for (const version of versions.slice(0, 20)) {
+        list.append(h('li', {},
+          h('span', { class: 'version-meta' },
+            formatDateTime(version.createdAt) + ' · ' + formatSourceFormat(version.format) + ' · ' +
+            formatNumber(version.channelCount) + ' 频道 / ' + formatNumber(version.urlCount) + ' 线路'),
+          h('code', { class: 'inline-code', title: String(version.id || '') }, shortId(version.id)),
+        ));
+      }
+      details.append(list);
+      if (versions.length > 20) {
+        details.append(h('p', { class: 'field-hint' }, '仅显示最近 20 个版本，共 ' + formatNumber(versions.length) + ' 个。'));
+      }
+      card.append(details);
+    }
+
+    const actions = h('div', { class: 'source-actions' });
+    const makeAction = (action, label, cls, ariaLabel) => h('button', {
+      type: 'button',
+      class: 'btn btn-sm ' + cls,
+      'data-source-action': action,
+      'data-source-id': source.id,
+      'aria-label': ariaLabel,
+    }, label);
+    actions.append(makeAction('toggle-enabled', enabled ? '禁用' : '启用',
+      enabled ? 'btn-ghost' : 'btn-soft', (enabled ? '禁用' : '启用') + '直播源 ' + name));
+    const defaultButton = makeAction('set-default', '设为默认', 'btn-ghost', '将直播源 ' + name + ' 设为默认');
+    defaultButton.disabled = isDefault || !enabled;
+    defaultButton.title = isDefault ? '已是默认直播源' : (!enabled ? '请先启用该直播源' : '设为默认直播源');
+    actions.append(defaultButton);
+    if (source.inputKind === 'url') {
+      actions.append(makeAction('refresh', '刷新源', 'btn-ghost', '刷新直播源 ' + name + '（重新下载并解析远程地址）'));
+    }
+    if (source.inputKind === 'text' || source.inputKind === 'upload') {
+      actions.append(makeAction('update-content', '更新内容', 'btn-ghost', '更新直播源 ' + name + ' 的内容'));
+    }
+    card.append(actions);
+    if (source.inputKind === 'builtin') {
+      card.append(h('p', { class: 'field-hint' }, '内置直播源的内容由代码版本提供，不支持刷新或更新内容。'));
+    }
+
+    const editDetails = h('details', { class: 'edit-details' }, h('summary', {}, '编辑名称 / 优先级'));
+    const editForm = h('form', {
+      class: 'edit-form',
+      novalidate: true,
+      'data-source-edit': source.id,
+      'aria-label': '编辑直播源 ' + name + ' 的名称与优先级',
+    });
+    const editName = h('input', {
+      type: 'text', name: 'name', value: name, maxlength: '80', autocomplete: 'off',
+      'data-edit-field': 'name', 'aria-label': '直播源名称',
+    });
+    const editPriority = h('input', {
+      type: 'number', name: 'priority', value: String(source.priority === undefined ? 0 : source.priority),
+      min: '0', max: '10000', step: '1', inputmode: 'numeric',
+      'data-edit-field': 'priority', 'aria-label': '直播源优先级（0–10000）',
+    });
+    editForm.append(
+      h('label', { class: 'field' }, h('span', { class: 'field-label' }, '名称'), editName),
+      h('label', { class: 'field field-priority' }, h('span', { class: 'field-label' }, '优先级（0–10000）'), editPriority),
+      h('button', { type: 'submit', class: 'btn btn-primary btn-sm' }, '保存修改'),
+      h('p', { class: 'form-error', role: 'alert', hidden: true }),
+    );
+    editDetails.append(editForm);
+    card.append(editDetails);
+
+    return card;
+  }
+
+  function renderSourcesList() {
+    if (!sources.length) {
+      listEl.replaceChildren(makeStatePanel({
+        kind: 'empty',
+        title: '还没有直播源',
+        detail: '使用下方“新增直播源”表单添加第一个直播源。',
+      }));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const source of sources) frag.append(buildSourceCard(source));
+    listEl.replaceChildren(frag);
+  }
+
+  async function loadSources() {
+    const seq = ++listSeq;
+    if (refreshBtn) refreshBtn.disabled = true;
+    listEl.setAttribute('aria-busy', 'true');
+    listEl.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载直播源…' }));
+    try {
+      const data = await apiRequest('/api/admin/sources');
+      if (seq !== listSeq || !listEl.isConnected) return;
+      sources = Array.isArray(data && data.sources)
+        ? data.sources.filter((s) => s && typeof s.id === 'string')
+        : [];
+      sourcesById = new Map(sources.map((s) => [s.id, s]));
+      renderSourcesList();
+    } catch (err) {
+      if (seq !== listSeq || !listEl.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      listEl.replaceChildren(makeStatePanel({
+        kind: 'error',
+        title: '无法加载直播源列表',
+        detail: (err && err.message) || '请稍后重试。',
+        retry: () => { void loadSources(); },
+      }));
+    } finally {
+      listEl.removeAttribute('aria-busy');
+      if (refreshBtn && refreshBtn.isConnected) refreshBtn.disabled = false;
+    }
+  }
+
+  /* ----------------------------- 源卡片操作 ----------------------------- */
+
+  listEl.addEventListener('click', async (event) => {
+    const button = event.target instanceof Element ? event.target.closest('button[data-source-action]') : null;
+    if (!button || !listEl.contains(button)) return;
+    if (sourceBusy) return;
+    const action = button.dataset.sourceAction;
+    const source = sourcesById.get(button.dataset.sourceId || '');
+    if (!source) return;
+    if (action === 'update-content') {
+      openContentDialog(source);
+      return;
+    }
+    const base = '/api/admin/sources/' + encodeURIComponent(source.id);
+    const originalLabel = button.textContent;
+    sourceBusy = true;
+    button.disabled = true;
+    button.textContent = action === 'refresh' ? '刷新中…' : '处理中…';
+    let message = '';
+    try {
+      if (action === 'toggle-enabled') {
+        await apiRequest(base, { method: 'PATCH', body: { enabled: !source.enabled } });
+        message = source.enabled
+          ? '已禁用直播源“' + source.name + '”。'
+          : '已启用直播源“' + source.name + '”。';
+      } else if (action === 'set-default') {
+        await apiRequest(base, { method: 'PATCH', body: { isDefault: true } });
+        message = '已将“' + source.name + '”设为默认直播源。';
+      } else if (action === 'refresh') {
+        await apiRequest(base + '/refresh', { method: 'POST' });
+        message = '已刷新直播源“' + source.name + '”，新版本已生效。';
+      } else {
+        return;
+      }
+      if (!root.isConnected) return;
+      setFeedback(feedback, message, 'success');
+      await loadSources();
+    } catch (err) {
+      if (!root.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      setFeedback(feedback, (err && err.message) || '操作失败，请稍后重试。', 'error');
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = originalLabel;
+      }
+    } finally {
+      sourceBusy = false;
+    }
+  });
+
+  listEl.addEventListener('submit', async (event) => {
+    const editForm = event.target instanceof Element ? event.target.closest('form[data-source-edit]') : null;
+    if (!editForm || !listEl.contains(editForm)) return;
+    event.preventDefault();
+    if (sourceBusy) return;
+    const sourceId = editForm.dataset.sourceEdit || '';
+    const source = sourcesById.get(sourceId);
+    if (!source) return;
+    const errorEl = editForm.querySelector('.form-error');
+    const submitBtn = editForm.querySelector('button[type="submit"]');
+    const nameField = editForm.querySelector('[data-edit-field="name"]');
+    const priorityField = editForm.querySelector('[data-edit-field="priority"]');
+    if (!nameField || !priorityField || !submitBtn) return;
+    setFormError(errorEl, '');
+    clearInvalid([nameField, priorityField]);
+    const name = nameField.value.trim();
+    const priorityRaw = priorityField.value.trim();
+    const priority = Number(priorityRaw);
+    if (!name) {
+      markInvalid(nameField);
+      setFormError(errorEl, '请输入直播源名称。');
+      nameField.focus();
+      return;
+    }
+    if (!/^\d+$/.test(priorityRaw) || !Number.isInteger(priority) || priority < 0 || priority > 10000) {
+      markInvalid(priorityField);
+      setFormError(errorEl, '优先级必须是 0–10000 的整数。');
+      priorityField.focus();
+      return;
+    }
+    sourceBusy = true;
+    const originalLabel = submitBtn.textContent;
+    submitBtn.disabled = true;
+    submitBtn.textContent = '保存中…';
+    try {
+      await apiRequest('/api/admin/sources/' + encodeURIComponent(sourceId), {
+        method: 'PATCH',
+        body: { name, priority },
+      });
+      if (!root.isConnected) return;
+      setFeedback(feedback, '已更新直播源“' + name + '”的名称 / 优先级。', 'success');
+      await loadSources();
+    } catch (err) {
+      if (!root.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      setFormError(errorEl, (err && err.message) || '更新直播源失败，请稍后重试。');
+      if (submitBtn.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = originalLabel;
+      }
+    } finally {
+      sourceBusy = false;
+    }
+  });
+
+  /* ----------------------------- 更新内容弹窗 ----------------------------- */
+
+  function openContentDialog(source) {
+    contentTarget = source;
+    contentTitle.textContent = '更新直播源内容';
+    contentSub.textContent = '直播源：' + (source.name || '未命名') +
+      '。保存后会生成新版本并立即生效，旧版本保留在版本历史中。';
+    contentText.value = '';
+    try { contentFile.value = ''; } catch { /* ignore */ }
+    setFormError(contentError, '');
+    contentSubmit.disabled = false;
+    contentSubmit.textContent = '保存并更新';
+    try {
+      if (typeof contentDialog.showModal === 'function') {
+        if (!contentDialog.open) contentDialog.showModal();
+      } else {
+        contentDialog.setAttribute('open', '');
+      }
+    } catch { /* ignore */ }
+    try { contentText.focus(); } catch { /* ignore */ }
+  }
+
+  contentCancel.addEventListener('click', () => {
+    try { contentDialog.close(); } catch { contentDialog.removeAttribute('open'); }
+  });
+  contentDialog.addEventListener('close', () => {
+    contentTarget = null;
+    contentBusy = false;
+    contentReading = false;
+    contentReadSeq += 1;
+    contentText.value = '';
+    try { contentFile.value = ''; } catch { /* ignore */ }
+    setFormError(contentError, '');
+    if (contentSubmit.isConnected) {
+      contentSubmit.disabled = false;
+      contentSubmit.textContent = '保存并更新';
+    }
+  });
+  contentDialog.addEventListener('click', (event) => {
+    if (event.target === contentDialog && !contentBusy && !contentReading) {
+      try { contentDialog.close(); } catch { /* ignore */ }
+    }
+  });
+
+  contentFile.addEventListener('change', async () => {
+    const file = contentFile.files && contentFile.files[0];
+    if (!file) return;
+    setFormError(contentError, '');
+    if (file.size > MAX_CONTENT_BYTES) {
+      try { contentFile.value = ''; } catch { /* ignore */ }
+      setFormError(contentError, '文件超过 1 MiB 的限制，请换一个更小的 M3U / TXT 文件。');
+      return;
+    }
+    const seq = ++contentReadSeq;
+    contentReading = true;
+    contentSubmit.disabled = true;
+    contentSubmit.textContent = '读取文件中…';
+    try {
+      const text = await file.text();
+      if (seq !== contentReadSeq || !contentDialog.isConnected) return;
+      contentText.value = text;
+      contentSubmit.textContent = '保存并更新';
+      contentSubmit.disabled = false;
+      contentText.focus();
+    } catch {
+      if (seq === contentReadSeq) {
+        setFormError(contentError, '无法读取所选文件，请确认它是 UTF-8 的 M3U / TXT 文本。');
+      }
+    } finally {
+      if (seq === contentReadSeq) {
+        contentReading = false;
+        if (contentDialog.isConnected && !contentBusy) {
+          contentSubmit.disabled = false;
+          contentSubmit.textContent = '保存并更新';
+        }
+      }
+    }
+  });
+
+  contentForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (contentBusy || contentReading || !contentTarget) return;
+    setFormError(contentError, '');
+    const text = contentText.value;
+    if (!text.trim()) {
+      setFormError(contentError, '请输入新的直播源内容。');
+      contentText.focus();
+      return;
+    }
+    if (byteLengthOf(text) > MAX_CONTENT_BYTES) {
+      setFormError(contentError, '直播源内容超过 1 MiB 限制，请精简后再试。');
+      contentText.focus();
+      return;
+    }
+    const target = contentTarget;
+    contentBusy = true;
+    contentSubmit.disabled = true;
+    contentSubmit.textContent = '保存中…';
+    try {
+      await apiRequest('/api/admin/sources/' + encodeURIComponent(target.id) + '/content', {
+        method: 'PUT',
+        body: { text },
+      });
+      const name = target.name || '该直播源';
+      contentTarget = null;
+      if (contentDialog.open) contentDialog.close();
+      if (root.isConnected) {
+        setFeedback(feedback, '已更新直播源“' + name + '”的内容并生成新版本。', 'success');
+        await loadSources();
+      }
+    } catch (err) {
+      if (contentDialog.open && contentDialog.isConnected) {
+        setFormError(contentError, (err && err.message) || '更新内容失败，请稍后重试。');
+      }
+    } finally {
+      contentBusy = false;
+      if (contentSubmit.isConnected) {
+        contentSubmit.disabled = false;
+        contentSubmit.textContent = '保存并更新';
+      }
+    }
+  });
+
+  refreshBtn.addEventListener('click', () => {
+    if (sourceBusy) return;
+    void loadSources();
+  });
+
+  syncKindFields();
+  updateAddButtons();
+  void loadSources();
+}
+
+/* ------------------------------- 管理 · 设置 ------------------------------- */
+
+function normalizeSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const num = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  return {
+    proxyEnabled: typeof src.proxyEnabled === 'boolean' ? src.proxyEnabled : true,
+    maxConcurrent: num(src.maxConcurrent, 2),
+    dailyGlobalLimit: num(src.dailyGlobalLimit, 90000),
+    dailyUserLimit: num(src.dailyUserLimit, 50000),
+  };
+}
+
+function renderSettingsTab(panel) {
+  const root = fromTemplate('tpl-admin-settings');
+  panel.append(root);
+
+  const feedback = byId('settings-feedback', root);
+  const form = byId('settings-form', root);
+  const loadingEl = byId('settings-loading', root);
+  const fieldsEl = byId('settings-fields', root);
+  const proxyCheckbox = byId('settings-proxy-enabled', root);
+  const warningEl = byId('settings-proxy-warning', root);
+  const maxInput = byId('settings-max-concurrent', root);
+  const globalInput = byId('settings-daily-global', root);
+  const userInput = byId('settings-daily-user', root);
+  const errorEl = byId('settings-error', root);
+  const saveBtn = byId('settings-save-btn', root);
+  const refreshBtn = byId('settings-refresh-btn', root);
+  const usageRefreshBtn = byId('usage-refresh-btn', root);
+  const usageContent = byId('usage-content', root);
+
+  let savedProxy = true;
+  let loadedSettings = null;
+  let lastUsage = null;
+  let submitting = false;
+  let loadingSeq = 0;
+  let usageLoading = false;
+  let usageSeq = 0;
+
+  function updateProxyWarning() {
+    const checked = proxyCheckbox.checked;
+    warningEl.hidden = checked;
+    if (!checked) {
+      warningEl.textContent = savedProxy
+        ? '关闭后保存：所有播放请求都会被拒绝，用户仍可浏览频道目录。'
+        : '视频代理当前已关闭：所有播放请求都会被拒绝，用户只能浏览频道目录。';
+    }
+  }
+
+  function applySettings(settings) {
+    proxyCheckbox.checked = Boolean(settings.proxyEnabled);
+    maxInput.value = String(settings.maxConcurrent);
+    globalInput.value = String(settings.dailyGlobalLimit);
+    userInput.value = String(settings.dailyUserLimit);
+    clearInvalid([maxInput, globalInput, userInput, proxyCheckbox]);
+    setFormError(errorEl, '');
+    updateProxyWarning();
+  }
+
+  proxyCheckbox.addEventListener('change', updateProxyWarning);
+
+  function readInteger(input, min, max) {
+    const raw = String(input.value).trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < min || value > max) return null;
+    return value;
+  }
+
+  function renderUsage(usage, settings) {
+    usageContent.replaceChildren();
+    const data = usage && typeof usage === 'object' ? usage : {};
+    const globalRequestsRaw = Number(data.globalRequests);
+    const globalRequests = Number.isFinite(globalRequestsRaw) ? globalRequestsRaw : 0;
+    const activeLeasesRaw = Number(data.activeLeases);
+    const activeLeases = Number.isFinite(activeLeasesRaw) ? activeLeasesRaw : 0;
+    const day = data.day ? String(data.day) : '—';
+    const perUser = Array.isArray(data.perUser)
+      ? data.perUser.filter((u) => u && typeof u === 'object')
+      : [];
+    const limit = settings && Number(settings.dailyGlobalLimit) > 0 ? Number(settings.dailyGlobalLimit) : 0;
+
+    usageContent.append(h('div', { class: 'usage-top' },
+      h('div', { class: 'usage-stat' },
+        h('span', { class: 'usage-label' }, '日期（UTC）'),
+        h('strong', { class: 'usage-value' }, day)),
+      h('div', { class: 'usage-stat' },
+        h('span', { class: 'usage-label' }, '全局请求'),
+        h('strong', { class: 'usage-value' }, formatNumber(globalRequests)),
+        limit ? h('span', { class: 'usage-sub' }, '上限 ' + formatNumber(limit)) : null),
+      h('div', { class: 'usage-stat' },
+        h('span', { class: 'usage-label' }, '活跃播放租约'),
+        h('strong', { class: 'usage-value' }, formatNumber(activeLeases))),
+    ));
+
+    if (limit > 0) {
+      const pct = Math.min(100, Math.max(0, (globalRequests / limit) * 100));
+      const fill = h('div', { class: 'usage-bar-fill' });
+      fill.style.width = pct.toFixed(1) + '%';
+      usageContent.append(h('div', {
+        class: 'usage-bar',
+        role: 'progressbar',
+        'aria-label': '全局每日请求用量',
+        'aria-valuemin': '0',
+        'aria-valuemax': String(limit),
+        'aria-valuenow': String(globalRequests),
+      }, fill));
+    }
+
+    usageContent.append(h('h4', { class: 'usage-subtitle' }, '按用户请求数'));
+    if (!perUser.length) {
+      usageContent.append(h('p', { class: 'field-hint' }, '今日暂无用户请求记录。'));
+      return;
+    }
+    const sorted = perUser.slice().sort((a, b) => (Number(b.requests) || 0) - (Number(a.requests) || 0));
+    const tbody = h('tbody', {});
+    for (const row of sorted) {
+      tbody.append(h('tr', {},
+        h('td', {}, String(row.username || '未知用户')),
+        h('td', {}, formatNumber(row.requests))));
+    }
+    usageContent.append(h('table', { class: 'usage-table' },
+      h('thead', {}, h('tr', {},
+        h('th', { scope: 'col' }, '用户'),
+        h('th', { scope: 'col' }, '请求数'))),
+      tbody));
+  }
+
+  async function loadSettingsData() {
+    const seq = ++loadingSeq;
+    loadingEl.hidden = false;
+    fieldsEl.hidden = true;
+    loadingEl.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载设置…' }));
+    usageContent.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载用量…' }));
+    try {
+      const data = await apiRequest('/api/admin/settings');
+      if (seq !== loadingSeq || !root.isConnected) return;
+      const settings = normalizeSettings(data && data.settings);
+      savedProxy = settings.proxyEnabled;
+      loadedSettings = settings;
+      lastUsage = data && data.usage ? data.usage : null;
+      applySettings(settings);
+      loadingEl.hidden = true;
+      fieldsEl.hidden = false;
+      renderUsage(lastUsage, settings);
+    } catch (err) {
+      if (seq !== loadingSeq || !root.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      loadingEl.replaceChildren(makeStatePanel({
+        kind: 'error',
+        title: '无法加载设置',
+        detail: (err && err.message) || '请稍后重试。',
+        retry: () => { void loadSettingsData(); },
+      }));
+      usageContent.replaceChildren(makeStatePanel({
+        kind: 'empty',
+        title: '无法加载用量',
+        detail: '设置加载成功后会自动刷新用量。',
+      }));
+    }
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submitting) return;
+    setFormError(errorEl, '');
+    clearInvalid([maxInput, globalInput, userInput, proxyCheckbox]);
+
+    const maxConcurrent = readInteger(maxInput, 1, 10);
+    if (maxConcurrent === null) {
+      markInvalid(maxInput);
+      setFormError(errorEl, '同时播放上限必须是 1–10 的整数。');
+      maxInput.focus();
+      return;
+    }
+    const dailyGlobalLimit = readInteger(globalInput, 1, 100000000);
+    if (dailyGlobalLimit === null) {
+      markInvalid(globalInput);
+      setFormError(errorEl, '全局每日请求上限必须是 1–100000000 的整数。');
+      globalInput.focus();
+      return;
+    }
+    const dailyUserLimit = readInteger(userInput, 1, 100000000);
+    if (dailyUserLimit === null) {
+      markInvalid(userInput);
+      setFormError(errorEl, '每位用户的每日请求上限必须是 1–100000000 的整数。');
+      userInput.focus();
+      return;
+    }
+    if (dailyUserLimit > dailyGlobalLimit) {
+      markInvalid(userInput);
+      setFormError(errorEl, '每位用户的每日请求上限不能大于全局每日请求上限。');
+      userInput.focus();
+      return;
+    }
+
+    const payload = {
+      proxyEnabled: proxyCheckbox.checked,
+      maxConcurrent,
+      dailyGlobalLimit,
+      dailyUserLimit,
+    };
+    submitting = true;
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中…';
+    form.setAttribute('aria-busy', 'true');
+    try {
+      const data = await apiRequest('/api/admin/settings', { method: 'PATCH', body: payload });
+      if (!root.isConnected) return;
+      const settings = normalizeSettings(data && data.settings ? data.settings : payload);
+      savedProxy = settings.proxyEnabled;
+      loadedSettings = settings;
+      applySettings(settings);
+      renderUsage(lastUsage, settings);
+      setFeedback(feedback, '设置已保存并立即生效。', 'success');
+    } catch (err) {
+      if (!root.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      setFormError(errorEl, (err && err.message) || '保存设置失败，请稍后重试。');
+    } finally {
+      submitting = false;
+      if (saveBtn.isConnected) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = '保存设置';
+        form.removeAttribute('aria-busy');
+      }
+    }
+  });
+
+  refreshBtn.addEventListener('click', () => {
+    if (submitting) return;
+    void loadSettingsData();
+  });
+
+  usageRefreshBtn.addEventListener('click', async () => {
+    if (usageLoading) return;
+    usageLoading = true;
+    usageRefreshBtn.disabled = true;
+    usageRefreshBtn.textContent = '刷新中…';
+    const seq = ++usageSeq;
+    try {
+      const data = await apiRequest('/api/admin/settings');
+      if (seq !== usageSeq || !root.isConnected) return;
+      lastUsage = data && data.usage ? data.usage : null;
+      renderUsage(lastUsage, loadedSettings || normalizeSettings(data && data.settings));
+    } catch (err) {
+      if (seq !== usageSeq || !root.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      usageContent.replaceChildren(makeStatePanel({
+        kind: 'error',
+        title: '无法加载用量',
+        detail: (err && err.message) || '请稍后重试。',
+        retry: () => { usageRefreshBtn.click(); },
+      }));
+    } finally {
+      usageLoading = false;
+      if (usageRefreshBtn.isConnected) {
+        usageRefreshBtn.disabled = false;
+        usageRefreshBtn.textContent = '刷新用量';
+      }
+    }
+  });
+
+  void loadSettingsData();
+}
+
+/* ------------------------------- 管理 · 审计 ------------------------------- */
+
+const AUDIT_ACTION_LABELS = {
+  'auth.setup': '初始化管理员',
+  'auth.logout': '退出登录',
+  'user.create': '创建用户',
+  'user.disable': '禁用用户',
+  'user.enable': '启用用户',
+  'user.role': '调整角色',
+  'user.reset_password': '重置密码',
+  'source.create': '新增直播源',
+  'source.update': '更新直播源',
+  'source.refresh': '刷新直播源',
+  'source.content': '更新源内容',
+  'source.default': '切换默认源',
+  'settings.update': '更新设置',
+};
+
+function formatAuditDetail(detail) {
+  if (detail === null || detail === undefined) return '';
+  if (typeof detail === 'string') {
+    const trimmed = detail.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try { return JSON.stringify(JSON.parse(trimmed), null, 2); } catch { return detail; }
+    }
+    return detail;
+  }
+  if (typeof detail === 'object') {
+    try { return JSON.stringify(detail, null, 2); } catch { return String(detail); }
+  }
+  return String(detail);
+}
+
+function renderAuditTab(panel) {
+  const root = fromTemplate('tpl-admin-audit');
+  panel.append(root);
+  const listEl = byId('audit-list', root);
+  const refreshBtn = byId('audit-refresh-btn', root);
+  let seq = 0;
+
+  function renderAuditTable(entries) {
+    const rows = entries.filter((entry) => entry && typeof entry === 'object');
+    if (!rows.length) {
+      listEl.replaceChildren(makeStatePanel({
+        kind: 'empty',
+        title: '暂无审计记录',
+        detail: '还没有可显示的管理操作记录。',
+      }));
+      return;
+    }
+    const tbody = h('tbody', {});
+    for (const entry of rows) {
+      const actor = entry.actorName || entry.actorId || '系统';
+      const actorCell = h('td', {}, h('span', { class: 'cell-strong' }, String(actor)));
+      if (entry.actorName && entry.actorId) actorCell.append(h('span', { class: 'cell-sub' }, String(entry.actorId)));
+
+      const actionCode = String(entry.action || '未知动作');
+      const actionCell = h('td', {}, h('code', { class: 'inline-code' }, actionCode));
+      const actionLabel = AUDIT_ACTION_LABELS[actionCode];
+      if (actionLabel) actionCell.append(h('span', { class: 'action-label' }, actionLabel));
+
+      const targetParts = [entry.targetType, entry.targetId]
+        .filter((value) => value !== null && value !== undefined && value !== '')
+        .map((value) => String(value));
+      const targetCell = h('td', {}, targetParts.length ? targetParts.join(' · ') : '—');
+
+      const detailText = formatAuditDetail(entry.detail);
+      let detailCell;
+      if (!detailText) {
+        detailCell = h('td', {}, '—');
+      } else if (detailText.length <= 160) {
+        detailCell = h('td', {}, h('span', { class: 'audit-detail-preview' }, detailText));
+      } else {
+        const pre = h('pre', {});
+        pre.textContent = detailText;
+        detailCell = h('td', {},
+          h('p', { class: 'audit-detail-preview' }, detailText.slice(0, 140) + '…'),
+          h('details', { class: 'audit-full' }, h('summary', {}, '查看完整详情'), pre));
+      }
+
+      tbody.append(h('tr', {},
+        h('td', {}, formatDateTime(entry.createdAt)),
+        actorCell,
+        actionCell,
+        targetCell,
+        detailCell));
+    }
+
+    const table = h('table', { class: 'data-table audit-table' },
+      h('thead', {}, h('tr', {},
+        h('th', { scope: 'col' }, '时间'),
+        h('th', { scope: 'col' }, '操作者'),
+        h('th', { scope: 'col' }, '动作'),
+        h('th', { scope: 'col' }, '对象'),
+        h('th', { scope: 'col' }, '详情'))),
+      tbody);
+    listEl.replaceChildren(h('div', { class: 'table-scroll' }, table));
+  }
+
+  async function loadAudit() {
+    const my = ++seq;
+    refreshBtn.disabled = true;
+    listEl.setAttribute('aria-busy', 'true');
+    listEl.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载审计记录…' }));
+    try {
+      const data = await apiRequest('/api/admin/audit?limit=50');
+      if (my !== seq || !listEl.isConnected) return;
+      renderAuditTable(Array.isArray(data && data.entries) ? data.entries : []);
+    } catch (err) {
+      if (my !== seq || !listEl.isConnected) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      listEl.replaceChildren(makeStatePanel({
+        kind: 'error',
+        title: '无法加载审计记录',
+        detail: (err && err.message) || '请稍后重试。',
+        retry: () => { void loadAudit(); },
+      }));
+    } finally {
+      listEl.removeAttribute('aria-busy');
+      if (refreshBtn.isConnected) refreshBtn.disabled = false;
+    }
+  }
+
+  refreshBtn.addEventListener('click', () => { void loadAudit(); });
+  void loadAudit();
+}
+
+/* ------------------------------- 启动 ------------------------------- */
+
+document.addEventListener('click', (event) => {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey ||
+      event.shiftKey || event.altKey) return;
+  const link = event.target instanceof Element ? event.target.closest('a[data-link]') : null;
+  if (!link) return;
+  const href = link.getAttribute('href');
+  if (!href || !href.startsWith('/') || href.startsWith('//')) return;
+  event.preventDefault();
+  navigate(href);
+});
+
+window.addEventListener('popstate', () => {
+  if (setupRequired !== null) renderRoute();
+});
+
+void boot();

@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0e14">
+  <meta name="description" content="MyTV 私人云直播 —— 仅限获授权的用户使用">
+  <meta name="robots" content="noindex, nofollow">
+  <title>MyTV · 私人云直播</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/site.webmanifest">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script defer src="/assets/vendor/hls.min.js"></script>
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#app">跳到主要内容</a>
+  <div id="app">
+    <div class="boot-screen" role="status" aria-live="polite">
+      <span class="spinner" aria-hidden="true"></span>
+      <p>正在加载…</p>
+    </div>
+  </div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <noscript>
+    <div class="boot-screen">
+      <p>MyTV 需要启用 JavaScript 才能运行。请在浏览器设置中允许 JavaScript 后刷新页面。</p>
+    </div>
+  </noscript>
+
+  <!-- ============================ 顶栏 ============================ -->
+  <template id="tpl-topbar">
+    <header class="topbar" id="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/live" data-link aria-label="MyTV 直播首页">
+          <span class="brand-mark" aria-hidden="true"><span class="brand-tri"></span></span>
+          <span class="brand-text">
+            <span class="brand-name">MyTV</span>
+            <span class="brand-tag">私人云直播</span>
+          </span>
+        </a>
+        <nav class="primary-nav" aria-label="主导航">
+          <a class="nav-link" id="nav-live" href="/live" data-link>直播</a>
+          <span class="nav-link is-disabled" aria-disabled="true" title="点播功能即将上线">点播<span class="soon">即将上线</span></span>
+        </nav>
+        <div class="topbar-right">
+          <a class="btn btn-ghost btn-sm admin-entry" id="nav-admin" href="/admin" data-link hidden>管理后台</a>
+          <div class="user-chip" id="topbar-user" title="当前登录用户"></div>
+          <button type="button" class="btn btn-ghost btn-sm" id="logout-btn">退出登录</button>
+        </div>
+      </div>
+    </header>
+  </template>
+
+  <!-- ============================ 登录 ============================ -->
+  <template id="tpl-login">
+    <main class="auth-layout" id="main-content">
+      <aside class="auth-hero">
+        <div class="auth-hero-top">
+          <span class="brand-mark brand-mark-lg" aria-hidden="true"><span class="brand-tri"></span></span>
+          <span class="private-badge">私人使用</span>
+        </div>
+        <h1>你的私人电视台，<br>在任何屏幕上看直播。</h1>
+        <p class="auth-lead">自托管的 Cloudflare 直播入口。频道目录、播放签名与视频代理都在自己的 Worker 里完成。</p>
+        <ul class="auth-points">
+          <li>400+ 个频道，按分组筛选、搜索与收藏</li>
+          <li>点击频道立即播放，线路失败自动尝试下一条</li>
+          <li>账号、直播源与播放预算由管理员统一管理</li>
+        </ul>
+        <p class="auth-footnote">请勿公开分享访问地址；账号由管理员创建，不开放公开注册。</p>
+      </aside>
+      <section class="auth-card" aria-labelledby="login-title">
+        <p class="eyebrow">欢迎回来</p>
+        <h2 id="login-title">登录 MyTV</h2>
+        <p class="auth-card-sub">使用管理员为你创建的账号登录。</p>
+        <form id="login-form" data-testid="login-form" novalidate>
+          <div class="field">
+            <label for="login-username">用户名</label>
+            <input id="login-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入用户名" required>
+          </div>
+          <div class="field">
+            <label for="login-password">密码</label>
+            <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
+          </div>
+          <p class="form-error" id="login-error" role="alert" hidden></p>
+          <button type="submit" class="btn btn-primary btn-block" id="login-submit">登录</button>
+        </form>
+        <div class="auth-card-foot">
+          <span class="private-hint">私人使用 · 仅限获授权的账号</span>
+        </div>
+      </section>
+    </main>
+  </template>
+
+  <!-- ============================ 初始化 ============================ -->
+  <template id="tpl-setup">
+    <main class="auth-layout" id="main-content">
+      <aside class="auth-hero">
+        <div class="auth-hero-top">
+          <span class="brand-mark brand-mark-lg" aria-hidden="true"><span class="brand-tri"></span></span>
+          <span class="private-badge">首次使用</span>
+        </div>
+        <h1>初始化你的<br>私人电视站。</h1>
+        <p class="auth-lead">创建第一位管理员后，就可以登录、创建其他用户并管理直播源。初始化只能进行一次。</p>
+        <ul class="auth-points">
+          <li>初始化码来自部署时的 <code>SETUP_CODE</code> secret</li>
+          <li>首位账号自动成为管理员</li>
+          <li>没有默认密码，也没有公开注册入口</li>
+        </ul>
+        <p class="auth-footnote">请通过安全渠道保存管理员密码，不要写入仓库或公开聊天。</p>
+      </aside>
+      <section class="auth-card" aria-labelledby="setup-title">
+        <p class="eyebrow">开始之前</p>
+        <h2 id="setup-title">创建管理员账号</h2>
+        <p class="auth-card-sub">这是唯一的一次初始化，完成后用此账号登录。</p>
+        <form id="setup-form" data-testid="setup-form" novalidate autocomplete="off">
+          <div class="field">
+            <label for="setup-code">初始化码 <span class="label-hint">SETUP_CODE</span></label>
+            <input id="setup-code" name="setupCode" type="password" autocomplete="off" spellcheck="false" placeholder="输入部署时设置的初始化码" required>
+          </div>
+          <div class="field">
+            <label for="setup-username">管理员用户名</label>
+            <input id="setup-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="例如 admin" required>
+          </div>
+          <div class="field">
+            <label for="setup-password">密码</label>
+            <input id="setup-password" name="password" type="password" autocomplete="new-password" placeholder="至少 12 个字符" aria-describedby="setup-password-hint" required>
+            <p class="field-hint" id="setup-password-hint">至少 12 个字符，建议使用密码管理器生成。</p>
+          </div>
+          <div class="field">
+            <label for="setup-confirm">确认密码</label>
+            <input id="setup-confirm" name="confirmPassword" type="password" autocomplete="new-password" placeholder="再输入一次密码" required>
+          </div>
+          <p class="form-error" id="setup-error" role="alert" hidden></p>
+          <button type="submit" class="btn btn-primary btn-block" id="setup-submit">创建管理员并进入</button>
+        </form>
+        <div class="auth-card-foot">
+          <span class="private-hint">管理员可在此后创建用户、管理直播源。</span>
+          <button type="button" class="link-btn" id="setup-refresh-status">已完成初始化？刷新状态</button>
+        </div>
+      </section>
+    </main>
+  </template>
+
+  <!-- ============================ 直播 ============================ -->
+  <template id="tpl-live">
+    <div class="app-frame">
+      <div data-topbar-slot></div>
+      <main class="page live-page" id="main-content">
+        <section class="live-head">
+          <div class="live-title">
+            <p class="eyebrow">LIVE</p>
+            <h1>直播</h1>
+            <p class="page-sub">选一个频道，点击即可观看。线路失败时会自动尝试下一条。</p>
+          </div>
+          <div class="source-picker">
+            <label class="field-label" for="source-select">直播源</label>
+            <div class="select-wrap">
+              <select id="source-select" data-testid="source-select" disabled>
+                <option value="">加载中…</option>
+              </select>
+            </div>
+            <p class="source-meta" id="source-meta">正在加载直播源…</p>
+          </div>
+        </section>
+
+        <div class="live-grid">
+          <aside class="panel group-panel" aria-label="频道分组">
+            <div class="panel-heading">
+              <h2>分组</h2>
+              <span class="panel-heading-note">筛选频道</span>
+            </div>
+            <nav class="group-nav" id="group-nav" aria-label="按分组筛选"></nav>
+            <p class="storage-note">收藏与偏好仅保存于此浏览器，Mac / Windows 不同步。</p>
+          </aside>
+
+          <section class="panel channel-panel" aria-label="频道列表">
+            <div class="channel-tools">
+              <div class="search-wrap">
+                <span class="search-icon" aria-hidden="true"></span>
+                <input id="channel-search" data-testid="channel-search" type="search" placeholder="搜索频道或分组…" aria-label="搜索频道或分组" autocomplete="off" spellcheck="false" enterkeyhint="search">
+                <button type="button" class="search-clear" id="channel-search-clear" aria-label="清空搜索" hidden>×</button>
+              </div>
+              <p class="channel-count" id="channel-result-count" role="status" aria-live="polite">加载中…</p>
+            </div>
+            <div class="channel-list" id="channel-list" data-testid="channel-list" aria-label="频道" tabindex="-1">
+              <div class="state-panel">
+                <span class="spinner" aria-hidden="true"></span>
+                <p>正在载入频道…</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel player-panel" id="player-panel" aria-label="播放器">
+            <div class="now-playing">
+              <div class="now-info">
+                <p class="eyebrow" id="now-playing-eyebrow">等待播放</p>
+                <h2 id="now-playing-title">选择一个频道开始观看</h2>
+                <p class="now-sub" id="now-playing-meta">频道会从这里开始播放，线路失败时自动尝试下一条。</p>
+              </div>
+              <span class="badge badge-line" id="now-playing-line">未开始</span>
+            </div>
+            <div class="video-shell" id="video-shell">
+              <video id="video-player" data-testid="video-player" controls playsinline preload="metadata" aria-label="视频播放器"></video>
+              <div class="video-empty" id="player-empty">
+                <span class="empty-icon" aria-hidden="true"></span>
+                <p class="empty-title">准备观看</p>
+                <p class="empty-sub">在左侧选择频道并点击，即可开始直播。</p>
+              </div>
+            </div>
+            <div class="player-controls" role="group" aria-label="播放器控制">
+              <button type="button" class="btn btn-soft btn-sm" id="player-play" aria-label="播放或暂停">播放</button>
+              <button type="button" class="btn btn-soft btn-sm" id="player-mute" aria-label="静音或取消静音" aria-pressed="false">静音</button>
+              <label class="volume-control" for="player-volume">
+                <span>音量</span>
+                <input id="player-volume" type="range" min="0" max="100" step="1" value="100" aria-label="音量">
+              </label>
+              <span class="controls-spacer"></span>
+              <button type="button" class="btn btn-soft btn-sm" id="player-fullscreen" aria-label="进入全屏">全屏</button>
+            </div>
+            <div class="player-status-row" id="player-status-row" data-state="idle">
+              <span class="status-dot" aria-hidden="true"></span>
+              <p id="player-status" role="status" aria-live="polite">点击频道开始播放</p>
+            </div>
+            <p class="player-hint">视频经由同源代理播放。播放地址会在到期前自动续期；切换频道、离开页面或退出登录时会释放当前播放租约。</p>
+          </section>
+        </div>
+      </main>
+    </div>
+  </template>
+
+  <!-- ============================ 管理后台外壳 ============================ -->
+  <template id="tpl-admin">
+    <div class="app-frame">
+      <div data-topbar-slot></div>
+      <main class="page admin-page" id="main-content">
+        <section class="admin-head">
+          <div>
+            <p class="eyebrow">ADMIN</p>
+            <h1>管理后台</h1>
+            <p class="page-sub">管理用户、直播源与播放预算。所有操作都会由服务端再次校验权限。</p>
+          </div>
+        </section>
+        <div class="admin-layout">
+          <nav class="admin-nav panel" role="tablist" aria-label="管理功能" aria-orientation="vertical">
+            <button type="button" class="admin-tab" role="tab" id="admin-nav-users" data-testid="admin-nav-users" data-admin-tab="users" aria-controls="admin-panel" aria-selected="true">
+              <span class="admin-tab-icon" aria-hidden="true">用</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">用户</span><span class="admin-tab-desc">账号与角色</span></span>
+            </button>
+            <button type="button" class="admin-tab" role="tab" id="admin-nav-sources" data-testid="admin-nav-sources" data-admin-tab="sources" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
+              <span class="admin-tab-icon" aria-hidden="true">源</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">直播源</span><span class="admin-tab-desc">地址、内容与版本</span></span>
+            </button>
+            <button type="button" class="admin-tab" role="tab" id="admin-nav-settings" data-testid="admin-nav-settings" data-admin-tab="settings" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
+              <span class="admin-tab-icon" aria-hidden="true">设</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">设置</span><span class="admin-tab-desc">代理、并发与预算</span></span>
+            </button>
+            <button type="button" class="admin-tab" role="tab" id="admin-nav-audit" data-testid="admin-nav-audit" data-admin-tab="audit" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
+              <span class="admin-tab-icon" aria-hidden="true">审</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">审计</span><span class="admin-tab-desc">最近操作记录</span></span>
+            </button>
+          </nav>
+          <section class="admin-content" id="admin-panel" role="tabpanel" aria-labelledby="admin-nav-users" tabindex="-1"></section>
+        </div>
+      </main>
+    </div>
+  </template>
+
+  <!-- ============================ 管理 · 用户 ============================ -->
+  <template id="tpl-admin-users">
+    <div class="tab-view">
+      <div class="section-head">
+        <div>
+          <h2>用户</h2>
+          <p class="section-sub">创建与停用账号、调整角色或重置密码。操作立即生效，最后一位管理员会受到保护。</p>
+        </div>
+      </div>
+      <div class="feedback" id="users-feedback" role="status" aria-live="polite" hidden></div>
+
+      <section class="card">
+        <h3 class="card-title">新建用户</h3>
+        <form id="user-create-form" data-testid="user-create-form" class="form-grid" novalidate autocomplete="off">
+          <div class="field">
+            <label for="user-create-username">用户名</label>
+            <input id="user-create-username" name="username" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="例如 zhangsan" maxlength="64" required>
+          </div>
+          <div class="field">
+            <label for="user-create-password">初始密码</label>
+            <input id="user-create-password" name="password" type="password" autocomplete="new-password" placeholder="至少 12 个字符" required>
+          </div>
+          <div class="field field-narrow">
+            <label for="user-create-role">角色</label>
+            <select id="user-create-role" name="role">
+              <option value="user" selected>普通用户</option>
+              <option value="admin">管理员</option>
+            </select>
+          </div>
+          <p class="form-error" id="user-create-error" role="alert" hidden></p>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="user-create-submit">创建用户</button>
+            <span class="field-hint">密码至少 12 个字符；创建后将无法查看明文密码。</span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card card-list">
+        <div class="card-head">
+          <h3 class="card-title">全部用户</h3>
+          <button type="button" class="btn btn-ghost btn-sm" id="users-refresh-btn">刷新列表</button>
+        </div>
+        <div id="users-list" data-testid="users-list" class="data-area" aria-live="polite">
+          <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载用户…</p></div>
+        </div>
+      </section>
+
+      <dialog id="reset-password-dialog" class="modal" aria-labelledby="reset-password-title">
+        <form id="reset-password-form" novalidate autocomplete="off">
+          <div class="modal-head">
+            <h3 id="reset-password-title">重置密码</h3>
+            <p class="section-sub">为用户 <strong id="reset-password-username"></strong> 设置新密码。保存后该用户的所有登录会话会立即失效。</p>
+          </div>
+          <div class="field">
+            <label for="reset-password-input">新密码</label>
+            <input id="reset-password-input" name="password" type="password" autocomplete="new-password" placeholder="至少 12 个字符" required>
+          </div>
+          <p class="form-error" id="reset-password-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" id="reset-password-cancel">取消</button>
+            <button type="submit" class="btn btn-primary" id="reset-password-submit">确认重置</button>
+          </div>
+        </form>
+      </dialog>
+    </div>
+  </template>
+
+  <!-- ============================ 管理 · 直播源 ============================ -->
+  <template id="tpl-admin-sources">
+    <div class="tab-view">
+      <div class="section-head">
+        <div>
+          <h2>直播源</h2>
+          <p class="section-sub">管理直播源与版本。新增前必须先预览并校验；v1 仅支持直播（M3U / TXT）。</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="sources-refresh-btn">刷新列表</button>
+      </div>
+      <div class="feedback" id="sources-feedback" role="status" aria-live="polite" hidden></div>
+      <div id="sources-list" data-testid="sources-list" class="source-list" aria-live="polite">
+        <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载直播源…</p></div>
+      </div>
+
+      <section class="card add-source-card" aria-labelledby="source-add-title">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title" id="source-add-title">新增直播源</h3>
+            <p class="section-sub">可导入远程 URL、粘贴 M3U/TXT 文本，或上传本地文件（仅在浏览器读取为文本，不使用 multipart 上传）。</p>
+          </div>
+          <span class="badge badge-muted">v1 · 仅直播</span>
+        </div>
+        <div class="vod-placeholder" id="vod-placeholder">
+          <span class="vod-icon" aria-hidden="true">VOD</span>
+          <div>
+            <strong>点播（即将上线）</strong>
+            <p>v1 未实现点播的导入与播放。类型字段仅作预留，这里不会调用任何点播接口。</p>
+          </div>
+        </div>
+        <form id="source-add-form" data-testid="source-add-form" novalidate autocomplete="off">
+          <fieldset class="fieldset">
+            <legend>类型</legend>
+            <div class="radio-row">
+              <label class="radio-pill"><input type="radio" name="sourceType" value="live" checked><span>直播</span></label>
+              <label class="radio-pill is-disabled" title="v1 暂不支持点播"><input type="radio" name="sourceType" value="vod" disabled><span>点播（即将上线）</span></label>
+            </div>
+          </fieldset>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="source-name">名称</label>
+              <input id="source-name" name="name" type="text" placeholder="例如：备用直播源" maxlength="80" autocomplete="off" required>
+            </div>
+            <div class="field field-priority">
+              <label for="source-priority">优先级 <span class="label-hint">0–10000</span></label>
+              <input id="source-priority" name="priority" type="number" min="0" max="10000" step="1" value="100" inputmode="numeric" required>
+            </div>
+          </div>
+          <fieldset class="fieldset">
+            <legend>输入方式</legend>
+            <div class="radio-row" id="source-input-kind">
+              <label class="radio-pill"><input type="radio" name="inputKind" value="url" checked><span>远程 URL</span></label>
+              <label class="radio-pill"><input type="radio" name="inputKind" value="text"><span>粘贴文本</span></label>
+              <label class="radio-pill"><input type="radio" name="inputKind" value="upload"><span>上传文件</span></label>
+            </div>
+          </fieldset>
+          <div class="field" id="source-url-field">
+            <label for="source-url">远程 M3U / TXT 地址</label>
+            <input id="source-url" name="remoteUrl" type="url" inputmode="url" placeholder="https://example.com/live.m3u" autocomplete="off" spellcheck="false">
+            <p class="field-hint">仅允许公网 http/https 地址；Worker 会拒绝内网与本机地址，并在下载后重新解析校验。</p>
+          </div>
+          <div class="field" id="source-file-field" hidden>
+            <label for="source-file">上传 M3U / TXT 文件</label>
+            <input id="source-file" name="sourceFile" type="file" accept=".m3u,.m3u8,.txt,text/plain,audio/mpegurl,application/vnd.apple.mpegurl">
+            <p class="field-hint" id="source-file-hint">文件仅在浏览器中读取为文本（最大 1 MiB），不会以 multipart 方式上传。</p>
+          </div>
+          <div class="field" id="source-text-field" hidden>
+            <label for="source-text">直播源内容</label>
+            <textarea id="source-text" name="text" rows="8" placeholder="#EXTM3U 或“分组,#genre#”格式的 TXT 文本…" spellcheck="false" autocomplete="off"></textarea>
+            <p class="field-hint">选择“上传文件”后，文件内容会填入此处，可继续编辑；最大 1 MiB。</p>
+          </div>
+          <p class="form-error" id="source-add-error" role="alert" hidden></p>
+          <div class="form-actions">
+            <button type="button" class="btn btn-soft" id="source-preview-btn">预览并校验</button>
+            <button type="button" class="btn btn-primary" id="source-save-btn" disabled>保存并启用</button>
+            <span class="field-hint" id="source-save-hint">请先预览并校验，通过后才能保存。</span>
+          </div>
+        </form>
+        <section class="preview-result" id="source-preview-result" data-testid="source-preview-result" aria-live="polite" hidden></section>
+      </section>
+
+      <dialog id="source-content-dialog" class="modal modal-wide" aria-labelledby="source-content-title">
+        <form id="source-content-form" novalidate autocomplete="off">
+          <div class="modal-head">
+            <h3 id="source-content-title">更新直播源内容</h3>
+            <p class="section-sub" id="source-content-sub"></p>
+          </div>
+          <div class="field">
+            <label for="source-content-file">从文件读取（可选）</label>
+            <input id="source-content-file" type="file" accept=".m3u,.m3u8,.txt,text/plain,audio/mpegurl,application/vnd.apple.mpegurl">
+          </div>
+          <div class="field">
+            <label for="source-content-text">新的直播源内容</label>
+            <textarea id="source-content-text" rows="12" placeholder="#EXTM3U …" spellcheck="false"></textarea>
+            <p class="field-hint">支持 M3U 或“分组,#genre# / 名称,地址”格式的 TXT；最大 1 MiB。保存后生成新版本并立即生效。</p>
+          </div>
+          <p class="form-error" id="source-content-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" id="source-content-cancel">取消</button>
+            <button type="submit" class="btn btn-primary" id="source-content-submit">保存并更新</button>
+          </div>
+        </form>
+      </dialog>
+    </div>
+  </template>
+
+  <!-- ============================ 管理 · 设置 ============================ -->
+  <template id="tpl-admin-settings">
+    <div class="tab-view">
+      <div class="section-head">
+        <div>
+          <h2>设置</h2>
+          <p class="section-sub">控制视频代理开关、并发播放与每日请求预算。保存后立即生效，并由服务端再次校验。</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="settings-refresh-btn">重新加载</button>
+      </div>
+      <div class="feedback" id="settings-feedback" role="status" aria-live="polite" hidden></div>
+      <div class="settings-grid">
+        <section class="card">
+          <h3 class="card-title">播放与代理</h3>
+          <form id="settings-form" data-testid="settings-form" novalidate autocomplete="off">
+            <div id="settings-loading" class="state-panel">
+              <span class="spinner" aria-hidden="true"></span>
+              <p>正在加载设置…</p>
+            </div>
+            <div id="settings-fields" hidden>
+              <div class="switch-row">
+                <label class="switch" for="settings-proxy-enabled">
+                  <input type="checkbox" id="settings-proxy-enabled" name="proxyEnabled">
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <div>
+                  <label class="switch-label" for="settings-proxy-enabled">启用视频代理</label>
+                  <p class="field-hint">关闭后，所有播放请求会被拒绝，已开始的播放也会在下一次请求时失败。</p>
+                </div>
+              </div>
+              <div class="warning-box" id="settings-proxy-warning" role="note" hidden></div>
+              <div class="field">
+                <label for="settings-max-concurrent">同时播放上限 <span class="label-hint">每个用户 1–10</span></label>
+                <input id="settings-max-concurrent" name="maxConcurrent" type="number" min="1" max="10" step="1" inputmode="numeric" required>
+                <p class="field-hint">同一用户在各标签页同时保持的播放租约上限。</p>
+              </div>
+              <div class="field">
+                <label for="settings-daily-global">全局每日请求上限</label>
+                <input id="settings-daily-global" name="dailyGlobalLimit" type="number" min="1" max="100000000" step="1" inputmode="numeric" required>
+                <p class="field-hint">所有用户当天（UTC）经由代理的请求总数上限。</p>
+              </div>
+              <div class="field">
+                <label for="settings-daily-user">每位用户每日请求上限</label>
+                <input id="settings-daily-user" name="dailyUserLimit" type="number" min="1" max="100000000" step="1" inputmode="numeric" required>
+                <p class="field-hint">不能大于全局每日上限。</p>
+              </div>
+              <p class="form-error" id="settings-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="settings-save-btn">保存设置</button>
+                <span class="field-hint">修改会由服务端再次校验，保存成功后立即生效。</span>
+              </div>
+            </div>
+          </form>
+        </section>
+        <section class="card usage-card">
+          <div class="card-head">
+            <h3 class="card-title">今日用量 <span class="label-hint">UTC</span></h3>
+            <button type="button" class="btn btn-ghost btn-sm" id="usage-refresh-btn">刷新用量</button>
+          </div>
+          <div id="usage-content" class="data-area" aria-live="polite">
+            <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载用量…</p></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </template>
+
+  <!-- ============================ 管理 · 审计 ============================ -->
+  <template id="tpl-admin-audit">
+    <div class="tab-view">
+      <div class="section-head">
+        <div>
+          <h2>审计</h2>
+          <p class="section-sub">最近 50 条管理与登录相关操作记录。详情按原文显示，已做安全转义。</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="audit-refresh-btn">刷新</button>
+      </div>
+      <section class="card card-list">
+        <div id="audit-list" data-testid="audit-list" class="data-area" aria-live="polite">
+          <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载审计记录…</p></div>
+        </div>
+      </section>
+    </div>
+  </template>
+
+  <!-- ============================ 403 ============================ -->
+  <template id="tpl-forbidden">
+    <div class="app-frame">
+      <div data-topbar-slot></div>
+      <main class="page" id="main-content">
+        <section class="state-page card">
+          <p class="state-code">403</p>
+          <h1>需要管理员权限</h1>
+          <p>当前账号没有访问管理后台的权限。所有管理 API 同样会在服务端校验角色并拒绝非管理员请求。</p>
+          <div class="state-actions">
+            <a class="btn btn-primary" href="/live" data-link>返回直播</a>
+          </div>
+        </section>
+      </main>
+    </div>
+  </template>
+</body>
+</html>

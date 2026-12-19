@@ -13,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "mytv-cloudflare-live",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "bd7f9d8e-66be-46a6-a382-664451b86682",
       "migrations_dir": "migrations"
     }
   ],
@@ -21,4 +21,3 @@
     "enabled": true
   }
 }
-

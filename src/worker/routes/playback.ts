@@ -1,0 +1,284 @@
+import type { Env } from "../env";
+import { HttpError, json, readJson, requireMethod } from "../lib/http";
+import { requireAuth, requireCsrf } from "../lib/session";
+import { getSettings } from "../lib/settings";
+import {
+  assertDailyBudget,
+  getDailyUsage,
+  LEASE_IDLE_TTL_MS,
+} from "../lib/playback-limits";
+import { sanitizeUpstreamHeaders } from "../lib/upstream";
+import {
+  assertPlaybackConfigured,
+  createPlaybackToken,
+  TOP_TOKEN_TTL_MS,
+  type PlaybackResource,
+  type PlaybackResourceKind,
+} from "../lib/token";
+
+/**
+ * Playback routes:
+ *   POST /api/play       issue a lease-backed top-level `/p/<token>` URL
+ *   POST /api/play/stop  release one of the current user's leases (idempotent)
+ *
+ * Unknown paths return null; wrong methods on an owned path throw 405.
+ */
+
+interface PlayBody {
+  channelId?: unknown;
+  lineIndex?: unknown;
+  leaseId?: unknown;
+}
+
+interface StopBody {
+  leaseId?: unknown;
+}
+
+interface ChannelLookupRow {
+  id: string;
+  version_id: string;
+  channel_index: number;
+  lines_json: string;
+  source_type: string;
+  source_enabled: number;
+  active_version_id: string | null;
+}
+
+interface ResolvedLine {
+  url: string;
+  headers: Record<string, string>;
+  kind: PlaybackResourceKind;
+}
+
+const PLAY_BODY_LIMIT = 16_384;
+const MAX_CHANNEL_ID_LENGTH = 256;
+const MAX_LEASE_ID_LENGTH = 128;
+const MAX_LINE_URL_LENGTH = 8192;
+
+/** Parse and validate one line from the server-side lines_json column. */
+function resolveLine(raw: unknown): ResolvedLine | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const line = raw as Record<string, unknown>;
+  if (typeof line.url !== "string" || line.url.length > MAX_LINE_URL_LENGTH) return null;
+  const urlText = line.url.trim();
+  if (!urlText) return null;
+  let url: URL;
+  try {
+    url = new URL(urlText);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const kind: PlaybackResourceKind =
+    line.kind === "hls" || line.kind === "progressive" ? line.kind : "unknown";
+  return {
+    url: url.toString(),
+    headers: sanitizeUpstreamHeaders(line.headers),
+    kind,
+  };
+}
+
+async function handlePlay(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  await requireCsrf(request, auth);
+  // Fail with 503 before creating a lease if the Worker secrets are missing.
+  assertPlaybackConfigured(env);
+
+  const body = await readJson<PlayBody>(request, PLAY_BODY_LIMIT);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new HttpError(400, "invalid_request", "请求内容格式不正确");
+  }
+  const { channelId, lineIndex: rawLineIndex, leaseId: rawLeaseId } = body;
+  if (
+    typeof channelId !== "string" ||
+    !channelId ||
+    channelId.length > MAX_CHANNEL_ID_LENGTH
+  ) {
+    throw new HttpError(400, "invalid_channel", "缺少有效的频道标识");
+  }
+  const lineIndex = rawLineIndex === undefined || rawLineIndex === null ? 0 : rawLineIndex;
+  if (typeof lineIndex !== "number" || !Number.isInteger(lineIndex) || lineIndex < 0) {
+    throw new HttpError(400, "invalid_line_index", "线路序号无效");
+  }
+  let suppliedLeaseId: string | null = null;
+  if (rawLeaseId !== undefined && rawLeaseId !== null) {
+    if (
+      typeof rawLeaseId !== "string" ||
+      !rawLeaseId ||
+      rawLeaseId.length > MAX_LEASE_ID_LENGTH
+    ) {
+      throw new HttpError(400, "invalid_lease", "播放会话标识无效");
+    }
+    suppliedLeaseId = rawLeaseId;
+  }
+
+  const settings = await getSettings(env);
+  if (!settings.proxyEnabled) {
+    throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
+  }
+
+  // The channel id is the opaque source_channels.id; never trust a URL here.
+  // Validate it is live, enabled, and belongs to the source's active version.
+  const row = await env.DB.prepare(
+    `SELECT
+       sc.id, sc.version_id, sc.channel_index, sc.lines_json,
+       s.type AS source_type, s.enabled AS source_enabled, s.active_version_id
+     FROM source_channels sc
+     JOIN source_versions sv ON sv.id = sc.version_id
+     JOIN sources s ON s.id = sv.source_id
+     WHERE sc.id = ? LIMIT 1`,
+  )
+    .bind(channelId)
+    .first<ChannelLookupRow>();
+  if (
+    !row ||
+    row.source_type !== "live" ||
+    Number(row.source_enabled) !== 1 ||
+    row.active_version_id !== row.version_id
+  ) {
+    throw new HttpError(404, "channel_not_found", "频道不存在或已下线");
+  }
+
+  let parsedLines: unknown;
+  try {
+    parsedLines = JSON.parse(row.lines_json);
+  } catch {
+    parsedLines = null;
+  }
+  if (!Array.isArray(parsedLines) || parsedLines.length === 0) {
+    throw new HttpError(404, "line_not_found", "该频道暂无可播放线路");
+  }
+  if (lineIndex >= parsedLines.length) {
+    throw new HttpError(404, "line_not_found", "所选线路不存在，请切换其他线路");
+  }
+  const line = resolveLine(parsedLines[lineIndex]);
+  if (!line) {
+    throw new HttpError(404, "line_unavailable", "所选线路暂不可用，请切换其他线路");
+  }
+
+  const now = Date.now();
+  // Signing checks the daily budgets read-only; proxy counts real requests.
+  assertDailyBudget(await getDailyUsage(env, auth.user.id, now), settings);
+
+  const leaseExpiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
+  let leaseId: string | null = null;
+  if (suppliedLeaseId) {
+    // Reuse a live lease owned by this exact user + session, repointing it at
+    // the requested channel/line so a fallback does not consume another slot.
+    const reused = await env.DB.prepare(
+      `UPDATE playback_leases
+       SET version_id = ?, channel_index = ?, line_index = ?,
+           last_seen_at = ?, expires_at = ?
+       WHERE id = ? AND user_id = ? AND session_hash = ? AND expires_at > ?`,
+    )
+      .bind(
+        row.version_id,
+        row.channel_index,
+        lineIndex,
+        now,
+        leaseExpiresAt,
+        suppliedLeaseId,
+        auth.user.id,
+        auth.sessionHash,
+        now,
+      )
+      .run();
+    if ((reused.meta.changes ?? 0) > 0) leaseId = suppliedLeaseId;
+  }
+  if (!leaseId) {
+    const candidate = crypto.randomUUID();
+    // Conditional INSERT: count active leases and insert in one atomic
+    // statement so concurrent play calls cannot both exceed maxConcurrent.
+    const inserted = await env.DB.prepare(
+      `INSERT INTO playback_leases
+         (id, user_id, session_hash, version_id, channel_index, line_index,
+          created_at, last_seen_at, expires_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE (SELECT COUNT(*) FROM playback_leases WHERE user_id = ? AND expires_at > ?) < ?`,
+    )
+      .bind(
+        candidate,
+        auth.user.id,
+        auth.sessionHash,
+        row.version_id,
+        row.channel_index,
+        lineIndex,
+        now,
+        now,
+        leaseExpiresAt,
+        auth.user.id,
+        now,
+        settings.maxConcurrent,
+      )
+      .run();
+    if ((inserted.meta.changes ?? 0) > 0) leaseId = candidate;
+  }
+  if (!leaseId) {
+    throw new HttpError(
+      429,
+      "concurrency_limit",
+      `同时播放数已达上限（${settings.maxConcurrent} 路），请关闭其他正在播放的页面后重试`,
+    );
+  }
+
+  const resource: PlaybackResource = {
+    url: line.url,
+    headers: line.headers,
+    kind: line.kind,
+  };
+  const signed = await createPlaybackToken(env, {
+    userId: auth.user.id,
+    sessionHash: auth.sessionHash,
+    leaseId,
+    versionId: row.version_id,
+    channelIndex: row.channel_index,
+    lineIndex,
+    sessionExpiresAt: auth.session.expires_at,
+    ttlMs: TOP_TOKEN_TTL_MS,
+    kind: "top",
+    resource,
+    now,
+  });
+
+  return json({
+    leaseId,
+    lineIndex,
+    lineCount: parsedLines.length,
+    kind: line.kind,
+    url: `/p/${signed.token}`,
+    expiresAt: signed.expiresAt,
+  });
+}
+
+async function handleStop(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  await requireCsrf(request, auth);
+  const body = await readJson<StopBody>(request, PLAY_BODY_LIMIT);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new HttpError(400, "invalid_request", "请求内容格式不正确");
+  }
+  const { leaseId } = body;
+  if (
+    typeof leaseId !== "string" ||
+    !leaseId ||
+    leaseId.length > MAX_LEASE_ID_LENGTH
+  ) {
+    throw new HttpError(400, "invalid_lease", "播放会话标识无效");
+  }
+  // Only the current user's lease can be removed; unknown ids are a no-op.
+  await env.DB.prepare("DELETE FROM playback_leases WHERE id = ? AND user_id = ?")
+    .bind(leaseId, auth.user.id)
+    .run();
+  return json({ ok: true });
+}
+
+export async function playbackRoutes(
+  request: Request,
+  env: Env,
+  pathname: string,
+): Promise<Response | null> {
+  if (pathname !== "/api/play" && pathname !== "/api/play/stop") return null;
+  requireMethod(request, ["POST"]);
+  if (pathname === "/api/play/stop") return handleStop(request, env);
+  return handlePlay(request, env);
+}
