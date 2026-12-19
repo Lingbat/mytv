@@ -198,7 +198,12 @@ let playlistPath = play.data.url;
 
 log("signed URL rejects missing session and tampering");
 await expectStatus({ response: await proxyFetch(playlistPath, {}, false), text: "" }, 401, "proxy without cookie");
-const tampered = playlistPath.slice(0, -1) + (playlistPath.endsWith("A") ? "B" : "A");
+const signatureStart = playlistPath.lastIndexOf(".") + 1;
+const signature = playlistPath.slice(signatureStart);
+// Flip a character with six significant bits; changing only the final
+// base64url padding bits may decode to the same bytes and not be a tamper.
+const tamperedSignature = (signature.startsWith("A") ? "B" : "A") + signature.slice(1);
+const tampered = playlistPath.slice(0, signatureStart) + tamperedSignature;
 assert.notEqual(tampered, playlistPath);
 const tamperedResp = await proxyFetch(tampered);
 assert.ok([400, 403].includes(tamperedResp.status), `tampered token status ${tamperedResp.status}`);

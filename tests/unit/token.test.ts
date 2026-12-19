@@ -99,7 +99,10 @@ describe("playback token protection", () => {
       now,
     });
     const [payload, sig] = issued.token.split(".");
-    const flipped = sig.slice(0, -1) + (sig.endsWith("A") ? "B" : "A");
+    // Change the first base64url character (six significant bits), not the
+    // final character whose low padding bits may be ignored by the decoder.
+    // Flipping only padding bits can otherwise produce an identical signature.
+    const flipped = (sig.startsWith("A") ? "B" : "A") + sig.slice(1);
     await expect(verifyPlaybackToken(env, `${payload}.${flipped}`)).rejects.toMatchObject({ status: 403 });
     await expect(verifyPlaybackToken({ ...env, SIGNING_SECRET: "different-secret" } as Env, issued.token)).rejects.toMatchObject({ status: 403 });
 
@@ -133,4 +136,3 @@ describe("playback token protection", () => {
     await expect(verifyPlaybackToken(missing, issued.token)).rejects.toMatchObject({ status: 503 });
   });
 });
-
