@@ -20,6 +20,7 @@ await build({
   entryPoints: [path.join(root, "src", "worker", "index.ts")],
   outfile: path.join(outDir, "_worker.js"),
   bundle: true,
+  external: ["cloudflare:sockets"],
   format: "esm",
   platform: "browser",
   conditions: ["workerd", "worker", "browser"],

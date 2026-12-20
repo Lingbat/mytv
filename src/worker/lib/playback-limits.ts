@@ -61,8 +61,7 @@ export async function consumeDailyRequest(
   settings: AppSettings,
   now: number,
 ): Promise<void> {
-  const usage = await getDailyUsage(env, userId, now);
-  assertDailyBudget(usage, settings);
+  // The conditional UPSERT below enforces both limits without a preliminary read.
 
   const day = utcDay(now);
   const globalLimit = settings.dailyGlobalLimit > 0 ? settings.dailyGlobalLimit : UNLIMITED;
@@ -78,8 +77,7 @@ export async function consumeDailyRequest(
     .bind(day, userId, day, globalLimit, day, userId, userLimit)
     .first<{ requests: number }>();
   if (!row) {
-    // Someone else consumed the remaining budget after our read; re-check to
-    // report the more specific message, otherwise report the generic one.
+    // Only read counters on rejection to report the specific limit.
     const latest = await getDailyUsage(env, userId, now);
     if (settings.dailyUserLimit > 0 && latest.userRequests >= settings.dailyUserLimit) {
       throw budgetError("user");

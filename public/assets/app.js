@@ -1,3 +1,12 @@
+import {enhancePlayer} from './player.js';
+import {mountEpg} from './epg.js';
+import {createRemote} from "./remote.js";
+import {startReminders} from "./epg.js";
+let remoteControl=null;
+import {openSync} from './sync.js';
+import {recordHealth,initHealth,renderHealth} from './health.js';
+let accountSync=null;
+import {mountVod} from "./vod.js";
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -238,17 +247,6 @@ function loadPrefs() {
   }
 }
 
-const prefs = loadPrefs();
-
-function savePrefs() {
-  try {
-    prefs.version = PREFS_VERSION;
-    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-  } catch {
-    // localStorage 不可用（隐私模式 / 配额满）时静默降级为本次会话内有效。
-  }
-}
-
 function channelKeyOf(channel) {
   return String(channel && channel.group !== undefined ? channel.group : '') + '::' +
     String(channel && channel.title !== undefined ? channel.title : '');
@@ -263,19 +261,28 @@ let bootToken = 0;
 let logoutInFlight = false;
 
 function clearAuth() {
+  remoteControl?.dispose(); remoteControl=null; startReminders(null);
+  accountSync?.close(); accountSync=null;
   authState = { user: null, csrfToken: null, expiresAt: null };
 }
 
-function applyAuthPayload(data) {
+async function applyAuthPayload(data) {
   if (!data || typeof data !== 'object' || !data.user || typeof data.user !== 'object' ||
       typeof data.csrfToken !== 'string' || !data.csrfToken) {
     throw new ApiError(0, 'invalid_response', '服务端返回了无法识别的登录信息，请稍后重试。');
   }
+  accountSync?.close();
   authState = {
     user: data.user,
     csrfToken: data.csrfToken,
     expiresAt: data.expiresAt !== undefined ? data.expiresAt : null,
   };
+  initHealth(apiRequest);
+  const session=authState;
+  accountSync=null;
+  const store=await openSync(apiRequest,data.user.id,()=>{if(session===authState)handleUnauthorized()});
+  if(session!==authState)store.close();
+  else {accountSync=store; startReminders(store);remoteControl?.dispose();remoteControl=createRemote(h,apiRequest,navigate,showToast);}
 }
 
 function cleanupView() {
@@ -342,7 +349,7 @@ async function apiRequest(path, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   const redirectOn401 = options.redirectOn401 !== false;
   const headers = { Accept: 'application/json' };
-  const init = { method, credentials: 'same-origin', headers };
+  const init = { method, keepalive:Boolean(options.keepalive), credentials: 'same-origin', headers };
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(options.body);
@@ -455,7 +462,7 @@ async function boot() {
     try {
       const me = await apiRequest('/api/me', { redirectOn401: false });
       if (token !== bootToken) return;
-      applyAuthPayload(me);
+      await applyAuthPayload(me);
     } catch (err) {
       if (token !== bootToken) return;
       if (err instanceof ApiError && err.status === 401) {
@@ -485,6 +492,7 @@ function navigate(path, options = {}) {
 }
 
 function renderRoute() {
+  if(authState.user && !accountSync)return;
   cleanupView();
   if (setupRequired === null) return; // boot 仍在进行，完成后会再次调用
 
@@ -511,6 +519,13 @@ function renderRoute() {
   if (path === '/admin') {
     if (authState.user.role === 'admin') renderAdminPage();
     else renderForbiddenPage();
+    return;
+  }
+  if (path === '/vod') {
+    document.title = '点播 · MyTV';
+    const main = h('main', {class:'cinema',id:'main-content'});
+    appRoot.replaceChildren(renderTopbar('vod'), main);
+    viewCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync);
     return;
   }
   if (path !== '/live') {
@@ -547,6 +562,11 @@ function renderTopbar(active) {
     else adminLink.remove();
   }
 
+  if (active === 'vod') {
+    const vodLink = byId('nav-vod',bar);
+    vodLink.classList.add('is-active');
+    vodLink.setAttribute('aria-current','page');
+  }
   const liveLink = byId('nav-live', bar);
   if (active === 'live' && liveLink) {
     liveLink.classList.add('is-active');
@@ -557,6 +577,8 @@ function renderTopbar(active) {
     adminLink.setAttribute('aria-current', 'page');
   }
 
+  const remoteButton=byId("nav-remote",bar);
+  if(remoteButton&&remoteControl){remoteButton.textContent=remoteControl.label();remoteButton.onclick=remoteControl.open;}
   const logoutBtn = byId('logout-btn', bar);
   if (logoutBtn) logoutBtn.addEventListener('click', handleLogoutClick);
   return bar;
@@ -577,6 +599,8 @@ async function handleLogoutClick(event) {
   button.disabled = true;
   button.textContent = '退出中…';
   try {
+    window.dispatchEvent(new Event("mytv:save"));
+    await Promise.race([accountSync?.flush(),new Promise(r=>setTimeout(r,1200))]);
     await apiRequest('/api/auth/logout', { method: 'POST', redirectOn401: false });
     finishLogout();
   } catch (err) {
@@ -648,7 +672,7 @@ function renderLoginPage() {
         body: { username, password },
         redirectOn401: false,
       });
-      applyAuthPayload(data);
+      await applyAuthPayload(data);
       setupRequired = false;
       navigate('/live', { replace: true });
     } catch (err) {
@@ -735,7 +759,7 @@ function renderSetupPage() {
         body: { setupCode, username, password },
         redirectOn401: false,
       });
-      applyAuthPayload(data);
+      await applyAuthPayload(data);
       setupRequired = false;
       navigate('/live', { replace: true });
     } catch (err) {
@@ -833,12 +857,50 @@ function createPlaybackController(options) {
   let wantPlaying = false;
   let renewTimer = null;
   let watchdogTimer = null;
+  let lastError = '';
   let renewing = false;
-  let softNet = 0;
-  let softMedia = 0;
   let unsupportedFailures = 0;
   let otherFailures = 0;
   let linePass = 0;
+  const attemptedLines = new Set();
+  let hasPlayed = false;
+  const sync = options.sync;
+  let startedAt = 0;
+  let lastSuccess = -1;
+  let stats = [];
+  function rankLine() {
+    // A channel ID belongs to a particular source version. Never reuse
+    // numeric line indices across catalog replacements.
+    let best = lineCount;
+    let highest = -Infinity;
+    for (let i = 0; i < lineCount; i++) {
+      if (attemptedLines.has(i)) continue;
+      const row = stats[i];
+      let score = 0;
+      if (row && Date.now() - row.at < 7 * 86400000) {
+        score = row.rate * 100 - row.delay / 500 - (row.until > Date.now() ? 200 : 0);
+      }
+      if (score > highest) { best = i; highest = score; }
+    }
+    return best;
+  }
+
+  function noteLine(ok) {
+    const elapsed = Math.min(60000, Math.max(0, Math.round(performance.now() - startedAt)));
+    recordHealth('live', channel.id + ':' + lineIndex, ok, elapsed);
+    if (lineCount < 2 || lineIndex >= 64) return;
+    const prev = stats[lineIndex];
+    const failures = ok ? 0 : Math.min(6, (prev?.failures || 0) + 1);
+    stats[lineIndex] = {
+      at: Date.now(),
+      rate: (prev?.rate ?? 0.5) * 0.6 + (ok ? 0.4 : 0),
+      failures,
+      delay: ok ? Math.round(((prev?.delay ?? elapsed) + elapsed) / 2) : prev?.delay || 0,
+      until: ok ? 0 : Date.now() + 30000 * 2 ** failures,
+    };
+    sync.put('liveLine', {id: channel.id, stats});
+    for (const old of sync.list('liveLine').slice(120)) sync.remove('liveLine', old.id);
+  }
   const MAX_LINE_PASSES = 2;
 
   function setStatus(text, state) {
@@ -882,8 +944,8 @@ function createPlaybackController(options) {
     watchdogTimer = window.setTimeout(() => {
       watchdogTimer = null;
       if (g !== gen || a !== attempt || disposed || finished || !mediaActive) return;
-      if (video.readyState < 2) failCurrentLine(g, a, 'timeout');
-    }, 30000);
+      if (video.readyState < 3) failCurrentLine(g, a, 'timeout');
+    }, lineCount > 1 ? (!hasPlayed && linePass === 0 ? 10000 : 18000) : 30000);
   }
 
   function getHlsCtor() {
@@ -1053,6 +1115,7 @@ function createPlaybackController(options) {
 
   async function fetchAndStart(g, targetLine, reuseLease, token) {
     if (g !== gen || disposed || token !== attempt || !channel) return;
+    startedAt = performance.now();
     let effectiveLease = reuseLease || null;
     let resp;
     try {
@@ -1061,6 +1124,7 @@ function createPlaybackController(options) {
       } catch (err) {
         // 旧租约失效/冲突时：释放它并用无 leaseId 的方式重新申请一次。
         if (err instanceof ApiError && effectiveLease &&
+            !['line_unavailable','line_not_found'].includes(err.code) &&
             (err.status === 404 || err.status === 409) &&
             g === gen && !disposed && token === attempt) {
           if (leaseId === effectiveLease) leaseId = null;
@@ -1075,12 +1139,22 @@ function createPlaybackController(options) {
     } catch (err) {
       if (g !== gen || disposed || token !== attempt) return;
       if (err instanceof ApiError && err.status === 401) return;
+      if (err instanceof ApiError && (['line_unavailable','line_not_found'].includes(err.code) || [502, 504].includes(err.status))) {
+        lastError = readablePlayRequestError(err, targetLine);
+        failCurrentLine(g, token, 'network');
+        return;
+      }
       await dropLeaseSilently();
       if (g !== gen || disposed || token !== attempt) return;
       finishFailure(g, readablePlayRequestError(err, targetLine));
       return;
     }
-    if (g !== gen || disposed || token !== attempt) return;
+    if (g !== gen || disposed || token !== attempt) {
+      // Closing a split view can race with the very first lease grant.
+      if (resp?.leaseId && resp.leaseId !== leaseId && resp.leaseId !== effectiveLease)
+        sendStopKeepalive(resp.leaseId);
+      return;
+    }
     if (!applyGrant(resp)) {
       finishFailure(g, '播放地址无效：服务端返回了无法识别的播放信息，请稍后重试。');
       return;
@@ -1122,8 +1196,7 @@ function createPlaybackController(options) {
 
   function startMedia(g, a) {
     if (g !== gen || a !== attempt || disposed || !channel) return;
-    softNet = 0;
-    softMedia = 0;
+    lastError = '';
     mediaActive = true;
     finished = false;
     elements.eyebrow.textContent = '正在连接';
@@ -1151,6 +1224,14 @@ function createPlaybackController(options) {
       try {
         instance = new HlsCtor({
           enableWorker: true,
+          // Decode TS chunks as they arrive. Keep the normal loader on a retry pass.
+          progressive: linePass === 0,
+          ...(lineCount > 1 && linePass === 0 ? {
+            manifestLoadPolicy: { default: {
+              maxTimeToFirstByteMs: 4500, maxLoadTimeMs: 6500,
+              timeoutRetry: null, errorRetry: null,
+            } },
+          } : {}),
           lowLatencyMode: false,
           backBufferLength: 90,
           maxBufferLength: 30,
@@ -1199,51 +1280,53 @@ function createPlaybackController(options) {
     const errorTypes = HlsCtor && HlsCtor.ErrorTypes ? HlsCtor.ErrorTypes : {};
     const networkType = errorTypes.NETWORK_ERROR || 'networkError';
     const mediaType = errorTypes.MEDIA_ERROR || 'mediaError';
+    if (/^[a-zA-Z]+$/.test(data.details)) {
+      console.warn('MyTV HLS',data.details,data.fatal ? 'fatal' : 'retry',Number(data.response?.code)||0);
+    }
     if (data.fatal) {
+      const code = Number(data.response?.code);
+      const stage = /^frag/.test(data.details) ? '视频分片' : /^manifest|^level/.test(data.details) ? '播放列表' : data.type === mediaType ? '音视频解码' : '媒体加载';
+      lastError = stage + '失败' + (code > 0 ? '（HTTP ' + code + '）' : '');
       failCurrentLine(g, a, data.type === networkType ? 'network' : data.type === mediaType ? 'media' : 'other');
       return;
     }
-    if (data.type === networkType) {
-      // 非 fatal 的网络错误：最多尝试 startLoad 两次，避免死循环。
-      if (softNet < 2) {
-        softNet += 1;
-        try { instance.startLoad(); } catch { /* ignore */ }
-      }
-    } else if (data.type === mediaType) {
-      if (softMedia < 1) {
-        softMedia += 1;
-        try { instance.recoverMediaError(); } catch { /* ignore */ }
-      }
-    }
+    // hls.js handles nonfatal retries, including ordinary buffer stalls.
+    // Calling recoverMediaError here detaches a healthy MediaSource.
+
   }
 
   function failCurrentLine(g, a, reason) {
     if (g !== gen || a !== attempt || finished || disposed || !channel) return;
     attempt += 1; // 使本次线路的其它事件回调失效
+    if (reason === 'timeout') lastError = '缓冲超时';
+    else if (reason === 'media' && !lastError) lastError = '音视频解码失败';
     const failedNumber = lineIndex + 1;
     if (reason === 'unsupported') unsupportedFailures += 1;
     else otherFailures += 1;
+    clearRenewTimer();
     destroyMedia();
-    if (lineIndex + 1 < lineCount) {
-      lineIndex += 1;
+    attemptedLines.add(lineIndex);
+    noteLine(false);
+    const next = rankLine();
+    if (next < lineCount) {
+      lineIndex = next;
       paintHeader();
       setStatus('线路 ' + failedNumber + ' 加载失败，正在尝试线路 ' + (lineIndex + 1) + '/' + lineCount + '…', 'loading');
       const token = attempt;
       void fetchAndStart(g, lineIndex, leaseId, token);
       return;
     }
-    // A one-off network/segment hiccup on the primary line should not leave
-    // the player stuck on a dead backup line.  After all lines failed, make
-    // one bounded retry pass from the primary line before giving up.
+    // Retry at most once, in current health order, for transient network failures.
     if (otherFailures > 0 && linePass + 1 < MAX_LINE_PASSES) {
       linePass += 1;
-      lineIndex = 0;
+      attemptedLines.clear();
+      lineIndex = rankLine();
       paintHeader();
-      setStatus('线路均加载失败，正在重新尝试线路 1/' + lineCount + '…', 'loading');
+      setStatus('线路均加载失败，正在重新尝试线路 ' + (lineIndex + 1) + '/' + lineCount + '…', 'loading');
       const token = attempt;
       window.setTimeout(() => {
         if (g !== gen || token !== attempt || disposed || finished) return;
-        void fetchAndStart(g, 0, leaseId, token);
+        void fetchAndStart(g, lineIndex, leaseId, token);
       }, 800);
       return;
     }
@@ -1253,7 +1336,7 @@ function createPlaybackController(options) {
     } else {
       message = '线路均不可用：已尝试 ' + lineCount + ' 条线路，请稍后重试或切换频道。';
     }
-    finishFailure(g, message);
+    finishFailure(g, lastError ? lastError + '。' + message : message);
   }
 
   /* ----------------------------- 续期 ----------------------------- */
@@ -1314,6 +1397,7 @@ function createPlaybackController(options) {
     if (renewing) return;
     renewing = true;
     const chId = channel.id;
+    const renewalAttempt = attempt;
     const li = lineIndex;
     try {
       let resp;
@@ -1321,17 +1405,17 @@ function createPlaybackController(options) {
         resp = await requestPlay(chId, li, leaseId);
       } catch (err) {
         if (err instanceof ApiError && (err.status === 404 || err.status === 409) &&
-            g === gen && !disposed && !finished) {
+            g === gen && renewalAttempt === attempt && !disposed && !finished) {
           const oldLease = leaseId;
           leaseId = null;
           await releaseLeaseById(oldLease);
-          if (g !== gen || disposed || finished) return;
+          if (g !== gen || renewalAttempt !== attempt || disposed || finished) return;
           resp = await requestPlay(chId, li, null);
         } else {
           throw err;
         }
       }
-      if (g !== gen || disposed || finished) return;
+      if (g !== gen || renewalAttempt !== attempt || disposed || finished) return;
       const previousStrategy = strategy;
       if (!applyGrant(resp)) {
         finishFailure(g, '播放授权续期失败：服务端返回了无效的播放信息，请重新点击频道。');
@@ -1354,7 +1438,7 @@ function createPlaybackController(options) {
         startMedia(g, attempt);
       }
     } catch (err) {
-      if (g !== gen || disposed) return;
+      if (g !== gen || renewalAttempt !== attempt || disposed) return;
       if (err instanceof ApiError && err.status === 401) return;
       handleRenewalError(g, err);
     } finally {
@@ -1365,7 +1449,7 @@ function createPlaybackController(options) {
   /* ----------------------------- 视频事件 ----------------------------- */
 
   function onCanPlay() {
-    if (mediaActive) clearWatchdog();
+    if (mediaActive && video.readyState >= 3) clearWatchdog();
   }
 
   function onPlay() {
@@ -1376,6 +1460,12 @@ function createPlaybackController(options) {
     clearWatchdog();
     wantPlaying = true;
     if (disposed || finished || !mediaActive || !channel) return;
+    if (lastSuccess !== attempt) {
+      lastSuccess = attempt;
+      noteLine(true);
+      if (!hasPlayed) options.onWatched(channel);
+      hasPlayed = true;
+    }
     elements.eyebrow.textContent = '正在播放';
     paintHeader();
     setStatus('正在播放：' + displayName() + ' · ' + lineLabel(), 'playing');
@@ -1383,24 +1473,33 @@ function createPlaybackController(options) {
 
   function onWaiting() {
     if (disposed || finished || !mediaActive || !channel) return;
+    if (!wantPlaying || video.readyState >= 3) return;
+    if (watchdogTimer === null) startWatchdog(gen, attempt);
     setStatus('正在缓冲 · ' + lineLabel() + '…', 'loading');
   }
 
   function onPause() {
     if (disposed || finished || !mediaActive || !channel) return;
     if (video.ended) return;
+    clearWatchdog();
     wantPlaying = false;
     setStatus('已暂停 · ' + lineLabel(), 'paused');
   }
 
   function onEnded() {
     if (disposed || finished || !mediaActive || !channel) return;
+    if (wantPlaying && kind === 'hls') {
+      lastError = '直播信号中断';
+      failCurrentLine(gen, attempt, 'network');
+      return;
+    }
     wantPlaying = false;
     setStatus('播放已结束。可重新点击频道或“播放”按钮重试。', 'idle');
   }
 
   function onVideoError() {
     if (disposed || finished || !mediaActive || !channel) return;
+    console.warn('MyTV video',video.error?.code);
     failCurrentLine(gen, attempt, 'media');
   }
 
@@ -1409,6 +1508,7 @@ function createPlaybackController(options) {
   video.addEventListener('play', onPlay);
   video.addEventListener('playing', onPlaying);
   video.addEventListener('waiting', onWaiting);
+  video.addEventListener('stalled', onWaiting);
   video.addEventListener('pause', onPause);
   video.addEventListener('ended', onEnded);
   video.addEventListener('error', onVideoError);
@@ -1427,11 +1527,15 @@ function createPlaybackController(options) {
     lineCount = Number.isInteger(nextChannel.lineCount) ? Math.max(0, nextChannel.lineCount) : 0;
     finished = false;
     wantPlaying = true;
-    softNet = 0;
-    softMedia = 0;
     unsupportedFailures = 0;
     otherFailures = 0;
     linePass = 0;
+    hasPlayed = false;
+    attemptedLines.clear();
+    const past = sync.list('liveLine').find(item => item.id === channel.id)?.stats;
+    stats = Array.isArray(past) ? past.slice(0, 64).map(row =>
+      row && ['at','rate','delay','until','failures'].every(k => Number.isFinite(row[k])) ? row : null) : [];
+    lineIndex = rankLine();
     elements.empty.hidden = true;
     elements.eyebrow.textContent = '正在连接';
     paintHeader();
@@ -1442,7 +1546,7 @@ function createPlaybackController(options) {
       return;
     }
     const token = attempt;
-    await fetchAndStart(g, 0, leaseId, token);
+    await fetchAndStart(g, lineIndex, leaseId, token);
   }
 
   function togglePlay() {
@@ -1482,8 +1586,6 @@ function createPlaybackController(options) {
     kind = null;
     url = null;
     expiresAt = 0;
-    softNet = 0;
-    softMedia = 0;
     unsupportedFailures = 0;
     otherFailures = 0;
     linePass = 0;
@@ -1521,6 +1623,9 @@ function createPlaybackController(options) {
     getChannel: () => channel,
     getActiveChannelId: () => (channel ? channel.id : null),
     getLeaseId: () => leaseId,
+    getHls: () => hls,
+    supportsDvr: () => mediaActive && (strategy === 'native' || strategy === 'hls')
+      && (hls?.levels?.[hls.currentLevel]?.details?.live ?? video.duration === Infinity),
   };
 }
 
@@ -1591,16 +1696,70 @@ function renderLivePage() {
   let searchRaw = '';
   let searchQuery = '';
   let sourceName = '';
-  let lastChannelKey = prefs.lastChannelKey || null;
+  const sync = accountSync;
+  const prefs = defaultPrefs();
+  const historyFilter = Symbol('history');
+  const customPrefix = '__liveGroup:';
+  const historyMap = new Map();
+  const favoriteSet = new Map();
+  let customGroups = [];
+  let lastChannelKey;
+  const storageNote = root.querySelector('.storage-note');
+  if (storageNote) storageNote.textContent = '收藏、观看记录与线路偏好随账号同步。';
+  function loadLibrary() {
+    favoriteSet.clear();
+    for (const row of sync.list('liveFav')) {
+      favoriteSet.set(row.id, Array.isArray(row.groups) ? row.groups.filter(id => typeof id === 'string') : []);
+    }
+    historyMap.clear();
+    for (const row of sync.list('liveHistory')) historyMap.set(row.id, Number(row.at) || 0);
+    customGroups = sync.list('liveGroup').filter(g => typeof g.name === 'string' && g.name.trim());
+    const settings = sync.list('livePrefs');
+    const audio = settings.find(item => item.id === 'audio');
+    const selection = settings.find(item => item.id === 'selection');
+    prefs.volume = clampNumber(audio?.volume, 0, 1, 1);
+    prefs.muted = audio?.muted === true;
+    prefs.lastSourceId = typeof selection?.lastSourceId === 'string' ? selection.lastSourceId : null;
+    lastChannelKey = typeof selection?.lastChannelKey === 'string' ? selection.lastChannelKey : null;
+    if (typeof selectedGroup === 'string' && selectedGroup.startsWith(customPrefix)
+        && !customGroups.some(g => customPrefix + g.id === selectedGroup)) selectedGroup = FAVORITES_FILTER;
+  }
+  function refreshLibrary() {
+    if (disposed) return;
+    loadLibrary();
+    if (catalogLoaded) {
+      restoredChannel = channels.find(ch => channelKeyOf(ch) === lastChannelKey) || null;
+      if (!playback.hasChannel()) {
+        if (restoredChannel) playback.showRestored(restoredChannel);
+        else playback.showIdle();
+      }
+      renderGroupNav();
+      renderChannelList();
+    }
+  }
+  loadLibrary();
   let restoredChannel = null;
   let sourceSeq = 0;
   let catalogSeq = 0;
   let catalogLoaded = false;
   let listRenderQueued = false;
-  const favoriteSet = new Set(prefs.favorites);
+  const unsubscribe = sync.subscribe(changed => {
+    if (changed.has('liveOrder') && catalogLoaded) applyOrder();
+    if (['liveFav','liveGroup','liveHistory','livePrefs','liveOrder'].some(k => changed.has(k))) refreshLibrary();
+  });
 
   const playback = createPlaybackController({
-    video,
+    video, sync,
+    onWatched(ch) {
+      if (disposed) return;
+      lastChannelKey = channelKeyOf(ch);
+      sync.put('livePrefs', {id:'selection', lastSourceId:selectedSourceId, lastChannelKey});
+      sync.put('liveHistory', {id:lastChannelKey, at:Date.now()});
+      for (const old of sync.list('liveHistory').slice(60)) sync.remove('liveHistory', old.id);
+      loadLibrary();
+      renderGroupNav();
+      if (selectedGroup === historyFilter) renderChannelList();
+    },
     elements: {
       title: els.nowTitle,
       meta: els.nowMeta,
@@ -1616,9 +1775,246 @@ function renderLivePage() {
 
   viewCleanup = () => {
     disposed = true;
+    unsubscribe();
+    clearTimeout(digitTimeout);
+    playerCleanup?.();
+    epgCleanup?.();
+    closeAllViews();
     abort.abort();
     playback.dispose();
   };
+
+  // Main player remains the target of channel navigation and remote controls.
+  const shell = video.parentElement;
+  const wall = h('div',{class:'live-wall'});
+  shell.before(wall);
+  wall.append(shell);
+  const playerCleanup = enhancePlayer(video, {live:true, getHls:playback.getHls});
+  const epg = h('div',{id:'epg'});
+  let epgCleanup;
+  let previousChannel = null;
+  let visibleChannels = [];
+  const secondary = new Map();
+  let digitTimeout;
+  const numberInput = h('input',{inputmode:'numeric',type:'text',pattern:'[0-9]+',maxlength:5,
+    'aria-label':'频道号',placeholder:'台号',autocomplete:'off'});
+  const lastButton = actionButton('回看上台',()=>activateChannel(previousChannel));
+  lastButton.textContent = '返回上次';
+  lastButton.title = '返回上次频道 (Q)';
+  lastButton.disabled = true;
+  const addView = actionButton('＋ 分屏',()=>pickChannel());
+  const closeViews = actionButton('单屏',()=>closeAllViews(),'btn-ghost');
+  closeViews.hidden = true;
+  const tools = h('div',{class:'live-tune'},
+    actionButton('上一台',()=>stepChannel(-1)),
+    actionButton('下一台',()=>stepChannel(1)),
+    lastButton,
+    h('form',{on:{submit:e=>{e.preventDefault();tuneNumber();}}},numberInput,actionButton('转台',tuneNumber)),
+    addView,closeViews);
+  const hint = root.querySelector('.player-hint');
+  hint.before(tools,epg);
+  hint.textContent = '数字键选台，＋ / − 切台，Q 返回上次频道。分屏每路单独使用并发名额与流量，关闭即释放。';
+  const dvrRange = h('input',{type:'range',step:1,'aria-label':'直播时移'});
+  const dvrLabel = h('span',{});
+  const dvrBox = h('div',{class:'live-dvr',hidden:true},dvrLabel,dvrRange,actionButton('回到直播',()=>{
+    const range = seekWindow();
+    if (!range) return;
+    video.currentTime = range.end;
+    video.play().catch(()=>{});
+  }));
+  wall.after(dvrBox);
+  function seekWindow() {
+    if (!video.seekable.length || !playback.supportsDvr()) return;
+    const n = video.seekable.length - 1;
+    const start = Math.ceil(video.seekable.start(n));
+    const edge = video.seekable.end(n);
+    const target = playback.getHls()?.liveSyncPosition;
+    const end = Math.floor(Number.isFinite(target) ? Math.min(edge,target) : edge - 2);
+    if (end - start >= 8) return {start,end};
+  }
+  function dvrTime(secs) {
+    return Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2,'0');
+  }
+  let scrubbing = false;
+  function refreshDvr() {
+    const range = seekWindow();
+    dvrBox.hidden = !range;
+    if (!range || scrubbing) return;
+    dvrRange.min = range.start;
+    dvrRange.max = range.end;
+    dvrRange.value = Math.round(video.currentTime);
+    const lag = range.end - Number(dvrRange.value);
+    dvrLabel.textContent = lag > 2 ? '落后 ' + dvrTime(lag) : '可回看 ' + dvrTime(range.end - range.start);
+  }
+  dvrRange.oninput = () => {
+    scrubbing = true;
+    dvrLabel.textContent = '回看 ' + dvrTime(Number(dvrRange.max) - Number(dvrRange.value));
+  };
+  dvrRange.onchange = () => {
+    scrubbing = false;
+    const range = seekWindow();
+    if (range) video.currentTime = Math.max(range.start, Math.min(range.end,Number(dvrRange.value)));
+    refreshDvr();
+  };
+  dvrRange.onpointercancel = () => { scrubbing = false; refreshDvr(); };
+  for (const name of ['timeupdate','progress','durationchange','emptied'])
+    video.addEventListener(name,refreshDvr,{signal});
+
+  function stepChannel(delta) {
+    if (!catalogLoaded || !visibleChannels.length) return;
+    const index = visibleChannels.indexOf(playback.getChannel() || restoredChannel);
+    const count = visibleChannels.length;
+    activateChannel(visibleChannels[index < 0 ? (delta < 0 ? count-1 : 0) : (index + delta + count) % count]);
+  }
+  function tuneNumber() {
+    clearTimeout(digitTimeout);
+    const index = Number(numberInput.value) - 1;
+    numberInput.value = '';
+    if (!catalogLoaded || !channels[index]) return showToast('未找到这个频道号','error');
+    activateChannel(channels[index]);
+  }
+  window.addEventListener('keydown', e => {
+    if (!catalogLoaded || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey ||
+        document.querySelector('dialog[open]') || e.target?.isContentEditable ||
+        /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return;
+    if (/^[0-9]$/.test(e.key)) {
+      e.preventDefault();
+      clearTimeout(digitTimeout);
+      numberInput.value = (numberInput.value + e.key).slice(-5);
+      digitTimeout = setTimeout(tuneNumber,1100);
+    } else if (e.key === 'Enter' && numberInput.value) {
+      e.preventDefault(); tuneNumber();
+    } else if (e.key === 'Escape' && numberInput.value) {
+      clearTimeout(digitTimeout); numberInput.value = '';
+    } else if (!e.repeat && ['+','-','=','q','Q'].includes(e.key)) {
+      e.preventDefault();
+      if (e.key.toLowerCase() === 'q') activateChannel(previousChannel);
+      else stepChannel(e.key === '-' ? -1 : 1);
+    }
+  },{signal});
+  numberInput.onfocus = () => clearTimeout(digitTimeout);
+  window.addEventListener('mytv:remote', e => {
+    if (!catalogLoaded) return;
+    const {action,id} = e.detail || {};
+    if (action === 'next' || action === 'prev') stepChannel(action === 'next' ? 1 : -1);
+    if (action === 'channel') activateChannel(channelById.get(id));
+  },{signal});
+
+  function closeView(id) {
+    const slot = secondary.get(id);
+    if (!slot) return;
+    slot.controller.dispose();
+    slot.card.remove();
+    secondary.delete(id);
+    addView.disabled = false;
+    closeViews.hidden = secondary.size === 0;
+    wall.classList.toggle('is-multi',secondary.size > 0);
+  }
+  function closeAllViews() {
+    for (const id of secondary.keys()) closeView(id);
+  }
+  function addScreen(ch) {
+    if (!catalogLoaded || secondary.size >= 3 || secondary.has(ch.id) || playback.getActiveChannelId() === ch.id) return;
+    const screen = h('video',{controls:true,playsinline:true,preload:'none','aria-label':'分屏 ' + ch.title});
+    screen.muted = true;
+    const status = h('span',{role:'status'});
+    const statusRow = h('div',{class:'live-mini-status'}, status);
+    const title = h('strong',{});
+    const card = h('div',{class:'live-mini'},
+      h('div',{class:'live-mini-head'}, title,actionButton('重试',()=>controller.playChannel(ch),'btn-ghost'),
+        actionButton('关闭',()=>closeView(ch.id),'btn-ghost')),
+      h('div',{class:'video-shell'},screen), statusRow);
+    const controller = createPlaybackController({
+      video:screen, sync,
+      elements:{title,status,statusRow,empty:h('span'),badge:h('span'),eyebrow:h('span'),meta:h('span')},
+      onWatched() {
+        if (!disposed && secondary.has(ch.id)) {
+          sync.put('liveHistory',{id:channelKeyOf(ch),at:Date.now()});
+          for (const old of sync.list('liveHistory').slice(60)) sync.remove('liveHistory',old.id);
+          refreshLibrary();
+        }
+      },
+    });
+    secondary.set(ch.id,{controller,card});
+    wall.classList.add('is-multi');
+    wall.append(card);
+    addView.disabled = secondary.size >= 3;
+    closeViews.hidden = false;
+    void controller.playChannel(ch);
+  }
+  function pickChannel() {
+    if (!catalogLoaded || !channels.length) return;
+    if (!playback.hasChannel()) return showToast('请先选择主画面频道');
+    const modal = h('dialog',{class:'modal live-picker','aria-label':'添加分屏'});
+    const list = h('div',{class:'live-pick-list'});
+    const search = h('input',{type:'search',placeholder:'输入频道名称或台号','aria-label':'查找分屏频道'});
+    function draw() {
+      const q = search.value.trim().toLowerCase();
+      const matches = channels.filter(ch=>!secondary.has(ch.id) && ch !== playback.getChannel() &&
+        (String(ch.number) === q || (ch.title+' '+ch.group).toLowerCase().includes(q)));
+      list.replaceChildren(...matches.map(ch=>actionButton(ch.number+' · '+ch.title,()=>{
+        modal.close();
+        addScreen(ch);
+      },'btn-ghost')));
+      if (!matches.length) list.append('没有可添加的频道');
+    }
+    search.oninput = draw;
+    modal.append(h('div',{class:'live-mini-head'},h('strong',{},'添加分屏'),actionButton('取消',()=>modal.close())),
+      h('p',{class:'section-sub'},'最多四路，新增画面默认静音。实际路数受账号并发与流量限制。'),search,list);
+    modal.addEventListener('close',()=>modal.remove(),{once:true});
+    els.playerPanel.append(modal);
+    draw();
+    modal.showModal();
+  }
+
+  // Persist only changed positions. Sibling filters use the same global order.
+  let reordering = false;
+  let hasCustomOrder = false;
+  const editOrder = actionButton('调整顺序',()=>{
+    reordering = !reordering;
+    editOrder.textContent = reordering ? '完成排序' : '调整顺序';
+    if (reordering) {
+      selectedGroup = null;
+      els.search.value = '';
+      syncSearchState();
+      renderGroupNav();
+    }
+    resetOrder.hidden = !reordering;
+    renderChannelList();
+  },'btn-ghost');
+  const resetOrder = actionButton('恢复默认',()=>{
+    if (!confirm('恢复当前直播源的默认频道顺序？')) return;
+    for (const row of sync.list('liveOrder')) if (row.source === selectedSourceId) sync.remove('liveOrder',row.id);
+    applyOrder();
+    renderChannelList();
+  },'btn-ghost');
+  resetOrder.hidden = true;
+  const sortBar = h('div',{class:'live-sort'},editOrder,resetOrder);
+  els.resultCount.before(sortBar);
+  sortBar.prepend(els.resultCount);
+  function applyOrder() {
+    const saved = new Map(sync.list('liveOrder').filter(r=>r.source === selectedSourceId && Number.isFinite(r.rank)).map(r=>[r.id,r.rank]));
+    hasCustomOrder = saved.size > 0;
+    for (const ch of channels) ch.rank = saved.get(ch.sortId) ?? ch.defaultOrder;
+    channels.sort((a,b)=>a.rank-b.rank || a.defaultOrder-b.defaultOrder);
+    channels.forEach((ch,i)=>{ch.number=i+1;});
+  }
+  function moveTo(ch,position) {
+    if (!Number.isInteger(position) || position < 1 || position > channels.length || position === ch.number) return;
+    const others = channels.filter(x=>x!==ch);
+    const before = others[position - 2]?.rank;
+    const after = others[position - 1]?.rank;
+    const rank = before === undefined ? after - 1 : after === undefined ? before + 1 : (before+after)/2;
+    const save = (entry,value)=>sync.put('liveOrder',{id:entry.sortId,source:selectedSourceId,rank:value});
+    if (rank === before || rank === after) {
+      others.splice(position - 1,0,ch);
+      others.forEach((entry,i)=>save(entry,i));
+    } else if (!save(ch,rank)) return showToast('无法保存排序','error');
+    applyOrder();
+    renderChannelList();
+    Array.from(els.channelList.querySelectorAll('.channel-item')).find(row=>row.dataset.channelId===ch.id)
+      ?.scrollIntoView?.({block:'nearest'});
+  }
 
   /* ----------------------------- 播放器控制条 ----------------------------- */
 
@@ -1650,9 +2046,10 @@ function renderLivePage() {
     const volume = Number(video.volume);
     if (Number.isFinite(volume)) prefs.volume = Math.min(1, Math.max(0, volume));
     prefs.muted = Boolean(video.muted);
-    savePrefs();
+    if (!disposed) sync.put('livePrefs', {id:'audio', volume:prefs.volume, muted:prefs.muted});
     syncTransportUi();
   });
+  video.addEventListener('emptied', syncTransportUi);
   video.addEventListener('play', syncTransportUi);
   video.addEventListener('pause', syncTransportUi);
   video.addEventListener('ended', syncTransportUi);
@@ -1714,7 +2111,7 @@ function renderLivePage() {
 
   // 页面被真正卸载/离开时尽力释放租约（keepalive + 当前 CSRF）。
   window.addEventListener('pagehide', (event) => {
-    if (!event.persisted) playback.dispose();
+    if (!event.persisted) {closeAllViews(); playback.dispose();}
   }, { signal });
 
   /* ----------------------------- 列表 / 分组渲染 ----------------------------- */
@@ -1757,6 +2154,29 @@ function renderLivePage() {
       if (favoriteSet.has(channelKeyOf(ch))) favoriteCount += 1;
     }
     frag.append(makeGroupButton('favorites', '收藏', favoriteCount, selectedGroup === FAVORITES_FILTER, '★'));
+    const recentCount = channels.filter(ch => historyMap.has(channelKeyOf(ch))).length;
+    frag.append(makeGroupButton('history', '最近观看', recentCount, selectedGroup === historyFilter, '◷'));
+    if (selectedGroup === historyFilter && recentCount) {
+      frag.append(actionButton('清除此源观看记录', () => {
+        if (!confirm('清除当前直播源中这些频道的观看记录？同名同组的频道共用记录。')) return;
+        for (const ch of channels) {
+          const key = channelKeyOf(ch);
+          if (historyMap.has(key)) sync.remove('liveHistory', key);
+        }
+        if (channels.some(ch => channelKeyOf(ch) === lastChannelKey))
+          sync.put('livePrefs', {id:'selection', lastSourceId:selectedSourceId, lastChannelKey:null});
+        refreshLibrary();
+      }));
+    }
+    for (const group of customGroups) {
+      const count = channels.filter(ch => favoriteSet.get(channelKeyOf(ch))?.includes(group.id)).length;
+      const name = customPrefix + group.id;
+      const button = makeGroupButton('custom', group.name, count, selectedGroup === name, '★');
+      button.dataset.groupName = name;
+      frag.append(button);
+    }
+    frag.append(actionButton('管理收藏分组', () => groupEditor()));
+    if (legacyAvailable()) frag.append(actionButton('导入本机旧收藏', importLegacy));
     for (const g of groups) {
       const name = String(g.name);
       const count = Number.isFinite(Number(g.count))
@@ -1807,7 +2227,7 @@ function renderLivePage() {
       'data-channel-id': String(ch.id),
       title: '播放 ' + title,
       'aria-label': '播放 ' + title + (ch.group ? '（' + ch.group + '）' : ''),
-    }, logoWrap, text, side);
+    }, h('span',{class:'live-number'},String(ch.number)),logoWrap, text, side);
     if (isActive) mainButton.setAttribute('aria-current', 'true');
 
     const favoriteOn = favoriteSet.has(key);
@@ -1823,7 +2243,27 @@ function renderLivePage() {
       title: favLabel,
     }, favoriteOn ? '★' : '☆');
 
-    item.append(mainButton, favButton);
+    item.append(mainButton);
+    if (reordering) {
+      const to = actionButton('移至',()=>{
+        const position = prompt('将「' + title + '」移到全部频道的第几位？(1–' + channels.length + ')',String(ch.number));
+        if (position !== null) moveTo(ch,Number(position));
+      });
+      const up = actionButton('↑',()=>moveTo(ch,ch.number - 1),'btn-ghost');
+      const down = actionButton('↓',()=>moveTo(ch,ch.number + 1),'btn-ghost');
+      up.disabled = ch.number <= 1;
+      down.disabled = ch.number >= channels.length;
+      up.setAttribute('aria-label','上移 ' + title);
+      down.setAttribute('aria-label','下移 ' + title);
+      item.classList.add('is-sorting');
+      item.append(up,down,to);
+      return item;
+    }
+    if (favoriteOn) item.append(h('button', {
+      type:'button', class:'live-folder', title:'设置收藏分组', 'aria-label':'设置收藏分组 ' + title,
+      on:{click:() => groupEditor(key, title)}
+    }, '分组'));
+    item.append(favButton);
     return item;
   }
 
@@ -1840,16 +2280,23 @@ function renderLivePage() {
     const matchesSearch = (ch) => {
       if (!tokens.length) return true;
       const haystack = (String(ch.title || '') + ' ' + String(ch.name || '') + ' ' + String(ch.group || '')).toLowerCase();
-      return tokens.every((token) => haystack.includes(token));
+      return tokens.every((token) => String(ch.number) === token || haystack.includes(token));
     };
 
     let base = channels;
     if (selectedGroup === FAVORITES_FILTER) {
       base = channels.filter((ch) => favoriteSet.has(channelKeyOf(ch)));
+    } else if (selectedGroup === historyFilter) {
+      base = channels.filter(ch => historyMap.has(channelKeyOf(ch)))
+        .sort((a,b) => historyMap.get(channelKeyOf(b)) - historyMap.get(channelKeyOf(a)));
+    } else if (selectedGroup?.startsWith(customPrefix)) {
+      const groupId = selectedGroup.slice(customPrefix.length);
+      base = channels.filter(ch => favoriteSet.get(channelKeyOf(ch))?.includes(groupId));
     } else if (selectedGroup !== null) {
       base = channels.filter((ch) => String(ch.group || '未分组') === selectedGroup);
     }
     const matched = tokens.length ? base.filter(matchesSearch) : base;
+    visibleChannels = matched;
     const frag = document.createDocumentFragment();
     let shown = 0;
 
@@ -1864,13 +2311,13 @@ function renderLivePage() {
         frag.append(makeStatePanel({
           kind: 'empty',
           title: '还没有收藏的频道',
-          detail: '点击频道右侧的 ☆ 即可收藏；收藏只保存在此浏览器。',
+          detail: '点击频道右侧的 ☆ 收藏，再点击「分组」整理频道。',
         }));
       } else if (!tokens.length && selectedGroup !== null) {
         frag.append(makeStatePanel({
           kind: 'empty',
-          title: '该分组暂无频道',
-          detail: '切换其它分组，或搜索全部频道。',
+          title: selectedGroup === historyFilter ? '当前直播源暂无观看记录' : '该分组暂无频道',
+          detail: selectedGroup === historyFilter ? '成功播放后会自动记录。' : '点击已收藏频道旁的「分组」添加频道。',
         }));
       } else {
         frag.append(makeStatePanel({
@@ -1879,7 +2326,7 @@ function renderLivePage() {
           detail: '没有与“' + searchRaw + '”匹配的频道或分组，试试更短的关键词或切换分组。',
         }));
       }
-    } else if (!tokens.length && selectedGroup === null && groups.length) {
+    } else if (!hasCustomOrder && !reordering && !tokens.length && selectedGroup === null && groups.length) {
       // “全部”且没有搜索时按分组呈现，便于快速浏览。
       const usedNames = new Set();
       for (const g of groups) {
@@ -1934,34 +2381,139 @@ function renderLivePage() {
     els.searchClear.hidden = els.search.value.length === 0;
   }
 
+  function actionButton(label, click, style = 'btn-soft') {
+    return h('button', {type:'button', class:'btn btn-sm ' + style, on:{click}}, label);
+  }
+
+  // v1 stored preferences without an account ID. Require an explicit claim
+  // on shared devices; retain the old data as an account-scoped backup.
+  function legacyAvailable() {
+    const old = loadPrefs();
+    return Boolean(old.favorites.length || old.lastChannelKey);
+  }
+
+  async function importLegacy() {
+    if (!legacyAvailable() || !confirm('旧版直播收藏没有账号标记。确认是您的数据，并导入当前账号 ' +
+        authState.user.username + '？')) return;
+    const old = loadPrefs();
+    for (const id of old.favorites) sync.importLegacy('liveFav', {id,groups:[]});
+    if (old.lastChannelKey) {
+      sync.importLegacy('liveHistory', {id:old.lastChannelKey, at:1});
+      sync.importLegacy('livePrefs', {id:'selection', lastSourceId:old.lastSourceId, lastChannelKey:old.lastChannelKey});
+    }
+    sync.importLegacy('livePrefs', {id:'audio', volume:old.volume, muted:old.muted});
+    try {
+      localStorage.setItem(PREFS_KEY + ':backup:' + authState.user.id, JSON.stringify(old));
+      localStorage.removeItem(PREFS_KEY);
+    } catch { showToast('本机存储不可用，未清除旧记录。'); }
+    refreshLibrary();
+    await sync.flush();
+    if (!disposed) showToast('已导入旧版直播记录');
+  }
+
+  function groupEditor(key = '', title = '') {
+    const pending = new Set(favoriteSet.get(key) || []);
+    const heading = key ? '设置收藏分组 · ' + title : '管理收藏分组';
+    const modal = h('dialog', {class:'modal live-lists', 'aria-label':heading});
+    const list = h('div', {class:'live-list-rows'});
+    const input = h('input', {placeholder:'新分组名称', 'aria-label':'新分组名称', maxlength:24});
+    const error = h('span', {role:'alert'});
+    function valid(name, except) {
+      error.textContent = !name || name.length > 24 ? '请输入 1 至 24 个字符。' :
+        customGroups.some(g => g.id !== except && g.name === name) ? '已有同名分组。' : '';
+      return !error.textContent;
+    }
+    function draw() {
+      list.replaceChildren();
+      if (!customGroups.length) list.append('还没有分组，试试「央视」或「体育」。');
+      for (const group of customGroups) {
+        const check = h('input', {type:'checkbox', checked:pending.has(group.id),
+          on:{change:() => check.checked ? pending.add(group.id) : pending.delete(group.id)}});
+        const row = h('div', {class:'live-list-row'}, h('label', {}, key ? check : null, group.name));
+        row.append(actionButton('重命名', () => {
+          const name = prompt('分组名称', group.name)?.trim();
+          if (name === undefined || !valid(name,group.id)) return;
+          sync.put('liveGroup', {id:group.id,name});
+          refreshLibrary();
+          draw();
+        }, 'btn-ghost'), actionButton('删除', () => {
+          if (!confirm('删除分组「' + group.name + '」？已收藏频道会保留。')) return;
+          sync.remove('liveGroup',group.id);
+          pending.delete(group.id);
+          for (const [id, ids] of favoriteSet) {
+            if (ids.includes(group.id)) sync.put('liveFav',{id,groups:ids.filter(g => g !== group.id)});
+          }
+          refreshLibrary();
+          draw();
+        }, 'btn-danger-ghost'));
+        list.append(row);
+      }
+    }
+    function create() {
+      const name = input.value.trim();
+      if (!valid(name)) return;
+      if (customGroups.length >= 40) { error.textContent = '最多创建 40 个分组。'; return; }
+      const id = crypto.randomUUID();
+      sync.put('liveGroup',{id,name});
+      pending.add(id);
+      input.value = '';
+      refreshLibrary();
+      draw();
+    }
+    const form = h('form', {on:{submit:e=>{e.preventDefault();create();}}},
+      h('div', {class:'modal-head'},h('h3',{},heading),
+        h('p',{class:'section-sub'},key ? '支持多选。分组名称的更改即时生效。' : '先收藏频道，再点击频道旁的「分组」。')),
+      h('div',{class:'live-list-row'},input,actionButton('新建',create)), error, list,
+      h('div',{class:'modal-actions'},actionButton(key?'取消':'完成',()=>modal.close()),
+        key ? actionButton('保存分组',()=>{
+          if (favoriteSet.has(key)) {
+            const groups = customGroups.filter(g => pending.has(g.id)).map(g => g.id);
+            sync.put('liveFav',{id:key,groups});
+            refreshLibrary();
+          }
+          modal.close();
+        },'btn-primary') : null));
+    draw();
+    modal.append(form);
+    root.append(modal);
+    modal.addEventListener('close',()=>modal.remove(),{once:true});
+    modal.showModal();
+  }
+
   function toggleFavorite(key) {
     if (!key) return;
-    if (favoriteSet.has(key)) favoriteSet.delete(key);
-    else favoriteSet.add(key);
-    prefs.favorites = Array.from(favoriteSet);
-    savePrefs();
-
-    const buttons = els.channelList.querySelectorAll('button[data-action="favorite"]');
-    for (const button of buttons) {
-      if (button.dataset.favKey !== key) continue;
-      const on = favoriteSet.has(key);
-      button.setAttribute('aria-pressed', String(on));
-      button.textContent = on ? '★' : '☆';
-      const label = (on ? '取消收藏 ' : '收藏 ') + (button.dataset.favTitle || '');
-      button.setAttribute('aria-label', label);
-      button.title = label;
+    if (favoriteSet.has(key)) sync.remove('liveFav', key);
+    else if (!sync.put('liveFav', {id:key, groups:[]})) {
+      showToast('未能保存收藏，请检查频道名称是否过长。', 'error');
+      return;
     }
-    renderGroupNav();
-    if (selectedGroup === FAVORITES_FILTER) renderChannelList();
+    const top = els.channelList.scrollTop;
+    refreshLibrary();
+    els.channelList.scrollTop = top;
+    const buttons = els.channelList.querySelectorAll('[data-action="favorite"]');
+    for (const button of buttons) {
+      if (button.dataset.favKey === key) {
+        button.focus({preventScroll:true});
+        break;
+      }
+    }
   }
 
   function activateChannel(ch) {
-    if (!ch) return;
-    lastChannelKey = channelKeyOf(ch);
-    prefs.lastChannelKey = lastChannelKey;
-    savePrefs();
+    if (!ch || !catalogLoaded) return;
+    clearTimeout(digitTimeout);
+    numberInput.value = '';
+    const current = playback.getChannel() || restoredChannel;
+    if (current && current !== ch) previousChannel = current;
+    lastButton.disabled = !previousChannel;
     restoredChannel = null;
+    scrubbing = false;
+    dvrBox.hidden = true;
+    closeView(ch.id);
     void playback.playChannel(ch);
+    epgCleanup?.();
+    epg.replaceChildren();
+    epgCleanup = mountEpg(epg,ch,apiRequest,sync);
     try {
       if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 900px)').matches) {
         els.playerPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1973,7 +2525,8 @@ function renderLivePage() {
     const button = event.target instanceof Element ? event.target.closest('button[data-group-kind]') : null;
     if (!button || !els.groupNav.contains(button)) return;
     const kind = button.dataset.groupKind;
-    const next = kind === 'all' ? null : kind === 'favorites' ? FAVORITES_FILTER : (button.dataset.groupName || '');
+    const next = kind === 'all' ? null : kind === 'favorites' ? FAVORITES_FILTER :
+      kind === 'history' ? historyFilter : (button.dataset.groupName || '');
     if (next === selectedGroup) return;
     selectedGroup = next;
     renderGroupNav();
@@ -2015,9 +2568,16 @@ function renderLivePage() {
     const next = els.sourceSelect.value;
     if (!next || next === selectedSourceId) return;
     selectedSourceId = next;
-    prefs.lastSourceId = next;
-    savePrefs();
+    sync.put('livePrefs', {id:'selection', lastSourceId:next, lastChannelKey:null});
+    lastChannelKey = null;
     playback.reset();
+    previousChannel = null;
+    lastButton.disabled = true;
+    dvrBox.hidden = true;
+    epgCleanup?.();
+    epgCleanup = null;
+    epg.replaceChildren();
+    closeAllViews();
     restoredChannel = null;
     selectedGroup = null;
     void loadCatalog(next);
@@ -2094,10 +2654,7 @@ function renderLivePage() {
     if (!chosen && defaultSourceId && ids.has(defaultSourceId)) chosen = defaultSourceId;
     if (!chosen) chosen = sources[0].id;
     selectedSourceId = chosen;
-    if (prefs.lastSourceId !== chosen) {
-      prefs.lastSourceId = chosen;
-      savePrefs();
-    }
+
 
     const options = [];
     for (const src of sources) {
@@ -2128,6 +2685,14 @@ function renderLivePage() {
       if (list) list.push(ch);
       else channelsByGroup.set(groupName, [ch]);
     }
+    const seen = new Map();
+    channels.forEach((ch,i)=>{
+      const key = channelKeyOf(ch);
+      ch.defaultOrder = i;
+      ch.sortId = JSON.stringify([sourceId,key,seen.get(key)||0]);
+      seen.set(key,(seen.get(key)||0)+1);
+    });
+    applyOrder();
     const matchedSource = sources.find((s) => s.id === sourceId);
     sourceName = (typeof info.name === 'string' && info.name)
       ? info.name
@@ -2151,6 +2716,7 @@ function renderLivePage() {
       if (restoredChannel) playback.showRestored(restoredChannel);
       else playback.showIdle();
     }
+    window.dispatchEvent(new Event("mytv:live-ready"));
   }
 
   async function loadCatalog(sourceId, options = {}) {
@@ -2241,6 +2807,7 @@ function renderAdminPage() {
     panel.replaceChildren();
     if (tab === 'users') renderUsersTab(panel);
     else if (tab === 'sources') renderSourcesTab(panel);
+    else if (tab === 'health') renderHealth(panel,h);
     else if (tab === 'settings') renderSettingsTab(panel);
     else if (tab === 'audit') renderAuditTab(panel);
   }

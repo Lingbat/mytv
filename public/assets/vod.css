@@ -1,0 +1,130 @@
+.cinema{max-width:1580px;margin:auto;padding:28px clamp(16px,4vw,64px) 80px;--gap:clamp(12px,1.4vw,22px)}
+.cinema [hidden]{display:none!important}
+.cinema h1,.cinema h2,.cinema p{margin:0}
+.cinema h1{font-size:clamp(26px,3vw,38px);letter-spacing:.02em;line-height:1.3}
+.cinema h2{font-size:clamp(18px,2vw,23px)}
+.vhead,.vtitle,.vsearch,.vtabs,.vsubs,.vpager,.vepisodes{display:flex;align-items:center;gap:10px}
+.vhead,.vtitle{justify-content:space-between}
+.vhead{margin-bottom:22px}
+.vsearch{background:var(--surface);border:1px solid var(--border-strong);border-radius:24px;overflow:hidden;width:min(420px,70%);padding:4px;gap:0}
+.vsearch:focus-within{border-color:var(--accent)}
+.vsearch input{background:transparent;color:var(--text);border:0;outline:none;flex:1;min-width:0;padding:5px 12px;font:inherit}
+.cinema button{border:0;border-radius:10px;cursor:pointer;background:var(--surface-2);color:var(--text);padding:9px 16px;font:inherit;transition:color .16s,background .16s}
+.cinema button:hover{color:var(--accent);background:var(--accent-soft)}
+.cinema button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.cinema .vsearch button,.cinema .vprimary,.cinema button.selected{background:var(--accent);color:var(--accent-ink);font-weight:700}
+.cinema .vsearch button{border-radius:22px;font-size:14px;padding:8px 20px}
+.vtabs,.vsubs{overflow-x:auto;scrollbar-width:thin;white-space:nowrap;padding:2px 0 14px}
+.vtabs{border-bottom:1px solid var(--border);margin-bottom:24px;gap:6px}
+.cinema .vtabs button:not(.selected),.cinema .vback,.cinema .vtitle button{background:transparent;color:var(--text-muted)}
+.cinema .vtabs button:hover:not(.selected),.cinema .vback:hover,.cinema .vtitle button:hover{color:var(--accent)}
+.cinema .vtabs button:last-child{margin-left:auto}
+.vtitle{margin:20px 0 14px}
+.vtitle h2{display:flex;align-items:center;gap:10px}
+.vtitle h2:before{content:"";width:4px;height:19px;border-radius:3px;background:var(--accent)}
+.cinema .vtitle button,.cinema .vback{font-size:14px;padding:6px 0}
+.cinema .vback{margin-bottom:10px}
+.vgrid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:24px var(--gap)}
+.vsection{margin:16px 0 36px}
+.cinema .vcard,.cinema .vcard:hover{display:block;padding:0;text-align:left;background:transparent;min-width:0;width:100%;align-self:start}
+.vposter{position:relative;aspect-ratio:2/3;overflow:hidden;background:linear-gradient(145deg,#1c3741,#131e30);border-radius:12px;display:grid;place-items:center;transition:transform .18s;isolation:isolate}
+.vposter>span{color:#ace3dc;font-weight:700;font-size:19px;line-height:1.6;text-align:center;padding:18px;overflow-wrap:anywhere}
+.vposter img,.vposter:after{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.vposter:after{content:"";background:linear-gradient(transparent 72%,#020710ce);pointer-events:none}
+.vposter small{position:absolute;bottom:9px;right:10px;max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#fff;z-index:1;font-size:13px;text-shadow:0 1px 3px #000}
+.vcard:hover .vposter{transform:translateY(-3px);outline:2px solid var(--accent)}
+.vcard strong,.vhint{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vcard strong{margin:11px 0 4px;font-size:16px}
+.vhint,.cinema .vnote{color:var(--text-muted);font-size:13px;line-height:1.65}
+.vnum,.cinema .vdelete{position:absolute;z-index:2;top:8px;padding:3px 9px;background:#07141ee8;color:var(--accent);border-radius:8px}
+.vnum{left:8px;font-size:20px;font-variant-numeric:tabular-nums}
+.vcard:nth-child(-n+3) .vnum{color:var(--amber)}
+.vrecord{position:relative;min-width:0}
+.cinema .vdelete{right:8px;color:#fff;font-size:20px}
+.vposter progress{position:absolute;bottom:0;left:0;width:100%;height:5px;accent-color:var(--accent);z-index:2}
+.vpager{justify-content:center;margin-top:28px;color:var(--text-muted)}
+.vintro{display:grid;grid-template-columns:minmax(165px,230px) minmax(0,1fr);gap:30px;background:linear-gradient(120deg,#142d36,#0c1421);border-radius:20px;padding:clamp(16px,3vw,36px);align-items:center}
+.vinfo p{color:#c2cddd;line-height:1.85;max-width:850px;margin-top:12px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
+.cinema .vprimary{margin-top:24px;padding:12px 26px}
+.vepisodes{flex-wrap:wrap}
+.vepisodes button{font-size:14px;min-width:84px}
+.vstage video{width:100%;height:min(62vh,53vw);background:#000;border-radius:14px;display:block}
+.vstage .vnote{padding:12px 0;color:var(--accent)}
+@media(max-width:1000px){.vgrid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:690px){.cinema{padding-top:18px}.vgrid{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:16px}.vcard strong{font-size:14px}.vintro{display:block}.vintro .vposter{float:left;width:104px;margin:0 14px 10px 0}.vinfo h1{font-size:21px}.vinfo p{font-size:14px}.vinfo p:last-of-type{clear:both}.cinema .vtabs button,.cinema .vsubs button{padding:8px 12px}.cinema .vsearch button{padding:7px 13px}.vtabs{margin-bottom:14px}.vtitle{margin-top:14px}.cinema .vprimary{width:100%;margin-top:14px}.vposter small{font-size:11px}.vposter>span{font-size:14px;padding:8px}}
+@media(max-width:690px){.vinfo{display:contents}.vintro:after{content:"";display:block;clear:both}.vposter>span{max-height:100%}.vstage video{height:52vw}.vtabs{scrollbar-width:none}}
+.cinema .vtabs button:nth-last-child(2){margin-left:auto}
+.cinema .vtabs button:last-child{margin-left:0}
+.vactions,.vrecent,.vterm,.vgroups label{display:flex;align-items:center;gap:8px}
+.vactions,.vrecent{margin:0 0 20px;flex-wrap:wrap}
+.vrecent{padding:14px;background:var(--surface);border-radius:16px}
+.vterm{background:var(--surface-2);border-radius:18px;gap:0;max-width:100%}
+.cinema .vterm button{background:none;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;padding:6px 12px}
+.vpick,.vactions select{color:var(--text);background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;padding:9px 14px;font:inherit}
+.cinema .vpick{width:min(94vw,420px);max-height:85vh;overflow:auto;box-shadow:0 20px 76px #0008;padding:24px;border-radius:20px;background:#122331;overflow-wrap:anywhere}
+.vpick::backdrop{background:#030c19b8;backdrop-filter:blur(3px)}
+.vpick .vnote{margin:6px 0 12px}
+.vpick .vactions{margin:20px 0 0;justify-content:flex-end}
+.vgroups{margin-bottom:14px;max-height:34vh;overflow:auto}
+.vgroups label{cursor:pointer;padding:10px 4px;border-bottom:1px solid var(--border)}
+.vgroups input{width:19px;height:19px;accent-color:var(--accent)}
+.cinema .vstar[aria-pressed=true],.vcount{color:var(--accent)}
+.vnew,.vcard[aria-pressed] .vposter:before{position:absolute;top:8px;left:8px;z-index:2;background:#051526ce;color:white;padding:4px 9px;border-radius:8px;font-size:13px}
+.vcard[aria-pressed] .vposter:before{content:"";left:auto;right:8px;padding:0;width:23px;height:23px;text-align:center;line-height:22px;border:1px solid white}
+.vcard[aria-pressed=true] .vposter:before{content:"✓";font-weight:700;background:var(--accent);color:var(--accent-ink)}
+.vcard[aria-pressed=true] .vposter{outline:2px solid var(--accent)}
+.vnew{color:var(--accent)}
+.vbody>.vnote{margin-bottom:14px}
+@media(max-width:690px){.cinema .vactions button,.vactions select,.cinema .vpick button{font-size:14px;padding:8px 10px}.vactions{gap:6px}.cinema .vpick{padding:18px}.cinema .vtabs{flex-wrap:wrap;gap:2px}.cinema .vtabs button:nth-last-child(2){margin-left:0}.vnew{font-size:11px;padding:3px 6px}}
+.vstage .vactions label{font-size:14px;color:var(--text-muted)}
+.vstage .vactions input{max-width:68px;border-radius:8px;padding:6px;margin:0 6px;font:inherit;color:var(--text);border:1px solid var(--border-strong);background:var(--surface)}
+
+/* Discovery and following */
+.vcalendar{padding:18px;margin:0 0 18px;border-radius:18px;background:linear-gradient(110deg,#142c37,#101f31)}
+.vweek{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin-top:16px}
+.cinema .vweek button{display:grid;place-items:center;gap:6px;font-size:14px;padding:12px 0;min-width:0}
+.vweek button span,.vweek button small{opacity:.76;font-size:12px}
+.vfollow{display:flex;flex-wrap:wrap;gap:6px;align-content:start;min-width:0}
+.cinema .vfollow>button:not(.vcard){font-size:13px;flex:auto;padding:6px}
+.cinema .vfollow>button:last-child{color:var(--text-muted);background:none}
+.vpersonal:empty{display:none}
+.vpersonal>.vnote{margin-bottom:12px}
+.vfilters select{font-size:14px;max-width:min(240px,100%)}
+.vsection .vgrid:has(>.vnote){grid-template-columns:1fr}
+.vsection>.vnote+.vgrid{margin-top:12px}
+.vposter>span.vrating{position:absolute;top:7px;left:7px;z-index:2;color:#ffdb85;background:#081521de;padding:3px 6px;border-radius:6px;font-size:13px;line-height:1.4}
+.vposter:has(.vnew) .vrating{display:none}
+.vintro{position:relative;isolation:isolate;overflow:hidden}
+.vbackdrop{position:absolute;z-index:-1;inset:0;width:100%;height:100%;object-fit:cover;opacity:.17}
+.vintro>.vposter{align-self:start}
+.vtags,.vmeta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:10px 0 12px}
+.vmeta{font-size:13px;color:#bacada;gap:14px}
+.vmeta strong{color:#ffdc86}
+.vtags span{font-size:13px;line-height:1.6;padding:2px 10px;border-radius:6px;background:#ffffff0e;color:#c9dce7}
+.vmeta:empty,.vtags:empty{display:none}
+.vinfo .vactions{margin:18px 0 0}
+.cinema .vinfo .vprimary{margin:0}
+.vinfo .vactions a{color:var(--accent);padding:9px}
+.vinfo .vsynopsis.expanded{display:block}
+.vinfo .vsynopsis+button{font-size:13px;padding:4px 0;background:none;color:var(--accent)}
+.cinema .vepisodehead{justify-content:flex-start;flex-wrap:wrap}
+.cinema .vepisodehead h2{margin-right:auto}
+.cinema .vepisodehead button{padding:7px 10px;background:var(--surface-2);color:var(--text)}
+.cinema .vepisodehead button[aria-pressed=true]{color:var(--accent);background:var(--accent-soft)}
+@media(max-width:690px){
+  .vweek{gap:3px}
+  .cinema .vweek button{font-size:11px;border-radius:7px}
+  .vweek button span,.vweek button small{font-size:10px}
+  .vcalendar{padding:10px}
+  .vfilters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+  .vfilters select{padding:7px 3px;width:100%;font-size:13px}
+  .vmeta{margin:0 0 8px;font-size:11px;gap:4px}
+  .vinfo h1{overflow-wrap:anywhere}
+  .vtags{gap:4px}
+  .vtags span{font-size:11px;padding:2px 5px}
+  .vinfo .vactions{clear:both}
+  .vepisodehead{gap:5px}
+  .cinema .vepisodehead button{padding:6px;font-size:13px}
+  .vepisodehead .vnote{font-size:11px}
+  .vposter>span.vrating{font-size:11px}
+}

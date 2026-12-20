@@ -1,3 +1,6 @@
+import {vodHost,tsOffset} from "./vod";
+import {childPath, proxyGrant} from "../lib/resource-path";
+import { eligible, requestMedia } from "../lib/ip-media";
 import type { Env } from "../env";
 import { HttpError } from "../lib/http";
 import { requireAuth } from "../lib/session";
@@ -67,7 +70,7 @@ export async function proxyRoutes(
   if (method !== "GET" && method !== "HEAD") {
     throw new HttpError(405, "method_not_allowed", "请求方法不支持");
   }
-  const token = pathname.startsWith("/p/") ? pathname.slice(3) : "";
+  const token = proxyGrant(pathname, request.url);
   if (!token || token.includes("/")) {
     throw new HttpError(404, "not_found", "播放地址不存在");
   }
@@ -77,6 +80,10 @@ export async function proxyRoutes(
 
   // 2. Signed token: HMAC, expiry, and encrypted upstream resource.
   const { payload, resource } = await verifyPlaybackToken(env, token);
+  if (pathname.startsWith("/p/media/") &&
+      (payload.k !== "child" || pathname !== await childPath(payload.lid,resource.url))) {
+    throw new HttpError(403,"resource_mismatch","播放路径无效");
+  }
   if (payload.uid !== auth.user.id || payload.sid !== auth.sessionHash) {
     throw new HttpError(
       403,
@@ -90,12 +97,15 @@ export async function proxyRoutes(
   //    (the SPA reuses one lease for fallback), so the token's sv/ci/li are
   //    informational here; session + lease + expiry still bound its lifetime.
   const now = Date.now();
-  const lease = await env.DB.prepare(
+  const [settings, lease] = await Promise.all([
+    getSettings(env),
+    env.DB.prepare(
     `SELECT id, user_id, session_hash, expires_at
      FROM playback_leases WHERE id = ? LIMIT 1`,
   )
     .bind(payload.lid)
-    .first<LeaseRow>();
+    .first<LeaseRow>(),
+  ]);
   if (
     !lease ||
     lease.user_id !== auth.user.id ||
@@ -105,7 +115,6 @@ export async function proxyRoutes(
     throw new HttpError(403, "lease_invalid", "播放会话已失效，请重新获取播放地址");
   }
   // 4. Admin proxy switch.
-  const settings = await getSettings(env);
   if (!settings.proxyEnabled) {
     throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
   }
@@ -131,13 +140,13 @@ export async function proxyRoutes(
   const rangeHeader = isClearlyPlaylistUrl(resource.kind, resource.url)
     ? null
     : request.headers.get("range");
+  const vod = payload.sv.startsWith("vod:");
+  const target = new URL(resource.url);
+  if(vod && !vodHost(target))throw upstreamUnavailable();
+  const headers = buildUpstreamHeaders(resource.headers, rangeHeader);
   let upstream: Response;
   try {
-    upstream = await fetch(resource.url, {
-      method,
-      headers: buildUpstreamHeaders(resource.headers, rangeHeader),
-      redirect: "follow",
-    });
+    upstream = await requestMedia(target, method, headers, vod ? vodHost : undefined);
   } catch {
     throw upstreamUnavailable();
   }
@@ -194,6 +203,11 @@ export async function proxyRoutes(
       throw invalidPlaylist();
     }
 
+    // Keep live playlist refreshes on the same CDN after a load balancer redirect.
+    const pin = payload.k === "top" && eligible(target) && eligible(finalUrl) &&
+      target.origin !== finalUrl.origin && finalUrl.pathname.endsWith(".m3u8") &&
+      /^#EXTINF:/m.test(text);
+    if (pin) text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n" + finalUrl.href + "\n";
     const childHeaders = sanitizeUpstreamHeaders(resource.headers);
     let rewritten: string;
     try {
@@ -209,7 +223,7 @@ export async function proxyRoutes(
             channelIndex: payload.ci,
             lineIndex: payload.li,
             sessionExpiresAt: auth.session.expires_at,
-            ttlMs: CHILD_TOKEN_TTL_MS,
+            ttlMs: vod || pin || (payload.k === "top" && kindHint === "hls") ? Math.max(1, payload.exp - Date.now()) : CHILD_TOKEN_TTL_MS,
             kind: "child",
             resource: {
               url: resolvedUrl,
@@ -217,7 +231,7 @@ export async function proxyRoutes(
               kind: kindHint as PlaybackResourceKind,
             },
           });
-          return `/p/${child.token}`;
+          return (await childPath(payload.lid,resolvedUrl)) + "?t=" + encodeURIComponent(child.token);
         },
       );
     } catch (error) {
@@ -231,6 +245,12 @@ export async function proxyRoutes(
     return new Response(rewritten, { status: 200, headers });
   }
 
+  if(vod && method==="GET" && /\.jpe?g$/i.test(finalUrl.pathname) && upstream.status===200){
+    const bytes=new Uint8Array(await upstream.arrayBuffer());
+    const skip=tsOffset(bytes);
+    if(!skip && bytes[0]!==71) throw upstreamUnavailable();
+    return new Response(bytes.subarray(skip),{headers:{"Content-Type":"video/mp2t","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});
+  }
   // 9. Not a playlist: stream the upstream body untouched. Only a small
   //    allowlist of response headers is exposed; no upstream URL ever is.
   const out = new Headers();

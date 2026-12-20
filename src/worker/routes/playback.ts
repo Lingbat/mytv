@@ -1,3 +1,5 @@
+import { extraLiveLines } from "../lib/extra-live";
+import {vodRow} from "./vod";
 import type { Env } from "../env";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
@@ -35,6 +37,7 @@ interface StopBody {
 }
 
 interface ChannelLookupRow {
+  name: string;
   id: string;
   version_id: string;
   channel_index: number;
@@ -112,16 +115,15 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     suppliedLeaseId = rawLeaseId;
   }
 
-  const settings = await getSettings(env);
-  if (!settings.proxyEnabled) {
-    throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
-  }
-
   // The channel id is the opaque source_channels.id; never trust a URL here.
   // Validate it is live, enabled, and belongs to the source's active version.
-  const row = await env.DB.prepare(
+  const vod=channelId.startsWith("vod:");
+  const [settings, usage, row] = await Promise.all([
+    getSettings(env),
+    getDailyUsage(env, auth.user.id, Date.now()),
+    vod ? vodRow(channelId,env) : env.DB.prepare(
     `SELECT
-       sc.id, sc.version_id, sc.channel_index, sc.lines_json,
+       sc.id, sc.name, sc.version_id, sc.channel_index, sc.lines_json,
        s.type AS source_type, s.enabled AS source_enabled, s.active_version_id
      FROM source_channels sc
      JOIN source_versions sv ON sv.id = sc.version_id
@@ -129,10 +131,16 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
      WHERE sc.id = ? LIMIT 1`,
   )
     .bind(channelId)
-    .first<ChannelLookupRow>();
+    .first<ChannelLookupRow>(),
+  ]);
+
+  if (!settings.proxyEnabled) {
+    throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
+  }
+
   if (
     !row ||
-    row.source_type !== "live" ||
+    row.source_type !== (vod?"vod":"live") ||
     Number(row.source_enabled) !== 1 ||
     row.active_version_id !== row.version_id
   ) {
@@ -148,6 +156,9 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
   if (!Array.isArray(parsedLines) || parsedLines.length === 0) {
     throw new HttpError(404, "line_not_found", "该频道暂无可播放线路");
   }
+  if (!vod && "name" in row) {
+    parsedLines.push(...extraLiveLines(row.version_id, row.name));
+  }
   if (lineIndex >= parsedLines.length) {
     throw new HttpError(404, "line_not_found", "所选线路不存在，请切换其他线路");
   }
@@ -158,7 +169,7 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
 
   const now = Date.now();
   // Signing checks the daily budgets read-only; proxy counts real requests.
-  assertDailyBudget(await getDailyUsage(env, auth.user.id, now), settings);
+  assertDailyBudget(usage, settings);
 
   const leaseExpiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
   let leaseId: string | null = null;
@@ -234,7 +245,7 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     channelIndex: row.channel_index,
     lineIndex,
     sessionExpiresAt: auth.session.expires_at,
-    ttlMs: TOP_TOKEN_TTL_MS,
+    ttlMs: vod ? 6*TOP_TOKEN_TTL_MS : TOP_TOKEN_TTL_MS,
     kind: "top",
     resource,
     now,

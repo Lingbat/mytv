@@ -1,0 +1,11 @@
+CREATE TABLE IF NOT EXISTS remote_link (
+ uid TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ host TEXT NOT NULL UNIQUE, owner TEXT NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+ code TEXT, controller TEXT, peer TEXT REFERENCES sessions(token_hash) ON DELETE CASCADE,
+ expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS remote_event (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL REFERENCES remote_link(host) ON DELETE CASCADE,
+ action TEXT NOT NULL, id TEXT, created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remote_seq ON remote_event(host,seq);

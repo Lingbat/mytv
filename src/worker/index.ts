@@ -1,3 +1,8 @@
+import {epgRoutes} from "./routes/epg";
+import {remoteRoutes} from "./routes/remote";
+import {syncRoutes} from "./routes/sync";
+import {healthRoutes} from "./routes/health";
+import {vodRoutes} from "./routes/vod";
 import type { Env } from "./env";
 import { handleError, HttpError, assertSameOrigin } from "./lib/http";
 import { authRoutes } from "./routes/auth";
@@ -15,9 +20,13 @@ type RouteHandler = (
 
 const API_ROUTES: RouteHandler[] = [
   authRoutes,
+  remoteRoutes,
+  epgRoutes,
+  syncRoutes, healthRoutes,
   adminUsersRoutes,
   sourcesRoutes,
   liveRoutes,
+  vodRoutes,
   playbackRoutes,
 ];
 

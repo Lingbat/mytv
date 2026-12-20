@@ -1,3 +1,4 @@
+import { extraLiveLines } from "./extra-live";
 import type { Env } from "../env";
 import type { ParsedPlaylist, SourceRow } from "../types";
 import { DEFAULT_SOURCE_M3U } from "../../data/default-source";
@@ -463,15 +464,21 @@ export async function getLiveCatalog(
   )
     .bind(version.id)
     .all<CatalogChannelRow>();
-  const channels: CatalogChannelDTO[] = (channelRows.results ?? []).map((channel) => ({
-    id: channel.id,
-    group: channel.group_name,
-    name: channel.name,
-    title: channel.title,
-    logo: channel.logo,
-    lineCount: channel.line_count,
-    lineKinds: extractLineKinds(channel.lines_json, channel.line_count),
-  }));
+  const channels: CatalogChannelDTO[] = (channelRows.results ?? []).map((channel) => {
+    const extra = extraLiveLines(version.id, channel.name);
+    return {
+      id: channel.id,
+      group: channel.group_name,
+      name: channel.name,
+      title: channel.title,
+      logo: channel.logo,
+      lineCount: channel.line_count + extra.length,
+      lineKinds: [
+        ...extractLineKinds(channel.lines_json, channel.line_count),
+        ...extra.map((line) => line.kind),
+      ],
+    };
+  });
   const groupCounts = new Map<string, number>();
   for (const channel of channels) {
     groupCounts.set(channel.group, (groupCounts.get(channel.group) ?? 0) + 1);

@@ -1,0 +1,612 @@
+import {enhancePlayer} from './player.js';
+import {recordHealth} from './health.js';
+const genres = ['电影','电视剧','综艺','动漫','纪录片'];
+const subgenres = [['动作','喜剧','剧情','科幻','爱情','悬疑'],['国产','港剧','韩剧','欧美','台剧','日剧'],['大陆','港台','日韩','欧美'],['国产','日本','欧美','动画电影'],['纪录片']];
+const tabs = ['推荐',...genres,'榜单','追剧','收藏','历史'];
+const clock = t => [Math.floor(t/3600),Math.floor(t/60)%60,Math.floor(t)%60].map(n=>String(n).padStart(2,'0')).join(':').replace(/^00:/,'');
+const H='vodHistory',F='vodFav',G='vodGroup',Q='vodSearch',L='vodLine';
+const text=x=>typeof x==='string';
+const valid=v=>v&&text(v.id)&&text(v.name)&&Array.isArray(v.options)&&v.options.length&&v.options.every(o=>text(o?.id)&&text(o.source));
+const title=name=>name.normalize('NFKC').replace(/\s+/g,'').toLowerCase();
+const same=(a,b)=>a.id===b.id||a.options.some(x=>b.options.some(y=>x.id===y.id));
+const merge=(...options)=>Array.from(new Map(options.flat().map(o=>[o.id,o])).values()).slice(0,16);
+function summary(v,options){
+  const {id,name,pic,year,type,area,note,updated}=v;
+  return {id,name,pic,year,type,area,note,updated,genres:v.genres?.slice(0,6),actors:v.actors?.slice(0,6),status:v.status,weekday:v.weekday,options:options.map(({id,source})=>({id,source})),playId:id};
+}
+export function mountVod(root,h,api,uid,sync){
+  const memory=new Map(),timerState={};
+  const key='mytv.vod.history.v1.'+uid;
+  try{
+    const old=JSON.parse(localStorage.getItem(key)||'[]');
+    if(Array.isArray(old)&&old.length&&!localStorage.getItem(key+'.migrated')){
+      for(const row of old.slice(0,60).reverse())if(valid(row))sync.importLegacy(H,row);
+      localStorage.setItem(key+'.migrated','1');
+    }
+  }catch{}
+  function history(trim=false){
+    const rows=[];
+    for(const row of sync.list(H)){
+      if(!valid(row)||!text(row.label)||!Number.isFinite(row.duration)||!Number.isFinite(row.time))continue;
+      if(rows.length>=60||rows.some(x=>same(x,row))){
+        if(trim)sync.remove(H,row.id);
+      }else rows.push(row);
+    }
+    return rows;
+  }
+  history(true);
+  const favorites=()=>sync.list(F).filter(v=>valid(v)&&Array.isArray(v.groups)).sort((a,b)=>b.added-a.added);
+  const groups=()=>sync.list(G).filter(g=>text(g.name));
+  const searches=()=>sync.list(Q).filter(r=>text(r.name));
+  let active='推荐',sub=0,page=1,query='',seq=0,playing=0,lease=null,player=null,save=null,closed=false;
+  let group='',sort='added',batch=false,inDetail=false,dialog=null;
+  let filter={},rankKey='hits',followView='all',detachPlayer=null,changeEpisode=null;
+  const chosen=new Set(),checked=new Set();
+  const box=(cls,...kids)=>h('div',{class:cls},kids);
+  const button=(label,fn,cls='')=>h('button',{type:'button',class:cls,on:{click:fn}},label);
+  const note=text=>h('p',{class:'vnote',role:'status'},text);
+  const search=h('input',{type:'search',placeholder:'搜索片名、剧名',maxlength:50,'aria-label':'搜索片名'});
+  const form=h('form',{class:'vsearch',on:{submit:e=>{e.preventDefault();go(search.value.trim()?'搜索':'推荐')}}},search,h('button',{type:'submit'},'搜索'));
+  const nav=box('vtabs'),body=box('vbody'),recent=box('vrecent');
+  function showRecent(){
+    const rows=searches();
+    recent.hidden=!rows.length;
+    recent.replaceChildren(h('strong',{},'搜索历史'),...rows.map(r=>box('vterm',
+      button(r.name,()=>{search.value=r.name;go('搜索')}),
+      h('button',{type:'button','aria-label':'移除搜索 '+r.name,on:{click:()=>{sync.remove(Q,r.id);showRecent()}}},'×'))),
+      button('清空搜索',()=>{if(confirm('清空当前账号的搜索历史？')){rows.forEach(r=>sync.remove(Q,r.id));showRecent()}}));
+  }
+  recent.hidden=true;
+  search.onfocus=showRecent;
+  root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
+  root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
+  root.append(box('vhead',h('h1',{},'点播'),form),recent,nav,body);
+  function stop(){
+    ++playing;detachPlayer?.();detachPlayer=null;changeEpisode=null;
+    save?.();save=null;
+    player?.destroy();player=null;
+    const v=body.querySelector('video');
+    if(v){v.pause();v.removeAttribute('src');v.load()}
+    if(lease){api('/api/play/stop',{method:'POST',body:{leaseId:lease}}).catch(()=>{});lease=null}
+  }
+  function go(tab,index=0,pg=1,nextFilter={}){
+    filter=nextFilter;
+    active=tab;sub=index;page=pg;batch=false;chosen.clear();recent.hidden=true;
+    if(tab!=='搜索')search.value='';
+    query=search.value.trim();
+    if(query&&pg===1){
+      sync.put(Q,{id:searches().find(x=>x.name===query)?.id||crypto.randomUUID(),name:query});
+      searches().slice(20).forEach(r=>sync.remove(Q,r.id));
+    }
+    render();window.scrollTo(0,0);
+  }
+  function poster(v){
+    const p=box('vposter',h('span',{'aria-hidden':'true'},v.name));
+    if(v.pic && /^https:\/\//.test(v.pic)){
+      const img=h('img',{src:v.pic,alt:'',loading:'lazy',referrerpolicy:'no-referrer'});
+      img.onerror=()=>img.remove();p.append(img);
+    }
+    return p;
+  }
+  function card(v,rank=0,hist=false,fav=false){
+    const p=poster(v);
+    if(rank)p.append(h('b',{class:'vnum'},String(rank).padStart(2,'0')));
+    if(v.note)p.append(h('small',{},v.note));
+    if(fav&&v.fresh)p.append(h('b',{class:'vnew'},'有更新'));
+    const record=hist?v:fav&&history().find(r=>same(v,r));
+    if(record)p.append(h('progress',{max:record.duration||1,value:record.completed?record.duration:record.time||0}));
+    if(v.rating>0&&!rank)p.append(h('span',{class:'vrating'},'★ '+Number(v.rating).toFixed(1)));
+    const rankText=!rank?'':rankKey==='updated'?ymd(v.updated*1000)+' 更新':rankKey==='rating'?(v.ratingSource||'评分')+' '+Number(v.rating).toFixed(1):Number(v[rankKey]).toLocaleString()+' 次播放';
+    const hint=record?(record.completed?'已看完 · '+record.label:record.label+' · '+clock(record.time)+' / '+clock(record.duration)):rank?rankText:[v.year,v.type].filter(Boolean).join(' · ');
+    const b=button([p,h('strong',{},v.name),h('span',{class:'vhint'},hint)],()=>{
+      if(!fav||!batch)return detail(v,hist);
+      if(chosen.has(v.id))chosen.delete(v.id);else chosen.add(v.id);
+      b.setAttribute('aria-pressed',String(chosen.has(v.id)));
+      body.querySelector('.vcount').textContent='已选 '+chosen.size+' 部';
+    },'vcard');
+    if(fav&&batch)b.setAttribute('aria-pressed',String(chosen.has(v.id)));
+    b.title=v.name;
+    if(!hist)return b;
+    const del=button('×',()=>{sync.remove(H,v.id);render()},'vdelete');
+    del.setAttribute('aria-label','移除 '+v.name);
+    return box('vrecord',b,del);
+  }
+  function historySection(limit){
+    const list=history().slice(0,limit);
+    return box('vsection',box('vtitle',h('h2',{},limit===6?'继续观看':'观看历史'),
+      limit===6?button('全部历史 ›',()=>go('历史')):button('清空历史',()=>{
+        if(list.length && confirm('清空当前账号在所有设备上的点播历史？')){sync.list(H).forEach(r=>sync.remove(H,r.id));render()}
+      })),list.length?box('vgrid',list.map(v=>card(v,0,true))):note('播放后，可在这里接着看。'));
+  }
+  function editGroup(g){
+    const name=prompt(g?'重命名分组':'新建收藏分组',g?.name||'')?.trim();
+    if(!name)return;
+    if(name.length>24||['全部收藏','默认收藏'].includes(name)||groups().some(x=>x.id!==g?.id&&x.name===name)){
+      alert('请输入 24 字以内且不重复的分组名');return;
+    }
+    const id=g?.id||crypto.randomUUID();
+    sync.put(G,{id,name});return id;
+  }
+  function pick(rows,done,mode='收藏到'){
+    const initial=rows[0],existing=favorites().find(x=>same(initial,x));
+    const ids=new Set(mode==='收藏到'?existing?.groups||[]:[]);
+    const options=box('vgroups');
+    function draw(){
+      options.replaceChildren(...[{id:'',name:'默认收藏'},...groups()].map(g=>{
+        const input=h('input',{type:'checkbox',checked:ids.has(g.id),on:{change:()=>{
+          if(input.checked)ids.add(g.id);else ids.delete(g.id);
+        }}});
+        return h('label',{},input,g.name);
+      }));
+    }
+    draw();
+    const close=()=>{dialog.close();dialog.remove();dialog=null};
+    dialog=h('dialog',{class:'vpick','aria-label':mode,on:{cancel:e=>{e.preventDefault();close()}}},
+      h('h2',{},mode),note(rows.length===1?initial.name:'已选 '+rows.length+' 部'),options,note('未勾选分组时加入默认收藏。'),
+      button('＋ 新建分组',()=>{const id=editGroup();if(id){ids.add(id);draw()}}),
+      box('vactions',mode==='收藏到'&&existing&&button('取消收藏',()=>{sync.remove(F,existing.id);close();done()}),
+        button('取消',close),button('确定',()=>{
+          for(const row of rows){
+            const prev=mode==='收藏到'?existing:row;
+            const target=prev||{...row,added:Date.now()};
+            const next=mode==='添加到分组'?new Set([...target.groups,...ids]):ids;
+            if(sync.put(F,{...target,groups:next.size?[...next]:['']})===false){alert('未能保存，请减少分组数量再试。');return}
+          }
+          close();done();
+        },'selected')));
+    root.append(dialog);dialog.showModal();
+  }
+  function library(){
+    const all=favorites(),gs=groups(),g=gs.find(x=>x.id===group);
+    if(!g&&group!=='default')group='';
+    const list=all.filter(v=>!group||(g?v.groups.includes(group):v.groups.includes('')||!gs.some(x=>v.groups.includes(x.id))));
+    if(sort==='name')list.sort((a,b)=>a.name.localeCompare(b.name,'zh'));
+    if(sort==='updated')list.sort((a,b)=>(b.updated||0)-(a.updated||0));
+    const reset=()=>{batch=false;chosen.clear();render()};
+    const withSelected=fn=>{const rows=list.filter(v=>chosen.has(v.id));if(rows.length)fn(rows);else alert('请先选择影片')};
+    const order=h('select',{'aria-label':'收藏排序',on:{change:()=>{sort=order.value;render()}}},
+      [['added','收藏时间'],['updated','更新时间'],['name','影片名称']].map(([value,label])=>h('option',{value,selected:sort===value},label)));
+    body.append(box('vtitle',h('h2',{},'我的收藏 · '+list.length),button('＋ 新建分组',()=>{const id=editGroup();if(id){group=id;reset()}})),
+      box('vsubs',[{id:'',name:'全部收藏'},{id:'default',name:'默认收藏'},...gs].map(x=>button(x.name,()=>{group=x.id;reset()},group===x.id?'selected':''))),
+      box('vactions',order,g&&button('重命名',()=>{if(editGroup(g))render()}),
+        g&&button('删除分组',()=>{
+          if(!confirm('删除分组「'+g.name+'」？其中的影片仍会保留在收藏里。'))return;
+          sync.remove(G,g.id);
+          for(const v of all.filter(x=>x.groups.includes(g.id))){
+            const rest=v.groups.filter(x=>x!==g.id);sync.put(F,{...v,groups:rest.length?rest:['']});
+          }
+          group='';reset();
+        }),button(batch?'完成':'批量管理',()=>{batch=!batch;chosen.clear();render()},batch?'selected':''),
+        button('检查更新',()=>{checked.clear();render()})));
+    if(batch)body.append(box('vactions',h('strong',{class:'vcount'},'已选 '+chosen.size+' 部'),
+      button('全选',()=>{list.forEach(x=>chosen.add(x.id));render()}),
+      button('添加到分组',()=>withSelected(rows=>pick(rows,reset,'添加到分组'))),
+      button('移动到',()=>withSelected(rows=>pick(rows,reset,'移动到'))),
+      button('取消收藏',()=>withSelected(rows=>{if(confirm('取消收藏所选的 '+rows.length+' 部影片？')){rows.forEach(x=>sync.remove(F,x.id));reset()}}))));
+    body.append(list.length?box('vgrid',list.map(v=>card(v,0,false,true))):note('这里还没有影片。进入影片详情，点击「☆ 收藏」即可加入。'));
+    if(!batch)checkUpdates(list,seq);
+  }
+  async function checkUpdates(list,id){
+    const queue=list.filter(v=>!checked.has(v.id)).slice(0,20);
+    if(!queue.length)return;
+    const info=note('正在检查收藏更新…');body.querySelector('.vgrid').before(info);
+    let failed=0,changed=false;
+    async function worker(){
+      while(queue.length&&id===seq){
+        const old=queue.shift();
+        checked.add(old.id);
+        try{
+          const latest=await fetchDetail(old.playId||old.id);
+          if(id!==seq)return;
+          const v=favorites().find(r=>r.id===old.id);
+          if(!v||title(v.name)!==title(latest.name)||v.playId!==latest.id)continue;
+          const count=latest.episodes.length;
+          if(count>v.count||latest.note!==v.note||latest.updated!==v.updated){
+            sync.put(F,{...v,note:latest.note,updated:latest.updated,count,fresh:v.fresh||count>v.count});
+            changed=true;
+          }
+        }catch{failed++}
+      }
+    }
+    await Promise.all([worker(),worker()]);
+    if(id!==seq)return;
+    if(changed){render();return}
+    info.textContent=failed?'部分片源暂不可用，请稍后重试。':'本批检查完成';
+    if(list.some(v=>!checked.has(v.id)))info.append(button('继续检查',()=>{info.remove();checkUpdates(list,id)}));
+  }
+  async function load(cat,idx=0,pg=1,q=''){
+    const url='/api/vod?'+new URLSearchParams({cat,sub:idx,page:pg,q});
+    const found=memory.get(url);
+    if(found && found.until>Date.now())return found.data;
+    const data=await api(url);
+    if(data.list.length&&!data.partial){
+      if(memory.size>=32)memory.delete(memory.keys().next().value);
+      memory.set(url,{until:Date.now()+180000,data});
+    }
+    return data;
+  }
+  const ymd=ms=>new Date(ms).toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'});
+  function followed(){
+    return favorites().filter(v=>v.tracking??(v.count>1));
+  }
+  function followCenter(id){
+    const rows=followed(), watched=history();
+    const counts=rows.filter(x=>x.fresh).length;
+    const newItems=rows.filter(x=>x.fresh);
+    const stamps=Array.from({length:7},(_,i)=>Date.now()-(6-i)*86400000);
+    const visibleOn=ms=>rows.filter(v=>v.updated>0&&ymd(v.updated*1000)===ymd(ms));
+    const head=box('vtitle',h('h2',{},'追剧中心 · '+rows.length),
+      button('检查更新',()=>{checked.clear();render()}));
+    const week=box('vweek',stamps.map((ms,i)=>{
+      const day=ymd(ms),total=visibleOn(ms).length;
+      const label=new Date(ms).toLocaleDateString('zh-CN',{weekday:'short',timeZone:'Asia/Shanghai'});
+      return button([h('span',{},i===6?'今天':label),h('strong',{},day.slice(5).replace('-','/')),h('small',{},total?total+' 部':'—')],
+        ()=>{followView=followView===day?'all':day;render()},followView===day?'selected':'');
+    }));
+    const grid=box('vgrid');
+    const latest=rows.filter(v=>{const r=watched.find(w=>same(w,v));return r&&r.completed&&r.ep===v.count-1&&!v.fresh});
+    const filtered=followView==='all'?rows:followView==='fresh'?newItems:followView==='done'?latest:
+      rows.filter(v=>v.updated>0&&ymd(v.updated*1000)===followView);
+    filtered.sort((a,b)=>Number(!!b.fresh)-Number(!!a.fresh)||(b.updated||0)-(a.updated||0));
+    for(const v of filtered){
+      const rec=watched.find(r=>same(r,v));
+      const label=rec?rec.completed&&rec.ep+1<v.count?'继续下一集':rec.completed?'重看本集':'继续观看':'开始观看';
+      grid.append(box('vfollow',card(v,0,false,true),button(label,()=>detail(v,true)),
+        button('不再追剧',()=>{sync.put(F,{...v,tracking:false});render()})));
+    }
+    body.append(head,box('vcalendar',h('strong',{},'更新日历'),note('按片源最近一次更新显示，日期为北京时间。'),week),
+      box('vsubs',[['all','全部追剧'],['fresh','有更新 · '+counts],['done','已追平']].map(([key,label])=>
+        button(label,()=>{followView=key;render()},key===followView?'selected':''))),grid);
+    if(!filtered.length)body.append(note(rows.length?'此筛选下没有影片。':'收藏多集影片后会自动追剧，也可以在影片详情中开启追剧。'));
+    checkUpdates(rows,id);
+  }
+
+  function personalized(slot,pool){
+    const prior=[...history().slice(0,20),...favorites().slice(0,20)];
+    if(!prior.length)return;
+    const affinity=v=>prior.reduce((n,p,i)=>n+(
+      (p.type&&v.type===p.type?4:0)+(p.area&&v.area===p.area?1:0)+
+      (Array.isArray(p.genres)&&p.genres.some(t=>v.genres?.includes(t))?3:0)+
+      (Array.isArray(p.actors)&&p.actors.some(t=>v.actors?.includes(t))?2:0)
+    )/(1+i/10),0);
+    const unique=[];
+    for(const v of pool)if(!prior.some(p=>same(v,p))&&!unique.some(x=>same(x,v)))unique.push(v);
+    const ranked=unique.map(v=>[v,affinity(v)]).filter(x=>x[1]>0)
+      .sort((a,b)=>b[1]-a[1]||b[0].hits-a[0].hits);
+    if(!ranked.length)return;
+    let start=0;
+    const grid=box('vgrid');
+    function fill(){
+      const subset=ranked.slice(start,start+6);
+      grid.replaceChildren(...subset.map(([v])=>card(v)));
+      start=(start+6)%ranked.length;
+    }
+    fill();
+    slot.replaceChildren(box('vtitle',h('h2',{},'猜你喜欢'),ranked.length>6&&button('换一批',fill)),note('根据你的观看和收藏，优先推荐相近题材、地区和演员的影片。'),grid);
+  }
+
+  const orders={hitsDay:'日榜',hits:'热播榜',rating:'口碑榜',updated:'新鲜榜',hitsWeek:'周榜',hitsMonth:'月榜'};
+  function shelves(id,rank){
+    const personal=box('vpersonal'),pool=[];
+    if(rank){
+      body.append(box('vsubs',Object.entries(orders).map(([key,label])=>button(label,()=>{rankKey=key;render()},rankKey===key?'selected':''))),
+        note('榜单按各分类本次载入的片源数据排序，缺少对应数据的影片不参与排名。'));
+    }else body.append(personal);
+    let pending=genres.length;
+    genres.forEach(async (g,i)=>{
+      const idx=i===0?2:0;
+      const row=box('vsection',box('vtitle',h('h2',{},rank?g+orders[rankKey]:g),
+        button('更多 ›',()=>{go(g,idx,1,rank?{sort:rankKey}:{});})),note('正在加载…'));
+      body.append(row);
+      try{
+        const data=await load(i,idx);
+        if(seq!==id)return;
+        pool.push(...data.list);
+        const ordered=rank?data.list.filter(v=>v[rankKey]>0).sort((a,b)=>b[rankKey]-a[rankKey]):data.list;
+        row.lastChild.replaceWith(ordered.length?box('vgrid',ordered.slice(0,6).map((v,n)=>card(v,rank?n+1:0))):note(rank?'此分类暂无可用榜单数据':'暂无可用影片'));
+      }catch{row.lastChild.replaceWith(button('暂时无法加载，点击重试',render))}
+      finally{if(!--pending&&!rank&&seq===id)personalized(personal,pool)}
+    });
+  }
+  function resultList(container,data){
+    const list=data.list,options=box('vactions vfilters'),grid=box('vgrid'),info=note('');
+    const fields={type:'类型',genres:'题材',year:'年份',area:'地区',status:'状态',source:'片源',actors:'演员',director:'导演'};
+    const read=(v,key)=>key==='source'?v.options.map(o=>o.source):Array.isArray(v[key])?v[key]:v[key]?[String(v[key])]:[];
+    function refresh(){
+      const rows=list.filter(v=>(!filter.minimum||v.rating>=Number(filter.minimum))&&Object.keys(fields).every(k=>!filter[k]||read(v,k).includes(filter[k])));
+      if(filter.sort)rows.sort((a,b)=>(Number(b[filter.sort])||0)-(Number(a[filter.sort])||0));
+      info.textContent='本页 '+rows.length+' / '+list.length+' 部'+(data.partial?' · 部分来源暂不可用':'');
+      grid.replaceChildren(...rows.map(v=>card(v)));
+      if(!rows.length)grid.append(note(list.length?'没有匹配的影片，试试重置筛选或翻页。':'没有找到可播放的条目，请尝试其他关键词或分类。'));
+    }
+    function select(k,label,values){
+      const element=h('select',{'aria-label':label,on:{change:()=>{filter[k]=element.value;refresh()}}},
+        h('option',{value:''},label),values.map(([value,name])=>h('option',{value,selected:filter[k]===value},name)));
+      options.append(element);
+    }
+    for(const [key,label] of Object.entries(fields)){
+      const values=[...new Set([...list.flatMap(v=>read(v,key)),filter[key]].filter(Boolean))].sort((a,b)=>String(a).localeCompare(String(b),'zh'));
+      if(key==='year')values.reverse();
+      if(values.length>1||filter[key])select(key,'全部'+label,values.map(v=>[v,v]));
+    }
+    if(list.some(v=>v.rating>0)||filter.minimum)select('minimum','全部评分',['6','7','8','9'].map(x=>[x,x+' 分及以上']));
+    select('sort','综合排序',Object.entries({...orders,year:'上映年份'}));
+    options.append(button('重置筛选',()=>{filter={};resultList(container,data)}));
+    const advance=n=>go(active,sub,n,filter);
+    container.replaceChildren(options,info,grid,box('vpager',page>1&&button('‹ 上一页',()=>advance(page-1)),h('span',{},'第 '+page+' 页'),data.more&&button('下一页 ›',()=>advance(page+1))));
+    refresh();
+  }
+
+  function render(){
+    stop();inDetail=false;const id=++seq;
+    nav.replaceChildren(...tabs.map(t=>button(t,()=>go(t),t===active?'selected':'')));
+    body.replaceChildren();
+    if(active==='追剧'){followCenter(id);return}
+    if(active==='收藏'){library();return}
+    if(active==='历史'){body.append(historySection(Infinity));return}
+    if(active==='推荐'||active==='榜单'){
+      const rank=active==='榜单';
+      if(!rank && history().length)body.append(historySection(6));
+      if(!rank && favorites().length)body.append(box('vsection',box('vtitle',h('h2',{},'我的收藏'),button('全部收藏 ›',()=>go('收藏'))),box('vgrid',favorites().slice(0,6).map(v=>card(v,0,false,true)))));
+      shelves(id,rank);
+      return;
+    }
+    const cat=genres.indexOf(active);
+    if(cat>=0)body.append(box('vsubs',subgenres[cat].map((t,i)=>button(t,()=>go(active,i),i===sub?'selected':''))));
+    else body.append(h('h2',{},'“'+query+'” 的搜索结果'));
+    const list=box('vsection',note('正在汇总片源…'));body.append(list);
+    load(Math.max(cat,0),sub,page,query).then(data=>{
+      if(seq!==id)return;
+      resultList(list,data);
+    }).catch(()=>list.replaceChildren(button('加载失败，点击重试',render)));
+  }
+  const fetchDetail=id=>api('/api/vod?id='+encodeURIComponent(id));
+  async function detail(item,resume=false,offset=window.scrollY,fallback=null,tried=new Set(),forced=''){
+    stop();inDetail=true;const id=++seq;
+    window.scrollTo(0,0);
+    const back=button('‹ 返回'+active,()=>{render();requestAnimationFrame(()=>window.scrollTo(0,offset))},'vback');
+    const prev=history().find(x=>same(item,x));
+    let fav=favorites().find(x=>same(item,x));
+    let options=merge(fav?.options||[],prev?.options||[],item.options);
+    const pref=sync.list(L);
+    function score(o){
+      const line=pref.find(l=>l.id===o.source);
+      if(line?.failed>Date.now()-180000)return 1e7;
+      if(o.id===prev?.playId)return -2;
+      if(o.id===fav?.playId)return -1;
+      return line?.latency||4000;
+    }
+    options.sort((a,b)=>score(a)-score(b));
+    const source=forced||options.find(o=>!tried.has(o.id))?.id||item.id;
+    tried.add(source);
+    let position=null;
+    const choices=box('vsubs',options.map(o=>button(o.source,()=>detail({...item,options},false,offset,position?.()||null,new Set(),o.id),o.id===source?'selected':'')));
+    body.replaceChildren(back,choices,note('正在获取选集…'));
+    async function alternate(position){
+      let next=options.find(o=>!tried.has(o.id));
+      if(!next&&!tried.has('search')){
+        tried.add('search');
+        if(id!==seq)return;
+        body.append(note('正在查找其他片源…'));
+        try{
+          const data=await load(0,0,1,item.name);
+          if(id!==seq)return;
+          const matches=data.list.filter(x=>title(x.name)===title(item.name)&&x.year&&x.year===item.year&&(!item.type||item.type===x.type));
+          if(matches.length===1){
+            options=merge(options,matches[0].options);next=options.find(o=>!tried.has(o.id));
+          }
+        }catch{}
+      }
+      if(id!==seq)return;
+      if(next&&tried.size<=7)return detail({...item,options},resume,offset,position,tried,next.id);
+      body.replaceChildren(back,choices,note('暂时无法播放，或有多个同名结果，请手动确认片源。'),
+        button('重新加载',()=>detail(item,resume,offset)),button('搜索同名影片',()=>{search.value=item.name;go('搜索')}));
+    }
+    let v;
+    try{
+      v=await fetchDetail(source);
+      if(title(v.name)!==title(item.name)||(v.year&&item.year&&v.year!==item.year))throw Error('片源信息变更');
+    }catch{if(id===seq)void alternate(fallback);return}
+    if(id!==seq)return;
+    const data={...summary(v,options),count:v.episodes.length};
+    fav=favorites().find(x=>same(item,x));
+    if(fav&&(fav.fresh||fav.playId!==v.id||fav.count!==data.count||fav.options.length!==options.length)){
+      sync.put(F,{...fav,...data,id:fav.id,fresh:false});
+    }
+    const star=button('',()=>pick([data],()=>{paintStar();paintFollow()}),'vstar');
+    function paintStar(){
+      const on=favorites().some(x=>same(data,x));
+      star.textContent=on?'★ 已收藏':'☆ 收藏';
+      star.setAttribute('aria-pressed',String(on));
+    }
+    paintStar();
+    const matchEpisode=label=>{
+      const exact=v.episodes.indexOf(label);
+      if(exact>=0)return exact;
+      const number=s=>/^第?0*(\d+)[集期]?$/.exec(s)?.[1];
+      const n=number(label);return n?v.episodes.findIndex(e=>number(e)===n):-1;
+    };
+    let idx=prev?matchEpisode(prev.label):-1;
+    const nextUnseen=prev?.completed&&idx>=0&&idx+1<v.episodes.length;
+    if(nextUnseen)idx++;
+    const from=nextUnseen||idx<0?0:prev.time;
+    const video=h('video',{controls:true,playsinline:true,preload:'metadata'});
+    video.dataset.vodId=v.id;
+    const status=note('选择剧集开始播放'),episodes=box('vepisodes');
+    const start=button(idx>=0?'▶  继续观看 · '+v.episodes[idx]+'  '+clock(from):'▶  立即播放',()=>play(Math.max(0,idx),from),'vprimary');
+    const follow=button('',()=>{
+      const latest=favorites().find(x=>same(data,x));
+      const tracking=!(latest?.tracking??(latest?.count>1));
+      sync.put(F,{...(latest||{...data,added:Date.now(),groups:['']}),tracking});
+      paintStar();paintFollow();
+    });
+    function paintFollow(){
+      const row=favorites().find(x=>same(data,x));
+      const tracking=row?.tracking??(row?.count>1);
+      follow.textContent=tracking?'✓ 已追剧':'＋ 追剧';
+      follow.title=tracking?'停止追剧并保留收藏':'追剧并加入收藏';
+      follow.setAttribute('aria-pressed',String(tracking));
+    }
+    paintFollow();
+    const tags=[v.year,v.area,v.language,v.type,...(v.genres||[]),v.duration,v.status,v.weekday,v.note];
+    const synopsis=h('p',{class:'vsynopsis'},v.desc||'暂无简介。');
+    const expand=button('展开简介',()=>{
+      const expanded=synopsis.classList.toggle('expanded');
+      expand.textContent=expanded?'收起简介':'展开简介';
+    });
+    const infos=box('vinfo',box('vmeta',v.rating>0&&h('strong',{},'★ '+Number(v.rating).toFixed(1)+' '+(v.ratingSource||'片源评分')),
+      v.updated&&h('span',{},ymd(v.updated*1000)+' 更新')),
+      h('h1',{},v.name),box('vtags',[...new Set(tags.filter(Boolean))].map(t=>h('span',{},t))),
+      v.director&&h('p',{},'导演　'+v.director),v.cast&&h('p',{},'主演　'+v.cast),
+      v.pubdate&&h('p',{},'首播　'+v.pubdate),synopsis,v.desc?.length>100&&expand,
+      box('vactions',start,v.trailer&&/^https:\/\//.test(v.trailer)&&h('a',{href:v.trailer,target:'_blank',rel:'noopener noreferrer',referrerpolicy:'no-referrer'},'观看预告 ↗')));
+    const intro=box('vintro',poster(v),infos);
+    if(v.backdrop&&/^https:\/\//.test(v.backdrop))intro.prepend(h('img',{class:'vbackdrop',src:v.backdrop,alt:'',referrerpolicy:'no-referrer'}));
+    const rates=[0.5,0.75,1,1.25,1.5,1.75,2];
+    const savedRate=sync.list('vodRate').find(x=>x.id==='speed')?.rate;
+    const speed=h('select',{'aria-label':'播放倍速',on:{change:()=>{
+      video.defaultPlaybackRate=video.playbackRate=Number(speed.value);
+      sync.put('vodRate',{id:'speed',rate:video.playbackRate});
+    }}},rates.map(rate=>h('option',{value:rate,selected:rate===(rates.includes(savedRate)?savedRate:1)},rate+'×')));
+    const skip=sync.list('vodSkip').find(row=>options.some(o=>o.id===row.id))||{id:data.id,head:0,tail:0};
+    const seconds=n=>Math.max(0,Math.min(600,Math.round(Number(n)||0)));
+    function skipField(label,key){
+      const field=h('input',{type:'number',min:0,max:600,step:1,value:seconds(skip[key]),on:{change:()=>{
+        skip[key]=seconds(field.value);field.value=skip[key];sync.put('vodSkip',skip);
+      }}});
+      return h('label',{},label,field,'秒');
+    }
+    const stage=box('vstage',video,status,box('vactions',speed,
+      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')));
+    stage.hidden=true;
+    v.episodes.forEach((t,n)=>episodes.append(button(t,()=>play(n,0))));
+    body.replaceChildren(back,choices,intro,stage,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes);
+    detachPlayer=enhancePlayer(video,{live:false,getHls:()=>player,timerState});
+    changeEpisode=step=>{
+      const target=Number(video.dataset.episode??Math.max(0,idx))+step;
+      if(target>=0&&target<v.episodes.length)play(target,0);
+    };
+    if(!fallback&&!resume)api('/api/vod?relatedTo='+encodeURIComponent(v.id)).then(r=>{
+      if(id!==seq||!r.list?.length)return;
+      const related=r.list.filter(x=>valid(x)&&!same(data,x)).slice(0,6);
+      if(related.length)body.append(box('vsection',box('vtitle',h('h2',{},'相关推荐')),box('vgrid',related.map(x=>card(x)))));
+    }).catch(()=>{});
+
+    async function play(n,time,switched=false,renewed=false){
+      const token=++playing,started=Date.now();
+      video.dataset.episode=String(n);
+      if(!renewed&&!switched)tried=new Set([source]);
+      save?.();save=null;player?.destroy();player=null;
+      video.pause();video.removeAttribute('src');video.load();
+      stage.hidden=false;intro.hidden=true;
+      status.textContent='正在加载 '+v.name+' · '+v.episodes[n]+'…';
+      Array.from(episodes.children).forEach((b,i)=>b.classList.toggle('selected',i===n));
+      const current=()=>token===playing&&seq===id&&!closed;
+      let handled=false,startup,reported=false;
+      position=()=>({label:v.episodes[n],time:video.currentTime||time,single:v.episodes.length===1});
+      const report=ok=>{
+        if(reported&&ok)return;
+        const latency=Date.now()-started;
+        if(!reported)recordHealth('vod',v.source,ok,latency);
+        reported=true;
+        sync.put(L,{id:v.source,latency,failed:ok?0:Date.now()});
+      };
+      const failure=(code=0)=>{
+        if(!current()||handled)return;
+        handled=true;clearTimeout(startup);
+        if(code===403&&!renewed){void play(n,position().time,switched,true);return}
+        report(false);
+        const at=position();
+        stop();
+        void alternate(at);
+      };
+      video.onended=null;video.onerror=null;video.ontimeupdate=null;video.onplaying=null;
+      try{
+        const grant=await api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:n,leaseId:lease}});
+        if(!current()){
+          if(grant.leaseId!==lease)api('/api/play/stop',{method:'POST',body:{leaseId:grant.leaseId}}).catch(()=>{});
+          return;
+        }
+        lease=grant.leaseId;
+        let last=0,lastTime=-1,lastEnded=false,warmed=false;
+        save=()=>{
+          if(!Number.isFinite(video.duration)||!video.duration||video.currentTime<0.5)return;
+          if(video.currentTime===lastTime&&video.ended===lastEnded)return;
+          lastTime=video.currentTime;lastEnded=video.ended;
+          const entry={...data,id:prev?.id||data.id,label:v.episodes[n],ep:n,completed:video.ended,
+            time:video.ended?0:video.currentTime,duration:video.duration};
+          sync.put(H,entry);if(!last)history(true);last=Date.now();
+        };
+        video.defaultPlaybackRate=video.playbackRate=Number(speed.value);
+        video.onloadedmetadata=()=>{
+          if(!current())return;
+          const head=v.episodes.length>1?seconds(skip.head):0;
+          if(!time&&head&&head<video.duration/2)video.currentTime=head;
+          else if(time&&!player)video.currentTime=time;
+        };
+        video.ontimeupdate=()=>{
+          if(!current())return;
+          const tail=seconds(skip.tail);
+          const remaining=video.duration-video.currentTime-(tail<video.duration/2?tail:0);
+          if(!warmed&&n+1<v.episodes.length&&remaining<=30&&remaining>0&&!video.paused&&video.dataset.stopAtEnd!=='1'&&!window.navigator.connection?.saveData){
+            warmed=true;
+            // Warm provider metadata only. Issuing another grant would invalidate the active lease.
+            fetchDetail(v.id).catch(()=>{});
+          }
+          if(video.dataset.stopAtEnd!=='1'&&n+1<v.episodes.length&&tail&&tail<video.duration/2&&video.currentTime>=video.duration-tail&&!video.paused){
+            play(n+1,0);return;
+          }
+          if(Date.now()-last>30000)save?.();
+        };
+        video.onpause=()=>{if(current()){save?.();void sync.flush()}};
+        video.onplaying=()=>{clearTimeout(startup);if(current()){report(true);status.textContent=(switched?'已自动换源 · ':'')+'正在播放 · '+v.name+' · '+v.episodes[n]}};
+        video.onended=()=>{if(current()){save?.();if(video.dataset.stopAtEnd==='1'){delete video.dataset.stopAtEnd;return}if(n+1<v.episodes.length)play(n+1,0)}};
+        video.onerror=failure;
+        const stalled=()=>{if(!reported)return;clearTimeout(startup);startup=setTimeout(()=>{if(current()&&video.readyState<2&&!video.paused)failure()},15000)};
+        video.onwaiting=stalled;
+        startup=setTimeout(()=>{if(current()&&video.readyState<2)failure()},12000);
+        const run=()=>{if(current())video.play().catch(e=>{if(current()&&e.name==='NotAllowedError')status.textContent='点击播放器开始播放'})};
+        if(window.Hls?.isSupported()){
+          const inst=player=new window.Hls({startPosition:time||0,maxBufferLength:24,backBufferLength:30,lowLatencyMode:false});
+          inst.on(window.Hls.Events.ERROR,(_,d)=>{if(d.fatal)failure(d.response?.code)});
+          inst.on(window.Hls.Events.MANIFEST_PARSED,run);
+          inst.attachMedia(video);inst.loadSource(grant.url);
+        }else{
+          video.src=grant.url;run();
+        }
+      }catch(e){if([400,404,502,503,504].includes(e.status))failure();else if(current())status.textContent=e.message||'加载失败，请重试'}
+    }
+    if(fallback){
+      const match=matchEpisode(fallback.label);
+      if(match>=0 || (fallback.single && v.episodes.length===1))play(Math.max(0,match),fallback.time,true);
+      else episodes.before(note('来源已切换，集数标记不同，请重新选集。'));
+    }else if(resume)play(Math.max(0,idx),from);
+  }
+  async function remote(e){
+    const command=e.detail;
+    if(!command||closed)return;
+    if(command.action==='next'||command.action==='prev'){
+      changeEpisode?.(command.action==='next'?1:-1);
+      return;
+    }
+    if(command.action!=='vod'||!text(command.id)||!/^[a-z0-9_]+-\d{1,10}$/i.test(command.id))return;
+    if(dialog){dialog.close();dialog.remove();dialog=null}
+    stop();const id=++seq;inDetail=true;
+    body.replaceChildren(note('正在接收影片…'));
+    try{
+      const video=await fetchDetail(command.id);
+      if(seq===id)await detail({...video,options:[{id:video.id,source:video.source}]},true,0,null,new Set(),video.id);
+    }catch{if(seq===id)body.replaceChildren(note('暂时无法打开这部影片。'),button('返回',render))}
+  }
+  window.addEventListener('mytv:remote',remote);
+  const onHide=()=>{save?.();void sync.flush()};
+  const unsubscribe=sync.subscribe(kinds=>{
+    if(!inDetail&&!batch&&!dialog&&[H,F,G].some(k=>kinds.has(k)))render();
+  });
+  const visibility=()=>{if(document.hidden)onHide()};
+  document.addEventListener('visibilitychange',visibility);
+  window.addEventListener('mytv:save',onHide);
+  window.addEventListener('pagehide',onHide);
+  render();
+  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);unsubscribe();closed=true;seq++;stop();void sync.flush();window.removeEventListener('pagehide',onHide)};
+}

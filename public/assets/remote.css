@@ -1,0 +1,20 @@
+#nav-remote{background:transparent;cursor:pointer;font-family:inherit}
+.remote-panel{box-sizing:border-box;margin:auto;width:min(410px,94vw);max-height:90dvh;border:1px solid #ffffff24;border-radius:22px;background:#101925;color:#edf4ff;padding:22px;box-shadow:0 24px 100px #0009;overscroll-behavior:contain}
+.remote-panel::backdrop{background:#030812bb;backdrop-filter:blur(5px)}
+.remote-panel p{color:#abc0d4;font-size:14px;line-height:1.65;margin:12px 0}
+.remote-panel button,.remote-panel input{min-width:0;padding:10px;border-radius:12px;font:inherit;font-size:14px;color:inherit;background:#203349;border:1px solid #ffffff15;min-height:44px}
+.remote-panel button{cursor:pointer}
+.remote-panel button:hover,.remote-panel button:focus-visible{background:#315174}
+.remote-panel input{width:100%;background:#080f1b;font-size:16px}
+.remote-panel .rc-primary,.remote-panel .rc-end{width:100%;margin-top:8px}
+.remote-panel .rc-primary{background:#1567c1}
+.remote-panel .rc-end{color:#ffa8a8}
+.rc-row,.rc-title{display:flex;align-items:center;gap:8px;justify-content:space-between;margin:8px 0}
+.rc-row button{flex:auto;white-space:nowrap}
+.rc-title{font-size:20px;margin-top:0}
+.rc-code{text-align:center;letter-spacing:.13em;font-size:36px;font-weight:750;color:#7bd5ff}
+.rc-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:7px;margin:16px 0}
+.rc-grid button{grid-column:span 2;min-height:56px;padding:5px}
+.rc-grid button:nth-last-child(-n+2){grid-column:span 3}
+.rc-results{display:grid;max-height:25vh;overflow:auto;gap:4px}
+@media(min-width:761px) and (max-width:980px){.topbar .brand-tag,.topbar .user-name{display:none}}

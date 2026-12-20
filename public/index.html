@@ -11,6 +11,10 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="manifest" href="/site.webmanifest">
   <link rel="stylesheet" href="/assets/styles.css">
+  <link rel="stylesheet" href="/assets/vod.css">
+  <link rel="stylesheet" href="/assets/epg.css">
+  <link rel="stylesheet" href="/assets/player.css">
+  <link rel="stylesheet" href="/assets/remote.css">
   <script defer src="/assets/vendor/hls.min.js"></script>
   <script type="module" src="/assets/app.js"></script>
 </head>
@@ -42,7 +46,8 @@
         </a>
         <nav class="primary-nav" aria-label="主导航">
           <a class="nav-link" id="nav-live" href="/live" data-link>直播</a>
-          <span class="nav-link is-disabled" aria-disabled="true" title="点播功能即将上线">点播<span class="soon">即将上线</span></span>
+          <a class="nav-link" id="nav-vod" href="/vod" data-link>点播</a>
+          <button type="button" class="nav-link" id="nav-remote">遥控</button>
         </nav>
         <div class="topbar-right">
           <a class="btn btn-ghost btn-sm admin-entry" id="nav-admin" href="/admin" data-link hidden>管理后台</a>
@@ -172,7 +177,7 @@
               <span class="panel-heading-note">筛选频道</span>
             </div>
             <nav class="group-nav" id="group-nav" aria-label="按分组筛选"></nav>
-            <p class="storage-note">收藏与偏好仅保存于此浏览器，Mac / Windows 不同步。</p>
+            <p class="storage-note">收藏、观看记录与线路偏好随账号同步。</p>
           </aside>
 
           <section class="panel channel-panel" aria-label="频道列表">
@@ -251,6 +256,10 @@
             <button type="button" class="admin-tab" role="tab" id="admin-nav-sources" data-testid="admin-nav-sources" data-admin-tab="sources" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">源</span>
               <span class="admin-tab-text"><span class="admin-tab-label">直播源</span><span class="admin-tab-desc">地址、内容与版本</span></span>
+            </button>
+            <button type="button" class="admin-tab" role="tab" id="admin-nav-health" data-testid="admin-nav-health" data-admin-tab="health" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
+              <span class="admin-tab-icon" aria-hidden="true">测</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">线路健康</span><span class="admin-tab-desc">点播接口与播放统计</span></span>
             </button>
             <button type="button" class="admin-tab" role="tab" id="admin-nav-settings" data-testid="admin-nav-settings" data-admin-tab="settings" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">设</span>
@@ -355,13 +364,13 @@
             <h3 class="card-title" id="source-add-title">新增直播源</h3>
             <p class="section-sub">可导入远程 URL、粘贴 M3U/TXT 文本，或上传本地文件（仅在浏览器读取为文本，不使用 multipart 上传）。</p>
           </div>
-          <span class="badge badge-muted">v1 · 仅直播</span>
+          <span class="badge badge-muted">仅直播</span>
         </div>
         <div class="vod-placeholder" id="vod-placeholder">
           <span class="vod-icon" aria-hidden="true">VOD</span>
           <div>
-            <strong>点播（即将上线）</strong>
-            <p>v1 未实现点播的导入与播放。类型字段仅作预留，这里不会调用任何点播接口。</p>
+            <strong>点播片库</strong>
+            <p>点播使用独立的内置来源，可在点播页搜索和选择片源。这里仅支持导入直播源。</p>
           </div>
         </div>
         <form id="source-add-form" data-testid="source-add-form" novalidate autocomplete="off">
@@ -369,7 +378,7 @@
             <legend>类型</legend>
             <div class="radio-row">
               <label class="radio-pill"><input type="radio" name="sourceType" value="live" checked><span>直播</span></label>
-              <label class="radio-pill is-disabled" title="v1 暂不支持点播"><input type="radio" name="sourceType" value="vod" disabled><span>点播（即将上线）</span></label>
+              <label class="radio-pill is-disabled" title="此处仅导入直播源"><input type="radio" name="sourceType" value="vod" disabled><span>点播片库</span></label>
             </div>
           </fieldset>
           <div class="form-grid-2">

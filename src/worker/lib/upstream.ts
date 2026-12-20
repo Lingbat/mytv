@@ -107,7 +107,7 @@ export async function bodyLooksLikePlaylist(response: Response): Promise<boolean
   let head = "";
   try {
     // Accumulate a few bytes so a chunk boundary inside "#EXTM3U" is tolerated.
-    while (head.length < 32) {
+    while (head.length < 32 && head.trimStart().length < 7) {
       const { done, value } = await reader.read();
       if (done || !value || value.byteLength === 0) break;
       head += decoder.decode(value.subarray(0, 64), { stream: true });
@@ -116,7 +116,7 @@ export async function bodyLooksLikePlaylist(response: Response): Promise<boolean
     return false;
   } finally {
     try {
-      await reader.cancel();
+      void reader.cancel().catch(() => {});
     } catch {
       // The clone may already be closed; nothing to clean up.
     }
