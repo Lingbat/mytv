@@ -1,9 +1,9 @@
 {
   "name": "mytv-cloudflare-live",
-  "version": "1.0.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
-  "description": "Private live-TV web app on Cloudflare Pages with a same-origin HLS relay.",
+  "description": "Private live-TV and VOD web app on Cloudflare Pages with a same-origin HLS relay.",
   "scripts": {
     "dev": "npm run build:pages && wrangler pages dev --port 8787",
     "build:pages": "node scripts/build-pages.mjs",

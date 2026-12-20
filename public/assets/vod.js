@@ -14,6 +14,169 @@ function summary(v,options){
   const {id,name,pic,year,type,area,note,updated}=v;
   return {id,name,pic,year,type,area,note,updated,genres:v.genres?.slice(0,6),actors:v.actors?.slice(0,6),status:v.status,weekday:v.weekday,options:options.map(({id,source})=>({id,source})),playId:id};
 }
+
+/* --------------------------------------------------------------------------
+ * Discovery algorithms. These are pure (no DOM, window or sync access) so the
+ * same code can run in the page and in unit tests.
+ * ------------------------------------------------------------------------ */
+const num=v=>Number.isFinite(Number(v))?Number(v):0;
+const lower=x=>text(x)?x.trim().normalize('NFKC').toLowerCase():'';
+const cleanList=v=>Array.isArray(v)?v.filter(x=>text(x)&&x.trim()):[];
+const labelList=v=>{
+  const rows=Array.isArray(v)?v:text(v)?String(v).split(/[、,，/|;；]+/):[];
+  return [...new Set(rows.map(lower).filter(Boolean))];
+};
+const namesOf=v=>labelList(v);
+let dayFormat;
+export function shanghaiDay(ms){
+  if(!Number.isFinite(ms))return '';
+  dayFormat||=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
+  const parts=dayFormat.formatToParts(new Date(ms));
+  const part=type=>parts.find(p=>p.type===type)?.value||'';
+  return part('year')+'-'+part('month')+'-'+part('day');
+}
+const idsOf=v=>{
+  const ids=new Set();
+  if(text(v?.id))ids.add(v.id);
+  if(text(v?.playId))ids.add(v.playId);
+  if(Array.isArray(v?.options))for(const o of v.options)if(text(o?.id))ids.add(o.id);
+  return ids;
+};
+// Same title, year and kind; never merge different seasons/remakes/types.
+export function titleKey(v){
+  if(!v||!text(v.name)||!v.name.trim())return text(v?.id)?v.id:'';
+  if(!/^\d{4}$/.test(text(v.year)?v.year:'')||!text(v.type)||!v.type.trim())return text(v.id)?v.id:'';
+  const kind=/综艺/.test(v.type)?"show":/动漫|动画/.test(v.type)?"anime":/纪录|记录/.test(v.type)?"doc":/剧$/.test(v.type)?"tv":/片$|电影/.test(v.type)?"movie":v.type;
+  return JSON.stringify([title(v.name),v.year.trim(),kind]);
+}
+const sameFilm=(a,b)=>{
+  if(!a||!b)return false;
+  const left=idsOf(a),right=idsOf(b);
+  for(const id of left)if(right.has(id))return true;
+  const na=text(a.name)&&a.name.trim()?title(a.name):'',nb=text(b.name)&&b.name.trim()?title(b.name):'';
+  return !!na&&na===nb;
+};
+const joinLabels=(left,right)=>{
+  const rows=[...(Array.isArray(left)?left:text(left)?String(left).split(/[、,，/|;；]+/):[]),
+    ...(Array.isArray(right)?right:text(right)?String(right).split(/[、,，/|;；]+/):[])];
+  const seen=new Set(),out=[];
+  for(const name of rows){
+    const key=lower(name);
+    if(!key||seen.has(key))continue;
+    seen.add(key);out.push(name.trim());
+  }
+  return out.join('、');
+};
+function mergeCard(a,b){
+  const options=[...(Array.isArray(a.options)?a.options:[])];
+  for(const o of Array.isArray(b.options)?b.options:[])if(o&&text(o.id)&&!options.some(x=>x.id===o.id))options.push(o);
+  a.options=options.slice(0,16);
+  for(const key of ['pic','backdrop','trailer','area','language','pubdate','duration','weekday','desc','type','year','note','status'])if(!a[key]&&b[key])a[key]=b[key];
+  if(!(num(a.rating)>0)&&num(b.rating)>0){a.rating=b.rating;a.ratingSource=b.ratingSource}
+  a.genres=[...new Set([...cleanList(a.genres),...cleanList(b.genres)])].slice(0,16);
+  a.actors=[...new Set([...cleanList(a.actors),...cleanList(b.actors)])].slice(0,18);
+  a.director=joinLabels(a.director,b.director);
+  a.cast=joinLabels(a.cast,b.cast);
+  if(num(b.updated)>num(a.updated)){a.updated=b.updated;if(b.note)a.note=b.note;if(b.status)a.status=b.status}
+  for(const key of ['hits','hitsDay','hitsWeek','hitsMonth'])a[key]=Math.max(num(a[key]),num(b[key]));
+}
+// Merge cards from several category pages. Titles that the backend already
+// merged keep one option per source; cards sharing a source id always merge.
+export function mergeCandidates(items){
+  const merged=new Map(),byOption=new Map();
+  const register=(key,item)=>{
+    for(const id of idsOf(item))if(!byOption.has(id))byOption.set(id,key);
+  };
+  for(const raw of Array.isArray(items)?items:[]){
+    if(!raw||!text(raw.id)||!text(raw.name))continue;
+    let key=titleKey(raw);
+    if(!merged.has(key)){
+      for(const id of idsOf(raw)){
+        const found=byOption.get(id);
+        if(found&&merged.has(found)){key=found;break}
+      }
+    }
+    const item={...raw,options:(Array.isArray(raw.options)?raw.options:[]).filter(o=>o&&text(o.id)).map(o=>({...o}))};
+    const current=merged.get(key);
+    if(!current)merged.set(key,item);
+    else mergeCard(current,item);
+    register(key,current||item);
+  }
+  return [...merged.values()];
+}
+// Updated timestamps are seconds; `now` is milliseconds (Date.now()).
+export function todayUpdates(pool,now=Date.now(),limit=6){
+  const day=shanghaiDay(now);
+  if(!day)return [];
+  return (Array.isArray(pool)?pool:[]).filter(v=>v&&num(v.updated)>0&&shanghaiDay(num(v.updated)*1000)===day)
+    .sort((a,b)=>num(b.updated)-num(a.updated)).slice(0,limit);
+}
+export function weeklyHot(pool,limit=6){
+  return (Array.isArray(pool)?pool:[]).filter(v=>v&&num(v.hitsWeek)>0)
+    .sort((a,b)=>num(b.hitsWeek)-num(a.hitsWeek)||num(b.hits)-num(a.hits)||num(b.updated)-num(a.updated)).slice(0,limit);
+}
+// Prefer ratings >= 8; when fewer than `limit` clear the bar, fill the remaining
+// slots with the best other positive ratings (still ordered by rating then hits).
+export function topRated(pool,limit=6){
+  return (Array.isArray(pool)?pool:[]).filter(v=>v&&num(v.rating)>0)
+    .sort((a,b)=>num(b.rating)-num(a.rating)||num(b.hits)-num(a.hits)||num(b.updated)-num(a.updated)).slice(0,limit);
+}
+export function latestWatched(rows){
+  return (Array.isArray(rows)?rows:[]).find(v=>v&&text(v.name)&&v.name.trim())||null;
+}
+// Affinity: type 3, each shared genre 2, each shared actor 4, shared director 5,
+// same area 1. Same-name or same-release candidates are never recommended.
+export function becauseYouWatched(pool,seedOrHistory,limit=6){
+  const seed=Array.isArray(seedOrHistory)?latestWatched(seedOrHistory):seedOrHistory;
+  if(!seed||!text(seed.name)||!seed.name.trim())return [];
+  const seedIds=idsOf(seed),seedName=title(seed.name),seedType=lower(seed.type),seedArea=lower(seed.area);
+  const seedGenres=namesOf(seed.genres),seedActors=namesOf(seed.actors),seedDirectors=namesOf(seed.director);
+  const seen=new Set(),ranked=[];
+  for(const v of Array.isArray(pool)?pool:[]){
+    if(!v||!text(v.id)||!text(v.name))continue;
+    if([...idsOf(v)].some(id=>seedIds.has(id)))continue;
+    if(title(v.name)===seedName)continue;
+    const key=titleKey(v);
+    if(seen.has(key))continue;
+    let score=0;
+    if(seedType&&lower(v.type)===seedType)score+=3;
+    score+=namesOf(v.genres).filter(g=>seedGenres.includes(g)).length*2;
+    score+=namesOf(v.actors).filter(a=>seedActors.includes(a)).length*4;
+    score+=namesOf(v.director).filter(d=>seedDirectors.includes(d)).length*5;
+    if(seedArea&&lower(v.area)===seedArea)score+=1;
+    if(!(score>0))continue;
+    seen.add(key);ranked.push([v,score]);
+  }
+  ranked.sort((a,b)=>b[1]-a[1]||num(b[0].hits)-num(a[0].hits)||num(b[0].updated)-num(a[0].updated));
+  return ranked.slice(0,limit).map(row=>row[0]);
+}
+// The original "猜你喜欢" affinity (type 4 / area 1 / genres 3 / actors 2 per
+// previous film, decaying with its recency), with seen titles excluded.
+export function guessYouLike(pool,prior,limit=6){
+  const rows=Array.isArray(prior)?prior.filter(v=>v&&typeof v==='object'):[];
+  if(!rows.length)return [];
+  const seen=new Set(),ranked=[];
+  for(const v of Array.isArray(pool)?pool:[]){
+    if(!v||!text(v.id)||!text(v.name))continue;
+    if(rows.some(p=>sameFilm(v,p)))continue;
+    const key=titleKey(v);
+    if(seen.has(key))continue;
+    const type=lower(v.type),area=lower(v.area),genres=namesOf(v.genres),actors=namesOf(v.actors);
+    let score=0;
+    rows.forEach((p,i)=>{
+      let n=0;
+      if(p.type&&type===lower(p.type))n+=4;
+      if(p.area&&area===lower(p.area))n+=1;
+      if(namesOf(p.genres).some(g=>genres.includes(g)))n+=3;
+      if(namesOf(p.actors).some(a=>actors.includes(a)))n+=2;
+      score+=n/(1+i/10);
+    });
+    if(!(score>0))continue;
+    seen.add(key);ranked.push([v,score]);
+  }
+  ranked.sort((a,b)=>b[1]-a[1]||num(b[0].hits)-num(a[0].hits)||num(b[0].updated)-num(a[0].updated));
+  return ranked.slice(0,limit).map(row=>row[0]);
+}
 export function mountVod(root,h,api,uid,sync){
   const memory=new Map(),timerState={};
   const key='mytv.vod.history.v1.'+uid;
@@ -261,37 +424,49 @@ export function mountVod(root,h,api,uid,sync){
     checkUpdates(rows,id);
   }
 
-  function personalized(slot,pool){
-    const prior=[...history().slice(0,20),...favorites().slice(0,20)];
-    if(!prior.length)return;
-    const affinity=v=>prior.reduce((n,p,i)=>n+(
-      (p.type&&v.type===p.type?4:0)+(p.area&&v.area===p.area?1:0)+
-      (Array.isArray(p.genres)&&p.genres.some(t=>v.genres?.includes(t))?3:0)+
-      (Array.isArray(p.actors)&&p.actors.some(t=>v.actors?.includes(t))?2:0)
-    )/(1+i/10),0);
-    const unique=[];
-    for(const v of pool)if(!prior.some(p=>same(v,p))&&!unique.some(x=>same(x,v)))unique.push(v);
-    const ranked=unique.map(v=>[v,affinity(v)]).filter(x=>x[1]>0)
-      .sort((a,b)=>b[1]-a[1]||b[0].hits-a[0].hits);
-    if(!ranked.length)return;
-    let start=0;
-    const grid=box('vgrid');
-    function fill(){
-      const subset=ranked.slice(start,start+6);
-      grid.replaceChildren(...subset.map(([v])=>card(v)));
-      start=(start+6)%ranked.length;
+  function paintDiscovery(id,slot,pool){
+    if(seq!==id)return;
+    const rows=mergeCandidates(pool),children=[];
+    const following=followed().slice().sort((a,b)=>Number(!!b.fresh)-Number(!!a.fresh)||
+      (Number(b.updated)||0)-(Number(a.updated)||0)).slice(0,6);
+    if(following.length)children.push(box('vsection',box('vtitle',h('h2',{},'我的追剧'),button('全部追剧 ›',()=>go('追剧'))),
+      box('vgrid',following.map(v=>card(v,0,false,true)))));
+    const add=(label,list,extra)=>list.length&&children.push(box('vsection',box('vtitle',h('h2',{},label),extra),box('vgrid',list.map(v=>card(v)))));
+    add('今日更新',todayUpdates(rows));
+    add('本周热门',weeklyHot(rows));
+    add('高分精选',topRated(rows));
+    const seed=latestWatched(history());
+    if(seed){
+      const related=becauseYouWatched(rows,seed);
+      if(related.length)children.push(box('vsection',box('vtitle',h('h2',{},'因为你看过《'+seed.name.trim()+'》')),
+        box('vgrid',related.map(v=>card(v)))));
     }
-    fill();
-    slot.replaceChildren(box('vtitle',h('h2',{},'猜你喜欢'),ranked.length>6&&button('换一批',fill)),note('根据你的观看和收藏，优先推荐相近题材、地区和演员的影片。'),grid);
+    const prior=[...history().slice(0,20),...favorites().slice(0,20)];
+    const ranked=guessYouLike(rows,prior,Infinity);
+    if(ranked.length){
+      let start=0;
+      const grid=box('vgrid');
+      function fill(){
+        grid.replaceChildren(...ranked.slice(start,start+6).map(v=>card(v)));
+        start=(start+6)%ranked.length;
+      }
+      fill();
+      children.push(box('vsection',box('vtitle',h('h2',{},'猜你喜欢'),ranked.length>6&&button('换一批',fill)),
+        note('根据你的观看和收藏，优先推荐相近题材、地区和演员的影片。'),grid));
+    }
+    slot.replaceChildren(...children);
   }
 
   const orders={hitsDay:'日榜',hits:'热播榜',rating:'口碑榜',updated:'新鲜榜',hitsWeek:'周榜',hitsMonth:'月榜'};
   function shelves(id,rank){
-    const personal=box('vpersonal'),pool=[];
+    const personal=box('vpersonal vdiscover'),pool=[];
     if(rank){
       body.append(box('vsubs',Object.entries(orders).map(([key,label])=>button(label,()=>{rankKey=key;render()},rankKey===key?'selected':''))),
         note('榜单按各分类本次载入的片源数据排序，缺少对应数据的影片不参与排名。'));
-    }else body.append(personal);
+    }else{
+      body.append(personal);
+      paintDiscovery(id,personal,pool);
+    }
     let pending=genres.length;
     genres.forEach(async (g,i)=>{
       const idx=i===0?2:0;
@@ -304,8 +479,12 @@ export function mountVod(root,h,api,uid,sync){
         pool.push(...data.list);
         const ordered=rank?data.list.filter(v=>v[rankKey]>0).sort((a,b)=>b[rankKey]-a[rankKey]):data.list;
         row.lastChild.replaceWith(ordered.length?box('vgrid',ordered.slice(0,6).map((v,n)=>card(v,rank?n+1:0))):note(rank?'此分类暂无可用榜单数据':'暂无可用影片'));
-      }catch{row.lastChild.replaceWith(button('暂时无法加载，点击重试',render))}
-      finally{if(!--pending&&!rank&&seq===id)personalized(personal,pool)}
+        if(!rank)paintDiscovery(id,personal,pool);
+      }catch{
+        if(seq!==id)return;
+        row.lastChild.replaceWith(button('暂时无法加载，点击重试',render));
+      }
+      finally{if(!--pending&&!rank&&seq===id)paintDiscovery(id,personal,pool)}
     });
   }
   function resultList(container,data){

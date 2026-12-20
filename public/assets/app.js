@@ -7,6 +7,7 @@ import {openSync} from './sync.js';
 import {recordHealth,initHealth,renderHealth} from './health.js';
 let accountSync=null;
 import {mountVod} from "./vod.js";
+import {initPwa} from './pwa.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -441,6 +442,7 @@ function renderBootFailure(message) {
 }
 
 async function boot() {
+  initPwa();
   const token = ++bootToken;
   cleanupView();
   setupRequired = null;

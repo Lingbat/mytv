@@ -89,6 +89,9 @@
 .cinema .vfollow>button:last-child{color:var(--text-muted);background:none}
 .vpersonal:empty{display:none}
 .vpersonal>.vnote{margin-bottom:12px}
+.vdiscover:empty{display:none}
+.vdiscover .vtitle h2{flex:1;min-width:0;overflow-wrap:anywhere;line-height:1.35}
+.vdiscover .vsection:first-child{margin-top:8px}
 .vfilters select{font-size:14px;max-width:min(240px,100%)}
 .vsection .vgrid:has(>.vnote){grid-template-columns:1fr}
 .vsection>.vnote+.vgrid{margin-top:12px}
