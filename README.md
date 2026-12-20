@@ -21,6 +21,7 @@
 - AI 助手每账号每日 20 次、全局每日 200 次（Asia/Shanghai 日界）；需要迁移 `0005_ai.sql`。
 - 新增可选配置项：`TMDB_READ_ACCESS_TOKEN`、`TMDB_API_KEY`、`DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`。未配置时对应功能优雅降级，不影响原有直播/点播/同步。
 - 新增 [2.3 迭代计划与播放器/Android 路线](docs/2.3-plan.md)。
+- 详细实现与验收记录见 [docs/2.3-release-notes.md](docs/2.3-release-notes.md)。
 
 ## 2.2 历史更新
 
