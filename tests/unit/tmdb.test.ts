@@ -17,8 +17,10 @@ import {
   yearOf,
   type TmdbMediaType,
 } from "../../src/worker/lib/tmdb";
-import { vodMetaRoutes } from "../../src/worker/routes/vod-meta";
+import { proxyTmdbImage, vodMetaRoutes } from "../../src/worker/routes/vod-meta";
 import worker from "../../src/worker/index";
+// @ts-expect-error Browser module is served directly, outside the Worker TS build.
+import { tmdbArtworkUrl } from "../../public/assets/vod.js";
 
 type Json = Record<string, any>;
 
@@ -575,6 +577,8 @@ describe("TMDb 配置、优先级与错误封装", () => {
       expect(String(url)).not.toContain("api_key");
       expect(String(url)).not.toContain(V4.TMDB_READ_ACCESS_TOKEN);
       expect(String(url)).not.toContain(V3.TMDB_API_KEY);
+      // Workers fetch rejects redirect:"error"; redirects must be manual and rejected.
+      expect((init as RequestInit).redirect).toBe("manual");
       expect((init as RequestInit).headers).toMatchObject({
         Authorization: `Bearer ${V4.TMDB_READ_ACCESS_TOKEN}`,
       });
@@ -603,6 +607,7 @@ describe("TMDb 配置、优先级与错误封装", () => {
       ["network", vi.fn(async () => { throw new TypeError(secretBody); })],
       ["json", vi.fn(async () => new Response("not json " + secretBody, { status: 200 }))],
       ["shape", vi.fn(async () => Response.json(null))],
+      ["redirect", vi.fn(async () => new Response("", { status: 302, headers: { location: "https://example.invalid/redirected" } }))],
     ];
     for (const [label, fetchMock] of cases) {
       let caught: unknown;
@@ -723,7 +728,7 @@ describe("进程内 TTL 缓存与容量", () => {
   });
 });
 
-describe("GET /api/vod/meta 路由契约", () => {
+describe("TMDB 路由契约（/api/vod/meta 与 /api/vod/image）", () => {
   const SESSION_TOKEN = "tmdb-route-test-session";
 
   function fakeEnv(secrets: Partial<Env> = {}, disabled: string[] = []): Env {
@@ -787,6 +792,11 @@ describe("GET /api/vod/meta 路由契约", () => {
 
   const requestFor = (id: string, cookie = true) =>
     new Request("https://mytv.test/api/vod/meta?id=" + encodeURIComponent(id), {
+      headers: cookie ? { cookie: `mytv_session=${SESSION_TOKEN}` } : {},
+    });
+
+  const imageRequest = (query: string, cookie = true) =>
+    new Request("https://mytv.test/api/vod/image?" + query, {
       headers: cookie ? { cookie: `mytv_session=${SESSION_TOKEN}` } : {},
     });
 
@@ -929,5 +939,214 @@ describe("GET /api/vod/meta 路由契约", () => {
     expect(error.message).toBe("TMDB 资料暂时不可用，请稍后重试");
     expect(JSON.stringify(error)).not.toContain("upstream-secret-body");
     expect(JSON.stringify(error)).not.toContain(V4.TMDB_READ_ACCESS_TOKEN);
+  });
+
+  it("图片代理未登录返回 401，不访问 image.tmdb.org", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(
+      vodMetaRoutes(imageRequest("size=w500&file=abc.jpg", false), fakeEnv(), "/api/vod/image"),
+    ).rejects.toMatchObject({ status: 401, code: "unauthorized" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("Worker 入口已注册图片路由（未登录经 index 返回 401 JSON）", async () => {
+    const response = await worker.fetch(
+      new Request("https://mytv.test/api/vod/image?size=w500&file=abc.jpg"),
+      fakeEnv(),
+    );
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ error: { code: "unauthorized" } });
+  });
+
+  it("图片代理只接受白名单 size 与严格 TMDB 文件名，拒绝路径穿越和任意 URL", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const badQueries = [
+      "size=original&file=abc.jpg",
+      "size=w99&file=abc.jpg",
+      "size=W500&file=abc.jpg",
+      "size=w500",
+      "size=w500&file=",
+      "file=abc.jpg",
+      "size=w500&file=../abc.jpg",
+      "size=w500&file=%2F..%2Fabc.jpg",
+      "size=w500&file=a/b.jpg",
+      "size=w500&file=%2Fabc%2Fdef.jpg",
+      "size=w500&file=abc.svg",
+      "size=w500&file=abc.jpg%00.png",
+      "size=w500&file=a..jpg",
+      "size=w500&file=.jpg",
+      "size=w500&file=abc.jpg%3Fsize=original",
+      "size=w500&file=https%3A%2F%2Fevil.example%2Fx.jpg",
+      "size=w500&file=//evil.example/x.jpg",
+      "size=w500&file=..%2Fx.jpg&file=abc.jpg",
+    ];
+    for (const query of badQueries) {
+      await expect(
+        vodMetaRoutes(imageRequest(query), fakeEnv(), "/api/vod/image"),
+      ).rejects.toMatchObject({ status: 400, code: "bad_image" });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("图片代理成功时流式透传，带 image content-type、length、缓存和安全头", async () => {
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(bytes, {
+        status: 200,
+        headers: { "content-type": "image/jpeg", "content-length": String(bytes.length) },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    // %2Fabc.jpg exercises the optional single leading slash in `file`.
+    const response = await vodMetaRoutes(
+      imageRequest("size=w500&file=%2Fabc.jpg"),
+      fakeEnv(),
+      "/api/vod/image",
+    );
+    expect(response?.status).toBe(200);
+    expect(response!.headers.get("content-type")).toBe("image/jpeg");
+    expect(response!.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(response!.headers.get("content-length")).toBe("8");
+    expect(response!.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(new Uint8Array(await response!.arrayBuffer())).toEqual(bytes);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toBe("https://image.tmdb.org/t/p/w500/abc.jpg");
+    expect(init).toMatchObject({ method: "GET", redirect: "manual", headers: { Accept: "image/*" } });
+    expect((init as RequestInit).signal).toBeInstanceOf(AbortSignal);
+    // No TMDB API credential and no browser cookie is forwarded to the image host.
+    expect(String(url)).not.toContain("api_key");
+    expect(JSON.stringify(init)).not.toContain(SESSION_TOKEN);
+    expect(JSON.stringify(init)).not.toContain(V4.TMDB_READ_ACCESS_TOKEN);
+  });
+
+  it("图片文件名不带前导斜杠同样可代理，content-length 缺失时不伪造", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/webp" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const response = await vodMetaRoutes(
+      imageRequest("size=w780&file=abc_DEF-1.webp"),
+      fakeEnv(),
+      "/api/vod/image",
+    );
+    expect(response?.status).toBe(200);
+    expect(response!.headers.get("content-type")).toBe("image/webp");
+    expect(response!.headers.get("content-length")).toBeNull();
+    expect(new Uint8Array(await response!.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
+    expect(String(fetchMock.mock.calls[0][0])).toBe("https://image.tmdb.org/t/p/w780/abc_DEF-1.webp");
+  });
+
+  it("上游带 content-encoding 时不沿用压缩后的 content-length", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          "content-encoding": "gzip",
+          "content-length": "999",
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const response = await vodMetaRoutes(
+      imageRequest("size=w500&file=abc.png"),
+      fakeEnv(),
+      "/api/vod/image",
+    );
+    expect(response?.status).toBe(200);
+    expect(response!.headers.get("content-length")).toBeNull();
+    expect(new Uint8Array(await response!.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it("图片上游非 2xx、3xx、非图片或网络错误一律 502 image_unavailable 且不泄露上游信息", async () => {
+    const secret = "upstream-secret-body token=SHOULD-NOT-LEAK";
+    const cases: Array<[string, any]> = [
+      ["404", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(secret, { status: 404 }))],
+      ["500", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(secret, { status: 500 }))],
+      ["html", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(secret, { status: 200, headers: { "content-type": "text/html" } }))],
+      ["json", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ error: secret }))],
+      ["octet-stream", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "application/octet-stream" } }))],
+      ["empty-200", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200, headers: { "content-type": "image/jpeg" } }))],
+      ["302", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 302, headers: { "content-type": "image/jpeg", location: "https://evil.example/x.jpg" } }))],
+      ["301", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(secret, { status: 301, headers: { "content-type": "image/jpeg", location: "https://evil.example/x.jpg" } }))],
+      ["network", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => { throw new TypeError(secret); })],
+    ];
+    for (const [label, fetchMock] of cases) {
+      vi.stubGlobal("fetch", fetchMock);
+      let caught: unknown;
+      try {
+        await vodMetaRoutes(imageRequest("size=w500&file=abc.jpg"), fakeEnv(), "/api/vod/image");
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, label).toBeInstanceOf(HttpError);
+      expect(caught).toMatchObject({
+        status: 502,
+        code: "image_unavailable",
+        message: "图片暂时无法加载，请稍后重试",
+      });
+      expect(JSON.stringify(caught)).not.toContain("upstream-secret-body");
+      expect(JSON.stringify(caught)).not.toContain("evil.example");
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(String(url)).toBe("https://image.tmdb.org/t/p/w500/abc.jpg");
+      expect(init).toMatchObject({ redirect: "manual" });
+    }
+  });
+
+  it("图片上游超时（可注入）映射为 502 image_unavailable", async () => {
+    const hanging = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    );
+    const started = Date.now();
+    await expect(
+      proxyTmdbImage("w500", "abc.jpg", { fetch: hanging as unknown as typeof fetch, timeoutMs: 15 }),
+    ).rejects.toMatchObject({ status: 502, code: "image_unavailable" });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("图片代理助手只接受规范化的白名单参数", async () => {
+    const fetchSpy = vi.fn();
+    await expect(
+      proxyTmdbImage("original", "abc.jpg", { fetch: fetchSpy as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ status: 400, code: "bad_image" });
+    await expect(
+      proxyTmdbImage("w500", "/abc.jpg", { fetch: fetchSpy as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ status: 400, code: "bad_image" });
+    await expect(
+      proxyTmdbImage("w500", "../abc.jpg", { fetch: fetchSpy as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ status: 400, code: "bad_image" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("前端 TMDB 图片同源改写", () => {
+  it("仅把通过严格校验的 TMDB 官方图片路径改写到 /api/vod/image", () => {
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/w500/abc.jpg")).toBe(
+      "/api/vod/image?size=w500&file=abc.jpg",
+    );
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/w1280/a_b-C.webp")).toBe(
+      "/api/vod/image?size=w1280&file=a_b-C.webp",
+    );
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/w185/face.JPG")).toBe(
+      "/api/vod/image?size=w185&file=face.JPG",
+    );
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/w500/abc.jpg?x=1")).toBe("");
+    expect(tmdbArtworkUrl("http://image.tmdb.org/t/p/w500/abc.jpg")).toBe("");
+    expect(tmdbArtworkUrl("https://evil.example/t/p/w500/abc.jpg")).toBe("");
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/original/abc.jpg")).toBe("");
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/w500/a/b.jpg")).toBe("");
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/w500/../abc.jpg")).toBe("");
+    expect(tmdbArtworkUrl("https://image.tmdb.org/t/p/w500/abc.svg")).toBe("");
+    expect(tmdbArtworkUrl("javascript:alert(1)")).toBe("");
+    expect(tmdbArtworkUrl(null)).toBe("");
+    expect(tmdbArtworkUrl("")).toBe("");
   });
 });

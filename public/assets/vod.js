@@ -10,6 +10,16 @@ const valid=v=>v&&text(v.id)&&text(v.name)&&Array.isArray(v.options)&&v.options.
 const title=name=>name.normalize('NFKC').replace(/\s+/g,'').toLowerCase();
 const same=(a,b)=>a.id===b.id||a.options.some(x=>b.options.some(y=>x.id===y.id));
 const merge=(...options)=>Array.from(new Map(options.flat().map(o=>[o.id,o])).values()).slice(0,16);
+
+// TMDB artwork is loaded through our same-origin proxy: some networks reset
+// connections to image.tmdb.org, and session cookies must not go there. The
+// DTO keeps absolute TMDB URLs; only the <img src> is rewritten after the same
+// strict image-path check the Worker proxy applies.
+export function tmdbArtworkUrl(value){
+  const match=text(value)&&/^https:\/\/image\.tmdb\.org\/t\/p\/(w185|w300|w500|w780|w1280)\/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:jpe?g|png|webp))$/i.exec(value);
+  if(!match)return '';
+  return '/api/vod/image?'+new URLSearchParams({size:match[1].toLowerCase(),file:match[2]}).toString();
+}
 function summary(v,options){
   const {id,name,pic,year,type,area,note,updated}=v;
   return {id,name,pic,year,type,area,note,updated,genres:v.genres?.slice(0,6),actors:v.actors?.slice(0,6),status:v.status,weekday:v.weekday,options:options.map(({id,source})=>({id,source})),playId:id};
@@ -548,7 +558,7 @@ export function mountVod(root,h,api,uid,sync){
     const movie=meta.mediaType==='movie';
     const txt=(v,n=200)=>text(v)?v.trim().slice(0,n):'';
     const names=v=>Array.isArray(v)?v.filter(text).map(x=>x.trim()).filter(Boolean):[];
-    const picture=value=>text(value)&&/^https:\/\/image\.tmdb\.org\/t\/p\/(?:w185|w300|w500|w780|w1280)\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:jpe?g|png|webp)$/i.test(value)?value:'';
+    const picture=tmdbArtworkUrl;
     const tmdbId=Number(meta.tmdbId);
     const nodes=[];
     nodes.push(box('vtmdbhead',h('h2',{},'TMDB 资料'),

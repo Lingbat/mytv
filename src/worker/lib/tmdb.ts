@@ -426,12 +426,19 @@ async function tmdbRequest(
         method: "GET",
         headers,
         signal: controller.signal,
-        redirect: "error",
+        // Workers fetch only accepts "follow" or "manual"; a redirect is
+        // never followed for this API call and is rejected below.
+        redirect: "manual",
       });
     } catch {
       throw new TmdbUnavailableError();
     }
-    if (!response.ok) throw new TmdbUnavailableError();
+    if (response.status >= 300 && response.status < 400) {
+      throw new TmdbUnavailableError();
+    }
+    if (!response.ok) {
+      throw new TmdbUnavailableError();
+    }
     let data: unknown;
     try {
       data = await response.json();

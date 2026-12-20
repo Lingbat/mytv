@@ -12,6 +12,115 @@ import { one } from "./vod";
 // year, type or TMDB id: the lookup input comes from the provider detail.
 const FILM_ID = /^[a-z]{2}-\d{1,10}$/;
 
+// Same-origin image proxy for TMDB artwork. Browsers in some networks cannot
+// reach image.tmdb.org directly, and sending their cookies there would leak
+// session credentials. Only whitelisted sizes and plain TMDB filenames are
+// accepted, so a request can never become an arbitrary URL/SSRF fetch.
+const IMAGE_PATH = "/api/vod/image";
+const IMAGE_SIZES = new Set(["w185", "w300", "w500", "w780", "w1280"]);
+// Optional single leading slash + a filename with no path separators and no
+// empty/".." segments. The extension is the only dot that may start a segment.
+const IMAGE_FILE = /^\/?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:jpe?g|png|webp))$/i;
+const IMAGE_TIMEOUT_MS = 8000;
+
+function imageFailed(): HttpError {
+  return new HttpError(502, "image_unavailable", "图片暂时无法加载，请稍后重试");
+}
+
+function imageFilename(value: string | null): string {
+  if (!value || value.length > 200) return "";
+  const match = IMAGE_FILE.exec(value);
+  return match ? match[1] : "";
+}
+
+export interface ImageProxyDeps {
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/**
+ * Fetch a TMDB image server-side and stream it back from our own origin.
+ * Redirects are not followed (Workers fetch only supports follow/manual) and
+ * any non-2xx or non-image response becomes a generic 502 JSON error.
+ */
+export async function proxyTmdbImage(
+  size: string,
+  file: string,
+  deps: ImageProxyDeps = {},
+): Promise<Response> {
+  if (!IMAGE_SIZES.has(size) || imageFilename(file) !== file) throw new HttpError(400, "bad_image", "图片参数无效");
+  const fetchImpl = deps.fetch ?? fetch;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), Math.max(1, deps.timeoutMs ?? IMAGE_TIMEOUT_MS));
+  let upstream: Response;
+  try {
+    upstream = await fetchImpl(`https://image.tmdb.org/t/p/${size}/${file}`, {
+      method: "GET",
+      redirect: "manual",
+      headers: { Accept: "image/*" },
+      signal: abort.signal,
+    });
+  } catch {
+    clearTimeout(timer);
+    throw imageFailed();
+  }
+  const reject = async (): Promise<never> => {
+    clearTimeout(timer);
+    try {
+      await upstream.body?.cancel();
+    } catch {
+      // The upstream body may already be unusable; the response is generic.
+    }
+    throw imageFailed();
+  };
+  if (upstream.status < 200 || upstream.status >= 300) return reject();
+  const contentType = (upstream.headers.get("content-type") ?? "").trim();
+  if (!/^image\//i.test(contentType) || !upstream.body) return reject();
+
+  const headers = new Headers();
+  headers.set("content-type", contentType);
+  headers.set("cache-control", "public, max-age=86400");
+  headers.set("x-content-type-options", "nosniff");
+  const length = upstream.headers.get("content-length");
+  const encoding = (upstream.headers.get("content-encoding") ?? "").trim().toLowerCase();
+  // fetch decodes content-encoding for us, so a compressed length would no
+  // longer describe the streamed bytes. Only pass the length for identity
+  // (or absent) encodings.
+  if (length && /^\d+$/.test(length) && (!encoding || encoding === "identity")) {
+    headers.set("content-length", length);
+  }
+
+  // Keep the timeout alive while the body streams. It is cleared as soon as
+  // the reader finishes, fails, or the client cancels the response.
+  const reader = upstream.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          clearTimeout(timer);
+          controller.close();
+        } else {
+          controller.enqueue(chunk.value);
+        }
+      } catch {
+        clearTimeout(timer);
+        controller.error(new Error("image stream failed"));
+      }
+    },
+    async cancel(reason) {
+      clearTimeout(timer);
+      abort.abort();
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // Best effort only; the client is already gone.
+      }
+    },
+  });
+  return new Response(body, { status: 200, headers });
+}
+
 /**
  * GET /api/vod/meta?id=<provider film id>
  *
@@ -23,8 +132,20 @@ const FILM_ID = /^[a-z]{2}-\d{1,10}$/;
  *   { enabled: true,  matched: true, meta: TmdbMeta }        (sanitised DTO)
  * Upstream failures are reported as 502 tmdb_unavailable without the upstream
  * message, URL or credentials.
+ *
+ * GET /api/vod/image?size=<whitelisted>&file=<tmdb filename> is the companion
+ * same-origin artwork proxy (also requires login).
  */
 export async function vodMetaRoutes(request: Request, env: Env, path: string) {
+  if (path === IMAGE_PATH) {
+    requireMethod(request, ["GET"]);
+    await requireAuth(request, env);
+    const params = new URL(request.url).searchParams;
+    const size = params.get("size") ?? "";
+    const file = imageFilename(params.get("file"));
+    if (!IMAGE_SIZES.has(size) || !file) throw new HttpError(400, "bad_image", "图片参数无效");
+    return proxyTmdbImage(size, file);
+  }
   if (path !== "/api/vod/meta") return null;
   requireMethod(request, ["GET"]);
   await requireAuth(request, env);
