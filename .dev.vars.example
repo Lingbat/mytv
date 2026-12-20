@@ -2,4 +2,10 @@
 SETUP_CODE=replace-with-a-long-one-time-setup-code
 SIGNING_SECRET=replace-with-at-least-32-random-bytes-base64url
 ENCRYPTION_SECRET=replace-with-at-least-32-random-bytes-base64url
-
+# Optional: TMDB metadata enrichment (server-side only)
+TMDB_READ_ACCESS_TOKEN=replace-with-tmdb-v4-read-access-token
+TMDB_API_KEY=replace-with-tmdb-v3-api-key
+# Optional: MyTV in-app assistant (official DeepSeek API)
+DEEPSEEK_API_KEY=replace-with-deepseek-api-key
+# Optional: defaults to deepseek-chat
+DEEPSEEK_MODEL=deepseek-chat

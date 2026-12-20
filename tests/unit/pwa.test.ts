@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 const PUBLIC_DIR = resolve(process.cwd(), "public");
 const SW_PATH = resolve(PUBLIC_DIR, "sw.js");
 const ORIGIN = "https://mytv.test";
-const SHELL_CACHE = "mytv-shell-v2.2.0";
+const SHELL_CACHE = "mytv-shell-v2.3.0";
 
 interface ManifestIcon {
   src: string;
@@ -183,7 +183,7 @@ describe("MyTV service worker shell inventory", () => {
     }
     expect(swSource).toContain("mytv-shell-");
     expect(swSource).toMatch(/SHELL_CACHE\s*=/);
-    expect(swSource).toMatch(/PWA_VERSION\s*=\s*'2\.2\.0'/);
+    expect(swSource).toMatch(/PWA_VERSION\s*=\s*'2\.3\.0'/);
     expect(swSource).not.toMatch(/https?:\/\//);
   });
 

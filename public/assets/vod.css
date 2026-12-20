@@ -131,3 +131,62 @@
   .vepisodehead .vnote{font-size:11px}
   .vposter>span.vrating{font-size:11px}
 }
+
+/* TMDB supplement (2.3). Kept in its own block so the provider detail UI is
+   unchanged when TMDB is disabled, unmatched or unavailable. */
+.vtmdb{margin-top:26px;padding:clamp(16px,2.4vw,28px);border-radius:20px;background:linear-gradient(140deg,#122832,#0d1725);border:1px solid #ffffff0f}
+.vtmdbhead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.vtmdbhead h2{display:flex;align-items:center;gap:10px}
+.vtmdbhead h2:before{content:"";width:4px;height:19px;border-radius:3px;background:var(--accent)}
+.cinema .vtmdbhead a{color:var(--accent);font-size:13px;text-decoration:none;padding:6px 0}
+.vtmdbtitle{margin-top:10px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.vtmdbtitle strong{font-size:19px}
+.vtmdbtitle span{color:var(--text-muted);font-size:13px;overflow-wrap:anywhere}
+.vtmdbmeta{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;margin:12px 0 4px;font-size:13px;color:var(--text-muted);line-height:1.6}
+.vtmdbscore{color:#ffdc86;font-size:15px;letter-spacing:.01em}
+.vtmdbgenre{padding:2px 9px;border-radius:6px;background:#ffffff0e;color:#c9dce7}
+.vtmdbtagline{margin-top:10px!important;color:#d8c9a0;font-style:italic;line-height:1.7}
+.vtmdboverview{margin-top:8px!important;color:#c2cddd;line-height:1.85;max-width:960px;overflow-wrap:anywhere}
+.vtmdbpeople{display:grid;gap:4px;margin-top:14px;font-size:14px;color:#b9c8d8}
+.vtmdbpeople p{margin:0;line-height:1.7}
+.vtmdbpeople b{color:#dce7f0;font-weight:600;margin-right:10px}
+.vtmdblinks{margin-top:14px}
+.cinema .vtmdblinks a{display:inline-flex;align-items:center;gap:6px;color:var(--accent);padding:8px 12px;border-radius:10px;background:var(--accent-soft);text-decoration:none;font-size:14px}
+.vtmdb h3{margin:24px 0 8px;font-size:16px;display:flex;align-items:center;gap:8px}
+.vtmdb h3:before{content:"";width:3px;height:15px;border-radius:2px;background:var(--accent);opacity:.8}
+.vtmdbcast{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:16px 12px}
+.vtmdbcast li{min-width:0}
+.vtmdbface{position:relative;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:linear-gradient(145deg,#1b3440,#121e2f);display:grid;place-items:center;isolation:isolate}
+.vtmdbface img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.vtmdbface span{font-size:24px;font-weight:700;color:#9bd7d2}
+.vtmdbcast strong,.vtmdbcast small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vtmdbcast strong{margin-top:8px;font-size:14px}
+.vtmdbcast small{color:var(--text-muted);font-size:12px;margin-top:2px}
+.vtmdbgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px 14px;margin-top:12px}
+.cinema .vtmdbsim,.cinema .vtmdbsim:hover{display:block;padding:0;text-align:left;background:transparent;color:var(--text);min-width:0;width:100%;align-self:start}
+.cinema .vtmdbsim:hover strong{color:var(--accent)}
+.vtmdbsim:hover .vposter{outline:2px solid var(--accent)}
+.vtmdbsim strong,.vtmdbsim .vhint,.vtmdbdesc{display:block;overflow:hidden;text-overflow:ellipsis}
+.vtmdbsim strong{margin:10px 0 2px;font-size:15px;white-space:nowrap}
+.vtmdbsim .vhint{font-size:12px}
+.vtmdbdesc{color:var(--text-muted);font-size:12px;line-height:1.6;margin-top:6px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.vtmdbcredit{margin-top:20px!important;padding-top:12px;border-top:1px solid var(--border);font-size:12px;color:var(--text-muted);line-height:1.7}
+.vtmdbbackdrop{opacity:.2}
+@media(max-width:1000px){.vtmdbcast{grid-template-columns:repeat(4,minmax(0,1fr))}.vtmdbgrid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:690px){
+  .vtmdb{margin-top:18px;padding:14px;border-radius:16px}
+  .vtmdbcast{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 8px}
+  .vtmdbgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 10px}
+  .vtmdbface span{font-size:18px}
+  .vtmdbcast strong{font-size:12px;margin-top:6px}
+  .vtmdbcast small{font-size:11px}
+  .vtmdbmeta{font-size:11px;gap:5px 7px}
+  .vtmdbscore{font-size:13px}
+  .vtmdbhead h2{font-size:18px}
+  .vtmdb h3{font-size:15px;margin-top:18px}
+  .vtmdboverview,.vtmdbpeople{font-size:14px}
+  .vtmdbsim strong{font-size:13px}
+  .vtmdbdesc{font-size:11px}
+  .cinema .vtmdblinks a{padding:7px 10px;font-size:13px}
+  .vtmdbcredit{font-size:11px}
+}

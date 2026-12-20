@@ -540,6 +540,101 @@ export function mountVod(root,h,api,uid,sync){
     }).catch(()=>list.replaceChildren(button('加载失败，点击重试',render)));
   }
   const fetchDetail=id=>api('/api/vod?id='+encodeURIComponent(id));
+  // TMDB is an optional supplement: only official TMDB image paths and a
+  // YouTube trailer URL are ever used as links. Everything is added to a
+  // separate section, leaving the provider's own metadata untouched.
+  function paintTmdb(meta,tmdb,intro){
+    if(!meta||typeof meta!=='object'||(meta.mediaType!=='movie'&&meta.mediaType!=='tv'))return;
+    const movie=meta.mediaType==='movie';
+    const txt=(v,n=200)=>text(v)?v.trim().slice(0,n):'';
+    const names=v=>Array.isArray(v)?v.filter(text).map(x=>x.trim()).filter(Boolean):[];
+    const picture=value=>text(value)&&/^https:\/\/image\.tmdb\.org\/t\/p\/(?:w185|w300|w500|w780|w1280)\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:jpe?g|png|webp)$/i.test(value)?value:'';
+    const tmdbId=Number(meta.tmdbId);
+    const nodes=[];
+    nodes.push(box('vtmdbhead',h('h2',{},'TMDB 资料'),
+      Number.isSafeInteger(tmdbId)&&tmdbId>0&&h('a',{href:'https://www.themoviedb.org/'+(movie?'movie':'tv')+'/'+tmdbId,target:'_blank',rel:'noopener noreferrer',referrerpolicy:'no-referrer'},'在 TMDB 查看 ↗')));
+    const titleRow=box('vtmdbtitle');
+    if(txt(meta.title))titleRow.append(h('strong',{},txt(meta.title)));
+    if(txt(meta.originalTitle)&&txt(meta.originalTitle)!==txt(meta.title))titleRow.append(h('span',{},txt(meta.originalTitle)));
+    if(titleRow.childNodes.length)nodes.push(titleRow);
+    const metaRow=box('vtmdbmeta');
+    const rating=Number(meta.rating);
+    if(Number.isFinite(rating)&&rating>0&&rating<=10)metaRow.append(h('strong',{class:'vtmdbscore'},'TMDB '+rating.toFixed(1)));
+    for(const genre of names(meta.genres).slice(0,10))metaRow.append(h('span',{class:'vtmdbgenre'},genre));
+    const facts=[];
+    if(movie&&Number(meta.runtime)>0)facts.push(Number(meta.runtime)+' 分钟');
+    if(!movie){
+      if(Number(meta.seasons)>0)facts.push(Number(meta.seasons)+' 季');
+      if(Number(meta.episodes)>0)facts.push(Number(meta.episodes)+' 集');
+    }
+    if(facts.length)metaRow.append(h('span',{},facts.join(' · ')));
+    if(/^\d{4}-\d{2}-\d{2}$/.test(txt(meta.releaseDate,20)))metaRow.append(h('span',{},txt(meta.releaseDate,20)));
+    const countries=names(meta.countries).slice(0,6);
+    if(countries.length)metaRow.append(h('span',{},countries.join(' / ')));
+    if(metaRow.childNodes.length)nodes.push(metaRow);
+    if(txt(meta.tagline))nodes.push(h('p',{class:'vtmdbtagline'},'“'+txt(meta.tagline)+'”'));
+    if(txt(meta.overview,1600))nodes.push(h('p',{class:'vtmdboverview'},txt(meta.overview,1600)));
+    const people=box('vtmdbpeople');
+    const directors=names(meta.directors),writers=names(meta.writers);
+    if(directors.length)people.append(h('p',{},h('b',{},'导演'),directors.join('、')));
+    if(writers.length)people.append(h('p',{},h('b',{},'编剧'),writers.join('、')));
+    if(people.childNodes.length)nodes.push(people);
+    const trailer=meta.trailer;
+    if(trailer&&text(trailer.url)&&/^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/.test(trailer.url)){
+      nodes.push(box('vtmdblinks',h('a',{href:trailer.url,target:'_blank',rel:'noopener noreferrer',referrerpolicy:'no-referrer'},
+        '▶ 观看预告片'+(text(trailer.name)&&trailer.name.trim()?' · '+txt(trailer.name,80):''))));
+    }
+    const cast=Array.isArray(meta.cast)?meta.cast.filter(person=>person&&text(person.name)).slice(0,12):[];
+    if(cast.length){
+      const list=h('ul',{class:'vtmdbcast'});
+      for(const person of cast){
+        const face=box('vtmdbface',h('span',{'aria-hidden':'true'},person.name.trim().slice(0,1)));
+        const profile=picture(person.profile);
+        if(profile){
+          const img=h('img',{src:profile,alt:'',loading:'lazy',referrerpolicy:'no-referrer'});
+          img.onerror=()=>img.remove();face.append(img);
+        }
+        list.append(h('li',{},face,h('strong',{},txt(person.name,80)),h('small',{},txt(person.character,100)||'演员')));
+      }
+      nodes.push(h('h3',{},'演职员'),list);
+    }
+    const similar=Array.isArray(meta.similar)?meta.similar.filter(item=>item&&text(item.title)).slice(0,8):[];
+    if(similar.length){
+      const grid=box('vtmdbgrid');
+      for(const item of similar){
+        const name=txt(item.title,120);
+        const cover=h('div',{class:'vposter'},h('span',{'aria-hidden':'true'},name));
+        const pic=picture(item.poster);
+        if(pic){
+          const img=h('img',{src:pic,alt:'',loading:'lazy',referrerpolicy:'no-referrer'});
+          img.onerror=()=>img.remove();cover.append(img);
+        }
+        const sub=[/^\d{4}$/.test(text(item.year)?item.year:'')?item.year:'',item.mediaType==='tv'?'剧集':item.mediaType==='movie'?'电影':''].filter(Boolean).join(' · ');
+        const card=button([cover,h('strong',{},name),h('span',{class:'vhint'},sub),
+          text(item.overview)&&h('span',{class:'vtmdbdesc'},txt(item.overview,160))],()=>{search.value=name;go('搜索')},'vtmdbsim');
+        card.title='站内搜索：'+name;
+        grid.append(card);
+      }
+      nodes.push(h('h3',{},'相似作品'),note('点击片名会在站内搜索，仅作为找片建议。'),grid);
+    }
+    nodes.push(h('p',{class:'vtmdbcredit'},'资料来自 TMDB；本产品使用 TMDB API，但未获 TMDB 认可或认证。'));
+    // Upgrade artwork only after the response arrives; provider images stay
+    // underneath as the fallback if a TMDB image fails to load.
+    const backdrop=picture(meta.backdrop);
+    if(backdrop){
+      const img=h('img',{class:'vbackdrop vtmdbbackdrop',src:backdrop,alt:'',referrerpolicy:'no-referrer'});
+      img.onerror=()=>img.remove();
+      const old=intro.querySelector('img.vbackdrop');
+      if(old)old.after(img);else intro.prepend(img);
+    }
+    const tmdbPoster=picture(meta.poster);
+    const posterBox=intro.querySelector('.vposter');
+    if(tmdbPoster&&posterBox){
+      const img=h('img',{src:tmdbPoster,alt:'',loading:'lazy',referrerpolicy:'no-referrer'});
+      img.onerror=()=>img.remove();posterBox.append(img);
+    }
+    tmdb.replaceChildren(...nodes);tmdb.hidden=false;
+  }
   async function detail(item,resume=false,offset=window.scrollY,fallback=null,tried=new Set(),forced=''){
     stop();inDetail=true;const id=++seq;
     window.scrollTo(0,0);
@@ -641,6 +736,7 @@ export function mountVod(root,h,api,uid,sync){
       box('vactions',start,v.trailer&&/^https:\/\//.test(v.trailer)&&h('a',{href:v.trailer,target:'_blank',rel:'noopener noreferrer',referrerpolicy:'no-referrer'},'观看预告 ↗')));
     const intro=box('vintro',poster(v),infos);
     if(v.backdrop&&/^https:\/\//.test(v.backdrop))intro.prepend(h('img',{class:'vbackdrop',src:v.backdrop,alt:'',referrerpolicy:'no-referrer'}));
+    const tmdb=box('vtmdb');tmdb.hidden=true;
     const rates=[0.5,0.75,1,1.25,1.5,1.75,2];
     const savedRate=sync.list('vodRate').find(x=>x.id==='speed')?.rate;
     const speed=h('select',{'aria-label':'播放倍速',on:{change:()=>{
@@ -659,7 +755,16 @@ export function mountVod(root,h,api,uid,sync){
       v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')));
     stage.hidden=true;
     v.episodes.forEach((t,n)=>episodes.append(button(t,()=>play(n,0))));
-    body.replaceChildren(back,choices,intro,stage,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes);
+    body.replaceChildren(back,choices,intro,stage,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes,tmdb);
+    // Silent, non-blocking enrichment. `id` is this detail view's sequence;
+    // switching film/source or leaving the page increments seq and invalidates
+    // this response. redirectOn401 is off so a failed meta call can never
+    // disrupt the already rendered details or navigation.
+    api('/api/vod/meta?id='+encodeURIComponent(v.id),{redirectOn401:false}).then(r=>{
+      if(id!==seq||closed||!inDetail||!tmdb.isConnected)return;
+      if(!r||r.enabled!==true||r.matched!==true||!r.meta)return;
+      paintTmdb(r.meta,tmdb,intro);
+    }).catch(()=>{});
     detachPlayer=enhancePlayer(video,{live:false,getHls:()=>player,timerState});
     changeEpisode=step=>{
       const target=Number(video.dataset.episode??Math.max(0,idx))+step;

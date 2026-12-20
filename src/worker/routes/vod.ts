@@ -109,7 +109,7 @@ function normalize(src:Source,r:Row){
   if(!items.length)return null;
   return {id:src+"-"+r.vod_id,name,type,source:providers[src].label,...metadata(r,type,items.length),items};
 }
-type Film=NonNullable<ReturnType<typeof normalize>>;
+export type Film=NonNullable<ReturnType<typeof normalize>>;
 function summary(v:Film){
   const {items,...info}=v;
   return {...info,options:[option(v)]};
@@ -180,7 +180,7 @@ async function load(src:Source,params:Record<string,string>){
 }
 // Public metadata only. Never cache playback grants, sessions or provider permissions.
 const details=new Map<string,{expires:number,item:Film}>();
-async function one(id:string,env:Env){
+export async function one(id:string,env:Env){
   const match=/^([a-z]{2})-(\d{1,10})$/.exec(id);
   if(!match||!sources.includes(match[1] as Source))throw new HttpError(400,"bad_vod","影片编号无效");
   if((await disabledSources(env)).includes(match[1]))throw unavailable();

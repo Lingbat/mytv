@@ -8,6 +8,7 @@ import {recordHealth,initHealth,renderHealth} from './health.js';
 let accountSync=null;
 import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
+import {initAi, syncAiAuth} from './ai.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -265,6 +266,7 @@ function clearAuth() {
   remoteControl?.dispose(); remoteControl=null; startReminders(null);
   accountSync?.close(); accountSync=null;
   authState = { user: null, csrfToken: null, expiresAt: null };
+  syncAiAuth(false);
 }
 
 async function applyAuthPayload(data) {
@@ -284,6 +286,7 @@ async function applyAuthPayload(data) {
   const store=await openSync(apiRequest,data.user.id,()=>{if(session===authState)handleUnauthorized()});
   if(session!==authState)store.close();
   else {accountSync=store; startReminders(store);remoteControl?.dispose();remoteControl=createRemote(h,apiRequest,navigate,showToast);}
+  syncAiAuth(Boolean(authState.user));
 }
 
 function cleanupView() {
@@ -443,6 +446,7 @@ function renderBootFailure(message) {
 
 async function boot() {
   initPwa();
+  initAi({ request: apiRequest });
   const token = ++bootToken;
   cleanupView();
   setupRequired = null;
