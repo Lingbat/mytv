@@ -630,14 +630,16 @@ describe("VOD content and privacy", () => {
       String(path).includes("/api/vod/meta"))).toBe(false);
   });
 
-  it("私有卡片与详情只使用同源图片代理，锁定后移除 img 并清空 src", async () => {
+  it("私有卡片与详情只使用服务端签发的同源令牌图片，锁定后移除 img 并清空 src", async () => {
+    const cardProxy = "/api/vod/image/private?token=card-payload.signature";
+    const detailProxy = "/api/vod/image/private?token=detail-payload.signature";
     const api = baseApi({
       privateList: {
         categories: [{id: "cat1", name: "隐私分类"}],
-        list: [{id: "s1-1", name: "隐私影片", year: 2026, type: "电影", pic: "https://third.example/poster.jpg"}],
+        list: [{id: "s1-1", name: "隐私影片", year: 2026, type: "电影", pic: cardProxy}],
         more: false,
       },
-      privateDetailPic: "https://third.example/detail.jpg",
+      privateDetailPic: detailProxy,
     });
     const {view} = createPrivateView(api as any);
     await flush();
@@ -655,26 +657,23 @@ describe("VOD content and privacy", () => {
     const cardImg = findAll(card, node => node.tagName === "IMG")[0];
     expect(cardImg).toBeTruthy();
     const cardSrc = cardImg.getAttribute("src") || "";
-    expect(cardSrc.startsWith("/api/vod/image/private?")).toBe(true);
+    expect(cardSrc).toBe(cardProxy);
     expect(cardSrc.startsWith("https://")).toBe(false);
-    expect(cardSrc).not.toBe("https://third.example/poster.jpg");
     const cardUrl = new URL(cardSrc, "https://mytv.test");
-    expect(cardUrl.searchParams.get("private")).toBe("1");
-    expect(cardUrl.searchParams.get("source")).toBe("s1");
-    expect(cardUrl.searchParams.get("id")).toBe("s1-1");
-    expect(cardUrl.searchParams.get("url")).toBe("https://third.example/poster.jpg");
+    expect([...cardUrl.searchParams.keys()]).toEqual(["token"]);
+    expect(cardUrl.searchParams.get("token")).toBe("card-payload.signature");
+    expect(cardUrl.searchParams.has("url")).toBe(false);
 
     card.dispatchEvent(new Event("click"));
     await flush();
     const detailImg = findAll(view.zone, node => node.tagName === "IMG")[0];
     expect(detailImg).toBeTruthy();
     const detailSrc = detailImg.getAttribute("src") || "";
-    expect(detailSrc.startsWith("/api/vod/image/private?")).toBe(true);
+    expect(detailSrc).toBe(detailProxy);
     expect(detailSrc.startsWith("https://")).toBe(false);
     const detailUrl = new URL(detailSrc, "https://mytv.test");
-    expect(detailUrl.searchParams.get("source")).toBe("s1");
-    expect(detailUrl.searchParams.get("id")).toBe("s1-1");
-    expect(detailUrl.searchParams.get("url")).toBe("https://third.example/detail.jpg");
+    expect([...detailUrl.searchParams.keys()]).toEqual(["token"]);
+    expect(detailUrl.searchParams.get("token")).toBe("detail-payload.signature");
     for (const img of findAll(view.zone, node => node.tagName === "IMG")) {
       expect(String(img.getAttribute("src") || "").startsWith("https://")).toBe(false);
     }
@@ -689,7 +688,39 @@ describe("VOD content and privacy", () => {
     expect(findAll(view.zone, node => node.tagName === "IMG")).toHaveLength(0);
   });
 
-  it("真实 createRemote 在私密活动或锁定态拒绝 video 控制，普通播放器仍可遥控", async () => {
+  it("前端不自行拼装裸 url 图片代理，旧的第三方 HTTPS 海报不会进入 DOM", async () => {
+    const rawPoster = "https://third.example/raw-poster.jpg";
+    const api = baseApi({
+      privateList: {
+        categories: [{id: "cat1", name: "隐私分类"}],
+        list: [{id: "s1-1", name: "隐私影片", year: 2026, type: "电影", pic: rawPoster}],
+        more: false,
+      },
+      privateDetailPic: rawPoster,
+    });
+    const {view} = createPrivateView(api as any);
+    await flush();
+    view.entry.dispatchEvent(new Event("click"));
+    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    pin.value = "123456";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    const select = findAll(view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")[0];
+    select.value = "s1";
+    select.dispatchEvent(new Event("change"));
+    await flush();
+
+    expect(findAll(view.zone, node => node.tagName === "IMG")).toHaveLength(0);
+    expect(view.zone.textContent).not.toContain("third.example");
+    const card = findAll(view.zone, node => node.classList.contains("vprivate-card"))[0];
+    expect(findAll(card, node => node.tagName === "IMG")).toHaveLength(0);
+    card.dispatchEvent(new Event("click"));
+    await flush();
+    expect(findAll(view.zone, node => node.tagName === "IMG")).toHaveLength(0);
+    expect(view.zone.textContent).not.toContain("third.example");
+  });
+
+  it("真实 createRemote 仅阻止私密/锁定私密视频，未进入私密视图的普通 /vod 视频仍可控", async () => {
     const harness = createMediaHarness();
     const doc = harness.doc;
     const win = harness.win;
@@ -704,6 +735,7 @@ describe("VOD content and privacy", () => {
       await flush();
       const privateVideo = findAll(ctx.view.zone, node => node.tagName === "VIDEO")[0];
       expect(privateVideo).toBeTruthy();
+      expect(privateVideo.isConnected).toBe(true);
       expect(privateVideo.getAttribute("data-remote-blocked")).toBe("1");
       expect(ctx.root.dataset.mytvRemoteGate).toBe("blocked");
       privateVideo.volume = 0.5;
@@ -750,51 +782,16 @@ describe("VOD content and privacy", () => {
         remote.dispose();
       }
 
-      // Locked privacy state: even a leftover/ordinary player is not controllable
-      // while the private view publishes its explicit blocked gate.
+      // Locking clears the private DOM and removes the whole-page gate. A
+      // normal /vod player must remain controllable with a PIN configured and
+      // locked; the removed private video itself is no longer connected/usable.
       findButton(ctx.view.bar, "手动锁定")!.dispatchEvent(new Event("click"));
       await flush();
-      expect(ctx.root.dataset.mytvRemoteGate).toBe("blocked");
-      const lockedVideo = doc.createElement("video");
-      lockedVideo.setAttribute("id", "video-player");
-      lockedVideo.markConnected();
-      lockedVideo.volume = 0.5;
-      lockedVideo.currentTime = 10;
-      ctx.root.append(lockedVideo);
-      let sentLocked = false;
-      const lockedApi = vi.fn(async (_path: string, init?: Record<string, any>) => {
-        const action = init?.body?.action;
-        if (action === "open") return {token: "host-locked", code: "654321"};
-        if (action === "poll") {
-          if (!sentLocked) {
-            sentLocked = true;
-            return {
-              paired: true,
-              events: ["play", "pause", "volumeUp", "forward"].map((action, index) => ({seq: index + 1, action})),
-            };
-          }
-          return {paired: true, events: []};
-        }
-        return {ok: true};
-      });
-      const lockedRemote = createRemote(fakeH, lockedApi, vi.fn(), vi.fn());
-      try {
-        lockedRemote.open();
-        await flush();
-        findButton(doc.body, "在这台电脑上生成配对码")!.dispatchEvent(new Event("click"));
-        await flush(20);
-        expect(sentLocked).toBe(true);
-        expect(lockedVideo.paused).toBe(true);
-        expect(lockedVideo.playCount).toBe(0);
-        expect(lockedVideo.volume).toBe(0.5);
-        expect(lockedVideo.currentTime).toBe(10);
-      } finally {
-        lockedRemote.dispose();
-      }
+      expect(ctx.root.dataset.mytvRemoteGate).toBeUndefined();
+      expect(ctx.view.zone.children).toHaveLength(0);
+      expect(privateVideo.isConnected).toBe(false);
+      expect(privateVideo.getAttribute("src")).toBeNull();
 
-      // Without any privacy gate the same remote commands still control an
-      // ordinary video normally (the gate is conditional, not a global ban).
-      ctx.root.remove();
       const ordinaryVideo = doc.createElement("video");
       ordinaryVideo.setAttribute("id", "video-player");
       ordinaryVideo.markConnected();
@@ -810,7 +807,11 @@ describe("VOD content and privacy", () => {
             sentOrdinary = true;
             return {
               paired: true,
-              events: [{seq: 1, action: "play"}, {seq: 2, action: "volumeUp"}, {seq: 3, action: "forward"}],
+              events: [
+                {seq: 1, action: "play"},
+                {seq: 2, action: "volumeUp"},
+                {seq: 3, action: "forward"},
+              ],
             };
           }
           return {paired: true, events: []};

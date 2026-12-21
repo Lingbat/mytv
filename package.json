@@ -1,12 +1,13 @@
 {
   "name": "mytv-cloudflare-live",
-  "version": "0.8.3",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "Private live-TV and VOD web app on Cloudflare Pages with a same-origin HLS relay.",
   "scripts": {
     "dev": "npm run build:pages && wrangler pages dev --port 8787",
-    "build:pages": "node scripts/build-pages.mjs",
+    "build:hpp-runtime": "node scripts/build-hpp-runtime.mjs",
+    "build:pages": "npm run build:hpp-runtime && node scripts/build-pages.mjs",
     "build:pages:beta": "node scripts/prepare-beta-build.mjs && npm run build:pages",
     "deploy": "node scripts/require-main.mjs && npm run build:pages && wrangler pages deploy dist/pages --project-name mytv-live --branch main",
     "deploy:worker": "wrangler deploy --config wrangler.worker.jsonc",

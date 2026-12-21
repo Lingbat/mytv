@@ -3,6 +3,7 @@ import type { Env } from "../env";
 import { HttpError, json, requireMethod } from "../lib/http";
 import { requireAuth } from "../lib/session";
 import { requirePrivateGrant } from "../lib/privacy";
+import { derivePrivacyGrantBinding } from "../lib/privacy-binding";
 import { readTextLimited } from "../lib/upstream";
 
 import { disabledSources } from "../lib/provider-settings";
@@ -169,11 +170,19 @@ export type Film=NonNullable<ReturnType<typeof normalize>>;
  * rewrite it to the same-origin, grant-checked, no-store proxy. Ordinary
  * browsing keeps the original artwork URLs unchanged.
  */
-function rewritePrivateArtwork<T extends {id:string;pic?:string;backdrop?:string}>(item:T,sourceId:string):T{
-  if(!sourceId)return item;
-  const pic=typeof item.pic==="string"&&item.pic ? privateImageProxyUrl(sourceId,item.id,item.pic) : item.pic;
-  const backdrop=typeof item.backdrop==="string"&&item.backdrop ? privateImageProxyUrl(sourceId,item.id,item.backdrop) : item.backdrop;
-  return {...item,pic,backdrop};
+async function rewritePrivateArtwork<T extends {id:string;pic?:string;backdrop?:string}>(
+  env: Env,
+  item: T,
+  sourceId: string,
+  grantBinding: string,
+): Promise<T> {
+  const pic = typeof item.pic === "string" && item.pic
+    ? await privateImageProxyUrl(env, {sourceId, filmId: item.id, kind: "pic", url: item.pic, grantBinding})
+    : item.pic;
+  const backdrop = typeof item.backdrop === "string" && item.backdrop
+    ? await privateImageProxyUrl(env, {sourceId, filmId: item.id, kind: "backdrop", url: item.backdrop, grantBinding})
+    : item.backdrop;
+  return {...item, pic, backdrop};
 }
 function privateArtworkSourceId(source:Catalogue):string{
   return typeof source==="string" ? "" : source.id;
@@ -312,7 +321,7 @@ async function sourceDirectory(env: Env, privateMode = false) {
   return json({sources: entries.map(row => ({...row, adapter: "maccms", capabilities}))});
 }
 
-async function browseSource(source: Catalogue, params: URLSearchParams, privateMode = false) {
+async function browseSource(env: Env, source: Catalogue, params: URLSearchParams, privateMode = false, privateGrantBinding = "") {
   const category = params.get("category") || "";
   const keyword = (params.get("q") || "").trim().slice(0, 50);
   const page = Number(params.get("page") ?? 1);
@@ -339,10 +348,14 @@ async function browseSource(source: Catalogue, params: URLSearchParams, privateM
     return json({categories, list: [], more: false, partial: true, listingUnavailable: true});
   }
   const sourceId = privateArtworkSourceId(source);
-  const cards = result.list
-    .filter(film => (keyword && (!categories.length || film.typeId === null)) || allowed.has(String(film.typeId)))
-    .map(summary)
-    .map(card => privateMode ? rewritePrivateArtwork(card, sourceId) : card);
+  const cards = await Promise.all(
+    result.list
+      .filter(film => (keyword && (!categories.length || film.typeId === null)) || allowed.has(String(film.typeId)))
+      .map(summary)
+      .map(async card => privateMode
+        ? rewritePrivateArtwork(env, card, sourceId, privateGrantBinding)
+        : card),
+  );
   return json({categories, list: discover(cards, params), more: page < 200 && page < result.pages, partial: false});
 }
 
@@ -363,10 +376,11 @@ export async function vodRoutes(request:Request,env:Env,path:string){
   const auth=await requireAuth(request,env);
   const p=new URL(request.url).searchParams;
   if(path===PRIVATE_IMAGE_PATH) {
-    // The grant check happens before parameter/source validation so locked
+    // The grant check happens before token/source validation so locked
     // users learn nothing about private sources or artwork URLs.
-    await requirePrivateGrant(env,auth);
-    const target=await validatePrivateImageRequest(p,async sourceId=>{
+    const grantId=await requirePrivateGrant(env,auth);
+    const grantBinding=await derivePrivacyGrantBinding(env,grantId);
+    const target=await validatePrivateImageRequest(env,p,grantBinding,async (sourceId:string)=>{
       try{
         const resolved=await resolveCatalogue(sourceId,env,true);
         return typeof resolved!=="string";
@@ -375,12 +389,14 @@ export async function vodRoutes(request:Request,env:Env,path:string){
     return fetchPrivateImage(target);
   }
   const privateMode=parsePrivateFlag(p);
+  let privateGrantBinding="";
   if(path==="/api/vod/sources") {
     if(privateMode) await requirePrivateGrant(env,auth);
     return sourceDirectory(env, privateMode);
   }
   if(privateMode) {
-    await requirePrivateGrant(env,auth);
+    const grantId=await requirePrivateGrant(env,auth);
+    privateGrantBinding=await derivePrivacyGrantBinding(env,grantId);
     if(!p.has("source")) {
       throw new HttpError(400,"private_source_required","隐私专区只支持指定来源浏览、搜索和详情");
     }
@@ -394,7 +410,7 @@ export async function vodRoutes(request:Request,env:Env,path:string){
         [id, seed].some(value => value !== null && !value.startsWith(key + "-"))) {
       throw new HttpError(400, "bad_vod", "片源与影片编号不一致");
     }
-    if (!id && !seed) return browseSource(await resolveCatalogue(key, env, privateMode), p, privateMode);
+    if (!id && !seed) return browseSource(env, await resolveCatalogue(key, env, privateMode), p, privateMode, privateGrantBinding);
   } else if (p.has("category")) {
     throw new HttpError(400, "bad_category", "请先选择片源");
   }
@@ -402,12 +418,17 @@ export async function vodRoutes(request:Request,env:Env,path:string){
     const film=await one(seed,env,privateMode);
     const list=await related(film,env,privateMode);
     const sourceId=privateMode ? film.sourceId : "";
-    return json({list:privateMode ? list.map(card=>rewritePrivateArtwork(card,sourceId)) : list,more:false});
+    const cards=privateMode
+      ? await Promise.all(list.map(card=>rewritePrivateArtwork(env,card,sourceId,privateGrantBinding)))
+      : list;
+    return json({list:cards,more:false});
   }
   if(id){
     const film=await one(id,env,privateMode);
     const {items,...detail}=film;
-    const payload=privateMode ? rewritePrivateArtwork(detail,detail.sourceId) : detail;
+    const payload=privateMode
+      ? await rewritePrivateArtwork(env,detail,detail.sourceId,privateGrantBinding)
+      : detail;
     return json({...payload,episodes:items.map(x=>x.label),related:[]});
   }
   const q=(p.get("q")||"").trim().slice(0,50);

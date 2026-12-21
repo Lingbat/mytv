@@ -1,34 +1,62 @@
+import type { Env } from "../env";
 import { HttpError } from "./http";
-import { assertSafeUrl } from "./safe-fetch";
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  hmacSha256,
+  timingSafeEqual,
+  timingSafeEqualText,
+} from "./crypto";
+import { isPrivacyGrantBinding } from "./privacy-binding";
+import { assertSafeUrl, validateSourceUrl } from "./safe-fetch";
 
 /**
  * Same-origin artwork proxy for the VOD privacy zone.
  *
- * The browser must never fetch private posters directly from an upstream CDN:
- * that would expose the user's IP/cookies, bypass the PIN grant and let the
- * response land in the ordinary HTTP cache. This proxy requires a logged-in
- * session plus a live private grant (enforced by the route), verifies that the
- * film belongs to a currently private source, accepts only public HTTPS image
- * URLs, enforces an allowlisted raster content type and a bounded size, and
- * always returns `Cache-Control: no-store`. Errors never echo the upstream URL.
+ * The browser never receives an upstream artwork URL that it can fetch
+ * directly, nor can it supply an arbitrary URL to this endpoint. Private
+ * `/api/vod` responses embed a server-issued HMAC token binding the live
+ * privacy grant, source id, film id, artwork kind and normalized upstream URL.
+ * The proxy requires a logged-in session and live private grant (enforced by
+ * the route), verifies the token, re-checks that the source is still private,
+ * resolves DNS with fresh fail-closed DoH, requires HTTP 200, validates the raster
+ * magic bytes against the declared MIME type, and enforces a bounded size.
+ * Responses are always `Cache-Control: no-store`. Errors never echo URLs.
  */
 
 export const PRIVATE_IMAGE_PATH = "/api/vod/image/private";
 export const MAX_PRIVATE_IMAGE_BYTES = 4 * 1024 * 1024;
+export const PRIVATE_IMAGE_TOKEN_TTL_MS = 10 * 60 * 1000;
 const PRIVATE_IMAGE_TIMEOUT_MS = 8000;
+const MAX_PRIVATE_IMAGE_URL_LENGTH = 2048;
+const MAX_PRIVATE_IMAGE_TOKEN_LENGTH = 4096;
 const SOURCE_ID_PATTERN = /^[xyz][a-z]$/;
-const ALLOWED_IMAGE_TYPES = new Set([
+const FILM_SEQUENCE_PATTERN = /^\d{1,10}$/;
+const TOKEN_PART_PATTERN = /^[A-Za-z0-9_-]+$/;
+const PRIVATE_IMAGE_TOKEN_DOMAIN = "mytv-private-image-token-v1:";
+
+export type PrivateImageKind = "pic" | "backdrop";
+export type RasterImageType =
+  | "image/jpeg"
+  | "image/png"
+  | "image/gif"
+  | "image/webp"
+  | "image/avif";
+const ALLOWED_IMAGE_TYPES = new Set<RasterImageType>([
   "image/jpeg",
   "image/png",
-  "image/webp",
   "image/gif",
+  "image/webp",
   "image/avif",
 ]);
+const ALLOWED_KINDS = new Set<PrivateImageKind>(["pic", "backdrop"]);
 
 export interface PrivateImageTarget {
   sourceId: string;
   filmId: string;
+  kind: PrivateImageKind;
   url: URL;
+  expiresAt?: number;
 }
 
 export interface PrivateImageDeps {
@@ -36,74 +64,155 @@ export interface PrivateImageDeps {
   timeoutMs?: number;
 }
 
-function badImage(): HttpError {
-  return new HttpError(400, "bad_image", "图片参数无效");
-}
-
-function imageFailed(): HttpError {
-  return new HttpError(502, "image_unavailable", "图片暂时无法加载，请稍后重试");
-}
-
-function privateSourceLocked(): HttpError {
-  return new HttpError(403, "private_source_locked", "隐私片源已锁定或不再开放");
-}
-
-async function cancelBody(response: Response): Promise<void> {
-  try {
-    await response.body?.cancel();
-  } catch {
-    // The upstream body may already be unusable; the response stays generic.
-  }
-}
-
-/** Build the same-origin URL returned in private /api/vod artwork fields. */
-export function privateImageProxyUrl(sourceId: string, filmId: string, url: string): string {
-  if (!url || !SOURCE_ID_PATTERN.test(sourceId) || !filmId) return "";
-  const params = new URLSearchParams({ private: "1", source: sourceId, id: filmId, url });
-  return PRIVATE_IMAGE_PATH + "?" + params.toString();
-}
-
-/**
- * Validate query parameters, the current private source and URL safety before
- * any upstream request. `isPrivateSource` resolves the live source policy.
- */
-export async function validatePrivateImageRequest(
-  params: URLSearchParams,
-  isPrivateSource: (sourceId: string) => Promise<boolean>,
-): Promise<PrivateImageTarget> {
-  if (params.getAll("private").length !== 1 || params.get("private") !== "1") throw badImage();
-  const sourceId = params.get("source") ?? "";
-  const filmId = params.get("id") ?? "";
-  const urlValues = params.getAll("url");
-  if (!SOURCE_ID_PATTERN.test(sourceId) || urlValues.length !== 1 || !filmId) throw badImage();
-  if (!new RegExp(`^${sourceId}-\\d{1,10}$`).test(filmId)) throw badImage();
-  if (!(await isPrivateSource(sourceId))) throw privateSourceLocked();
-
-  const rawUrl = urlValues[0];
-  if (!rawUrl || rawUrl.length > 2048 || /[\u0000-\u0020\u007f]/.test(rawUrl)) throw badImage();
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw badImage();
-  }
+export async function privateImageProxyUrl(
+  env: Pick<Env, "SIGNING_SECRET">,
+  input: {
+    sourceId: string;
+    filmId: string;
+    kind: PrivateImageKind;
+    url: string;
+    grantBinding: string;
+    now?: number;
+    ttlMs?: number;
+  },
+): Promise<string> {
   if (
-    parsed.protocol !== "https:" ||
-    parsed.username ||
-    parsed.password ||
-    (parsed.port && parsed.port !== "443")
+    !SOURCE_ID_PATTERN.test(input.sourceId) ||
+    !matchesFilmSource(input.sourceId, input.filmId) ||
+    !ALLOWED_KINDS.has(input.kind)
+  ) {
+    return "";
+  }
+  const normalized = normalizePrivateImageUrl(input.url);
+  if (!normalized) return "";
+  if (!isPrivacyGrantBinding(input.grantBinding)) {
+    throw new Error("invalid_private_image_grant_binding");
+  }
+  const now = input.now ?? Date.now();
+  const requestedTtl = input.ttlMs ?? PRIVATE_IMAGE_TOKEN_TTL_MS;
+  if (!Number.isFinite(requestedTtl) || requestedTtl <= 0) {
+    throw new Error("invalid_private_image_token_ttl");
+  }
+  const expiresAt = now + Math.min(requestedTtl, PRIVATE_IMAGE_TOKEN_TTL_MS);
+  const payloadPart = bytesToBase64Url(
+    new TextEncoder().encode(JSON.stringify({
+      v: 1,
+      s: input.sourceId,
+      f: input.filmId,
+      k: input.kind,
+      u: normalized.href,
+      g: input.grantBinding,
+      e: expiresAt,
+    })),
+  );
+  const signature = await signTokenPayload(env, payloadPart);
+  return PRIVATE_IMAGE_PATH + "?token=" + encodeURIComponent(payloadPart + "." + signature);
+}
+
+export async function verifyPrivateImageToken(
+  env: Pick<Env, "SIGNING_SECRET">,
+  token: string,
+  expectedGrantBinding: string,
+  now = Date.now(),
+): Promise<PrivateImageTarget> {
+  if (!isPrivacyGrantBinding(expectedGrantBinding)) throw grantStale();
+  if (
+    typeof token !== "string" ||
+    !token ||
+    token.length > MAX_PRIVATE_IMAGE_TOKEN_LENGTH
   ) {
     throw badImage();
   }
-  let safe: URL;
+  const dot = token.indexOf(".");
+  if (dot <= 0 || dot !== token.lastIndexOf(".")) throw badImage();
+  const payloadPart = token.slice(0, dot);
+  const signaturePart = token.slice(dot + 1);
+  if (!TOKEN_PART_PATTERN.test(payloadPart) || !TOKEN_PART_PATTERN.test(signaturePart)) {
+    throw badImage();
+  }
+  let suppliedSignature: Uint8Array;
   try {
-    // Public HTTPS only: rejects localhost/private/link-local addresses and
-    // hosts that DNS-resolve to them. Wrapped so no upstream URL is echoed.
-    safe = await assertSafeUrl(parsed.href, true);
+    suppliedSignature = base64UrlToBytes(signaturePart);
+    // Reject non-canonical trailing base64 bits; otherwise changing the final
+    // character (for example A -> B) could decode to the same 32-byte HMAC.
+    if (bytesToBase64Url(suppliedSignature) !== signaturePart) throw badImage();
   } catch {
     throw badImage();
   }
-  return { sourceId, filmId, url: safe };
+  const expectedSignature = base64UrlToBytes(await signTokenPayload(env, payloadPart));
+  if (!timingSafeEqual(suppliedSignature, expectedSignature)) throw badImage();
+
+  let claims: unknown;
+  try {
+    const bytes = base64UrlToBytes(payloadPart);
+    if (bytesToBase64Url(bytes) !== payloadPart) throw badImage();
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    claims = JSON.parse(text);
+  } catch {
+    throw badImage();
+  }
+  if (!claims || typeof claims !== "object" || Array.isArray(claims)) throw badImage();
+  const c = claims as Record<string, unknown>;
+  if (
+    c.v !== 1 ||
+    typeof c.s !== "string" ||
+    typeof c.f !== "string" ||
+    typeof c.k !== "string" ||
+    typeof c.u !== "string" ||
+    typeof c.g !== "string" ||
+    typeof c.e !== "number" ||
+    !Number.isSafeInteger(c.e) ||
+    !SOURCE_ID_PATTERN.test(c.s) ||
+    !matchesFilmSource(c.s, c.f) ||
+    !ALLOWED_KINDS.has(c.k as PrivateImageKind) ||
+    !isPrivacyGrantBinding(c.g)
+  ) {
+    throw badImage();
+  }
+  if (c.e <= now) throw badImage();
+  const normalized = normalizePrivateImageUrl(c.u);
+  if (!normalized || normalized.href !== c.u) throw badImage();
+  if (!(await timingSafeEqualText(c.g, expectedGrantBinding))) throw grantStale();
+  return {
+    sourceId: c.s,
+    filmId: c.f,
+    kind: c.k as PrivateImageKind,
+    url: normalized,
+    expiresAt: c.e,
+  };
+}
+
+/**
+ * Validate a private-image proxy request. Only one opaque `token` parameter is
+ * accepted; legacy `source`/`id`/`url` query strings are rejected outright.
+ */
+export async function validatePrivateImageRequest(
+  env: Pick<Env, "SIGNING_SECRET">,
+  params: URLSearchParams,
+  expectedGrantBinding: string,
+  isPrivateSource: (sourceId: string) => Promise<boolean>,
+  now = Date.now(),
+): Promise<PrivateImageTarget> {
+  const keys = [...params.keys()];
+  if (keys.length !== 1 || keys[0] !== "token" || params.getAll("token").length !== 1) {
+    throw badImage();
+  }
+  const verified = await verifyPrivateImageToken(
+    env,
+    params.get("token") ?? "",
+    expectedGrantBinding,
+    now,
+  );
+  if (!(await isPrivateSource(verified.sourceId))) throw privateSourceLocked();
+
+  let safe: URL;
+  try {
+    safe = await assertSafeUrl(verified.url.href, true, { freshDns: true });
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 502) throw imageFailed();
+    throw badImage();
+  }
+  return { ...verified, url: safe };
 }
 
 /** Fetch and buffer one validated private artwork with strict headers. */
@@ -126,12 +235,12 @@ export async function fetchPrivateImage(
     } catch {
       throw imageFailed();
     }
-    if (upstream.status < 200 || upstream.status >= 300) {
+    if (upstream.status !== 200) {
       await cancelBody(upstream);
       throw imageFailed();
     }
-    const contentType = (upstream.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-    if (!ALLOWED_IMAGE_TYPES.has(contentType) || !upstream.body) {
+    const contentType = normalizedImageType(upstream.headers.get("content-type") ?? "");
+    if (!contentType || !ALLOWED_IMAGE_TYPES.has(contentType) || !upstream.body) {
       await cancelBody(upstream);
       throw imageFailed();
     }
@@ -182,6 +291,9 @@ export async function fetchPrivateImage(
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
+    const detected = detectRasterImageType(bytes);
+    if (!detected || detected !== contentType) throw imageFailed();
+
     const headers = new Headers();
     headers.set("content-type", contentType);
     headers.set("cache-control", "no-store");
@@ -193,5 +305,150 @@ export async function fetchPrivateImage(
     return new Response(bytes, { status: 200, headers });
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export function detectRasterImageType(bytes: Uint8Array): RasterImageType | null {
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 6 &&
+    matchesAscii(bytes, 0, "GIF87a")
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 6 &&
+    matchesAscii(bytes, 0, "GIF89a")
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    matchesAscii(bytes, 0, "RIFF") &&
+    matchesAscii(bytes, 8, "WEBP")
+  ) {
+    return "image/webp";
+  }
+  if (bytes.length >= 16 && matchesAscii(bytes, 4, "ftyp")) {
+    const boxSize =
+      ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+    if (boxSize >= 16 && boxSize <= bytes.length) {
+      if (matchesAscii(bytes, 8, "avif") || matchesAscii(bytes, 8, "avis")) {
+        return "image/avif";
+      }
+      for (let offset = 16; offset + 4 <= boxSize; offset += 4) {
+        if (matchesAscii(bytes, offset, "avif") || matchesAscii(bytes, offset, "avis")) {
+          return "image/avif";
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function matchesFilmSource(sourceId: string, filmId: string): boolean {
+  if (!filmId.startsWith(sourceId + "-")) return false;
+  return FILM_SEQUENCE_PATTERN.test(filmId.slice(sourceId.length + 1));
+}
+
+function normalizedImageType(value: string): RasterImageType | "" {
+  const type = value.split(";")[0].trim().toLowerCase();
+  return ALLOWED_IMAGE_TYPES.has(type as RasterImageType) ? (type as RasterImageType) : "";
+}
+
+function normalizePrivateImageUrl(raw: unknown): URL | null {
+  if (
+    typeof raw !== "string" ||
+    !raw ||
+    raw.length > MAX_PRIVATE_IMAGE_URL_LENGTH ||
+    /[\u0000-\u0020\u007f]/.test(raw)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port
+  ) {
+    return null;
+  }
+  parsed.hash = "";
+  try {
+    // Synchronous literal-IP/localhost/host normalization check; DNS is
+    // re-checked fail-closed immediately before the actual image fetch.
+    validateSourceUrl(parsed.href);
+  } catch {
+    return null;
+  }
+  return parsed.href.length <= MAX_PRIVATE_IMAGE_URL_LENGTH ? parsed : null;
+}
+
+function matchesAscii(bytes: Uint8Array, offset: number, text: string): boolean {
+  if (offset < 0 || offset + text.length > bytes.length) return false;
+  for (let index = 0; index < text.length; index += 1) {
+    if (bytes[offset + index] !== text.charCodeAt(index)) return false;
+  }
+  return true;
+}
+
+async function signTokenPayload(
+  env: Pick<Env, "SIGNING_SECRET">,
+  payloadPart: string,
+): Promise<string> {
+  if (!env.SIGNING_SECRET) {
+    throw new HttpError(503, "server_not_configured", "服务端未配置播放签名密钥，请联系管理员");
+  }
+  const mac = await hmacSha256(env.SIGNING_SECRET, PRIVATE_IMAGE_TOKEN_DOMAIN + payloadPart);
+  return bytesToBase64Url(mac);
+}
+
+function badImage(): HttpError {
+  return new HttpError(400, "bad_image", "图片参数无效");
+}
+
+function imageFailed(): HttpError {
+  return new HttpError(502, "image_unavailable", "图片暂时无法加载，请稍后重试");
+}
+
+function privateSourceLocked(): HttpError {
+  return new HttpError(403, "private_source_locked", "隐私片源已锁定或不再开放");
+}
+
+function grantStale(): HttpError {
+  return new HttpError(403, "privacy_grant_stale", "隐私授权已失效，请重新输入 PIN 解锁");
+}
+
+async function cancelBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The upstream body may already be unusable; the response stays generic.
   }
 }

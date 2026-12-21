@@ -683,7 +683,10 @@ export function mountPrivateVod(options = {}) {
 
   function setRemoteGate() {
     try {
-      const blocked = privateActive || (state.pinSet && !isAuthorized());
+      // Only the private view is remote-blocked. Locked private DOM is removed
+      // by clearPrivateDom(); an ordinary /vod player stays controllable even
+      // when a PIN is configured and currently locked.
+      const blocked = privateActive;
       if (blocked) {
         root.dataset.mytvRemoteGate = 'blocked';
         zone.dataset.remoteBlocked = '1';
@@ -1111,15 +1114,22 @@ export function mountPrivateVod(options = {}) {
 
   function privatePosterUrl(item) {
     const pic = typeof item.pic === 'string' ? item.pic : '';
-    if (!pic) return '';
-    // The Worker returns a same-origin proxy path in private /api/vod responses.
-    // Older/mocked responses may still carry an HTTPS URL: wrap it in the
-    // same-origin proxy instead of ever assigning it directly to <img>.
-    if (pic.startsWith('/api/vod/image/private?')) return pic;
-    if (!/^https:\/\//i.test(pic) || !selectedSource || typeof item.id !== 'string') return '';
-    return '/api/vod/image/private?' + new URLSearchParams({
-      private: '1', source: selectedSource, id: item.id, url: pic,
-    }).toString();
+    if (!pic || /[\u0000-\u0020\u007f]/.test(pic)) return '';
+    // Private /api/vod returns a server-signed opaque proxy URL. The browser
+    // never mints proxy URLs or accepts a raw third-party image address; a
+    // legacy/mocked HTTPS URL is suppressed instead of being assigned to <img>.
+    if (!pic.startsWith('/api/vod/image/private?')) return '';
+    try {
+      const parsed = new URL(pic, 'https://mytv.invalid');
+      const keys = [...parsed.searchParams.keys()];
+      if (parsed.origin !== 'https://mytv.invalid' ||
+          parsed.pathname !== '/api/vod/image/private' ||
+          parsed.hash ||
+          keys.length !== 1 || keys[0] !== 'token' ||
+          parsed.searchParams.getAll('token').length !== 1 ||
+          !parsed.searchParams.get('token')) return '';
+      return parsed.pathname + parsed.search;
+    } catch { return ''; }
   }
 
   function posterNode(item) {

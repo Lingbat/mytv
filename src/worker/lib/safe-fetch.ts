@@ -309,7 +309,7 @@ export function validateSourceUrl(raw: string): URL {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Best-effort DoH check                                                      */
+/* Fail-closed DoH check                                                      */
 /* -------------------------------------------------------------------------- */
 
 interface DnsCacheEntry {
@@ -400,8 +400,8 @@ function dnsUnavailable(): HttpError {
  * hostname with no public A/AAAA answer. A successful empty answer for one
  * family is allowed only when the other family produced a public address.
  */
-async function hostnameResolvesToBlocked(host: string): Promise<boolean> {
-  const cached = dnsCache.get(host);
+async function hostnameResolvesToBlocked(host: string, useCache = true): Promise<boolean> {
+  const cached = useCache ? dnsCache.get(host) : undefined;
   if (cached && cached.expiresAt > Date.now()) return cached.blocked;
   const results = await Promise.all([fetchDoHJson(host, "A"), fetchDoHJson(host, "AAAA")]);
   const states: DohAnswerState[] = [
@@ -409,14 +409,22 @@ async function hostnameResolvesToBlocked(host: string): Promise<boolean> {
     classifyDohAnswer(results[1], "AAAA"),
   ];
   if (states.includes("blocked")) {
-    cacheDns(host, true);
+    if (useCache) cacheDns(host, true);
     return true;
   }
   if (states.includes("unavailable")) throw dnsUnavailable();
   if (states.every((state) => state === "empty")) throw dnsUnavailable();
   if (!states.includes("allowed")) throw dnsUnavailable();
-  cacheDns(host, false);
+  if (useCache) cacheDns(host, false);
   return false;
+}
+
+export interface SafeUrlOptions {
+  /**
+   * Bypass the DNS result cache. High-privilege one-off fetches use this so a
+   * previously allowed hostname cannot hide a later private/reserved answer.
+   */
+  freshDns?: boolean;
 }
 
 /**
@@ -424,12 +432,16 @@ async function hostnameResolvesToBlocked(host: string): Promise<boolean> {
  * Throws HttpError(400) for restricted destinations and HttpError(502) when
  * DNS cannot prove that a hostname resolves to a public address.
  */
-export async function assertSafeUrl(raw: string, httpsOnly = false): Promise<URL> {
+export async function assertSafeUrl(
+  raw: string,
+  httpsOnly = false,
+  options: SafeUrlOptions = {},
+): Promise<URL> {
   const url = validateSourceUrl(raw);
   if (httpsOnly && url.protocol !== "https:") throw unsafeUrl("订阅地址和重定向仅支持 HTTPS");
   const classified = classifyHost(url.hostname);
   if (classified.kind === "name") {
-    const blocked = await hostnameResolvesToBlocked(classified.host);
+    const blocked = await hostnameResolvesToBlocked(classified.host, !options.freshDns);
     if (blocked) {
       throw unsafeUrl("远程源域名解析到了本机、内网或保留 IP 地址，已拒绝访问");
     }

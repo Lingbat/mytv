@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { M3U8Parser } from "hls.js";
 import { guessHlsKindHint, looksLikeHlsPlaylist, rewriteHlsPlaylist } from "../../src/worker/lib/hls";
 
 const BASE = "https://cdn.example/final/path/master.m3u8";
@@ -41,6 +42,60 @@ describe("HLS playlist rewriting", () => {
     expect(seen).toContain("https://keys.example/key.bin");
     expect(out).toContain("\r\n");
     expect(seen).toHaveLength(6);
+  });
+
+  it("fails closed on every hls.js-compatible inline tag position and real M3U8Parser sees no external URI", async () => {
+    const rawSteering = [
+      "#EXTM3U",
+      "#x#EXT-X-CONTENT-STEERING:SERVER-URI=https://evil.example/steer",
+      "#EXT-X-STREAM-INF:BANDWIDTH=100000",
+      "variant.m3u8",
+      "",
+    ].join("\n");
+    // Prove the parser differential exists in real hls.js before exercising the fix.
+    expect(M3U8Parser.parseMasterPlaylist(rawSteering, BASE).contentSteering?.uri)
+      .toBe("https://evil.example/steer");
+
+    const inlineTags = [
+      "#x#EXT-X-CONTENT-STEERING:SERVER-URI=https://evil.example/steer",
+      "leading text #EXT-X-CONTENT-STEERING:SERVER-URI=https://evil.example/steer",
+      "  #EXT-X-CONTENT-STEERING:SERVER-URI=https://evil.example/steer",
+      '#x#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",URI="https://evil.example/a.m3u8"',
+      'junk#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI="https://evil.example/i.m3u8"',
+      '#x#EXT-X-KEY:METHOD=AES-128,URI="https://evil.example/key.bin"',
+      '#EXT-X-DATERANGE:ID="x",X-ASSET-URI="https://safe.example/x.m3u8",#EXT-X-CONTENT-STEERING:SERVER-URI=https://evil.example/steer',
+      "https://cdn.example/seg.ts?next=#EXT-X-CONTENT-STEERING:SERVER-URI=https://evil.example/steer",
+      "#x#EXT-X-ENDLIST",
+    ];
+    for (const inline of inlineTags) {
+      const playlist = [
+        "#EXTM3U",
+        inline,
+        "#EXT-X-STREAM-INF:BANDWIDTH=100000",
+        "variant.m3u8",
+        "",
+      ].join("\n");
+      await expect(rewriteHlsPlaylist(playlist, BASE, async () => "/p/child"), inline)
+        .rejects.toThrow("misplaced_hls_tag");
+    }
+
+    const safeSource = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",URI="https://audio.example/a.m3u8"',
+      '#EXT-X-CONTENT-STEERING:SERVER-URI="https://steer.example/steer.json"',
+      "#EXT-X-STREAM-INF:BANDWIDTH=100000",
+      "variant.m3u8",
+      "",
+    ].join("\n");
+    let child = 0;
+    const safeOut = await rewriteHlsPlaylist(safeSource, BASE, async () => `/p/child-${++child}`);
+    const parsedMaster = M3U8Parser.parseMasterPlaylist(safeOut, "https://mytv.invalid/");
+    expect(parsedMaster.contentSteering?.uri).toBe("https://mytv.invalid/p/child-2");
+    expect(parsedMaster.contentSteering?.uri).not.toContain("steer.example");
+    const parsedMedia = M3U8Parser.parseMasterPlaylistMedia(safeOut, "https://mytv.invalid/", parsedMaster);
+    expect(parsedMedia.AUDIO?.[0]?.url).toBe("https://mytv.invalid/p/child-1");
+    expect(parsedMedia.AUDIO?.[0]?.url).not.toContain("audio.example");
+    expect(parsedMaster.levels[0]?.url).toBe("https://mytv.invalid/p/child-3");
   });
 
   it("rewrites quoted and unquoted hls.js URI attributes, including SERVER-URI and X-ASSET-*", async () => {

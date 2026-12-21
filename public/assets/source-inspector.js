@@ -82,7 +82,7 @@ export function fillVodCandidate(root, candidate = {}) {
   return '';
 }
 
-function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod }) {
+function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugin }) {
   const el = id => root.querySelector('#inspect-' + id);
   const form = el('form'), input = el('input'), submit = el('submit');
   const back = el('back'), error = el('error'), result = el('result');
@@ -152,6 +152,9 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod }) {
         } else if (entry.kind === 'hpp') {
           // A list item opens one read-only plugin declaration. A single-plugin
           // result points back to itself, so it never gets a loop button.
+          if (fillPlugin && entry.url && entry.mature !== true) {
+            action('填入插件表单', () => message(fillPlugin({...entry, version:entry.version || /插件版本\s+([0-9.]+)/.exec(entry.reason)?.[1]})));
+          }
           const alreadyVisited = trail.some(page => page.value === entry.url || page.data.rawUrl === entry.url);
           if (!data.singlePlugin && entry.url && !alreadyVisited) {
             action('查看插件', () => inspect(entry.url, true));
@@ -823,7 +826,9 @@ export function mountSourceInspector(root, options = {}) {
   const fillVod = typeof options.fillVod === 'function'
     ? options.fillVod
     : candidate => fillVodCandidate(root, candidate);
-  mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod });
-  mountVodSources(root, { h, apiRequest });
-  mountSubscriptions(root, { h, apiRequest, fillVod, fillLive });
+  const {fillPlugin} = options;
+  mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugin });
+  const dispose = mountVodSources(root, { h, apiRequest });
+  const subscriptions = mountSubscriptions(root, { h, apiRequest, fillVod, fillLive, fillPlugin });
+  return () => { dispose?.(); if (typeof subscriptions === 'function') subscriptions(); };
 }

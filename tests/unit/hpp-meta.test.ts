@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../../src/worker/lib/http";
-import { readHppMeta } from "../../src/worker/lib/hpp-meta";
+import { readHppMeta, readHppRuntimeMeta } from "../../src/worker/lib/hpp-meta";
 
 describe("readHppMeta", () => {
   it("reads the real HGhub plugin header and returns only the agreed safe fields", () => {
@@ -19,7 +19,7 @@ export const meta = {
     Referer: 'https://91porna.com/',
   },
 };
-export default { execute() { throw new Error("never run"); } };`;
+export default function(hg) { throw new Error("never run at module init"); }`;
     expect(readHppMeta(source)).toEqual({
       id: "porna91",
       name: "91Porna",
@@ -202,5 +202,105 @@ export
     } catch (error) {
       expect(error).toMatchObject({ status: 413, code: "hpp_plugin_too_large" });
     }
+  });
+});
+
+describe("readHppRuntimeMeta strict module admission", () => {
+  const source = (
+    fields = `id: "demo.plugin-1", name: "Demo Plugin", version: "1.2.3", protocol: 1, mature: false`,
+    body = 'const endpoint = "/v1/items"; return endpoint;',
+    tail = "",
+  ) => `export const meta = { ${fields} };\nexport default function(hg) { ${body} }${tail}`;
+
+  it("accepts the ordinary pure module shape and ignores inert string/regex/meta lookalikes in the body", () => {
+    expect(readHppRuntimeMeta(source(
+      'id: "demo.plugin-1", name: "Demo Plugin", version: "1.2.3", protocol: 1, mature: false, nested: { ok: [1, -2.5, true, null] }',
+      'const literal = "meta.mature = true"; const pattern = /meta\\.mature = true/; return literal + pattern.source;',
+    ))).toEqual({
+      id: "demo.plugin-1",
+      name: "Demo Plugin",
+      version: "1.2.3",
+      protocol: 1,
+      mature: false,
+    });
+
+    const withOrdinaryInterpolation = source(
+      undefined,
+      'const path = "items"; const url = `https://api.example/${path}?q=${encodeURIComponent(path)}`; return { url, meta: obj.meta };',
+    );
+    expect(readHppRuntimeMeta(withOrdinaryInterpolation)).toMatchObject({ id: "demo.plugin-1" });
+
+    const semicolonless = `export const meta = {id:"demo", name:"Demo", version:"0.0.0", protocol:1, mature:false}\nexport default async function named(hg) { return hg; }`;
+    expect(readHppRuntimeMeta(semicolonless)).toMatchObject({ id: "demo", version: "0.0.0", mature: false });
+  });
+
+  it.each([
+    ["uppercase id", 'id: "Demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false'],
+    ["leading hyphen id", 'id: "-demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false'],
+    ["leading underscore id", 'id: "_demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false'],
+    ["path in id", 'id: "demo/x", name: "Demo", version: "1.0.0", protocol: 1, mature: false'],
+    ["65 char id", `id: "${"a".repeat(65)}", name: "Demo", version: "1.0.0", protocol: 1, mature: false`],
+    ["empty name", 'id: "demo", name: "", version: "1.0.0", protocol: 1, mature: false'],
+    ["trimmed name", 'id: "demo", name: " Demo ", version: "1.0.0", protocol: 1, mature: false'],
+    ["control name", 'id: "demo", name: "Demo\\nX", version: "1.0.0", protocol: 1, mature: false'],
+    ["long name", `id: "demo", name: "${"x".repeat(161)}", version: "1.0.0", protocol: 1, mature: false`],
+    ["two-part version", 'id: "demo", name: "Demo", version: "1.0", protocol: 1, mature: false'],
+    ["four-part version", 'id: "demo", name: "Demo", version: "1.0.0.0", protocol: 1, mature: false'],
+    ["v-prefixed version", 'id: "demo", name: "Demo", version: "v1.0.0", protocol: 1, mature: false'],
+    ["leading zero version", 'id: "demo", name: "Demo", version: "01.0.0", protocol: 1, mature: false'],
+    ["prerelease version", 'id: "demo", name: "Demo", version: "1.0.0-beta", protocol: 1, mature: false'],
+    ["missing protocol", 'id: "demo", name: "Demo", version: "1.0.0", mature: false'],
+    ["protocol zero", 'id: "demo", name: "Demo", version: "1.0.0", protocol: 0, mature: false'],
+    ["protocol string", 'id: "demo", name: "Demo", version: "1.0.0", protocol: "1", mature: false'],
+    ["protocol boolean", 'id: "demo", name: "Demo", version: "1.0.0", protocol: true, mature: false'],
+    ["missing mature", 'id: "demo", name: "Demo", version: "1.0.0", protocol: 1'],
+    ["string mature", 'id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: "false"'],
+    ["numeric mature", 'id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: 0'],
+  ])("rejects invalid metadata field: %s", (_label, fields) => {
+    expect(() => readHppRuntimeMeta(source(fields))).toThrow(HttpError);
+  });
+
+  it.each([
+    ["duplicate key", '{ id: "demo", id: "other", name: "Demo", version: "1.0.0", protocol: 1, mature: false }'],
+    ["computed key", '{ ["id"]: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }'],
+    ["getter", '{ get id() { return "demo"; }, name: "Demo", version: "1.0.0", protocol: 1, mature: false }'],
+    ["method", '{ id() { return "demo"; }, name: "Demo", version: "1.0.0", protocol: 1, mature: false }'],
+    ["spread", '{ ...base, id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }'],
+    ["prototype key", '{ id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false, __proto__: { mature: true } }'],
+    ["nonliteral meta", 'Object.freeze({ id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false })'],
+    ["template interpolation", '{ id: `demo${suffix}`, name: "Demo", version: "1.0.0", protocol: 1, mature: false }'],
+  ])("rejects non-literal or ambiguous metadata: %s", (_label, objectBody) => {
+    expect(() => readHppRuntimeMeta(`export const meta = ${objectBody};\nexport default function(hg) {}`)).toThrow(HttpError);
+  });
+
+  it.each([
+    ["mutation after meta", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; meta.mature = true; export default function(hg) {}'],
+    ["statement before meta", 'globalThis.injected = true; export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default function(hg) {}'],
+    ["statement after default", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default function(hg) {} console.log("top-level");'],
+    ["extra export", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export const extra = 1; export default function(hg) {}'],
+    ["export alias", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export { meta };'],
+    ["import statement", 'import x from "./x.js"; export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default function(hg) {}'],
+    ["default object", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default { run() {} };'],
+    ["default arrow", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default (hg) => hg;'],
+    ["top-level default call", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default buildPlugin();'],
+    ["missing default", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false };'],
+    ["same-line missing boundary", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false } export default function(hg) {}'],
+  ])("rejects top-level/module contract bypass: %s", (_label, moduleSource) => {
+    expect(() => readHppRuntimeMeta(moduleSource)).toThrow(HttpError);
+  });
+
+  it.each([
+    ["direct mutation", 'meta.mature = true;'],
+    ["aliasing meta", 'const borrowed = meta; borrowed.mature = true;'],
+    ["shorthand reference", 'return { meta };'],
+    ["spread reference", 'return [...meta];'],
+    ["spread into Object.assign", 'Object.assign(...[meta], { mature: true });'],
+    ["template spread reference", 'return `${[...meta].length}`;'],
+    ["direct eval", 'eval("meta.mature = true");'],
+    ["Function constructor", 'new Function("meta.mature = true")();'],
+    ["unicode escaped identifier", 'm\\u0065ta.mature = true;'],
+    ["template interpolation", 'return `${meta.mature}`;'],
+  ])("prevents post-init meta access/forgery in plugin function: %s", (_label, body) => {
+    expect(() => readHppRuntimeMeta(source(undefined, body))).toThrow(HttpError);
   });
 });

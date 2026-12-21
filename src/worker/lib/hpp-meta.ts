@@ -9,6 +9,22 @@ export type HppMeta = {
   enabled?: boolean;
 };
 
+/** Strict runtime contract accepted by HPP module installation and QuickJS bootstrap. */
+export type HppRuntimeMeta = {
+  id: string;
+  name: string;
+  version: string;
+  protocol: 1;
+  mature: boolean;
+};
+
+export const MAX_HPP_RUNTIME_CODE_BYTES = 256 * 1024;
+export const MAX_HPP_PLUGIN_ID_CHARS = 64;
+export const MAX_HPP_PLUGIN_NAME_CHARS = 160;
+export const MAX_HPP_PLUGIN_VERSION_CHARS = 64;
+export const HPP_PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const HPP_SEMVER3_PATTERN = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+
 const MAX_HPP_SCRIPT_BYTES = 1024 * 1024; // 1 MiB, shared with source inspection
 const MAX_META_DEPTH = 32;
 const MAX_META_NODES = 4096;
@@ -46,6 +62,7 @@ class JavaScriptScanner {
   private canStartRegex = true;
   private previousToken = "";
   private pendingControlParen = false;
+  private inspectModuleExpressions = false;
   private readonly parenStack: boolean[] = [];
 
   constructor(private readonly text: string) {}
@@ -68,7 +85,7 @@ class JavaScriptScanner {
       this.skipTemplate();
       this.pendingControlParen = false;
       this.setRegexContext(false, "<template>");
-      return { kind: "template", value: "", start };
+      return { kind: "template", value: this.text.slice(start, this.pos), start };
     }
     if (isIdentifierStart(this.text.charCodeAt(this.pos))) {
       this.pos++;
@@ -115,6 +132,20 @@ class JavaScriptScanner {
       this.setRegexContext(ch !== "]" && ch !== "}", ch);
     }
     return { kind: "punct", value: ch, start };
+  }
+
+  /** Check identifiers/escapes inside `${...}` in plugin function bodies. */
+  enableModuleExpressionChecks(): void {
+    this.inspectModuleExpressions = true;
+  }
+
+  /** Reset scanner state at a known top-level boundary (for example after `}`). */
+  seek(position: number): void {
+    this.pos = position;
+    this.canStartRegex = false;
+    this.previousToken = "}";
+    this.pendingControlParen = false;
+    this.parenStack.length = 0;
   }
 
   private setRegexContext(canStartRegex: boolean, token: string): void {
@@ -226,30 +257,51 @@ class JavaScriptScanner {
   private skipTemplateExpression(templateDepth: number): void {
     let depth = 1;
     let canStartRegex = true;
+    let previous = "";
+    let previousPrevious = "";
+    const setPrevious = (value: string): void => {
+      previousPrevious = previous;
+      previous = value;
+    };
     while (this.pos < this.text.length) {
       this.skipTrivia();
       if (this.pos >= this.text.length) break;
       const ch = this.text[this.pos];
+      if (this.inspectModuleExpressions && ch === "\\") {
+        throw new StaticParseError("escaped identifier is not allowed in template expression");
+      }
       if (ch === "'" || ch === '"') {
         this.skipQuoted(ch);
         canStartRegex = false;
+        setPrevious("<string>");
         continue;
       }
       if (ch === "`") {
         this.skipTemplate(templateDepth + 1);
         canStartRegex = false;
+        setPrevious("<template>");
         continue;
       }
       if (ch === "/" && canStartRegex) {
         this.skipRegex();
         canStartRegex = false;
+        setPrevious("<regex>");
         continue;
       }
       if (isIdentifierStart(this.text.charCodeAt(this.pos))) {
         const start = this.pos++;
         while (this.pos < this.text.length && isIdentifierPart(this.text.charCodeAt(this.pos))) this.pos++;
         const word = this.text.slice(start, this.pos);
+        const memberAccess = previous === "." && previousPrevious !== ".";
+        if (
+          this.inspectModuleExpressions
+          && !memberAccess
+          && ["meta", "eval", "Function", "import", "export"].includes(word)
+        ) {
+          throw new StaticParseError("dynamic module access is not allowed in template expression");
+        }
         canStartRegex = ["return", "throw", "case", "delete", "void", "typeof", "new", "in", "of", "yield", "await", "else", "do"].includes(word);
+        setPrevious(word);
         continue;
       }
       this.pos++;
@@ -263,6 +315,7 @@ class JavaScriptScanner {
       } else {
         canStartRegex = ch !== ")" && ch !== "]" && ch !== "}" && ch !== ".";
       }
+      setPrevious(ch);
     }
     throw new StaticParseError("unterminated template expression");
   }
@@ -426,10 +479,20 @@ function scanForMetaObject(input: string): number | null {
 
 class StaticLiteralParser {
   private readonly nodes = { count: 0 };
+  private strict = false;
   public pos: number;
 
   constructor(private readonly text: string, start: number) {
     this.pos = start;
+  }
+
+  /** Strict metadata literal: no duplicates, no prototype keys, no template keys. */
+  parseStrictRoot(): { value: Map<string, LiteralValue>; end: number } {
+    this.strict = true;
+    if (this.text[this.pos] !== "{") throw new StaticParseError("meta must be an object literal");
+    const value = this.parseValue(0);
+    if (!(value instanceof Map)) throw new StaticParseError("meta must be an object literal");
+    return { value, end: this.pos };
   }
 
   parseRoot(): Map<string, LiteralValue> {
@@ -487,11 +550,15 @@ class StaticLiteralParser {
       if (ch === "'" || ch === '"') {
         key = this.parseString(ch);
       } else if (ch === "`") {
+        if (this.strict) throw new StaticParseError("template keys are not accepted in runtime meta");
         key = this.parseTemplate();
       } else if (this.isWordStart()) {
         key = this.readWord();
       } else {
         throw new StaticParseError("meta object keys must be static");
+      }
+      if (this.strict && key === "__proto__") {
+        throw new StaticParseError("prototype keys are not accepted in runtime meta");
       }
 
       this.skipTrivia();
@@ -499,6 +566,9 @@ class StaticLiteralParser {
       this.pos++;
 
       const value = this.parseValue(depth + 1);
+      if (this.strict && result.has(key)) {
+        throw new StaticParseError("duplicate keys are not accepted in runtime meta");
+      }
       // Match ordinary JavaScript object-literal semantics for duplicate keys.
       result.set(key, value);
 
@@ -749,4 +819,232 @@ export function readHppMeta(input: string): HppMeta | null {
   if (mature !== undefined) result.mature = mature;
   if (enabled !== undefined) result.enabled = enabled;
   return result;
+}
+
+type ScannedToken = NonNullable<ReturnType<JavaScriptScanner["next"]>>;
+
+function requireTopWord(scanner: JavaScriptScanner, word: string): ScannedToken {
+  const token = scanner.next();
+  if (!token || token.kind !== "word" || token.value !== word) {
+    throw new StaticParseError(`expected ${word}`);
+  }
+  return token;
+}
+
+function requireTopPunct(scanner: JavaScriptScanner, punct: string): ScannedToken {
+  const token = scanner.next();
+  if (!token || token.kind !== "punct" || token.value !== punct) {
+    throw new StaticParseError(`expected ${punct}`);
+  }
+  return token;
+}
+
+function rejectForbiddenFunctionToken(
+  token: ScannedToken,
+  previous: string,
+  memberAccess: boolean,
+  following?: ScannedToken | null,
+): void {
+  // A unicode-escaped identifier would be a separate backslash token in this scanner.
+  if (token.kind === "punct" && token.value === "\\") {
+    throw new StaticParseError("escaped identifier is not allowed");
+  }
+  if (token.kind !== "word" || memberAccess) return;
+  // `{ meta: ... }` / destructuring uses `meta` as an inert property key.
+  // A true member access (obj.meta / obj?.meta) is also inert; every other
+  // occurrence (including spread `...meta`) references the module meta binding.
+  if (token.value === "meta") {
+    const propertyKey = Boolean(
+      following
+      && following.kind === "punct"
+      && following.value === ":"
+      && (previous === "{" || previous === ","),
+    );
+    if (!propertyKey) throw new StaticParseError("dynamic module access is not allowed");
+    return;
+  }
+  if (token.value === "eval" || token.value === "Function"
+    || token.value === "import" || token.value === "export") {
+    throw new StaticParseError("dynamic module access is not allowed");
+  }
+}
+
+function readFunctionToken(
+  scanner: JavaScriptScanner,
+  buffered: { token: ScannedToken | null | undefined },
+): ScannedToken | null {
+  if (buffered.token !== undefined) {
+    const token = buffered.token;
+    buffered.token = undefined;
+    return token;
+  }
+  return scanner.next();
+}
+
+function scanFunctionParameters(scanner: JavaScriptScanner): void {
+  let depth = 1;
+  let previous = "(";
+  let previousPrevious = "";
+  const buffered: { token: ScannedToken | null | undefined } = { token: undefined };
+  while (depth > 0) {
+    const token = readFunctionToken(scanner, buffered);
+    if (!token) throw new StaticParseError("unterminated default function parameters");
+    const memberAccess = previous === "." && previousPrevious !== ".";
+    let following: ScannedToken | null | undefined;
+    if (token.kind === "word" && token.value === "meta" && !memberAccess) {
+      following = readFunctionToken(scanner, buffered);
+      buffered.token = following;
+    }
+    rejectForbiddenFunctionToken(token, previous, memberAccess, following);
+    if (token.kind === "punct" && token.value === "(") depth++;
+    else if (token.kind === "punct" && token.value === ")") depth--;
+    previousPrevious = previous;
+    previous = token.value;
+  }
+}
+
+function scanFunctionBody(scanner: JavaScriptScanner): void {
+  let depth = 1;
+  let previous = "{";
+  let previousPrevious = "";
+  const buffered: { token: ScannedToken | null | undefined } = { token: undefined };
+  while (depth > 0) {
+    const token = readFunctionToken(scanner, buffered);
+    if (!token) throw new StaticParseError("unterminated default function body");
+    const memberAccess = previous === "." && previousPrevious !== ".";
+    let following: ScannedToken | null | undefined;
+    if (token.kind === "word" && token.value === "meta" && !memberAccess) {
+      following = readFunctionToken(scanner, buffered);
+      buffered.token = following;
+    }
+    rejectForbiddenFunctionToken(token, previous, memberAccess, following);
+    if (token.kind === "punct" && token.value === "{") depth++;
+    else if (token.kind === "punct" && token.value === "}") depth--;
+    previousPrevious = previous;
+    previous = token.value;
+  }
+}
+
+/**
+ * Strict install/runtime admission for an HPP module.
+ *
+ * Accepted shape is deliberately narrow and evaluation-free at module load:
+ *   export const meta = { ...literal fields... };
+ *   export default [async] function [name](...) { ... }
+ *
+ * Any top-level statement before or after those two declarations, any extra
+ * import/export, computed/getter/method/spread metadata, duplicate keys,
+ * prototype keys, or references to the module `meta` binding from the plugin
+ * function are rejected. Strings, templates and regex literals are scanned as
+ * inert regions and never evaluated.
+ */
+export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
+  if (typeof input !== "string") {
+    throw invalidMeta("HPP 插件代码必须为文本");
+  }
+  if (
+    input.length > MAX_HPP_RUNTIME_CODE_BYTES
+    || new TextEncoder().encode(input).byteLength > MAX_HPP_RUNTIME_CODE_BYTES
+  ) {
+    throw new HttpError(413, "hpp_code_too_large", "HPP 插件代码超过 256 KiB 限制");
+  }
+
+  let fields: Map<string, LiteralValue>;
+  try {
+    const scanner = new JavaScriptScanner(input);
+    requireTopWord(scanner, "export");
+    requireTopWord(scanner, "const");
+    requireTopWord(scanner, "meta");
+    requireTopPunct(scanner, "=");
+    const open = requireTopPunct(scanner, "{");
+
+    const parsed = new StaticLiteralParser(input, open.start).parseStrictRoot();
+    fields = parsed.value;
+    scanner.seek(parsed.end);
+
+    let next = scanner.next();
+    let hadSemicolon = false;
+    if (next?.kind === "punct" && next.value === ";") {
+      hadSemicolon = true;
+      next = scanner.next();
+    }
+    if (!next) {
+      throw new StaticParseError("missing default export");
+    }
+    if (!hadSemicolon && !/[\r\n\u2028\u2029]/.test(input.slice(parsed.end, next.start))) {
+      throw new StaticParseError("missing declaration boundary after meta");
+    }
+
+    if (next.kind !== "word" || next.value !== "export") {
+      throw new StaticParseError("unexpected top-level statement after meta");
+    }
+    requireTopWord(scanner, "default");
+    let token = scanner.next();
+    if (token?.kind === "word" && token.value === "async") token = scanner.next();
+    if (!token || token.kind !== "word" || token.value !== "function") {
+      throw new StaticParseError("default export must be a function declaration");
+    }
+
+    token = scanner.next();
+    if (token?.kind === "punct" && token.value === "*") {
+      throw new StaticParseError("generator default export is not supported");
+    }
+    if (token?.kind === "word") {
+      if (token.value === "meta" || token.value === "eval" || token.value === "Function") {
+        throw new StaticParseError("reserved default function name");
+      }
+      token = scanner.next();
+    }
+    if (!token || token.kind !== "punct" || token.value !== "(") {
+      throw new StaticParseError("default function must have a parameter list");
+    }
+    scanner.enableModuleExpressionChecks();
+    scanFunctionParameters(scanner);
+    requireTopPunct(scanner, "{");
+    scanFunctionBody(scanner);
+
+    let tail = scanner.next();
+    if (tail?.kind === "punct" && tail.value === ";") tail = scanner.next();
+    if (tail) {
+      throw new StaticParseError("unexpected top-level statement after default export");
+    }
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    if (error instanceof StaticParseError) {
+      throw invalidMeta("HPP 模块结构不符合纯声明契约：仅允许字面量 meta 与默认函数，禁止其他顶层语句或动态访问");
+    }
+    throw error;
+  }
+
+  const id = fields.get("id");
+  if (typeof id !== "string" || !HPP_PLUGIN_ID_PATTERN.test(id)) {
+    throw invalidMeta("HPP meta.id 必须为 1-64 位小写字母数字、点、下划线或连字符，且以字母数字开头");
+  }
+  const name = fields.get("name");
+  if (
+    typeof name !== "string"
+    || !name
+    || name !== name.trim()
+    || [...name].length > MAX_HPP_PLUGIN_NAME_CHARS
+    || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(name)
+  ) {
+    throw invalidMeta("HPP meta.name 必须为 1-160 个字符的非空无控制字符文本");
+  }
+  const version = fields.get("version");
+  if (
+    typeof version !== "string"
+    || version.length > MAX_HPP_PLUGIN_VERSION_CHARS
+    || !HPP_SEMVER3_PATTERN.test(version)
+  ) {
+    throw invalidMeta("HPP meta.version 必须为三段数字 semver（如 1.0.0）");
+  }
+  if (fields.get("protocol") !== 1) {
+    throw invalidMeta("HPP meta.protocol 必须严格等于 1");
+  }
+  const mature = fields.get("mature");
+  if (!fields.has("mature") || typeof mature !== "boolean") {
+    throw invalidMeta("HPP meta.mature 必须是布尔值");
+  }
+
+  return { id, name, version, protocol: 1, mature };
 }

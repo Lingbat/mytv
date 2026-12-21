@@ -26,6 +26,15 @@ const SAME_ORIGIN_SENTINEL = "https://mytv.invalid";
 /** hls.js variable references must be resolved before we can safely proxy them. */
 const HLS_VARIABLE_REFERENCE = /\{\$[A-Za-z0-9_-]+\}/;
 const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+/**
+ * hls.js 1.7.x matches these tokens anywhere in the playlist text (its tag
+ * regexes are intentionally unanchored). Only a token beginning at column zero
+ * of its own line is a legal HLS tag; any inline occurrence could be parsed as
+ * a real tag while an ordinary line-based rewriter treats the line as a
+ * comment or a URI. Match conservatively, including mixed case, so such a
+ * parser differential always fails closed.
+ */
+const HLS_TAG_TOKEN = /#EXT(?:M3U(?![A-Z0-9-])|INF:|-X-[A-Z0-9-]+)/i;
 
 /** Best-effort resource hint from a resolved upstream URL (never a security check). */
 export function guessHlsKindHint(url: string): HlsKindHint {
@@ -47,6 +56,18 @@ export function looksLikeHlsPlaylist(text: string): boolean {
 
 function isHlsTagLine(line: string): boolean {
   return /^#EXT-X-[A-Z0-9-]+:/i.test(line.trimStart());
+}
+
+/** Reject every tag token that hls.js could match outside column zero. */
+function assertTagsAtLegalLineStart(lines: string[]): void {
+  for (const line of lines) {
+    if (!line) continue;
+    const pattern = new RegExp(HLS_TAG_TOKEN.source, "gi");
+    for (let match = pattern.exec(line); match; match = pattern.exec(line)) {
+      if (match.index !== 0) throw new Error("misplaced_hls_tag");
+      if (match[0].length === 0) pattern.lastIndex += 1;
+    }
+  }
 }
 
 /**
@@ -228,6 +249,10 @@ function assertNoExternalUris(lines: string[]): void {
     if (parsed.origin !== SAME_ORIGIN_SENTINEL) throw new Error("unsafe_hls_uri");
   };
 
+  // hls.js tag regexes are unanchored. Cover every position on every line,
+  // including comment-prefixed and leading-text variants such as
+  // `#x#EXT-X-CONTENT-STEERING:` or `text #EXT-X-MEDIA:`.
+  assertTagsAtLegalLineStart(lines);
   for (const line of lines) {
     if (!line) continue;
     const trimmed = line.trim();
@@ -277,6 +302,9 @@ export async function rewriteHlsPlaylist(
   const body = bom ? text.slice(1) : text;
   // Split with the separators captured so CRLF/LF/CR and blank lines survive.
   const parts = body.split(/(\r\n|\n|\r)/);
+  const originalLines: string[] = [];
+  for (let i = 0; i < parts.length; i += 2) originalLines.push(parts[i]);
+  assertTagsAtLegalLineStart(originalLines);
   for (let i = 0; i < parts.length; i += 2) {
     const line = parts[i];
     if (!line) continue;

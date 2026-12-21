@@ -89,6 +89,26 @@ export interface VerifiedPlaybackToken {
 export const TOP_TOKEN_TTL_MS = 60 * 60 * 1000;
 export const CHILD_TOKEN_TTL_MS = 5 * 60 * 1000;
 
+/** HPP tokens never masquerade as VOD or live source versions. */
+export const HPP_PLAYBACK_VERSION_PREFIX = "hpp:";
+const HPP_INSTALLATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function hppPlaybackVersionId(installationId: string): string {
+  if (typeof installationId !== "string" || !HPP_INSTALLATION_ID_PATTERN.test(installationId)) {
+    throw new HttpError(400, "invalid_hpp_installation", "HPP 安装标识无效");
+  }
+  return HPP_PLAYBACK_VERSION_PREFIX + installationId;
+}
+
+/** Return the installation id only for an exact `hpp:<id>` playback version. */
+export function parseHppPlaybackVersionId(versionId: string): string | null {
+  if (typeof versionId !== "string" || !versionId.startsWith(HPP_PLAYBACK_VERSION_PREFIX)) {
+    return null;
+  }
+  const id = versionId.slice(HPP_PLAYBACK_VERSION_PREFIX.length);
+  return HPP_INSTALLATION_ID_PATTERN.test(id) ? id : null;
+}
+
 const MAX_TOKEN_LENGTH = 32_000;
 const MAX_RESOURCE_URL_LENGTH = 8192;
 const MAX_RESOURCE_PLAINTEXT_LENGTH = 12_000;

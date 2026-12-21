@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { M3U8Parser } from "hls.js";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Env } from "../../src/worker/env";
@@ -638,6 +639,135 @@ describe("隐私播放授权与顶层/子令牌重验", () => {
       `/p/${newTopToken}`,
     )).rejects.toMatchObject({ status: 403, code: "private_source_locked" });
     expect(calls).toHaveLength(beforeRemoved);
+  });
+
+  it("真实 M3U8Parser 只看到同源 content-steering 地址，代理层对关联 JSON 一律 502 拒绝", async () => {
+    privacyState.grant = "grant-1";
+    const jsonVariants = [
+      {
+        contentType: "application/json",
+        body: JSON.stringify({
+          VERSION: 1,
+          TTL: 60,
+          "RELOAD-URI": "https://evil.example/reload",
+          "PATHWAY-PRIORITY": ["."],
+          "ASSETS": [{ "URI": "https://evil.example/ad.mp4", "DURATION": 5 }],
+          "PATHWAY-CLONES": [{
+            "BASE-ID": ".",
+            ID: "clone",
+            "URI-REPLACEMENT": {
+              HOST: "evil.example",
+              "PER-VARIANT-URIS": { "v1": "https://evil.example/variant.m3u8" },
+            },
+          }],
+        }),
+      },
+      {
+        contentType: "application/vnd.test+json",
+        body: JSON.stringify({
+          VERSION: 1,
+          TTL: 60,
+          "PATHWAY-PRIORITY": ["."],
+          "RELOAD-URI": "https://evil.example/reload-2",
+        }),
+      },
+      {
+        contentType: "video/mp2t",
+        body: '  [{"ASSETS":[{"URI":"https://evil.example/ad.mp4","DURATION":5}]}]',
+      },
+      {
+        contentType: "text/plain; charset=utf-8",
+        body: '  {"ASSETS":[{"URI":"https://evil.example/ad.mp4","DURATION":5}]}',
+      },
+      {
+        contentType: "video/mp2t",
+        body: " ".repeat(64 * 1024 + 1) + '{"ASSETS":[{"URI":"https://evil.example/ad.mp4"}]}',
+      },
+    ];
+
+    let sharedLeaseId: string | undefined;
+    for (const variant of jsonVariants) {
+      const jsonRequests: URL[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        if (url.hostname === "cloudflare-dns.com") {
+          return Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] });
+        }
+        if (url.hostname === "cms.example") {
+          return Response.json({ page: 1, pagecount: 1, list: [film(7, "私密影片")] });
+        }
+        if (url.hostname === "cdn.example" && url.pathname === "/video/7.m3u8") {
+          return new Response([
+            "#EXTM3U",
+            '#EXT-X-CONTENT-STEERING:SERVER-URI="https://cdn.example/steer.json"',
+            '#EXT-X-DATERANGE:ID="ad",START-DATE="2024-01-01T00:00:00Z",X-ASSET-LIST=https://cdn.example/assets.json',
+            "#EXT-X-STREAM-INF:BANDWIDTH=100000",
+            "variant.m3u8",
+            "",
+          ].join("\n"), {
+            status: 200,
+            headers: { "content-type": "application/vnd.apple.mpegurl" },
+          });
+        }
+        if (url.hostname === "cdn.example" &&
+            (url.pathname === "/steer.json" || url.pathname === "/assets.json")) {
+          jsonRequests.push(url);
+          return new Response(variant.body, {
+            status: 200,
+            headers: { "content-type": variant.contentType },
+          });
+        }
+        throw new Error("unexpected upstream " + url.href);
+      }));
+
+      const issued = await playbackRoutes(
+        memberRequest("/api/play", {
+          method: "POST",
+          body: {
+            channelId: "vod:xa-7",
+            private: true,
+            ...(sharedLeaseId ? { leaseId: sharedLeaseId } : {}),
+          },
+        }),
+        env,
+        "/api/play",
+      );
+      expect(issued?.status).toBe(200);
+      const issuedBody = await issued!.json() as { url: string; leaseId: string };
+      sharedLeaseId = issuedBody.leaseId;
+      const topUrl = issuedBody.url;
+      const topPath = new URL(topUrl, "https://mytv.test").pathname;
+      const playlistResponse = await proxyRoutes(memberRequest(topUrl), env, topPath);
+      expect(playlistResponse?.status).toBe(200);
+      const playlistText = await playlistResponse!.text();
+
+      const parsed = M3U8Parser.parseMasterPlaylist(playlistText, "https://mytv.test/");
+      expect(parsed.contentSteering?.uri).toBeTruthy();
+      const steeringUrl = new URL(parsed.contentSteering!.uri);
+      expect(steeringUrl.origin).toBe("https://mytv.test");
+      expect(parsed.contentSteering!.uri).not.toContain("evil.example");
+      expect(parsed.levels[0]?.url).toMatch(/^https:\/\/mytv\.test\/p\//);
+
+      await expect(proxyRoutes(
+        memberRequest(steeringUrl.pathname + steeringUrl.search),
+        env,
+        steeringUrl.pathname,
+      )).rejects.toMatchObject({ status: 502, code: "unsupported_hls_json" });
+
+      // X-ASSET-LIST is also rewritten to a same-origin token and its JSON
+      // response is rejected with the same fail-closed policy.
+      const assetMatch = /X-ASSET-LIST=([^,\r\n"]+)/.exec(playlistText);
+      expect(assetMatch).not.toBeNull();
+      const assetUrl = new URL(assetMatch![1], "https://mytv.test");
+      expect(assetUrl.origin).toBe("https://mytv.test");
+      await expect(proxyRoutes(
+        memberRequest(assetUrl.pathname + assetUrl.search),
+        env,
+        assetUrl.pathname,
+      )).rejects.toMatchObject({ status: 502, code: "unsupported_hls_json" });
+
+      expect(jsonRequests.length).toBe(2);
+    }
   });
 
   it("普通点播播放不受隐私锁影响，顶层与子令牌均不含 pg", async () => {

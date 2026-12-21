@@ -114,7 +114,7 @@ describe("admin integrations tab · navigation", () => {
   it("selectTab renders the new panel without removing the existing branches", () => {
     expect(adminPage).toContain("else if (tab === 'integrations') renderIntegrationsTab(panel, { selectTab });");
     expect(adminPage).toContain("if (tab === 'users') renderUsersTab(panel);");
-    expect(adminPage).toContain("else if (tab === 'sources') renderSourcesTab(panel);");
+    expect(adminPage).toContain("else if (tab === 'sources') tabCleanup = renderSourcesTab(panel);");
     expect(adminPage).toContain("else if (tab === 'health') renderHealth(panel,h);");
     expect(adminPage).toContain("else if (tab === 'settings') renderSettingsTab(panel);");
     expect(adminPage).toContain("else if (tab === 'audit') renderAuditTab(panel);");

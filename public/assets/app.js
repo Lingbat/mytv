@@ -234,6 +234,17 @@ let authState = { user: null, csrfToken: null, expiresAt: null };
 let viewCleanup = null;
 let bootToken = 0;
 let logoutInFlight = false;
+let hppCenterModulePromise = null;
+
+function loadHppCenterModule() {
+  if (!hppCenterModulePromise) {
+    hppCenterModulePromise = import('./hpp-center.js').catch((error) => {
+      hppCenterModulePromise = null;
+      throw error;
+    });
+  }
+  return hppCenterModulePromise;
+}
 
 function clearAuth() {
   resetSourceMemory();
@@ -324,11 +335,24 @@ class ApiError extends Error {
  * - 非 2xx 统一抛出 ApiError（message 为服务端 error.message，或中文兜底）
  * - 401 默认清理登录状态并回登录页
  */
+function abortedRequestError(signal) {
+  const reason = signal && signal.reason;
+  if (reason && reason.name === 'AbortError') return reason;
+  try {
+    return new DOMException('请求已取消', 'AbortError');
+  } catch {
+    const error = new Error('请求已取消');
+    error.name = 'AbortError';
+    return error;
+  }
+}
+
 async function apiRequest(path, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   const redirectOn401 = options.redirectOn401 !== false;
   const headers = { Accept: 'application/json' };
   const init = { method, keepalive:Boolean(options.keepalive), credentials: 'same-origin', headers };
+  if (options.signal !== undefined) init.signal = options.signal;
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(options.body);
@@ -342,7 +366,9 @@ async function apiRequest(path, options = {}) {
   try {
     response = await fetch(path, init);
   } catch (err) {
-    if (err && err.name === 'AbortError') throw err;
+    if ((err && err.name === 'AbortError') || (options.signal && options.signal.aborted)) {
+      throw abortedRequestError(options.signal);
+    }
     throw new ApiError(0, 'network_error', '网络连接失败，请检查网络后重试。');
   }
 
@@ -359,9 +385,13 @@ async function apiRequest(path, options = {}) {
         }
       }
     }
-  } catch {
+  } catch (err) {
+    if ((err && err.name === 'AbortError') || (options.signal && options.signal.aborted)) {
+      throw abortedRequestError(options.signal);
+    }
     data = null;
   }
+  if (options.signal && options.signal.aborted) throw abortedRequestError(options.signal);
 
   if (!response.ok) {
     const errObj = (data && typeof data === 'object' && data.error && typeof data.error === 'object')
@@ -506,7 +536,53 @@ function renderRoute() {
     document.title = '点播 · MyTV';
     const main = h('main', {class:'cinema',id:'main-content'});
     appRoot.replaceChildren(renderTopbar('vod'), main);
-    viewCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync);
+    const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync);
+    const hppRoot = h('section', {class:'hpp-center hpp-vod-entry',id:'hpp-vod-panel'});
+    const hppPlayerRoot = h('section', {class:'hpp-vod-player',id:'hpp-vod-player',hidden:true});
+    const picker = main.querySelector('.vod-source-picker');
+    if (picker) picker.before(hppRoot, hppPlayerRoot);
+    else main.append(hppRoot, hppPlayerRoot);
+    const hppPlayer = createHppVodPlayer(hppPlayerRoot, h);
+    const privateZone = main.querySelector('.vprivate');
+    const hideHpp = () => {
+      hppRoot.hidden = Boolean(privateZone && !privateZone.hidden);
+      if (hppRoot.hidden) {
+        const panel = hppRoot.querySelector('details');
+        if (panel) panel.open = false;
+        hppPlayer.destroy();
+      }
+    };
+    const privateObserver = new MutationObserver(hideHpp);
+    if (privateZone) privateObserver.observe(privateZone,{attributes:true,attributeFilter:['hidden']});
+    hideHpp();
+    let hppCatalogCleanup = null;
+    let hppDisposed = false;
+    const onHppPageHide = (event) => {
+      if (!event.persisted) hppPlayer.destroy({keepalive:true});
+    };
+    window.addEventListener('pagehide', onHppPageHide);
+    void loadHppCenterModule().then(({mountHppCatalog}) => {
+      if (hppDisposed || !hppRoot.isConnected) return;
+      hppCatalogCleanup = mountHppCatalog(hppRoot, {
+        h,
+        apiRequest,
+        onSessionReset: () => hppPlayer.destroy(),
+        onPlay: (selected, context) => hppPlayer.play(selected, context),
+      });
+    }).catch(() => {
+      if (!hppDisposed && hppRoot.isConnected) {
+        hppRoot.replaceChildren(h('p', {class:'form-error',role:'alert'},
+          'HPP 插件中心暂时无法加载，请刷新页面后重试。'));
+      }
+    });
+    viewCleanup = () => {
+      privateObserver.disconnect();
+      hppDisposed = true;
+      window.removeEventListener('pagehide', onHppPageHide);
+      try { hppCatalogCleanup?.(); } catch { /* ignore */ }
+      hppPlayer.destroy();
+      try { vodCleanup?.(); } catch { /* ignore */ }
+    };
     return;
   }
   if (path !== '/live') {
@@ -815,6 +891,248 @@ function sendStopKeepalive(lease) {
  * - HLS 失败自动尝试下一条线路；progressive 用原生 <video>
  * - 到期前 ~60 秒用相同 channelId/lineIndex/leaseId 续期并重载地址
  */
+const HPP_MEDIA_HEADER_ALLOWLIST = new Set([
+  'user-agent',
+  'referer',
+  'origin',
+  'accept',
+  'accept-language',
+]);
+
+function hppSameOriginPlaybackPath(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  let parsed;
+  try {
+    parsed = new URL(raw, window.location.origin);
+  } catch {
+    return '';
+  }
+  if (parsed.origin !== window.location.origin) return '';
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+  if (parsed.username || parsed.password) return '';
+  if (parsed.pathname !== '/p' && !parsed.pathname.startsWith('/p/')) return '';
+  return parsed.pathname + parsed.search;
+}
+
+function hppPlaybackFormat(stream) {
+  if (!stream || typeof stream !== 'object') return '';
+  if (stream.format !== undefined && stream.format !== null && stream.format !== '') {
+    return stream.format === 'hls' || stream.format === 'progressive' ? stream.format : '';
+  }
+  try {
+    const pathname = new URL(stream.url).pathname.toLowerCase();
+    if (pathname.endsWith('.m3u8') || pathname.endsWith('.m3u')) return 'hls';
+    if (/\.(?:mp4|m4v|webm|mov|mkv|flv|mp3|m4a|aac|ogg|oga)$/.test(pathname)) return 'progressive';
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function hppPlaybackHeaders(stream) {
+  const out = {};
+  if (!stream || !stream.headers || typeof stream.headers !== 'object' || Array.isArray(stream.headers)) {
+    return out;
+  }
+  let count = 0;
+  for (const [rawName, rawValue] of Object.entries(stream.headers)) {
+    if (count >= 16) break;
+    const name = String(rawName || '').trim().toLowerCase();
+    if (!HPP_MEDIA_HEADER_ALLOWLIST.has(name)) continue;
+    if (typeof rawValue !== 'string' || !rawValue || rawValue.length > 4096 || /[\r\n\0]/.test(rawValue)) continue;
+    out[name] = rawValue;
+    count += 1;
+  }
+  return out;
+}
+
+function createHppVodPlayer(root, h) {
+  let generation = 0;
+  let requestController = null;
+  let hls = null;
+  let video = null;
+  let leaseId = null;
+  let pluginId = '';
+
+  function stopLease(id, keepalive = false) {
+    if (!id) return;
+    if (keepalive) {
+      sendStopKeepalive(id);
+      return;
+    }
+    void apiRequest('/api/play/stop', { method: 'POST', body: { leaseId: id } }).catch(() => {});
+  }
+
+  function clearMedia() {
+    const instance = hls;
+    hls = null;
+    if (instance) {
+      try { instance.destroy(); } catch { /* ignore */ }
+    }
+    const element = video;
+    video = null;
+    if (element) {
+      try { element.pause(); } catch { /* ignore */ }
+      try { element.removeAttribute('src'); element.load(); } catch { /* ignore */ }
+      try { element.remove(); } catch { /* ignore */ }
+    }
+    root.replaceChildren();
+    root.hidden = true;
+  }
+
+  function startPlayback(safePath, kind, stream, context, token) {
+    const pluginName = context && context.plugin && context.plugin.name
+      ? String(context.plugin.name).slice(0, 80)
+      : 'HPP 插件';
+    const streamName = isObjectLike(stream) && (stream.label || stream.name || stream.quality)
+      ? String(stream.label || stream.name || stream.quality).slice(0, 100)
+      : '';
+    const title = h('div', { class: 'hpp-vod-player-head' },
+      h('strong', {}, 'HPP 受控播放'),
+      h('span', { class: 'field-hint' }, pluginName + (streamName ? ' · ' + streamName : '')));
+    const status = h('p', { class: 'field-hint hpp-vod-player-status' }, '正在连接同源受控播放…');
+    const element = h('video', {
+      controls: true,
+      playsinline: true,
+      preload: 'metadata',
+      'aria-label': 'HPP 受控播放器',
+    });
+    video = element;
+    root.replaceChildren(title, status, element);
+    root.hidden = false;
+
+    const tryPlay = () => {
+      try {
+        const result = element.play();
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch { /* browser gesture policy */ }
+    };
+
+    if (kind === 'hls') {
+      const HlsCtor = window.Hls;
+      if (HlsCtor && typeof HlsCtor.isSupported === 'function' && HlsCtor.isSupported()) {
+        // Keep HLS.js in the page thread: this avoids adding blob worker
+        // permission to the strict CSP while preserving the same vendor parser.
+        const instance = new HlsCtor({
+          enableWorker: false,
+          maxBufferLength: 24,
+          backBufferLength: 30,
+          lowLatencyMode: false,
+        });
+        hls = instance;
+        const errorEvent = HlsCtor.Events && HlsCtor.Events.ERROR;
+        if (errorEvent) {
+          instance.on(errorEvent, (_event, data) => {
+            if (!data || !data.fatal || token !== generation || hls !== instance) return;
+            status.textContent = 'HLS 播放失败，请重新选择媒体流。';
+            try { instance.destroy(); } catch { /* ignore */ }
+            if (hls === instance) hls = null;
+            const oldLease = leaseId;
+            leaseId = null;
+            stopLease(oldLease, false);
+          });
+        }
+        const parsedEvent = HlsCtor.Events && HlsCtor.Events.MANIFEST_PARSED;
+        if (parsedEvent) {
+          instance.on(parsedEvent, () => {
+            if (token !== generation) return;
+            status.textContent = '正在播放（同源受控代理）';
+            tryPlay();
+          });
+        }
+        instance.attachMedia(element);
+        instance.loadSource(safePath);
+      } else if (typeof element.canPlayType === 'function' && element.canPlayType('application/vnd.apple.mpegurl')) {
+        element.src = safePath;
+        element.load();
+        status.textContent = '正在播放（同源受控代理）';
+        tryPlay();
+      } else {
+        throw new Error('当前浏览器不支持 HLS 播放。');
+      }
+    } else {
+      element.src = safePath;
+      element.load();
+      status.textContent = '正在播放（同源受控代理）';
+      tryPlay();
+    }
+  }
+
+  function destroy(options = {}) {
+    const keepalive = Boolean(options && options.keepalive);
+    generation += 1;
+    if (requestController) {
+      try { requestController.abort(); } catch { /* ignore */ }
+      requestController = null;
+    }
+    clearMedia();
+    const oldLease = leaseId;
+    leaseId = null;
+    pluginId = '';
+    stopLease(oldLease, keepalive);
+  }
+
+  async function play(stream, context) {
+    const currentPluginId = context && context.plugin && typeof context.plugin.id === 'string'
+      ? context.plugin.id
+      : '';
+    if (!currentPluginId) throw new Error('缺少 HPP 安装标识，无法播放。');
+    const sourceUrl = isObjectLike(stream) && typeof stream.url === 'string' ? stream.url.trim() : '';
+    const format = hppPlaybackFormat(stream);
+    if (!sourceUrl || !format) throw new Error('仅支持 HLS 或 progressive 媒体流。');
+    const headers = hppPlaybackHeaders(stream);
+    const reuseLease = leaseId && pluginId === currentPluginId ? leaseId : null;
+    const previousLease = leaseId;
+
+    generation += 1;
+    const token = generation;
+    if (requestController) {
+      try { requestController.abort(); } catch { /* ignore */ }
+    }
+    const controller = new AbortController();
+    requestController = controller;
+    clearMedia();
+    if (previousLease && previousLease !== reuseLease) stopLease(previousLease, false);
+    if (!reuseLease) leaseId = null;
+    pluginId = currentPluginId;
+
+    const body = { url: sourceUrl, format };
+    if (Object.keys(headers).length) body.headers = headers;
+    if (reuseLease) body.leaseId = reuseLease;
+
+    let grantedLease = '';
+    try {
+      const grant = await apiRequest(
+        '/api/hpp/' + encodeURIComponent(currentPluginId) + '/play',
+        { method: 'POST', body, signal: controller.signal },
+      );
+      if (token !== generation || controller.signal.aborted) return;
+      const safePath = hppSameOriginPlaybackPath(grant && grant.url);
+      grantedLease = grant && typeof grant.leaseId === 'string' ? grant.leaseId : '';
+      if (!safePath || !grantedLease) throw new Error('播放服务返回了无效的同源播放地址。');
+      leaseId = grantedLease;
+      const kind = grant.kind === 'hls' || grant.kind === 'progressive' ? grant.kind : format;
+      startPlayback(safePath, kind, stream, context, token);
+    } catch (error) {
+      if (token !== generation || controller.signal.aborted || (error && error.name === 'AbortError')) return;
+      clearMedia();
+      const oldLease = leaseId || grantedLease;
+      leaseId = null;
+      pluginId = '';
+      stopLease(oldLease, false);
+      throw error;
+    } finally {
+      if (requestController === controller) requestController = null;
+    }
+  }
+
+  return { play, destroy, getLeaseId: () => leaseId };
+}
+
+function isObjectLike(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function createPlaybackController(options) {
   const video = options.video;
   const elements = options.elements;
@@ -2767,6 +3085,15 @@ function renderAdminPage() {
   const tablist = root.querySelector('[role="tablist"]');
   const tabs = Array.from(root.querySelectorAll('[data-admin-tab]'));
   const adminState = { tab: 'users' };
+  let tabCleanup = null;
+
+  function runTabCleanup() {
+    const cleanup = tabCleanup;
+    tabCleanup = null;
+    if (typeof cleanup === 'function') {
+      try { cleanup(); } catch { /* ignore */ }
+    }
+  }
 
   function selectTab(tab) {
     if (!tabs.some((button) => button.dataset.adminTab === tab)) tab = 'users';
@@ -2776,10 +3103,11 @@ function renderAdminPage() {
       button.setAttribute('aria-selected', String(on));
       button.tabIndex = on ? 0 : -1;
     }
+    runTabCleanup();
     panel.setAttribute('aria-labelledby', 'admin-nav-' + tab);
     panel.replaceChildren();
     if (tab === 'users') renderUsersTab(panel);
-    else if (tab === 'sources') renderSourcesTab(panel);
+    else if (tab === 'sources') tabCleanup = renderSourcesTab(panel);
     else if (tab === 'health') renderHealth(panel,h);
     else if (tab === 'settings') renderSettingsTab(panel);
     else if (tab === 'integrations') renderIntegrationsTab(panel, { selectTab });
@@ -2810,6 +3138,7 @@ function renderAdminPage() {
     if (adminState.tab !== next.dataset.adminTab) selectTab(next.dataset.adminTab);
   });
 
+  viewCleanup = runTabCleanup;
   selectTab(adminInitialTab(location.search));
 }
 
@@ -3958,13 +4287,42 @@ function renderSourcesTab(panel) {
   }
 
   // A PWA update can briefly pair a cached script with another shell revision.
+  let inspectorCleanup;
+  function fillPlugin(entry) {
+    const field = root.querySelector('#hpp-admin-panel [data-hpp-field="url"]');
+    if (!field || field.disabled) return '请等待插件中心就绪后重试。';
+    if (entry.mature === true) return '隐私插件暂不支持安装。';
+    if (!entry.url) return '请先提供插件文件的 HTTPS 地址。';
+    field.value = entry.url;
+    field.dispatchEvent(new Event('input', {bubbles:true}));
+    field.dataset.expectedId = entry.id || '';
+    field.dataset.expectedVersion = entry.version || '';
+    field.scrollIntoView({block:'center'});
+    field.focus({preventScroll:true});
+    return '';
+  }
   const inspection = byId('inspect-panel', root);
   if (inspection) {
     import('./source-inspector.js').then(({ mountSourceInspector }) => {
-      if (root.isConnected) mountSourceInspector(root, { h, apiRequest, fillLive });
+      if (root.isConnected) inspectorCleanup = mountSourceInspector(root, { h, apiRequest, fillLive, fillPlugin });
     }).catch(() => {
       if (root.isConnected) inspection.replaceWith(h('p', { class: 'field-hint' },
         '订阅分析暂时无法加载，请刷新重试。直播源管理仍可使用。'));
+    });
+  }
+
+  const hppAdminRoot = byId('hpp-admin-panel', root);
+  let hppAdminCleanup = null;
+  let hppAdminDisposed = false;
+  if (hppAdminRoot) {
+    void loadHppCenterModule().then(({ mountHppAdmin }) => {
+      if (hppAdminDisposed || !hppAdminRoot.isConnected) return;
+      hppAdminCleanup = mountHppAdmin(hppAdminRoot, { h, apiRequest });
+    }).catch(() => {
+      if (!hppAdminDisposed && hppAdminRoot.isConnected) {
+        hppAdminRoot.replaceChildren(h('p', { class: 'form-error', role: 'alert' },
+          'HPP 插件中心暂时无法加载，请刷新页面后重试。'));
+      }
     });
   }
 
@@ -3976,6 +4334,13 @@ function renderSourcesTab(panel) {
   syncKindFields();
   updateAddButtons();
   void loadSources();
+  return () => {
+    hppAdminDisposed = true;
+    inspectorCleanup?.();
+    if (typeof hppAdminCleanup === 'function') {
+      try { hppAdminCleanup(); } catch { /* ignore */ }
+    }
+  };
 }
 
 /* ------------------------------- 管理 · 设置 ------------------------------- */

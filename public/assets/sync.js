@@ -3,11 +3,12 @@
 const bytes = obj => new TextEncoder().encode(JSON.stringify(obj)).length;
 const keyOf = ({kind,id}) => kind + '/' + id;
 const isVodKind = kind => typeof kind === 'string' && kind.toLowerCase().startsWith('vod');
-const valid = ({kind,id,value,stamp}) =>
+const valid = ({kind,id,value,stamp,quarantined}) =>
   typeof kind === 'string' && /^[A-Za-z][\w-]{0,31}$/.test(kind) &&
   typeof id === 'string' && id.length > 0 && id.length <= 512 && !id.includes('\0') &&
   (value === null || (value && value.id === id && bytes(value) <= 8192)) &&
-  typeof stamp === 'string' && /^[01]\d{13}:[a-f0-9]{32}$/.test(stamp);
+  typeof stamp === 'string' && /^[01]\d{13}:[a-f0-9]{32}$/.test(stamp) &&
+  (quarantined === undefined || typeof quarantined === 'boolean');
 // A permanent server rejection means those rows can never be accepted as-is.
 const isPermanentRejection = error => Boolean(error) &&
   ((error.status === 403 && error.code === 'private_sync_forbidden') || error.status === 400);
@@ -61,7 +62,21 @@ export async function openSync(api, userId, onAccountChanged) {
       if (!valid(entry) || prefix + keyOf(entry) !== key) return;
       const prev = records.get(keyOf(entry));
       if (prev && prev.stamp >= entry.stamp) {
-        if (prev.stamp === entry.stamp && !entry.dirty) prev.dirty = false;
+        if (prev.stamp === entry.stamp) {
+          let changed = false;
+          if (!entry.dirty) {
+            if (prev.dirty) { prev.dirty = false; changed = true; }
+            const quarantined = Boolean(entry.quarantined);
+            if (Boolean(prev.quarantined) !== quarantined) {
+              prev.quarantined = quarantined;
+              changed = true;
+            }
+          } else if (typeof entry.quarantined === 'boolean' && Boolean(prev.quarantined) !== entry.quarantined) {
+            prev.quarantined = entry.quarantined;
+            changed = true;
+          }
+          if (changed) notify(new Set([prev.kind]));
+        }
         return;
       }
       records.set(keyOf(entry),entry);
@@ -75,16 +90,43 @@ export async function openSync(api, userId, onAccountChanged) {
       if (key?.startsWith(prefix)) restore(key,localStorage.getItem(key));
     }
   } catch {}
+  // An upgraded client may have old VOD cache but no policy fingerprint (or a
+  // server response with no reset because the restricted rows were already
+  // deleted elsewhere). Without a baseline fingerprint we cannot prove that
+  // old cache is still authorized, so revoke it and re-pull from cursor 0.
+  let hadLocalVod = false;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(prefix)) continue;
+      const kind = key.slice(prefix.length).split('/')[0];
+      if (isVodKind(kind)) { hadLocalVod = true; break; }
+    }
+  } catch {}
+  if (lastPolicy === null && hadLocalVod) {
+    clearVodCache();
+    cursor = 0;
+  }
   /**
    * Revoke cached VOD records after the server reports filtered rows or a
    * changed public-source policy. Clean rows are dropped from memory/storage;
-   * pending dirty edits are kept so the permanent-rejection path can discard
-   * only the poisoned ones. Live records are never touched.
+   * pending dirty edits are quarantined: kept out of list()/UI so restricted
+   * title/poster data is never shown, but still retried until the server
+   * accepts or permanently rejects them. Live records are never touched.
    */
   function clearVodCache() {
     const cleared = new Set();
     for (const [key, entry] of [...records]) {
-      if (!isVodKind(entry.kind) || entry.dirty) continue;
+      if (!isVodKind(entry.kind)) continue;
+      if (entry.dirty) {
+        if (!entry.quarantined) {
+          const isolated = {...entry, quarantined: true};
+          records.set(key, isolated);
+          try { localStorage.setItem(prefix + key, JSON.stringify(isolated)); } catch {}
+          cleared.add(entry.kind);
+        }
+        continue;
+      }
       records.delete(key);
       try { localStorage.removeItem(prefix + key); } catch {}
       cleared.add(entry.kind);
@@ -116,6 +158,7 @@ export async function openSync(api, userId, onAccountChanged) {
     latest = Math.max(now, Math.min(latest + 1, now + 240000));
     const stamp = (legacy ? '0' : '1') + String(latest).padStart(13,'0') + ':' + nonce;
     const entry = {kind,id,stamp,value,dirty:true};
+    if (records.get(keyOf({kind,id}))?.quarantined) entry.quarantined = true;
     if (!valid(entry)) return false;
     store(structuredClone(entry));
     if (!timer) timer = setTimeout(flush,600);
@@ -180,7 +223,7 @@ export async function openSync(api, userId, onAccountChanged) {
       try {
         const reply = await api(path,{method:'POST',body:[entry],redirectOn401:false,keepalive:true});
         if (reply.uid !== userId || reply.accepted?.length !== 1) continue;
-        if (reply.accepted[0]) store({...entry,dirty:false});
+        if (reply.accepted[0]) store({...entry,dirty:false,quarantined:false});
         else discard(entry);
       } catch (error) {
         if (isPermanentRejection(error)) discard(entry);
@@ -215,7 +258,7 @@ export async function openSync(api, userId, onAccountChanged) {
         batch.forEach((entry,i)=>{
           if (records.get(keyOf(entry)) !== entry) return;
           if (!reply.accepted[i]) conflict = true;
-          else store({...entry,dirty:false});
+          else store({...entry,dirty:false,quarantined:false});
         });
         if (conflict && !closed) {
           if (pulling) await pulling;
@@ -253,7 +296,8 @@ export async function openSync(api, userId, onAccountChanged) {
   await Promise.race([refresh(),new Promise(resolve=>setTimeout(resolve,1700))]);
   void flush();
   return {
-    list: kind => closed ? [] : [...records.values()].filter(r=>r.kind===kind && r.value!==null)
+    list: kind => closed ? [] : [...records.values()]
+      .filter(r=>r.kind===kind && r.value!==null && !r.quarantined)
       .sort((a,b)=>a.stamp<b.stamp?1:-1).map(r=>structuredClone(r.value)),
     put: (kind,value)=>edit(kind,value?.id,value),
     importLegacy: (kind,value)=>edit(kind,value?.id,value,true),

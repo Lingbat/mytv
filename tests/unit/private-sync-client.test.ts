@@ -218,4 +218,156 @@ describe("服务端 reset 标记与真实 openSync 客户端组合", () => {
       client.close();
     }
   });
+
+  it("无 policy key 且服务端无 hidden/reset 行时，也撤销本地旧 VOD 缓存并从 after=0 重拉", async () => {
+    rawItem("iq-1", { id: "iq-1", name: "内置普通收藏", sourceId: "iq" });
+    const oldStamp = nextStamp();
+    const liveStamp = nextStamp();
+    storage.set("mytv.sync.v1.a/vodFav/xe-1", JSON.stringify({
+      kind: "vodFav",
+      id: "xe-1",
+      stamp: oldStamp,
+      value: { id: "xe-1", name: "旧受限标题", sourceId: "xe", pic: "https://secret.example/old.jpg" },
+      dirty: false,
+    }));
+    storage.set("mytv.sync.v1.a/liveFav/live-1", JSON.stringify({
+      kind: "liveFav",
+      id: "live-1",
+      stamp: liveStamp,
+      value: { id: "live-1", groups: [""] },
+      dirty: false,
+    }));
+    expect(storage.has("mytv.sync.policy.v1.a")).toBe(false);
+
+    const observed: Array<{ after: number; reset?: boolean; policy?: string }> = [];
+    const observedApi = async (path: string, options: { method?: string; body?: unknown } = {}) => {
+      const result = await syncApi(path, options) as { reset?: boolean; policy?: string } & Record<string, unknown>;
+      if ((options.method ?? "GET") === "GET") {
+        const after = Number(new URL("https://mytv.test" + path).searchParams.get("after"));
+        observed.push({ after, reset: result.reset, policy: result.policy });
+      }
+      return result;
+    };
+
+    const client = await openSync(observedApi, "a");
+    try {
+      expect(observed[0]?.after).toBe(0);
+      // The server has no restricted row left to report as hidden/reset.
+      expect(observed[0]?.reset).toBeUndefined();
+      expect(typeof observed[0]?.policy).toBe("string");
+      expect(client.list("vodFav").map((row: { id: string }) => row.id)).toEqual(["iq-1"]);
+      expect(client.list("liveFav").map((row: { id: string }) => row.id)).toEqual(["live-1"]);
+    } finally {
+      client.close();
+    }
+    expect([...storage.keys()].some(key => key.includes("xe-1"))).toBe(false);
+    expect([...storage.values()].some(value => value.includes("旧受限标题") || value.includes("secret.example")))
+      .toBe(false);
+    expect(storage.has("mytv.sync.policy.v1.a")).toBe(true);
+  });
+
+  it("reset/policy 变化时 dirty 点播进入不可见隔离队列，离线 flush 失败不泄露，联网被拒后清理", async () => {
+    rawItem("iq-1", { id: "iq-1", name: "内置普通收藏", sourceId: "iq" });
+    rawItem("xe-1", { id: "xe-1", name: "动态旧收藏", sourceId: "xe" });
+    let failWrites = false;
+    const observedResets: Array<boolean | undefined> = [];
+    const flakyApi = async (path: string, options: { method?: string; body?: unknown } = {}) => {
+      if (failWrites && options.method === "POST") {
+        throw Object.assign(new Error("offline"), { status: 0 });
+      }
+      const result = await syncApi(path, options) as { reset?: boolean };
+      if ((options.method ?? "GET") === "GET") observedResets.push(result.reset);
+      return result;
+    };
+
+    const client = await openSync(flakyApi, "a");
+    try {
+      expect(client.list("vodFav").map((row: { id: string }) => row.id).sort())
+        .toEqual(["iq-1", "xe-1"]);
+      expect(client.put("vodFav", {
+        id: "xe-2",
+        name: "旧受限标题",
+        sourceId: "xe",
+        pic: "https://secret.example/poster.jpg",
+      })).toBe(true);
+
+      db.prepare("UPDATE vod_sources SET rating = 'adult', enabled = 0 WHERE id = 'xe'").run();
+      failWrites = true;
+      await client.refresh();
+      expect(observedResets).toContain(true);
+
+      const hidden = () => client.list("vodFav") as Array<{ id: string; name?: string; pic?: string }>;
+      expect(hidden().map(row => row.id)).toEqual(["iq-1"]);
+      expect(hidden().some(row => row.id === "xe-2" || row.name?.includes("旧受限") || row.pic?.includes("secret")))
+        .toBe(false);
+      const queuedKey = [...storage.keys()].find(key => key.includes("xe-2"));
+      expect(queuedKey).toBeTruthy();
+      expect(JSON.parse(storage.get(queuedKey!) || "{}")).toMatchObject({
+        kind: "vodFav",
+        id: "xe-2",
+        dirty: true,
+        quarantined: true,
+      });
+
+      // Offline flush fails; the quarantined pending item stays hidden and
+      // queued for a later retry rather than being deleted or displayed.
+      await client.flush();
+      expect(hidden().map(row => row.id)).toEqual(["iq-1"]);
+      expect(JSON.parse(storage.get(queuedKey!) || "{}")).toMatchObject({
+        dirty: true,
+        quarantined: true,
+      });
+      expect(storage.get(queuedKey!)).not.toBeNull();
+
+      // When connectivity returns, the server permanently rejects the
+      // restricted item and the client removes it from the isolated queue.
+      failWrites = false;
+      await client.flush();
+      expect(hidden().some(row => row.id === "xe-2")).toBe(false);
+      expect([...storage.keys()].some(key => key.includes("xe-2"))).toBe(false);
+      expect([...storage.values()].some(value =>
+        value.includes("旧受限标题") || value.includes("secret.example"))).toBe(false);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("其他标签页写入的 quarantine 或接受结果会立即同步到当前列表", async () => {
+    rawItem("iq-1", { id: "iq-1", name: "内置普通收藏", sourceId: "iq" });
+    let failWrites = true;
+    const flakyApi = async (path: string, options: { method?: string; body?: unknown } = {}) => {
+      if (failWrites && options.method === "POST") {
+        throw Object.assign(new Error("offline"), { status: 0 });
+      }
+      return syncApi(path, options);
+    };
+
+    const client = await openSync(flakyApi, "a");
+    try {
+      expect(client.put("vodFav", { id: "iq-2", name: "待同步点播", sourceId: "iq" })).toBe(true);
+      await client.flush();
+      expect(client.list("vodFav").some((row: { id: string }) => row.id === "iq-2")).toBe(true);
+
+      const key = [...storage.keys()].find(item => item.endsWith("/vodFav/iq-2"));
+      expect(key).toBeTruthy();
+      const stored = JSON.parse(storage.get(key!) || "{}") as Record<string, unknown>;
+      const dispatchStorage = (next: Record<string, unknown>) => {
+        const newValue = JSON.stringify(next);
+        storage.set(key!, newValue);
+        const event = new Event("storage") as Event & { key: string; newValue: string };
+        event.key = key!;
+        event.newValue = newValue;
+        window.dispatchEvent(event);
+      };
+
+      dispatchStorage({ ...stored, dirty: true, quarantined: true });
+      expect(client.list("vodFav").some((row: { id: string }) => row.id === "iq-2")).toBe(false);
+
+      dispatchStorage({ ...stored, dirty: false, quarantined: false });
+      expect(client.list("vodFav").some((row: { id: string }) => row.id === "iq-2")).toBe(true);
+      failWrites = false;
+    } finally {
+      client.close();
+    }
+  });
 });

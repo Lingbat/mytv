@@ -55,10 +55,87 @@ interface ResolvedLine {
   kind: PlaybackResourceKind;
 }
 
-const PLAY_BODY_LIMIT = 16_384;
+export const PLAY_BODY_LIMIT = 16_384;
+export const PLAYBACK_MAX_LEASE_ID_LENGTH = 128;
 const MAX_CHANNEL_ID_LENGTH = 256;
-const MAX_LEASE_ID_LENGTH = 128;
 const MAX_LINE_URL_LENGTH = 8192;
+
+export interface ClaimPlaybackLeaseInput {
+  userId: string;
+  sessionHash: string;
+  versionId: string;
+  channelIndex: number;
+  lineIndex: number;
+  suppliedLeaseId: string | null;
+  sessionExpiresAt: number;
+  maxConcurrent: number;
+  now: number;
+}
+
+/**
+ * Reuse a live lease owned by this user + session when supplied, otherwise
+ * atomically enforce the concurrency limit and insert one. Shared by ordinary
+ * playback and the HPP controlled player without weakening either path.
+ */
+export async function claimPlaybackLease(
+  env: Env,
+  input: ClaimPlaybackLeaseInput,
+): Promise<string> {
+  const leaseExpiresAt = Math.min(input.now + LEASE_IDLE_TTL_MS, input.sessionExpiresAt);
+  if (input.suppliedLeaseId) {
+    const reused = await env.DB.prepare(
+      `UPDATE playback_leases
+       SET version_id = ?, channel_index = ?, line_index = ?,
+           last_seen_at = ?, expires_at = ?
+       WHERE id = ? AND user_id = ? AND session_hash = ? AND expires_at > ?`,
+    )
+      .bind(
+        input.versionId,
+        input.channelIndex,
+        input.lineIndex,
+        input.now,
+        leaseExpiresAt,
+        input.suppliedLeaseId,
+        input.userId,
+        input.sessionHash,
+        input.now,
+      )
+      .run();
+    if ((reused.meta.changes ?? 0) > 0) return input.suppliedLeaseId;
+  }
+
+  const candidate = crypto.randomUUID();
+  // Conditional INSERT: count active leases and insert in one atomic statement
+  // so concurrent play calls cannot both exceed maxConcurrent.
+  const inserted = await env.DB.prepare(
+    `INSERT INTO playback_leases
+       (id, user_id, session_hash, version_id, channel_index, line_index,
+        created_at, last_seen_at, expires_at)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE (SELECT COUNT(*) FROM playback_leases WHERE user_id = ? AND expires_at > ?) < ?`,
+  )
+    .bind(
+      candidate,
+      input.userId,
+      input.sessionHash,
+      input.versionId,
+      input.channelIndex,
+      input.lineIndex,
+      input.now,
+      input.now,
+      leaseExpiresAt,
+      input.userId,
+      input.now,
+      input.maxConcurrent,
+    )
+    .run();
+  if ((inserted.meta.changes ?? 0) > 0) return candidate;
+  throw new HttpError(
+    429,
+    "concurrency_limit",
+    `同时播放数已达上限（${input.maxConcurrent} 路），请关闭其他正在播放的页面后重试`,
+  );
+}
 
 /** Parse and validate one line from the server-side lines_json column. */
 function resolveLine(raw: unknown): ResolvedLine | null {
@@ -117,7 +194,7 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     if (
       typeof rawLeaseId !== "string" ||
       !rawLeaseId ||
-      rawLeaseId.length > MAX_LEASE_ID_LENGTH
+      rawLeaseId.length > PLAYBACK_MAX_LEASE_ID_LENGTH
     ) {
       throw new HttpError(400, "invalid_lease", "播放会话标识无效");
     }
@@ -184,66 +261,17 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
   // Signing checks the daily budgets read-only; proxy counts real requests.
   assertDailyBudget(usage, settings);
 
-  const leaseExpiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
-  let leaseId: string | null = null;
-  if (suppliedLeaseId) {
-    // Reuse a live lease owned by this exact user + session, repointing it at
-    // the requested channel/line so a fallback does not consume another slot.
-    const reused = await env.DB.prepare(
-      `UPDATE playback_leases
-       SET version_id = ?, channel_index = ?, line_index = ?,
-           last_seen_at = ?, expires_at = ?
-       WHERE id = ? AND user_id = ? AND session_hash = ? AND expires_at > ?`,
-    )
-      .bind(
-        row.version_id,
-        row.channel_index,
-        lineIndex,
-        now,
-        leaseExpiresAt,
-        suppliedLeaseId,
-        auth.user.id,
-        auth.sessionHash,
-        now,
-      )
-      .run();
-    if ((reused.meta.changes ?? 0) > 0) leaseId = suppliedLeaseId;
-  }
-  if (!leaseId) {
-    const candidate = crypto.randomUUID();
-    // Conditional INSERT: count active leases and insert in one atomic
-    // statement so concurrent play calls cannot both exceed maxConcurrent.
-    const inserted = await env.DB.prepare(
-      `INSERT INTO playback_leases
-         (id, user_id, session_hash, version_id, channel_index, line_index,
-          created_at, last_seen_at, expires_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE (SELECT COUNT(*) FROM playback_leases WHERE user_id = ? AND expires_at > ?) < ?`,
-    )
-      .bind(
-        candidate,
-        auth.user.id,
-        auth.sessionHash,
-        row.version_id,
-        row.channel_index,
-        lineIndex,
-        now,
-        now,
-        leaseExpiresAt,
-        auth.user.id,
-        now,
-        settings.maxConcurrent,
-      )
-      .run();
-    if ((inserted.meta.changes ?? 0) > 0) leaseId = candidate;
-  }
-  if (!leaseId) {
-    throw new HttpError(
-      429,
-      "concurrency_limit",
-      `同时播放数已达上限（${settings.maxConcurrent} 路），请关闭其他正在播放的页面后重试`,
-    );
-  }
+  const leaseId = await claimPlaybackLease(env, {
+    userId: auth.user.id,
+    sessionHash: auth.sessionHash,
+    versionId: row.version_id,
+    channelIndex: row.channel_index,
+    lineIndex,
+    suppliedLeaseId,
+    sessionExpiresAt: auth.session.expires_at,
+    maxConcurrent: settings.maxConcurrent,
+    now,
+  });
 
   const resource: PlaybackResource = {
     url: line.url,
@@ -286,7 +314,7 @@ async function handleStop(request: Request, env: Env): Promise<Response> {
   if (
     typeof leaseId !== "string" ||
     !leaseId ||
-    leaseId.length > MAX_LEASE_ID_LENGTH
+    leaseId.length > PLAYBACK_MAX_LEASE_ID_LENGTH
   ) {
     throw new HttpError(400, "invalid_lease", "播放会话标识无效");
   }
