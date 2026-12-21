@@ -1,30 +1,27 @@
-name: Deploy MyTV (GitHub Actions → existing Pages project)
+name: Check MyTV and deploy main to mytv-live
 
-# Optional direct-upload deployment path for the existing "A" project
-# (mytv-live). The "B" project is deployed by Cloudflare Pages' Git integration
-# instead. Forks without the repository variables/secrets simply run the tests
-# and build, and skip the deploy step.
+# B (mytv-beta) is built directly by Cloudflare Pages from dev.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-mytv-live
+  group: mytv-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  check:
     runs-on: ubuntu-latest
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-      CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -37,5 +34,15 @@ jobs:
       - run: npm run build:pages
 
       - name: Deploy to mytv-live
-        if: ${{ env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' && env.CLOUDFLARE_PAGES_PROJECT != '' }}
-        run: ./node_modules/.bin/wrangler pages deploy dist/pages --project-name "$CLOUDFLARE_PAGES_PROJECT" --branch main
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_PAGES_PROJECT" ]]; then
+            echo "Skipping deployment. Cloudflare deployment is not configured."
+            exit 0
+          fi
+          [[ "$GITHUB_REF" == "refs/heads/main" && "$CLOUDFLARE_PAGES_PROJECT" == "mytv-live" ]] || exit 1
+          ./node_modules/.bin/wrangler pages deploy dist/pages --project-name "$CLOUDFLARE_PAGES_PROJECT" --branch main

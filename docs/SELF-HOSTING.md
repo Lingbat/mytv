@@ -1,6 +1,6 @@
 # MyTV 自部署与初始化指南
 
-这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 2.7** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
+这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 0.7.0** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
 
 - 上游仓库：<https://github.com/Lingbat/mytv>。请 **Fork** 到自己的 GitHub 账号再部署；不要直接向上游仓库提交密钥或数据库配置。
 - 你需要有自己的 GitHub 与 Cloudflare 账号，以及一台装有 Node.js 24、npm 和 Git 的电脑（只做 Git 集成部署时，本地终端主要用于 D1 迁移）。
@@ -234,7 +234,7 @@ Cloudflare Workers Free 的 100,000 次/日是**整个 Cloudflare 账号合计**
 
 ### 进阶：同一仓库部署两套 Pages（A/B）
 
-上游仓库的 A（mytv-live）使用根目录 `wrangler.jsonc` 和 D1 `mytv-cloudflare-live`，通过 GitHub Actions 直接部署；B（mytv-beta）使用 `wrangler.beta.jsonc` 和独立 D1 `mytv-cloudflare-beta`，Cloudflare Pages Git 项目的构建命令设为 `npm run build:pages:beta`（`scripts/prepare-beta-build.mjs` 会先切换到 beta 配置）。给 B 重新部署时会保持 B 的 D1，不会被根配置改回 A 的库。**这两份 D1/项目配置是上游站点的示例，自部署者请换成自己的资源和密钥，并只保留/修改你需要的配置。** 两站之间的历史、账号或配置互不自动同步；若都使用管理员后台的加密凭据，记得为共享同一 D1 的部署使用相同 `CONFIG_SECRET`，独立 D1 可各自生成（若复制了 A 的密文，在更换前应先在 B 重新保存凭据）。
+上游仓库的 A（mytv-live）从 `main` 发布，使用根目录 `wrangler.jsonc` 和 D1 `mytv-cloudflare-live`，通过 GitHub Actions 直接部署；B（mytv-beta）从 `dev` 发布，使用 `wrangler.beta.jsonc` 和独立 D1 `mytv-cloudflare-beta`，Cloudflare Pages Git 项目的构建命令设为 `npm run build:pages:beta`（`scripts/prepare-beta-build.mjs` 仅在 Pages 的 dev 构建中切换到 beta 配置）。给 B 重新部署时会保持 B 的 D1，不会被根配置改回 A 的库。**这两份 D1/项目配置是上游站点的示例，自部署者请换成自己的资源和密钥，并只保留/修改你需要的配置。** 两站之间的历史、账号或配置互不自动同步；若都使用管理员后台的加密凭据，记得为共享同一 D1 的部署使用相同 `CONFIG_SECRET`，独立 D1 可各自生成（若复制了 A 的密文，在更换前应先在 B 重新保存凭据）。
 
 ---
 
@@ -394,8 +394,8 @@ Cloudflare 规定 Direct Upload 项目不能改成原生 Git 集成。如果你�
 1. 在 Cloudflare 控制台 **My Profile → API Tokens** 创建一个 API Token，至少授予该账号的 **Cloudflare Pages: Edit** 权限；不要把 Token 写进仓库文件。  
 2. 在你的 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置：
    - Secret：`CLOUDFLARE_API_TOKEN`；
-   - Variables：`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_PAGES_PROJECT`（例如已有项目名 `mytv-live`，或你自己的项目名），见[仓库工作流](../.github/workflows/deploy-production.yml)。  
-3. 推送 `/main` 或手动运行 **Deploy MyTV** 工作流。若没有配置上述变量/Secret（例如别人 fork 后尚未配置），工作流只运行检查与构建，**自动跳过部署步骤**，不会误部署到上游账号。  
+   - Variables：`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_PAGES_PROJECT`（上游限制为 `mytv-live`，Fork 使用其他项目名时请同步修改工作流的项目名检查），见[仓库工作流](../.github/workflows/deploy-production.yml)。
+3. 推送 `main` 或选择 `main` 手动运行 **Check MyTV and deploy main to mytv-live**。推送 `dev` 和提交 PR 只运行检查。若没有配置上述变量/Secret（例如别人 fork 后尚未配置），工作流只运行检查与构建，**自动跳过部署步骤**，不会误部署到上游账号。
 4. 该 Actions 路径只是 Direct Upload 的 CI；新部署优先推荐上面的 Cloudflare 原生 Git 集成。两种方式请勿同时启用并指向同一个项目，以免部署来源混乱。
 
 ---
