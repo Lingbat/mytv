@@ -175,10 +175,11 @@ async function load(src:Source,params:Record<string,string>){
   const u=new URL(providers[src].base);
   u.search=new URLSearchParams({ac:"detail",...params}).toString();
   const start=Date.now(),h=stats[src];
+  const kind=params.ids?"detail":"search";
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),params.ids?6500:4200);
   try{
     const res=await fetch(u,{redirect:"manual",signal:controller.signal});
-    if(!res.ok)throw unavailable();
+    if(!res.ok){console.error("vod_source_http_failure",src,kind,res.status);throw unavailable();}
     const text=await readTextLimited(res,3*1024*1024);
     // Some providers (jl) use 18-digit numeric vod_id values. JSON.parse would
     // round them and make ids unusable, so preserve vod_id digits as strings
@@ -195,6 +196,9 @@ async function load(src:Source,params:Record<string,string>){
   }catch(e){
     h.failed++;
     if(++h.streak>=3)h.retryAt=Date.now()+60000;
+    // Safe diagnostics: source key, request kind, elapsed and error class only.
+    // Never include URLs, response bodies, credentials or user data.
+    console.error("vod_source_load_failure",src,kind,Date.now()-start,e instanceof Error?e.name:"unknown");
     throw e;
   }finally{clearTimeout(timer)}
 }
