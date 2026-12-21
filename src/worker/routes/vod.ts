@@ -5,20 +5,35 @@ import { readTextLimited } from "../lib/upstream";
 
 import { disabledSources } from "../lib/provider-settings";
 
+// Subgenre entries are ordered by the UI labels: movie 动作/喜剧/剧情/科幻/爱情/悬疑,
+// tv 国产/港剧/韩剧/欧美/台剧/日剧, variety 大陆/港台/日韩/欧美,
+// anime 国产/日本/欧美/动画电影, doc 纪录片. 0 means that label is unavailable
+// (the API treats t=0 as all categories, as the legacy bd/hn entries already did).
+// Any IDs after those label positions are extra provider categories not exposed
+// by the current subgenre buttons.
 export const providers = {
-  iq: { host:"iqiyizyapi.com", label:"爱奇资源", media:"ly166.com", genres:[[10,11,15,13,12,21],[26,27,28,29,30,31],[34,35,36,37],[1,2,3,5],[24]] },
-  ik: { host:"ikunzyapi.com", label:"iKun", media:"bfikuncdn.com", genres:[[6,7,11,9,8,17],[23,24,25,26,27,28],[31,32,33,34],[35,37,36,22],[20]] },
-  md: { host:"www.moduzy.com", label:"魔都资源", media:"modujx17.com", genres:[[10,11,15,13,12,21],[26,27,28,29,30,31],[34,35,36,37],[1,2,3,5],[24]] },
-  bd: { host:"api.apibdzy.com", label:"百度资源", media:"bdzybf22.com", genres:[[6,7,11,9,8,0],[13,17,15,14,18,16],[25,27,26,28],[29,30,31,39],[20]] },
-  hn: { host:"www.hongniuzy2.com", label:"红牛资源", media:"bfvvs.com", genres:[[5,6,10,8,7,0],[12,13,18,15,16,14],[39,41,40,42],[36,37,38,20],[19]] },
+  iq: { base:"https://iqiyizyapi.com/api.php/provide/vod/", label:"爱奇资源", media:"ly166.com", genres:[[10,11,15,13,12,21],[26,27,28,29,30,31],[34,35,36,37],[1,2,3,5],[24]] },
+  ik: { base:"https://ikunzyapi.com/api.php/provide/vod/", label:"iKun", media:"bfikuncdn.com", genres:[[6,7,11,9,8,17],[23,24,25,26,27,28],[31,32,33,34],[35,37,36,22],[20]] },
+  md: { base:"https://www.moduzy.com/api.php/provide/vod/", label:"魔都资源", media:"modujx17.com", genres:[[10,11,15,13,12,21],[26,27,28,29,30,31],[34,35,36,37],[1,2,3,5],[24]] },
+  bd: { base:"https://api.apibdzy.com/api.php/provide/vod/", label:"百度资源", media:"bdzybf22.com", genres:[[6,7,11,9,8,0],[13,17,15,14,18,16],[25,27,26,28],[29,30,31,39],[20]] },
+  hn: { base:"https://www.hongniuzy2.com/api.php/provide/vod/", label:"红牛资源", media:"bfvvs.com", genres:[[5,6,10,8,7,0],[12,13,18,15,16,14],[39,41,40,42],[36,37,38,20],[19]] },
+  lz: { base:"https://lzzyapi.com/api.php/provide/vod/", label:"量子资源", media:"", genres:[[6,7,11,9,8,0,10,12],[13,14,15,16,21,22,23,24],[25,26,27,28],[29,30,31,49,32,33,52],[20]] },
+  bf: { base:"https://bfzyapi.com/api.php/provide/vod/", label:"暴风资源", media:"", genres:[[21,22,26,24,25,0,23,27],[31,33,34,32,35,36,37,38],[46,47,48,49],[40,41,42,50,43,44,68],[28]] },
+  js: { base:"https://jszyapi.com/api.php/provide/vod/", label:"极速资源", media:"", genres:[[9,11,14,12,10,35,13,15,34,36,37],[20,4,5,3,28,6,7],[30,32,31,33],[24,25,26,23],[16]] },
+  jl: { base:"https://api.juliang.live/api/provide/vod", label:"巨量资源", media:"", genres:[[101,102,106,104,103,107,105,108,109,110,111,112,113,114,117,118,119,120,192,199],[201,202,204,206,203,205,207,208,299],[401,402,404,406,403,405,407,499],[301,302,303,306,304,305,307,399,701],[115,208]] },
 };
 export type Source = keyof typeof providers;
 type Row = Record<string,unknown>;
-export const sources:Source[] = ["iq","md","bd","hn","ik"];
+export const sources:Source[] = ["iq","md","bd","hn","ik","lz","bf","js","jl"];
 function mediaMatch(src:Source,hostname:string){
   if(src==="md")return /^(play|bf)\.modujx1[0-7]\.com$/.test(hostname);
   if(src==="hn")return hostname==="hn.bfvvs.com";
   if(src==="bd")return /^(?:ts)?b[23]\.bdzybf22\.com$/.test(hostname);
+  if(src==="lz")return /^(?:[a-z0-9-]+\.)?(?:lz-cdn\d+|cdnlz\d+|lzcdnv\d+|lzcdn\d+v\d+|lzcdn\d+|lzv\d+|lzfile\d+|lfthirtytwo)\.com$/.test(hostname)
+    || hostname==="svip.ryplay17.com" || hostname==="v.lz15uu.com";
+  if(src==="bf")return /^(?:[a-z0-9-]+\.)?(?:bfllvip|ddbbffcdn|rrcdnbf\d+|fengbao\d+|baofeng\d+|bfeng\d+|b8bf|bv+\d+f)\.com$/.test(hostname);
+  if(src==="js")return /^(?:[a-z0-9-]+\.)?jisuzyv\.com$/.test(hostname) || hostname==="p.jisuts.com";
+  if(src==="jl")return /^(?:jimaoys\d{2}\.com|v\d+\.wsyzyts\.vip|mujizybf\d+\.com|svip\d+\.dibgrt\.com|(?:svip\.)?ryiplay\d+\.com|(?:[a-z0-9-]+\.)?ryplay\d+\.com|(?:v\d+\.)?wujinwsyts\.com|(?:[a-z0-9-]+\.)?(?:ffzy-online\d+|ffzy-play\d+|ffzy-ting|ffzy-bofang|dyttplay\d+|dytt-kan|dytt-tv|dytt-network|dyttzyv|guoluche|360zyx)\.(?:com|vip)|(?:vod\d*\.)?maowushi\.com)$/.test(hostname);
   const host=providers[src].media;
   return hostname===host || hostname.endsWith("."+host);
 }
@@ -57,7 +72,7 @@ export function episodes(src:Source, raw:unknown) {
 }
 function artwork(value:unknown) {
   const url=clean(value,500);
-  return /^https:\/\/(?:tu\.iqiyizyimg\.com|ikunpicvrfmn\.com|tu\.ikisfyigdaisasdad\.com|ynztctv\.com|www\.mdzypic\.com|img\.bdzyimg1\.com|hongniuzyimage\.com)\/[^\s"'<>\\]+$/i.test(url)?url:"";
+  return /^https:\/\/(?:tu\.iqiyizyimg\.com|ikunpicvrfmn\.com|tu\.ikisfyigdaisasdad\.com|ynztctv\.com|www\.mdzypic\.com|img\.bdzyimg1\.com|hongniuzyimage\.com|(?:[a-z0-9-]+\.)?lzp\d+\.com|(?:[a-z0-9-]+\.)?bfp\d+\.com|(?:[a-z0-9-]+\.)?jisuimage\.com|empimage\.slcache\.com)\/[^\s"'<>\\]+$/i.test(url)?url:"";
 }
 function trailerLink(value:unknown){
   // Never send an untrusted play URL or raw HLS manifest to an external player.
@@ -157,7 +172,7 @@ function discover(cards:Card[],p:URLSearchParams){
   return !sort?filtered:filtered.sort((a,b)=>metric(b)-metric(a));
 }
 async function load(src:Source,params:Record<string,string>){
-  const u=new URL("https://"+providers[src].host+"/api.php/provide/vod/");
+  const u=new URL(providers[src].base);
   u.search=new URLSearchParams({ac:"detail",...params}).toString();
   const start=Date.now(),h=stats[src];
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),params.ids?6500:4200);
