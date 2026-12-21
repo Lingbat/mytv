@@ -178,7 +178,13 @@ async function load(src:Source,params:Record<string,string>){
   const kind=params.ids?"detail":"search";
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),params.ids?6500:4200);
   try{
-    const res=await fetch(u,{redirect:"manual",signal:controller.signal});
+    // js blocks keyword searches from data-centre clients unless they look
+    // like a normal browser request; category/detail calls work without it.
+    // Keep this override scoped to js; other providers use the default fetch.
+    const headers=src==="js"
+      ? {accept:"application/json,text/plain,*/*", "user-agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131 Safari/537.36", referer:"https://jszyapi.com/"}
+      : undefined;
+    const res=await fetch(u,{redirect:"manual",signal:controller.signal,...(headers?{headers}:{})});
     if(!res.ok){console.error("vod_source_http_failure",src,kind,res.status);throw unavailable();}
     const text=await readTextLimited(res,3*1024*1024);
     // Some providers (jl) use 18-digit numeric vod_id values. JSON.parse would
