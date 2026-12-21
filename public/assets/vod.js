@@ -1,5 +1,8 @@
 import {enhancePlayer} from './player.js';
 import {recordHealth} from './health.js';
+import {loadSourceMemory, preferredVodSource, rememberSource} from './source-memory.js';
+import {shouldPrefetchNext, prefetchNextEpisode, createPrefetchLoaders, isPrefetchUsable, findLevelIndex, PREFETCH_MAX_SEGMENTS, PREFETCH_MAX_BYTES, PREFETCH_MAX_MILLIS} from './prefetch.js';
+import {createPeopleView} from './people.js';
 const genres = ['电影','电视剧','综艺','动漫','纪录片'];
 const subgenres = [['动作','喜剧','剧情','科幻','爱情','悬疑'],['国产','港剧','韩剧','欧美','台剧','日剧'],['大陆','港台','日韩','欧美'],['国产','日本','欧美','动画电影'],['纪录片']];
 const tabs = ['推荐',...genres,'榜单','追剧','收藏','历史'];
@@ -189,6 +192,9 @@ export function guessYouLike(pool,prior,limit=6){
 }
 export function mountVod(root,h,api,uid,sync){
   const memory=new Map(),timerState={};
+  // Global playback preferences are optional; load in the background so a slow
+  // or failed request never delays the VOD page or playback.
+  void loadSourceMemory(api);
   const key='mytv.vod.history.v1.'+uid;
   try{
     const old=JSON.parse(localStorage.getItem(key)||'[]');
@@ -212,6 +218,10 @@ export function mountVod(root,h,api,uid,sync){
   const groups=()=>sync.list(G).filter(g=>text(g.name));
   const searches=()=>sync.list(Q).filter(r=>text(r.name));
   let active='推荐',sub=0,page=1,query='',seq=0,playing=0,lease=null,player=null,save=null,closed=false;
+  // Next-episode prefetch state. `prefetch` only ever holds a completed result
+  // for the episode after the one currently playing; `playingCache` is the
+  // cache bound to the live hls.js instance and is released on the next play.
+  let prefetch=null,prefetchAbort=null,prefetchTask=0,playingCache=null;
   let group='',sort='added',batch=false,inDetail=false,dialog=null;
   let filter={},rankKey='hits',followView='all',detachPlayer=null,changeEpisode=null;
   const chosen=new Set(),checked=new Set();
@@ -234,10 +244,38 @@ export function mountVod(root,h,api,uid,sync){
   root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
   root.append(box('vhead',h('h1',{},'点播'),form),recent,nav,body);
+  // 演员检索是独立面板：只接管 .vhead/.vtabs/.vbody 的显隐，不调用 render()，
+  // 所以关闭后原来的推荐/搜索/详情（含播放与预取）仍保持原样。
+  const peopleView=createPeopleView({
+    root,
+    api,
+    getSearchInput:()=>search,
+    goSearch:()=>go('搜索'),
+    onOpen:()=>{recent.hidden=true;search.blur()},
+  });
+  // Drop any completed or in-flight prefetch. The prefetch uses the playing
+  // lease, so it must never release that lease here (proxy keeps existing
+  // tokens valid even when the lease row is re-pointed).
+  function disposePrefetch(){
+    prefetchTask++;
+    prefetchAbort?.abort();prefetchAbort=null;
+    const old=prefetch;prefetch=null;
+    old?.cache?.clear?.();
+  }
+  // Consume a ready prefetch for this exact episode/lease, or discard it.
+  function takePrefetch(episode,allow){
+    prefetchTask++;
+    prefetchAbort?.abort();prefetchAbort=null;
+    const old=prefetch;prefetch=null;
+    if(old&&allow&&isPrefetchUsable(old,{episode,leaseId:lease,now:Date.now()}))return old;
+    old?.cache?.clear?.();
+    return null;
+  }
   function stop(){
     ++playing;detachPlayer?.();detachPlayer=null;changeEpisode=null;
     save?.();save=null;
     player?.destroy();player=null;
+    disposePrefetch();playingCache?.clear();playingCache=null;
     const v=body.querySelector('video');
     if(v){v.pause();v.removeAttribute('src');v.load()}
     if(lease){api('/api/play/stop',{method:'POST',body:{leaseId:lease}}).catch(()=>{});lease=null}
@@ -644,18 +682,32 @@ export function mountVod(root,h,api,uid,sync){
       img.onerror=()=>img.remove();posterBox.append(img);
     }
     tmdb.replaceChildren(...nodes);tmdb.hidden=false;
+    peopleView.enhanceCast(tmdb);
   }
   async function detail(item,resume=false,offset=window.scrollY,fallback=null,tried=new Set(),forced=''){
     stop();inDetail=true;const id=++seq;
     window.scrollTo(0,0);
+    // Preferences usually arrived long before the user opened a film. If the
+    // initial GET is still in flight, wait only briefly (and only on the first
+    // open, never on a forced/fallback provider); the detail page must never
+    // stay blank because of a slow or failed preferences request.
+    if(!forced&&tried.size===0){
+      await Promise.race([loadSourceMemory(api),new Promise(resolve=>setTimeout(resolve,350))]);
+      if(id!==seq||closed)return;
+    }
     const back=button('‹ 返回'+active,()=>{render();requestAnimationFrame(()=>window.scrollTo(0,offset))},'vback');
     const prev=history().find(x=>same(item,x));
     let fav=favorites().find(x=>same(item,x));
     let options=merge(fav?.options||[],prev?.options||[],item.options);
     const pref=sync.list(L);
+    const memoryKey=titleKey(item);
+    const remembered=preferredVodSource(memoryKey);
     function score(o){
       const line=pref.find(l=>l.id===o.source);
       if(line?.failed>Date.now()-180000)return 1e7;
+      // The globally remembered provider for this title outranks per-device
+      // history/favorites and raw latency; a just-failed line still goes last.
+      if(remembered&&o.source===remembered)return -3;
       if(o.id===prev?.playId)return -2;
       if(o.id===fav?.playId)return -1;
       return line?.latency||4000;
@@ -692,6 +744,15 @@ export function mountVod(root,h,api,uid,sync){
       if(title(v.name)!==title(item.name)||(v.year&&item.year&&v.year!==item.year))throw Error('片源信息变更');
     }catch{if(id===seq)void alternate(fallback);return}
     if(id!==seq)return;
+    // `item` may lack year/type (titleKey then falls back to its id) while the
+    // fetched record carries the canonical key. If that key remembers another
+    // provider, switch to it once before showing or playing this title.
+    const canonicalKey=titleKey(v);
+    if(!forced&&canonicalKey!==memoryKey){
+      const wanted=preferredVodSource(canonicalKey);
+      const target=wanted&&wanted!==v.source?options.find(o=>o.source===wanted&&!tried.has(o.id)):null;
+      if(target)return detail({...item,options},resume,offset,fallback,tried,target.id);
+    }
     const data={...summary(v,options),count:v.episodes.length};
     fav=favorites().find(x=>same(item,x));
     if(fav&&(fav.fresh||fav.playId!==v.id||fav.count!==data.count||fav.options.length!==options.length)){
@@ -789,8 +850,12 @@ export function mountVod(root,h,api,uid,sync){
     async function play(n,time,switched=false,renewed=false){
       const token=++playing,started=Date.now();
       video.dataset.episode=String(n);
+      // Only the immediately following episode on the same lease may reuse a
+      // prefetch: a manual pick, source fallback or 403 renewal clears it.
+      const warm=takePrefetch(n,!switched&&!renewed);
       if(!renewed&&!switched)tried=new Set([source]);
       save?.();save=null;player?.destroy();player=null;
+      playingCache?.clear();playingCache=null;
       video.pause();video.removeAttribute('src');video.load();
       stage.hidden=false;intro.hidden=true;
       status.textContent='正在加载 '+v.name+' · '+v.episodes[n]+'…';
@@ -804,6 +869,9 @@ export function mountVod(root,h,api,uid,sync){
         if(!reported)recordHealth('vod',v.source,ok,latency);
         reported=true;
         sync.put(L,{id:v.source,latency,failed:ok?0:Date.now()});
+        // Only onPlaying's report(true) records the globally remembered source;
+        // failures/fallbacks keep the previous value until a provider succeeds.
+        if(ok)void rememberSource(api,'vod',canonicalKey,v.source);
       };
       const failure=(code=0)=>{
         if(!current()||handled)return;
@@ -816,13 +884,14 @@ export function mountVod(root,h,api,uid,sync){
       };
       video.onended=null;video.onerror=null;video.ontimeupdate=null;video.onplaying=null;
       try{
-        const grant=await api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:n,leaseId:lease}});
+        if(warm){playingCache=warm.cache}
+        const grant=warm?warm.grant:await api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:n,leaseId:lease}});
         if(!current()){
           if(grant.leaseId!==lease)api('/api/play/stop',{method:'POST',body:{leaseId:grant.leaseId}}).catch(()=>{});
           return;
         }
         lease=grant.leaseId;
-        let last=0,lastTime=-1,lastEnded=false,warmed=false;
+        let last=0,lastTime=-1,lastEnded=false,prefetchAttempted=false;
         save=()=>{
           if(!Number.isFinite(video.duration)||!video.duration||video.currentTime<0.5)return;
           if(video.currentTime===lastTime&&video.ended===lastEnded)return;
@@ -842,10 +911,12 @@ export function mountVod(root,h,api,uid,sync){
           if(!current())return;
           const tail=seconds(skip.tail);
           const remaining=video.duration-video.currentTime-(tail<video.duration/2?tail:0);
-          if(!warmed&&n+1<v.episodes.length&&remaining<=30&&remaining>0&&!video.paused&&video.dataset.stopAtEnd!=='1'&&!window.navigator.connection?.saveData){
-            warmed=true;
-            // Warm provider metadata only. Issuing another grant would invalidate the active lease.
-            fetchDetail(v.id).catch(()=>{});
+          if(n+1<v.episodes.length){
+            if(prefetch&&!isPrefetchUsable(prefetch,{episode:n+1,leaseId:lease,now:Date.now()})){disposePrefetch();prefetchAttempted=false}
+            if(!prefetch&&!prefetchAbort&&!prefetchAttempted&&shouldPrefetchNext({episodeIndex:n,episodeCount:v.episodes.length,remaining,
+              paused:video.paused,stopAtEnd:video.dataset.stopAtEnd==='1',saveData:!!window.navigator.connection?.saveData})){
+              prefetchAttempted=true;startPrefetch(n+1);
+            }
           }
           if(video.dataset.stopAtEnd!=='1'&&n+1<v.episodes.length&&tail&&tail<video.duration/2&&video.currentTime>=video.duration-tail&&!video.paused){
             play(n+1,0);return;
@@ -861,14 +932,54 @@ export function mountVod(root,h,api,uid,sync){
         startup=setTimeout(()=>{if(current()&&video.readyState<2)failure()},12000);
         const run=()=>{if(current())video.play().catch(e=>{if(current()&&e.name==='NotAllowedError')status.textContent='点击播放器开始播放'})};
         if(window.Hls?.isSupported()){
-          const inst=player=new window.Hls({startPosition:time||0,maxBufferLength:24,backBufferLength:30,lowLatencyMode:false});
+          const Hls=window.Hls;
+          const config={startPosition:time||0,maxBufferLength:24,backBufferLength:30,lowLatencyMode:false};
+          if(warm){
+            const loaders=createPrefetchLoaders(Hls,warm.cache,{baseUrl:location.href});
+            config.loader=loaders.loader;config.pLoader=loaders.pLoader;config.fLoader=loaders.fLoader;
+            // hls.js would auto-load the first level as soon as the manifest is
+            // parsed; wait so we can pin startLevel to the prefetched variant.
+            config.autoStartLoad=false;
+          }
+          const inst=player=new Hls(config);
           inst.on(window.Hls.Events.ERROR,(_,d)=>{if(d.fatal)failure(d.response?.code)});
-          inst.on(window.Hls.Events.MANIFEST_PARSED,run);
-          inst.attachMedia(video);inst.loadSource(grant.url);
+          inst.on(window.Hls.Events.MANIFEST_PARSED,(_,data)=>{
+            if(warm){
+              const level=findLevelIndex(data?.levels,warm.variantUrl||warm.mediaUrl,location.href);
+              if(level>=0)inst.startLevel=level;
+              if(current())inst.startLoad(time||0);
+            }
+            run();
+          });
+          inst.attachMedia(video);inst.loadSource(warm?warm.grant.url:grant.url);
         }else{
-          video.src=grant.url;run();
+          video.src=(warm?warm.grant.url:grant.url);run();
         }
       }catch(e){if([400,404,502,503,504].includes(e.status))failure();else if(current())status.textContent=e.message||'加载失败，请重试'}
+    }
+    // Warm the next episode with real bytes: POST /api/play reuses the active
+    // lease (no second concurrency slot; existing tokens stay valid), then fetch
+    // master → cheapest variant → media playlist → init/key → first segments
+    // through the same-origin /p proxy. Silent on every failure.
+    function startPrefetch(episode){
+      const task=++prefetchTask,controller=new AbortController();
+      prefetchAbort?.abort();prefetchAbort=controller;
+      const expectedLease=lease;
+      prefetchNextEpisode({
+        baseUrl:location.href,
+        requestGrant:()=>api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:episode,leaseId:expectedLease}}),
+        leaseId:expectedLease,
+        releaseLease:id=>api('/api/play/stop',{method:'POST',body:{leaseId:id}}).catch(()=>{}),
+        signal:controller.signal,
+        fetchImpl:(url,init)=>fetch(url,init),
+        maxSegments:PREFETCH_MAX_SEGMENTS,
+        maxBytes:PREFETCH_MAX_BYTES,
+        maxMillis:PREFETCH_MAX_MILLIS,
+      }).then(result=>{
+        if(prefetchAbort===controller)prefetchAbort=null;
+        if(!result.ok||task!==prefetchTask||seq!==id||closed||lease!==expectedLease){result.cache?.clear?.();return}
+        prefetch={...result,episode,leaseId:expectedLease,expiresAt:result.expiresAt};
+      }).catch(()=>{if(prefetchAbort===controller)prefetchAbort=null});
     }
     if(fallback){
       const match=matchEpisode(fallback.label);
@@ -902,5 +1013,5 @@ export function mountVod(root,h,api,uid,sync){
   window.addEventListener('mytv:save',onHide);
   window.addEventListener('pagehide',onHide);
   render();
-  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);unsubscribe();closed=true;seq++;stop();void sync.flush();window.removeEventListener('pagehide',onHide)};
+  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);unsubscribe();closed=true;seq++;stop();void sync.flush();window.removeEventListener('pagehide',onHide);peopleView.destroy()};
 }

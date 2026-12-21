@@ -9,6 +9,7 @@ let accountSync=null;
 import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
 import {initAi, syncAiAuth} from './ai.js';
+import {loadSourceMemory, preferredLiveLine, rememberSource} from './source-memory.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -206,9 +207,8 @@ function safeLogoUrl(value) {
   return '';
 }
 
-/* ------------------------------- 偏好（localStorage） ------------------------------- */
+/* ------------------------------- 偏好默认值 ------------------------------- */
 
-const PREFS_KEY = 'mytv-web:v1:prefs';
 const PREFS_VERSION = 1;
 
 function defaultPrefs() {
@@ -220,33 +220,6 @@ function defaultPrefs() {
     volume: 1,
     muted: false,
   };
-}
-
-function loadPrefs() {
-  const base = defaultPrefs();
-  try {
-    const raw = window.localStorage.getItem(PREFS_KEY);
-    if (!raw) return base;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return base;
-    if (Array.isArray(parsed.favorites)) {
-      const unique = new Set();
-      for (const item of parsed.favorites) {
-        if (typeof item === 'string' && item && !unique.has(item)) unique.add(item);
-      }
-      base.favorites = Array.from(unique);
-    }
-    if (typeof parsed.lastSourceId === 'string' && parsed.lastSourceId) base.lastSourceId = parsed.lastSourceId;
-    if (typeof parsed.lastChannelKey === 'string' && parsed.lastChannelKey) base.lastChannelKey = parsed.lastChannelKey;
-    if (typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)) {
-      base.volume = Math.min(1, Math.max(0, parsed.volume));
-    }
-    if (typeof parsed.muted === 'boolean') base.muted = parsed.muted;
-    // 未知的历史版本字段会被忽略，只读取已知且类型正确的字段。
-    return base;
-  } catch {
-    return base;
-  }
 }
 
 function channelKeyOf(channel) {
@@ -845,6 +818,8 @@ function createPlaybackController(options) {
   const elements = options.elements;
   const getSourceName = typeof options.getSourceName === 'function' ? options.getSourceName : () => '';
   const onActiveChannel = typeof options.onActiveChannel === 'function' ? options.onActiveChannel : null;
+  const getPreferredLine = typeof options.getPreferredLine === 'function'
+    ? options.getPreferredLine : () => null;
 
   let disposed = false;
   let gen = 0;
@@ -1469,6 +1444,10 @@ function createPlaybackController(options) {
     if (lastSuccess !== attempt) {
       lastSuccess = attempt;
       noteLine(true);
+      // Only a confirmed playback writes the global preference. The key is the
+      // stable group::title (not the per-source channel id), and the value is
+      // the line that actually played. Failed attempts/fallbacks never write.
+      void rememberSource(apiRequest, 'live', channelKeyOf(channel), lineIndex);
       if (!hasPlayed) options.onWatched(channel);
       hasPlayed = true;
     }
@@ -1542,6 +1521,13 @@ function createPlaybackController(options) {
     stats = Array.isArray(past) ? past.slice(0, 64).map(row =>
       row && ['at','rate','delay','until','failures'].every(k => Number.isFinite(row[k])) ? row : null) : [];
     lineIndex = rankLine();
+    // Prefer the last successfully played line for this stable channel key.
+    // A remembered index that no longer exists (source version changed) falls
+    // back to the existing health ranking above.
+    const rememberedLine = getPreferredLine(channelKeyOf(nextChannel));
+    if (Number.isInteger(rememberedLine) && rememberedLine >= 0 && rememberedLine < lineCount) {
+      lineIndex = rememberedLine;
+    }
     elements.empty.hidden = true;
     elements.eyebrow.textContent = '正在连接';
     paintHeader();
@@ -1744,6 +1730,9 @@ function renderLivePage() {
     }
   }
   loadLibrary();
+  // Global (account-independent) playback preferences load in the background;
+  // a slow or failed request must never delay the live page or playback.
+  void loadSourceMemory(apiRequest);
   let restoredChannel = null;
   let sourceSeq = 0;
   let catalogSeq = 0;
@@ -1776,6 +1765,7 @@ function renderLivePage() {
       eyebrow: els.nowEyebrow,
     },
     getSourceName: () => sourceName,
+    getPreferredLine: key => preferredLiveLine(key),
     onActiveChannel: (id) => updateActiveChannel(id),
   });
 
@@ -1933,6 +1923,7 @@ function renderLivePage() {
     const controller = createPlaybackController({
       video:screen, sync,
       elements:{title,status,statusRow,empty:h('span'),badge:h('span'),eyebrow:h('span'),meta:h('span')},
+      getPreferredLine: key => preferredLiveLine(key),
       onWatched() {
         if (!disposed && secondary.has(ch.id)) {
           sync.put('liveHistory',{id:channelKeyOf(ch),at:Date.now()});
@@ -2182,7 +2173,6 @@ function renderLivePage() {
       frag.append(button);
     }
     frag.append(actionButton('管理收藏分组', () => groupEditor()));
-    if (legacyAvailable()) frag.append(actionButton('导入本机旧收藏', importLegacy));
     for (const g of groups) {
       const name = String(g.name);
       const count = Number.isFinite(Number(g.count))
@@ -2389,32 +2379,6 @@ function renderLivePage() {
 
   function actionButton(label, click, style = 'btn-soft') {
     return h('button', {type:'button', class:'btn btn-sm ' + style, on:{click}}, label);
-  }
-
-  // v1 stored preferences without an account ID. Require an explicit claim
-  // on shared devices; retain the old data as an account-scoped backup.
-  function legacyAvailable() {
-    const old = loadPrefs();
-    return Boolean(old.favorites.length || old.lastChannelKey);
-  }
-
-  async function importLegacy() {
-    if (!legacyAvailable() || !confirm('旧版直播收藏没有账号标记。确认是您的数据，并导入当前账号 ' +
-        authState.user.username + '？')) return;
-    const old = loadPrefs();
-    for (const id of old.favorites) sync.importLegacy('liveFav', {id,groups:[]});
-    if (old.lastChannelKey) {
-      sync.importLegacy('liveHistory', {id:old.lastChannelKey, at:1});
-      sync.importLegacy('livePrefs', {id:'selection', lastSourceId:old.lastSourceId, lastChannelKey:old.lastChannelKey});
-    }
-    sync.importLegacy('livePrefs', {id:'audio', volume:old.volume, muted:old.muted});
-    try {
-      localStorage.setItem(PREFS_KEY + ':backup:' + authState.user.id, JSON.stringify(old));
-      localStorage.removeItem(PREFS_KEY);
-    } catch { showToast('本机存储不可用，未清除旧记录。'); }
-    refreshLibrary();
-    await sync.flush();
-    if (!disposed) showToast('已导入旧版直播记录');
   }
 
   function groupEditor(key = '', title = '') {

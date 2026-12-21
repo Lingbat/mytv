@@ -1,5 +1,5 @@
 /* ==========================================================================
- * MyTV 2.3 Service Worker — 只缓存静态应用壳（离线启动外壳）
+ * MyTV 2.4 Service Worker — 只缓存静态应用壳（离线启动外壳）
  *
  * 明确不缓存：
  *   - /api/ 下的任何接口（包括 /api/sync、/api/me 等账号数据）
@@ -11,7 +11,7 @@
  * 页面通过 postMessage({type:'SKIP_WAITING'}) 触发激活，避免自动刷新打断播放。
  * ========================================================================== */
 
-const PWA_VERSION = '2.3.0';
+const PWA_VERSION = '2.4.0';
 const CACHE_PREFIX = 'mytv-shell-';
 const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION;
 
@@ -29,6 +29,7 @@ const SHELL_ASSETS = [
   '/assets/player.css',
   '/assets/remote.css',
   '/assets/ai.css',
+  '/assets/people.css',
   '/assets/vendor/hls.min.js',
   '/assets/app.js',
   '/assets/pwa.js',
@@ -39,6 +40,9 @@ const SHELL_ASSETS = [
   '/assets/sync.js',
   '/assets/health.js',
   '/assets/vod.js',
+  '/assets/source-memory.js',
+  '/assets/prefetch.js',
+  '/assets/people.js',
 ];
 
 /** 只允许这些本地静态路径进入运行时缓存。 */

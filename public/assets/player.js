@@ -27,8 +27,105 @@ export function asWebVTT(text){
   return 'WEBVTT\n\n'+cues.join('\n\n')+'\n';
 }
 
+// Local subtitle timing is a per-device preference, stored as seconds.
+export const SUBTITLE_OFFSET_KEY='mytv.player.subtitleOffsetSeconds';
+export const SUBTITLE_OFFSET_STEP=0.5;
+export const SUBTITLE_OFFSET_LIMIT=30;
+
+export function clampSubtitleOffset(value){
+  const n=Number(value);
+  return Number.isFinite(n)?Math.round(clamp(n,-SUBTITLE_OFFSET_LIMIT,SUBTITLE_OFFSET_LIMIT)*1000)/1000:0;
+}
+
+// Parse and format the WebVTT timestamp subset produced by asWebVTT. SRT-like
+// commas are tolerated here because callers may pass raw subtitle text.
+function vttTimeToMs(stamp){
+  const m=/^(?:(\d{2,}):)?([0-5]\d):([0-5]\d)[.,](\d{3})$/.exec(stamp);
+  if(!m)return NaN;
+  return ((Number(m[1]||0)*60+Number(m[2]))*60+Number(m[3]))*1000+Number(m[4]);
+}
+function vttTime(ms){
+  const total=Math.max(0,Math.round(ms));
+  const h=Math.floor(total/3600000),m=Math.floor(total/60000)%60,
+    s=Math.floor(total/1000)%60,f=total%1000;
+  return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+
+    String(s).padStart(2,'0')+'.'+String(f).padStart(3,'0');
+}
+
+/**
+ * Shift every WebVTT cue by offsetSeconds. Positive values delay subtitles,
+ * negative values show them earlier. Start/end times never go below zero;
+ * cues ending at or before zero are dropped, and a header-only VTT is returned
+ * when no cue survives. Blocks without a timing line (WEBVTT, NOTE, STYLE,
+ * REGION) and cue identifiers/settings are left intact.
+ */
+export function shiftWebVTT(text,offsetSeconds=0){
+  const source=String(text??'').replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
+  const seconds=Number(offsetSeconds);
+  const offset=Number.isFinite(seconds)?Math.round(seconds*1000):0;
+  if(!offset)return source;
+  const blocks=[];
+  let timed=0,kept=0;
+  for(const raw of source.split(/\n[ \t]*\n/)){
+    const block=raw.replace(/^\n+|\n+$/g,'');
+    if(!block)continue;
+    const lines=block.split('\n');
+    if(/^(?:WEBVTT|NOTE|STYLE|REGION)(?:[ \t]|$)/.test(lines[0])){blocks.push(block);continue}
+    const index=lines[0]?.includes('-->')?0:1;
+    const match=/^\s*((?:\d{2,}:)?[0-5]\d:[0-5]\d[.,]\d{3})[ \t]+-->[ \t]+((?:\d{2,}:)?[0-5]\d:[0-5]\d[.,]\d{3})(.*)$/
+      .exec(lines[index]??'');
+    if(!match){blocks.push(block);continue}
+    const start=vttTimeToMs(match[1]),end=vttTimeToMs(match[2]);
+    if(!Number.isFinite(start)||!Number.isFinite(end)){blocks.push(block);continue}
+    timed++;
+    const nextStart=Math.max(0,start+offset),nextEnd=Math.max(0,end+offset);
+    if(nextEnd<=nextStart)continue;
+    const shifted=lines.slice();
+    shifted[index]=vttTime(nextStart)+' --> '+vttTime(nextEnd)+match[3];
+    blocks.push(shifted.join('\n'));
+    kept++;
+  }
+  if(!timed)return source;
+  if(!kept)return 'WEBVTT\n\n';
+  return blocks.join('\n\n')+'\n';
+}
+
+/**
+ * Build the metadata object passed to MediaMetadata. DOM lookups stay in
+ * enhancePlayer; this keeps title/episode/artwork fallback rules unit-testable.
+ */
+export function mediaSessionInfo({live=false,title='',episode='',pageTitle='',artwork='',href=''}={}){
+  const clean=value=>String(value??'').replace(/\s+/g,' ').trim();
+  const page=clean(pageTitle);
+  let name=clean(title);
+  if(!name&&page){
+    name=page.replace(/\s*[·|—-]\s*MyTV\b.*$/i,'').trim()||page;
+  }
+  if(!name)name=live?'MyTV 直播':'MyTV 点播';
+  const ep=clean(episode);
+  const info={title:name,artist:live?'MyTV 直播':'MyTV 点播'};
+  if(!live&&ep&&!name.includes(ep)){info.title=name+' · '+ep;info.album=name}
+  const pic=clean(artwork);
+  if(pic){
+    try{
+      const url=/^https?:\/\//i.test(pic)?pic:new URL(pic,href||undefined).href;
+      if(/^https?:\/\//i.test(url))info.artwork=[{src:url}];
+    }catch{/* Ignore malformed or non-HTTP artwork URLs. */}
+  }
+  return info;
+}
+
+// The last player to start playback owns the single OS media session. Keeping
+// this at module scope lets an older/disposed player avoid clearing newer state.
+let mediaSessionOwner=null;
+
 export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={}){
   let disposed=false, deadline=0, objectURL, track, loading=0, hintTimer, sleepTimer, gesture;
+  let subtitleText='',subtitleOffset=readSubtitleOffset();
+  const sessionOwner={};
+  let mediaOwner=false,mediaMetadataKey='';
+  const mediaActions=[];
+  let wakeLock=null,wakePending=false,wakeWanted=false,wakeSeq=0;
   const listen=[];
   function on(target,event,handler,options){
     target.addEventListener(event,handler,options);
@@ -179,10 +276,51 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={
   action('载入本地字幕',()=>file.click(),controls);
   const remove=action('移除字幕',clearTrack,controls);
   remove.hidden=true;
+  const offsetField=element('div','','mp-offset');
+  offsetField.setAttribute('role','group');
+  offsetField.setAttribute('aria-label','本地字幕时间偏移');
+  const offsetHead=element('div','','mp-offset-head');
+  const offsetValue=element('output','','mp-offset-value');
+  offsetValue.setAttribute('aria-live','polite');
+  offsetHead.append(element('span','','字幕偏移'),offsetValue);
+  const offsetRow=element('div','','mp-offset-row');
+  const earlier=action('−0.5s',()=>setSubtitleOffset(subtitleOffset-SUBTITLE_OFFSET_STEP),offsetRow);
+  earlier.setAttribute('aria-label','字幕提前 0.5 秒');earlier.title='字幕提前 0.5 秒';
+  const resetOffset=action('重置',()=>setSubtitleOffset(0),offsetRow);
+  resetOffset.setAttribute('aria-label','重置字幕偏移');resetOffset.title='重置字幕偏移';
+  const later=action('+0.5s',()=>setSubtitleOffset(subtitleOffset+SUBTITLE_OFFSET_STEP),offsetRow);
+  later.setAttribute('aria-label','字幕延后 0.5 秒');later.title='字幕延后 0.5 秒';
+  offsetField.append(offsetHead,offsetRow);
+  controls.append(offsetField);
+  function paintSubtitleOffset(){
+    offsetValue.textContent=subtitleOffset?(subtitleOffset>0?'延后 ':'提前 ')+
+      Math.abs(subtitleOffset).toFixed(1)+'s':'不偏移';
+    earlier.disabled=subtitleOffset<=-SUBTITLE_OFFSET_LIMIT;
+    later.disabled=subtitleOffset>=SUBTITLE_OFFSET_LIMIT;
+  }
+  function refreshSubtitleTrack(){
+    if(!track||!subtitleText)return true;
+    let url;
+    try{
+      url=URL.createObjectURL(new Blob([shiftWebVTT(subtitleText,subtitleOffset)],{type:'text/vtt;charset=utf-8'}));
+    }catch{warn('无法更新字幕时间轴，请重新载入字幕。');return false}
+    const old=objectURL;objectURL=url;track.src=url;
+    if(old)try{URL.revokeObjectURL(old)}catch{}
+    return true;
+  }
+  function setSubtitleOffset(value){
+    subtitleOffset=clampSubtitleOffset(value);
+    try{localStorage.setItem(SUBTITLE_OFFSET_KEY,String(subtitleOffset))}catch{}
+    paintSubtitleOffset();
+    refreshSubtitleTrack();
+    hint(subtitleOffset?'字幕'+(subtitleOffset>0?'延后 ':'提前 ')+
+      Math.abs(subtitleOffset).toFixed(1)+' 秒':'字幕偏移已重置');
+  }
+  paintSubtitleOffset();
   function clearTrack(){
     loading++;
-    track?.remove();track=null;remove.hidden=true;
-    if(objectURL)URL.revokeObjectURL(objectURL);
+    track?.remove();track=null;subtitleText='';remove.hidden=true;
+    if(objectURL)try{URL.revokeObjectURL(objectURL)}catch{}
     objectURL=null;
   }
   file.onchange=async()=>{
@@ -196,11 +334,11 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={
       if(disposed||id!==loading)return;
       clearTrack();
       const h=getHls();if(h?.subtitleTracks?.length)h.subtitleTrack=-1;
+      subtitleText=text;
       track=element('track');
       track.kind='subtitles';track.label='本地字幕';track.srclang='und';track.default=true;
-      objectURL=URL.createObjectURL(new Blob([text],{type:'text/vtt;charset=utf-8'}));
-      track.src=objectURL;
       track.onerror=()=>warn('无法读取字幕，请检查时间轴及文件编码。');
+      if(!refreshSubtitleTrack()){track=null;subtitleText='';return}
       video.append(track);track.track.mode='showing';
       remove.hidden=false;hint('已载入本地字幕');
     }catch(e){if(id===loading)warn(e.message||'无法读取字幕')}
@@ -215,9 +353,13 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={
     input.parentElement.hidden=!tracks.length;
     choices(input,items,index);
   }
+  function readSubtitleOffset(){
+    try{return clampSubtitleOffset(localStorage.getItem(SUBTITLE_OFFSET_KEY))}catch{return 0}
+  }
   function update(){
     if(disposed)return;
     expire();
+    if(mediaOwner)syncMediaMetadata();
     if(sleep.value==='end'&&!video.dataset.stopAtEnd)sleep.value='0';
     timerText.textContent=deadline?formatTime(Math.ceil((deadline-Date.now())/1000))+' 后暂停':
       video.dataset.stopAtEnd?'本集结束暂停':'';
@@ -250,9 +392,159 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={
   }
   update();
   const poll=setInterval(update,1000);
-  on(document,'visibilitychange',update);
+  on(document,'visibilitychange',()=>{update();syncWakeLock()});
   on(video,'loadedmetadata',update);
-  on(video,'emptied',()=>{finish();clearTrack()});
+  on(video,'playing',()=>{claimMediaSession();syncWakeLock()});
+  on(video,'pause',()=>{setMediaPlaybackState('paused');syncWakeLock()});
+  on(video,'ended',()=>{clearMediaMetadata();syncWakeLock()});
+  on(video,'emptied',()=>{finish();clearTrack();clearMediaMetadata();syncWakeLock()});
+
+  // Media Session: expose the active video to OS/lock-screen controls. Every
+  // call is guarded so browsers without the API keep their native controls.
+  function mediaSessionApi(){
+    try{return typeof navigator!=='undefined'&&navigator.mediaSession?navigator.mediaSession:null}catch{return null}
+  }
+  function mediaInfo(){
+    let title='',episode='',artwork='';
+    try{
+      if(live){
+        title=video.closest('.player-panel')?.querySelector('#now-playing-title,.now-info h2')?.textContent||'';
+      }else{
+        title=document.querySelector('.vinfo h1')?.textContent||'';
+        episode=document.querySelector('.vepisodes button.selected')?.textContent||'';
+        const posters=document.querySelectorAll('.vintro .vposter img');
+        const img=posters[posters.length-1];
+        artwork=img?.currentSrc||img?.src||'';
+      }
+    }catch{}
+    let pageTitle='',href='';
+    try{pageTitle=document.title||''}catch{}
+    try{href=location.href}catch{}
+    return mediaSessionInfo({live,title,episode,pageTitle,artwork,href});
+  }
+  function setMediaPlaybackState(state){
+    if(!mediaOwner||mediaSessionOwner!==sessionOwner)return;
+    try{const session=mediaSessionApi();if(session)session.playbackState=state}catch{}
+  }
+  function syncMediaMetadata(){
+    if(disposed||!mediaOwner||mediaSessionOwner!==sessionOwner)return;
+    try{
+      const session=mediaSessionApi();if(!session)return;
+      const info=mediaInfo(),key=JSON.stringify(info);
+      if(key===mediaMetadataKey&&session.metadata)return;
+      if(typeof MediaMetadata!=='function')return;
+      session.metadata=new MediaMetadata(info);mediaMetadataKey=key;
+    }catch{}
+  }
+  function clearMediaMetadata(){
+    if(mediaSessionOwner!==sessionOwner)return;
+    mediaOwner=false;mediaMetadataKey='';
+    try{
+      const session=mediaSessionApi();
+      if(session){session.metadata=null;session.playbackState='none'}
+    }catch{}
+  }
+  function mediaSeek(target,fast=false){
+    try{
+      let start=0,end=NaN;
+      const ranges=video.seekable;
+      if(ranges?.length){start=ranges.start(0);end=ranges.end(ranges.length-1)}
+      else if(Number.isFinite(video.duration))end=video.duration;
+      if(!Number.isFinite(end)||end<=start)return;
+      const time=clamp(Number(target),start,end);
+      if(!Number.isFinite(time))return;
+      if(fast&&typeof video.fastSeek==='function')video.fastSeek(time);
+      else video.currentTime=time;
+    }catch{}
+  }
+  const mediaOffset=details=>{
+    const n=Number(details?.seekOffset);
+    return Number.isFinite(n)&&n>0?n:10;
+  };
+  const mediaHandlers={
+    play(){
+      try{
+        const result=video.play();
+        if(result&&typeof result.catch==='function')result.catch(()=>{});
+      }catch{}
+    },
+    pause(){try{video.pause()}catch{}},
+    stop(){try{video.pause()}catch{}},
+    seekbackward(details){mediaSeek(video.currentTime-mediaOffset(details))},
+    seekforward(details){mediaSeek(video.currentTime+mediaOffset(details))},
+    seekto(details){
+      const time=Number(details?.seekTime);
+      if(Number.isFinite(time))mediaSeek(time,!!details?.fastSeek);
+    }
+  };
+  function claimMediaSession(){
+    if(disposed)return;
+    const session=mediaSessionApi();if(!session)return;
+    mediaSessionOwner=sessionOwner;mediaOwner=true;
+    for(const [name,handler] of Object.entries(mediaHandlers)){
+      if(mediaActions.includes(name))continue;
+      try{session.setActionHandler(name,handler);mediaActions.push(name)}catch{}
+    }
+    syncMediaMetadata();
+    setMediaPlaybackState('playing');
+  }
+  function releaseMediaSession(){
+    if(mediaSessionOwner===sessionOwner){
+      const session=mediaSessionApi();
+      if(session){
+        for(const name of mediaActions)try{session.setActionHandler(name,null)}catch{}
+        try{session.metadata=null}catch{}
+        try{session.playbackState='none'}catch{}
+      }
+      mediaSessionOwner=null;
+    }
+    mediaActions.length=0;mediaOwner=false;mediaMetadataKey='';
+  }
+  // Screen Wake Lock: only held while playback is active and the page visible.
+  // Releasing never pauses the video, so background/PiP playback is unaffected.
+  function wakeLockApi(){
+    try{
+      if(typeof isSecureContext==='boolean'&&!isSecureContext)return null;
+      const api=typeof navigator!=='undefined'?navigator.wakeLock:null;
+      return api&&typeof api.request==='function'?api:null;
+    }catch{return null}
+  }
+  function releaseWakeLock(){
+    wakeSeq++;wakePending=false;
+    const lock=wakeLock;wakeLock=null;
+    if(lock)try{
+      const done=lock.release();
+      if(done&&typeof done.catch==='function')done.catch(()=>{});
+    }catch{}
+  }
+  function acquireWakeLock(){
+    if(disposed||wakeLock||wakePending)return;
+    const api=wakeLockApi();if(!api)return;
+    const seq=++wakeSeq;
+    wakePending=true;
+    try{
+      const request=api.request('screen');
+      Promise.resolve(request).then(lock=>{
+        if(seq!==wakeSeq||disposed||!wakeWanted){
+          try{
+            const done=lock?.release?.();
+            if(done&&typeof done.catch==='function')done.catch(()=>{});
+          }catch{}
+          return;
+        }
+        wakeLock=lock;
+        try{lock.addEventListener?.('release',()=>{if(wakeLock===lock)wakeLock=null})}catch{}
+      }).catch(()=>{}).finally(()=>{if(seq===wakeSeq)wakePending=false});
+    }catch{wakePending=false}
+  }
+  function syncWakeLock(){
+    let want=false;
+    try{
+      want=!disposed&&document.visibilityState!=='hidden'&&!video.paused&&!video.ended;
+    }catch{want=false}
+    wakeWanted=want;
+    if(want)acquireWakeLock();else releaseWakeLock();
+  }
   function volume(n){
     const target=clamp(n,0,1);
     try{video.volume=target;video.muted=target===0}catch{}
@@ -334,6 +626,7 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={
     timerState.value=sleep.value;
     timerState.deadline=deadline;
     timerState.end=video.dataset.stopAtEnd==='1';
+    wakeWanted=false;releaseWakeLock();releaseMediaSession();
     finish();clearTrack();delete video.dataset.stopAtEnd;
     video.style.filter=original.filter;video.style.objectFit=original.fit;
     panel.remove();pad.remove();hud.remove();

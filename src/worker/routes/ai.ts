@@ -5,6 +5,7 @@ import {
   AI_SCOPE_TIMEOUT_MS,
   AiUpstreamError,
   aiDay,
+  createAiTmdbToolkit,
   generateAiReply,
   getAiConfig,
   loadAiUserData,
@@ -13,6 +14,11 @@ import {
   reserveAiQuota,
   secondsUntilNextAiDay,
   type AiFetch,
+  type AiScopeCategory,
+  type AiSourceEntry,
+  type AiTmdbToolkit,
+  type AiTokenUsage,
+  type AiToolTraceEntry,
 } from "../lib/ai";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
@@ -22,7 +28,8 @@ import { requireAuth, requireCsrf } from "../lib/session";
  *
  * 请求：{ message: string, history?: {role:"user"|"assistant",content:string}[],
  *         context?: { route?: string, filmId?: string } }
- * 响应：{ reply, allowed, category, remaining, usage:{promptTokens,completionTokens} }
+ * 响应：{ reply, allowed, category, remaining, usage:{promptTokens,completionTokens},
+ *         tools?: {name,ok}[], sources?: {name:"TMDB",tool}[] }
  * 错误统一为 { error: { code, message, details? } }，消息为中文、不含密钥或上游原文。
  */
 
@@ -33,6 +40,11 @@ export interface AiRouteDeps {
   now?: () => number;
   scopeTimeoutMs?: number;
   answerTimeoutMs?: number;
+  toolTimeoutMs?: number;
+  /** 测试可注入的 TMDB 工具集合；undefined 时按 env 凭据自动创建。 */
+  tmdbTools?: AiTmdbToolkit | null;
+  tmdbFetch?: typeof fetch;
+  tmdbTimeoutMs?: number;
 }
 
 function upstreamHttpError(error: AiUpstreamError): HttpError {
@@ -104,6 +116,15 @@ export async function handleAiChat(
   // 只按会话中的 auth.user.id 读取当前用户自己的数据。
   const userData = await loadAiUserData(env.DB, auth.user.id);
 
+  // 仅当配置了 TMDB 凭据时启用工具；无凭据/未配置时保持普通回答。
+  const tmdbTools =
+    deps.tmdbTools !== undefined
+      ? deps.tmdbTools
+      : createAiTmdbToolkit(env, {
+          fetch: deps.tmdbFetch,
+          timeoutMs: deps.tmdbTimeoutMs,
+        });
+
   let result;
   try {
     result = await generateAiReply({
@@ -111,10 +132,13 @@ export async function handleAiChat(
       model: config.model,
       input,
       userData,
+      tmdbTools,
       deps: {
         fetchImpl: deps.fetchImpl,
         scopeTimeoutMs: deps.scopeTimeoutMs ?? AI_SCOPE_TIMEOUT_MS,
         answerTimeoutMs: deps.answerTimeoutMs ?? AI_ANSWER_TIMEOUT_MS,
+        toolTimeoutMs: deps.toolTimeoutMs,
+        now: deps.now,
       },
     });
   } catch (error) {
@@ -129,7 +153,15 @@ export async function handleAiChat(
     // 不记录任何聊天内容、密钥或上游错误原文。
   }
 
-  return json({
+  const payload: {
+    reply: string;
+    allowed: boolean;
+    category: AiScopeCategory;
+    remaining: number;
+    usage: AiTokenUsage;
+    tools?: AiToolTraceEntry[];
+    sources?: AiSourceEntry[];
+  } = {
     reply: result.reply,
     allowed: result.allowed,
     category: result.category,
@@ -138,7 +170,10 @@ export async function handleAiChat(
       promptTokens: result.usage.promptTokens,
       completionTokens: result.usage.completionTokens,
     },
-  });
+  };
+  if (result.tools && result.tools.length > 0) payload.tools = result.tools;
+  if (result.sources && result.sources.length > 0) payload.sources = result.sources;
+  return json(payload);
 }
 
 export async function aiRoutes(

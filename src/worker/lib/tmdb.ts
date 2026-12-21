@@ -74,11 +74,62 @@ export interface TmdbDeps {
   timeoutMs?: number;
 }
 
+export interface TmdbPersonKnownFor {
+  title: string;
+  year: string;
+  mediaType: TmdbMediaType;
+}
+
+export interface TmdbPersonSearchResult {
+  tmdbId: number;
+  name: string;
+  originalName: string;
+  profile: string;
+  knownForDepartment: string;
+  popularity: number;
+  knownFor: TmdbPersonKnownFor[];
+}
+
+export interface TmdbPersonCredit {
+  tmdbId: number;
+  mediaType: TmdbMediaType;
+  title: string;
+  originalTitle: string;
+  year: string;
+  releaseDate: string;
+  poster: string;
+  rating: number | null;
+  voteCount: number;
+  character: string;
+  popularity: number;
+  creditId: string;
+}
+
+export interface TmdbPersonDetails {
+  tmdbId: number;
+  name: string;
+  originalName: string;
+  profile: string;
+  biography: string;
+  birthday: string;
+  placeOfBirth: string;
+  knownForDepartment: string;
+  credits: TmdbPersonCredit[];
+}
+
 /** Upstream failure wrapper. The message is deliberately generic. */
 export class TmdbUnavailableError extends Error {
   constructor() {
     super("tmdb unavailable");
     this.name = "TmdbUnavailableError";
+  }
+}
+
+/** Internal "no such person" signal: a 404 on a person id is a miss, not an outage. */
+class TmdbMissingError extends Error {
+  constructor() {
+    super("tmdb missing");
+    this.name = "TmdbMissingError";
   }
 }
 
@@ -94,6 +145,13 @@ const DEFAULT_TIMEOUT_MS = 7000;
 const MAX_SEARCH = 200;
 const MAX_DETAILS = 200;
 const MAX_LOOKUPS = 200;
+const PERSON_SEARCH_TTL = 24 * 60 * 60 * 1000;
+const PERSON_DETAIL_TTL = 12 * 60 * 60 * 1000;
+const MAX_PERSON_SEARCHES = 100;
+const MAX_PERSON_DETAILS = 200;
+const PERSON_SEARCH_MAX = 6;
+const PERSON_KNOWN_FOR_MAX = 6;
+const PERSON_CREDITS_MAX = 40;
 
 type Raw = Record<string, unknown>;
 
@@ -119,6 +177,8 @@ interface CacheEntry<T> {
 const searches = new Map<string, CacheEntry<Candidate[]>>();
 const details = new Map<string, CacheEntry<TmdbMeta>>();
 const lookups = new Map<string, CacheEntry<TmdbMeta | null>>();
+const personSearches = new Map<string, CacheEntry<TmdbPersonSearchResult[]>>();
+const personDetails = new Map<string, CacheEntry<TmdbPersonDetails | null>>();
 const pending = new Map<string, Promise<unknown>>();
 
 /** Drop all in-process caches (used by tests and after a credential change). */
@@ -126,12 +186,26 @@ export function clearTmdbCache(): void {
   searches.clear();
   details.clear();
   lookups.clear();
+  personSearches.clear();
+  personDetails.clear();
   pending.clear();
 }
 
 /** Bounded-cache introspection for tests; does not expose any data. */
-export function tmdbCacheStats(): { searches: number; details: number; lookups: number } {
-  return { searches: searches.size, details: details.size, lookups: lookups.size };
+export function tmdbCacheStats(): {
+  searches: number;
+  details: number;
+  lookups: number;
+  personSearches: number;
+  personDetails: number;
+} {
+  return {
+    searches: searches.size,
+    details: details.size,
+    lookups: lookups.size,
+    personSearches: personSearches.size,
+    personDetails: personDetails.size,
+  };
 }
 
 export function tmdbEnabled(
@@ -397,6 +471,7 @@ async function tmdbRequest(
   params: Record<string, string>,
   env: Pick<Env, "TMDB_READ_ACCESS_TOKEN" | "TMDB_API_KEY">,
   deps: TmdbDeps,
+  options: { notFound?: "missing" } = {},
 ): Promise<Raw> {
   const token = trim(env.TMDB_READ_ACCESS_TOKEN);
   const key = trim(env.TMDB_API_KEY);
@@ -432,6 +507,9 @@ async function tmdbRequest(
       });
     } catch {
       throw new TmdbUnavailableError();
+    }
+    if (response.status === 404 && options.notFound === "missing") {
+      throw new TmdbMissingError();
     }
     if (response.status >= 300 && response.status < 400) {
       throw new TmdbUnavailableError();
@@ -699,4 +777,220 @@ export async function tmdbLookup(
   } finally {
     pending.delete(key);
   }
+}
+
+function popularityOf(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(Math.min(n, 1e9) * 1000) / 1000;
+}
+
+function validId(value: unknown): number {
+  const n = Number(value);
+  // TMDB person ids are decimal numbers of at most 10 digits (same bound as
+  // the route). This also keeps the interpolated /person/{id} path numeric.
+  return Number.isSafeInteger(n) && n > 0 && n <= 9_999_999_999 ? n : 0;
+}
+
+/**
+ * Normalise one /search/person candidate. Only fields listed in
+ * TmdbPersonSearchResult are copied; the profile photo must be a strict TMDB
+ * filename and is always served from the official image host.
+ */
+export function normalizeTmdbPersonSummary(value: unknown): TmdbPersonSearchResult | null {
+  const raw = rawObject(value);
+  const tmdbId = validId(raw.id);
+  if (!tmdbId) return null;
+  const name = tmdbText(raw.name, 80);
+  const originalName = tmdbText(raw.original_name, 80);
+  if (!name && !originalName) return null;
+  const knownFor: TmdbPersonKnownFor[] = [];
+  const seen = new Set<string>();
+  for (const item of rawArray(raw.known_for)) {
+    if (knownFor.length >= PERSON_KNOWN_FOR_MAX) break;
+    const entry = rawObject(item);
+    const mediaType = tmdbText(entry.media_type, 8);
+    if (mediaType !== "movie" && mediaType !== "tv") continue;
+    const id = validId(entry.id);
+    if (!id) continue;
+    const dedupe = `${mediaType}:${id}`;
+    if (seen.has(dedupe)) continue;
+    const movie = mediaType === "movie";
+    const title = tmdbText(movie ? entry.title : entry.name, 160);
+    if (!title) continue;
+    const date = movie ? entry.release_date : entry.first_air_date;
+    seen.add(dedupe);
+    knownFor.push({
+      title,
+      year: yearOf(typeof date === "string" ? date : undefined),
+      mediaType,
+    });
+  }
+  return {
+    tmdbId,
+    name: name || originalName,
+    originalName: originalName || name,
+    profile: tmdbImage(raw.profile_path, "w185"),
+    knownForDepartment: tmdbText(raw.known_for_department, 40),
+    popularity: popularityOf(raw.popularity),
+    knownFor,
+  };
+}
+
+function personCreditFrom(value: unknown): TmdbPersonCredit | null {
+  const raw = rawObject(value);
+  const mediaType = tmdbText(raw.media_type, 8);
+  if (mediaType !== "movie" && mediaType !== "tv") return null;
+  const tmdbId = validId(raw.id);
+  if (!tmdbId) return null;
+  const movie = mediaType === "movie";
+  const title = tmdbText(movie ? raw.title : raw.name, 200);
+  const originalTitle = tmdbText(movie ? raw.original_title : raw.original_name, 200);
+  if (!title && !originalTitle) return null;
+  const date = movie ? raw.release_date : raw.first_air_date;
+  const releaseDate =
+    typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date.trim()) ? date.trim() : "";
+  const year = yearOf(releaseDate);
+  // "有效 title/年份": a work without a usable release year is not shown, so
+  // the UI never offers an undated/placeholder credit as a searchable film.
+  if (!year) return null;
+  const creditRaw = tmdbText(raw.credit_id, 80);
+  const creditId = /^[A-Za-z0-9_-]{1,80}$/.test(creditRaw) ? creditRaw : "";
+  return {
+    tmdbId,
+    mediaType,
+    title: title || originalTitle,
+    originalTitle: originalTitle || title,
+    year,
+    releaseDate,
+    poster: tmdbImage(raw.poster_path, "w500"),
+    rating: ratingOf(raw.vote_average),
+    voteCount: countOf(raw.vote_count),
+    character: tmdbText(raw.character, 120),
+    popularity: popularityOf(raw.popularity),
+    creditId,
+  };
+}
+
+function comparePersonCredits(left: TmdbPersonCredit, right: TmdbPersonCredit): number {
+  if (left.popularity !== right.popularity) return right.popularity - left.popularity;
+  if (left.year !== right.year) return left.year < right.year ? 1 : -1;
+  if (left.title !== right.title) return left.title < right.title ? -1 : 1;
+  if (left.mediaType !== right.mediaType) return left.mediaType < right.mediaType ? -1 : 1;
+  return left.tmdbId - right.tmdbId;
+}
+
+/**
+ * Normalise /person/{id}?append_to_response=combined_credits into the safe DTO.
+ * Credits come from combined_credits.cast only, are de-duplicated by
+ * media_type+id, ordered by popularity (then newest year), and capped at 40.
+ * Returns null when the payload has no usable identity.
+ */
+export function normalizeTmdbPersonDetails(
+  value: unknown,
+  fallbackId?: number,
+): TmdbPersonDetails | null {
+  const raw = rawObject(value);
+  const tmdbId = validId(raw.id) || validId(fallbackId);
+  if (!tmdbId) return null;
+  const name = tmdbText(raw.name, 80);
+  const originalName = tmdbText(raw.original_name, 80);
+  if (!name && !originalName) return null;
+  const birthdayText = tmdbText(raw.birthday, 10);
+  const birthday = /^\d{4}-\d{2}-\d{2}$/.test(birthdayText) ? birthdayText : "";
+  const credits: TmdbPersonCredit[] = [];
+  const seen = new Set<string>();
+  for (const item of rawArray(rawObject(raw.combined_credits).cast)) {
+    const credit = personCreditFrom(item);
+    if (!credit) continue;
+    const dedupe = `${credit.mediaType}:${credit.tmdbId}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    credits.push(credit);
+  }
+  credits.sort(comparePersonCredits);
+  return {
+    tmdbId,
+    name: name || originalName,
+    originalName: originalName || name,
+    profile: tmdbImage(raw.profile_path, "w500"),
+    biography: tmdbText(raw.biography, 2000),
+    birthday,
+    placeOfBirth: tmdbText(raw.place_of_birth, 160),
+    knownForDepartment: tmdbText(raw.known_for_department, 40),
+    credits: credits.slice(0, PERSON_CREDITS_MAX),
+  };
+}
+
+/**
+ * GET /search/person (zh-CN, adults excluded, first page) -> at most 6 safe
+ * candidates. No credentials/blank query returns [] without a network call.
+ * Transport/upstream failures throw TmdbUnavailableError.
+ */
+export async function tmdbPersonSearch(
+  query: string,
+  env: Pick<Env, "TMDB_READ_ACCESS_TOKEN" | "TMDB_API_KEY">,
+  deps: TmdbDeps = {},
+): Promise<TmdbPersonSearchResult[]> {
+  if (!tmdbEnabled(env)) return [];
+  const text = tmdbText(query, 50);
+  const normalized = normalizeTitle(text);
+  if (!normalized) return [];
+  const now = deps.now ?? Date.now;
+  const key = `person-search:${normalized}`;
+  return cached(personSearches, key, PERSON_SEARCH_TTL, MAX_PERSON_SEARCHES, now, async () => {
+    const data = await tmdbRequest(
+      "/search/person",
+      { query: text, language: "zh-CN", include_adult: "false", page: "1" },
+      env,
+      deps,
+    );
+    const out: TmdbPersonSearchResult[] = [];
+    const seen = new Set<number>();
+    for (const item of rawArray(data.results)) {
+      if (out.length >= PERSON_SEARCH_MAX) break;
+      const person = normalizeTmdbPersonSummary(item);
+      if (!person || seen.has(person.tmdbId)) continue;
+      seen.add(person.tmdbId);
+      out.push(person);
+    }
+    return out;
+  });
+}
+
+/**
+ * GET /person/{id}?append_to_response=combined_credits -> safe person DTO.
+ * Returns null when TMDB has no such person (404), when the id is invalid or
+ * when TMDB is not configured. Every other upstream/transport problem throws
+ * TmdbUnavailableError.
+ */
+export async function tmdbPersonDetails(
+  tmdbId: number,
+  env: Pick<Env, "TMDB_READ_ACCESS_TOKEN" | "TMDB_API_KEY">,
+  deps: TmdbDeps = {},
+): Promise<TmdbPersonDetails | null> {
+  const id = validId(tmdbId);
+  if (!id) return null;
+  if (!tmdbEnabled(env)) return null;
+  const now = deps.now ?? Date.now;
+  const key = `person-detail:${id}`;
+  return cached(personDetails, key, PERSON_DETAIL_TTL, MAX_PERSON_DETAILS, now, async () => {
+    let data: Raw | null;
+    try {
+      data = await tmdbRequest(
+        `/person/${id}`,
+        { language: "zh-CN", append_to_response: "combined_credits" },
+        env,
+        deps,
+        { notFound: "missing" },
+      );
+    } catch (error) {
+      if (error instanceof TmdbMissingError) return null;
+      throw error;
+    }
+    if (data === null) return null;
+    // A 200 response without a usable person (unexpected shape) is treated as
+    // "not matched" like a 404, never as an outage with leaked details.
+    return normalizeTmdbPersonDetails(data, id);
+  });
 }

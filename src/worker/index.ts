@@ -5,6 +5,8 @@ import {healthRoutes} from "./routes/health";
 import {vodRoutes} from "./routes/vod";
 import {vodMetaRoutes} from "./routes/vod-meta";
 import {aiRoutes} from "./routes/ai";
+import {vodPeopleRoutes} from "./routes/vod-people";
+import {preferencesRoutes} from "./routes/preferences";
 import type { Env } from "./env";
 import { handleError, HttpError, assertSameOrigin } from "./lib/http";
 import { authRoutes } from "./routes/auth";
@@ -31,6 +33,8 @@ const API_ROUTES: RouteHandler[] = [
   vodRoutes,
   vodMetaRoutes,
   aiRoutes,
+  vodPeopleRoutes,
+  preferencesRoutes,
   playbackRoutes,
 ];
 

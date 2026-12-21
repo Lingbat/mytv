@@ -13,6 +13,12 @@
 .mp-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr));gap:12px;align-items:end}
 .mp-options label{min-width:0;display:grid;gap:4px}
 .mp-options input[type=range]{width:100%;margin:0;min-height:36px;accent-color:var(--accent)}
+.mp-offset{min-width:0;display:grid;gap:4px}
+.mp-offset-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.mp-offset-value{color:var(--accent);font-variant-numeric:tabular-nums;white-space:nowrap}
+.mp-offset-row{display:flex;flex-wrap:wrap;gap:6px}
+.mp-offset-row button{flex:1 1 auto;padding:7px 6px;white-space:nowrap}
+.mp-offset-row button:disabled{opacity:.45;cursor:not-allowed}
 .mp-help,.mp-stats,.mp-message{margin-top:10px;overflow-wrap:anywhere;line-height:1.65}
 .mp-stats{color:var(--text);font-variant-numeric:tabular-nums}
 .mp-message{color:var(--amber)}
