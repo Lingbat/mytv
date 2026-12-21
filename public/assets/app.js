@@ -740,7 +740,7 @@ function renderSetupPage() {
       });
       await applyAuthPayload(data);
       setupRequired = false;
-      navigate('/live', { replace: true });
+      navigate('/admin?tab=integrations', { replace: true });
     } catch (err) {
       if (!root.isConnected) return;
       setBusy(false);
@@ -2767,6 +2767,7 @@ function renderAdminPage() {
   const adminState = { tab: 'users' };
 
   function selectTab(tab) {
+    if (!tabs.some((button) => button.dataset.adminTab === tab)) tab = 'users';
     adminState.tab = tab;
     for (const button of tabs) {
       const on = button.dataset.adminTab === tab;
@@ -2779,7 +2780,9 @@ function renderAdminPage() {
     else if (tab === 'sources') renderSourcesTab(panel);
     else if (tab === 'health') renderHealth(panel,h);
     else if (tab === 'settings') renderSettingsTab(panel);
+    else if (tab === 'integrations') renderIntegrationsTab(panel, { selectTab });
     else if (tab === 'audit') renderAuditTab(panel);
+    try { history.replaceState(null, '', adminTabPath(tab)); } catch { /* ignore */ }
   }
 
   for (const button of tabs) {
@@ -2805,7 +2808,7 @@ function renderAdminPage() {
     if (adminState.tab !== next.dataset.adminTab) selectTab(next.dataset.adminTab);
   });
 
-  selectTab('users');
+  selectTab(adminInitialTab(location.search));
 }
 
 /* ------------------------------- 管理 · 用户 ------------------------------- */
@@ -4343,6 +4346,805 @@ function renderAuditTab(panel) {
 
   refreshBtn.addEventListener('click', () => { void loadAudit(); });
   void loadAudit();
+}
+
+/* ------------------------------- 管理 · AI 与 TMDB ------------------------------- */
+
+const INTEGRATIONS_API = '/api/admin/integrations';
+
+const AI_PROVIDER_PRESETS = [
+  {
+    id: 'deepseek', label: 'DeepSeek', name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat',
+    modelPlaceholder: 'deepseek-chat',
+  },
+  {
+    id: 'openai', label: 'OpenAI', name: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1', model: '',
+    modelPlaceholder: '账号可用的模型 ID，例如 gpt-4o-mini',
+  },
+  {
+    id: 'openrouter', label: 'OpenRouter', name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1', model: '',
+    modelPlaceholder: '例如 openai/gpt-4o-mini',
+  },
+];
+
+/*
+ * 集成配置页的纯逻辑（无 DOM 依赖，测试可直接求值）：
+ *   - 只构造“要提交的字段”，绝不把空输入变成 clear 标志；
+ *   - 状态文案只读取布尔值与枚举，永远不接触密钥。
+ */
+// <integrations-ui-pure>
+function integrationTrim(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function adminTabPath(tab) {
+  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations'];
+  if (tabs.indexOf(tab) < 0 || tab === 'users') return '/admin';
+  return '/admin?tab=' + tab;
+}
+
+function adminInitialTab(search) {
+  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations'];
+  try {
+    const tab = new URLSearchParams(typeof search === 'string' ? search : '').get('tab');
+    return tab && tabs.indexOf(tab) >= 0 ? tab : 'users';
+  } catch {
+    return 'users';
+  }
+}
+
+function buildTmdbUpdatePayload(input) {
+  const source = input && typeof input === 'object' ? input : {};
+  const payload = {};
+  const token = integrationTrim(source.readAccessToken);
+  const apiKey = integrationTrim(source.apiKey);
+  if (token) payload.readAccessToken = token;
+  if (apiKey) payload.apiKey = apiKey;
+  return Object.keys(payload).length > 0 ? payload : null;
+}
+
+function buildTmdbClearPayload(field) {
+  if (field === 'readAccessToken') return { clearReadAccessToken: true };
+  if (field === 'apiKey') return { clearApiKey: true };
+  return null;
+}
+
+function buildAiProviderCreatePayload(input) {
+  const source = input && typeof input === 'object' ? input : {};
+  const payload = {
+    name: integrationTrim(source.name),
+    baseUrl: integrationTrim(source.baseUrl),
+    model: integrationTrim(source.model),
+  };
+  const apiKey = integrationTrim(source.apiKey);
+  if (apiKey) payload.apiKey = apiKey;
+  return payload;
+}
+
+function buildAiProviderUpdatePayload(input) {
+  // 留空 apiKey 时绝不附带 apiKey / clearApiKey：编辑留空 = 保持后端已保存的值。
+  return buildAiProviderCreatePayload(input);
+}
+
+function buildAiProviderClearKeyPayload() {
+  return { clearApiKey: true };
+}
+
+function buildAiProviderActivePayload(active) {
+  return { active: active === true };
+}
+
+function describeTmdbStatus(tmdb, configSecretReady) {
+  const info = tmdb && typeof tmdb === 'object' ? tmdb : {};
+  if (info.decryptError === true) {
+    return {
+      label: '解密失败',
+      tone: 'is-off',
+      detail: '管理员已保存的 TMDB 凭据无法解密。请检查 CONFIG_SECRET 是否与保存时一致（至少 24 个字符）；修复前不会回退到环境变量旧配置。',
+    };
+  }
+  if (info.configured === true && info.source === 'admin') {
+    return {
+      label: '已由管理员配置',
+      tone: 'is-on',
+      detail: '运行时优先使用管理员保存的 TMDB 凭据。',
+    };
+  }
+  if (info.configured === true && info.source === 'env') {
+    return {
+      label: '正在使用环境变量旧配置',
+      tone: 'is-admin',
+      detail: '尚未在管理后台保存 TMDB 凭据。保存任意一项后，管理员配置会优先于环境变量。',
+    };
+  }
+  if (info.source === 'admin') {
+    return {
+      label: '管理员配置不可用',
+      tone: 'is-off',
+      detail: '管理员已保存 TMDB 字段，但当前不可用；请重新保存或用下方按钮清除。',
+    };
+  }
+  if (configSecretReady !== true) {
+    return {
+      label: '未配置 · 需 CONFIG_SECRET',
+      tone: 'badge-muted',
+      detail: '请先按页面提示设置 CONFIG_SECRET，再保存 TMDB 凭据。',
+    };
+  }
+  return {
+    label: '未配置',
+    tone: 'badge-muted',
+    detail: '在下方粘贴 v4 Read Access Token 或 v3 API Key 并保存。',
+  };
+}
+
+function describeAiStatus(ai, configSecretReady) {
+  const info = ai && typeof ai === 'object' ? ai : {};
+  if (info.configured === true && info.source === 'admin') {
+    return {
+      label: '已配置',
+      tone: 'is-on',
+      detail: '正在使用管理后台启用的 AI 供应商。',
+    };
+  }
+  if (info.configured === true && info.source === 'env') {
+    return {
+      label: '使用环境变量旧配置',
+      tone: 'is-admin',
+      detail: '当前没有启用的管理供应商，正在回退旧环境变量配置。建议在下方添加供应商并设为当前。',
+    };
+  }
+  if (info.activeProviderId) {
+    return {
+      label: info.decryptError === true ? '当前供应商无法解密' : '当前供应商不可用',
+      tone: 'is-off',
+      detail: info.decryptError === true
+        ? '当前启用供应商的 API Key 无法解密。请检查 CONFIG_SECRET，或编辑该供应商重新保存 API Key；修复前不会回退旧环境变量配置。'
+        : '当前启用的供应商不存在或字段无效。请重新“设为当前”或编辑修正；未自动回退到环境变量。',
+    };
+  }
+  if (configSecretReady !== true) {
+    return {
+      label: '未配置 · 需 CONFIG_SECRET',
+      tone: 'badge-muted',
+      detail: '请先设置 CONFIG_SECRET，再添加 AI 供应商并保存 API Key。',
+    };
+  }
+  return {
+    label: '未配置',
+    tone: 'badge-muted',
+    detail: '在下方添加一个 OpenAI Chat Completions 兼容供应商；第一个添加的供应商会自动设为当前。',
+  };
+}
+
+function integrationWarningMessages(warnings) {
+  const list = Array.isArray(warnings) ? warnings : [];
+  const messages = {
+    config_secret_missing: 'CONFIG_SECRET 未设置或不足 24 个字符：保存管理员凭据会返回 503（config_secret_missing）。',
+    tmdb_admin_decrypt_failed: '管理员保存的 TMDB 凭据无法解密：请检查 CONFIG_SECRET 是否与保存时一致。修复前不会使用环境变量旧配置。',
+    ai_providers_unavailable: 'AI 供应商列表暂时不可用：请确认数据库可用且已执行最新迁移。',
+    ai_active_provider_missing: '当前启用的 AI 供应商已不存在：请重新添加并设为当前，或编辑现有供应商。',
+    ai_active_provider_invalid: '当前启用的 AI 供应商配置无效：请编辑 Base URL 与 Model 后重新设为当前。',
+    ai_active_decrypt_failed: '当前 AI 供应商的 API Key 无法解密：请检查 CONFIG_SECRET，或编辑该供应商重新保存 API Key。',
+  };
+  const out = [];
+  for (const code of list) {
+    if (typeof code !== 'string' || !code) continue;
+    if (out.some((item) => item.code === code)) continue;
+    out.push({ code, message: messages[code] || ('服务端提示：' + code) });
+  }
+  return out;
+}
+// </integrations-ui-pure>
+
+function renderIntegrationsTab(panel, options = {}) {
+  const root = fromTemplate('tpl-admin-integrations');
+  panel.append(root);
+
+  const switchTab = typeof options.selectTab === 'function' ? options.selectTab : null;
+
+  const refreshBtn = byId('integrations-refresh-btn', root);
+  const feedback = byId('integrations-feedback', root);
+  const loadingEl = byId('integrations-loading', root);
+  const contentEl = byId('integrations-content', root);
+  const secretBox = byId('integrations-secret-box', root);
+  const warningsEl = byId('integrations-warnings', root);
+  const guideAiBadge = byId('guide-ai-status', root);
+  const guideTmdbBadge = byId('guide-tmdb-status', root);
+  const guideSourcesBtn = byId('guide-goto-sources', root);
+  const guideHealthBtn = byId('guide-goto-health', root);
+
+  const tmdbBadge = byId('tmdb-status-badge', root);
+  const tmdbDetail = byId('tmdb-status-detail', root);
+  const tmdbSummary = byId('tmdb-saved-summary', root);
+  const tmdbForm = byId('tmdb-form', root);
+  const tmdbTokenInput = byId('tmdb-read-token', root);
+  const tmdbKeyInput = byId('tmdb-api-key', root);
+  const tmdbTokenHint = byId('tmdb-read-token-hint', root);
+  const tmdbKeyHint = byId('tmdb-api-key-hint', root);
+  const tmdbError = byId('tmdb-error', root);
+  const tmdbSaveBtn = byId('tmdb-save-btn', root);
+  const tmdbClearTokenBtn = byId('tmdb-clear-token-btn', root);
+  const tmdbClearKeyBtn = byId('tmdb-clear-key-btn', root);
+
+  const aiBadge = byId('ai-status-badge', root);
+  const aiDetail = byId('ai-status-detail', root);
+  const aiList = byId('ai-provider-list', root);
+  const aiForm = byId('ai-provider-form', root);
+  const aiFormTitle = byId('ai-form-title', root);
+  const aiIdInput = byId('ai-provider-id', root);
+  const aiNameInput = byId('ai-provider-name', root);
+  const aiBaseUrlInput = byId('ai-provider-base-url', root);
+  const aiModelInput = byId('ai-provider-model', root);
+  const aiApiKeyInput = byId('ai-provider-api-key', root);
+  const aiApiKeyHint = byId('ai-provider-api-key-hint', root);
+  const aiError = byId('ai-provider-error', root);
+  const aiSubmitBtn = byId('ai-provider-submit', root);
+  const aiCancelEditBtn = byId('ai-provider-cancel-edit', root);
+  const aiSubmitHint = byId('ai-provider-submit-hint', root);
+
+  let status = null;
+  let loadingSeq = 0;
+  let loading = false;
+  let busy = false;
+  let editingId = null;
+
+  function secretReady() {
+    return Boolean(status && status.configSecretReady === true);
+  }
+
+  function tmdbInfo() {
+    return status && status.tmdb && typeof status.tmdb === 'object' ? status.tmdb : {};
+  }
+
+  function aiInfo() {
+    return status && status.ai && typeof status.ai === 'object' ? status.ai : {};
+  }
+
+  function providerList() {
+    const list = aiInfo().providers;
+    return Array.isArray(list)
+      ? list.filter((item) => item && typeof item.id === 'string' && item.id !== '')
+      : [];
+  }
+
+  function providerPath(id) {
+    return INTEGRATIONS_API + '/ai/providers/' + encodeURIComponent(id);
+  }
+
+  function setStatusBadge(el, label, tone) {
+    if (!el) return;
+    el.textContent = label;
+    el.className = 'badge ' + (tone || 'badge-muted');
+  }
+
+  function renderWarnings() {
+    const items = integrationWarningMessages(status && status.warnings);
+    if (!items.length) {
+      warningsEl.hidden = true;
+      warningsEl.replaceChildren();
+      return;
+    }
+    const nodes = [h('p', { class: 'integration-warnings-title' }, '服务端提示')];
+    for (const item of items) {
+      nodes.push(h('p', { class: 'warning-box', role: 'note', 'data-warning-code': item.code }, item.message));
+    }
+    warningsEl.replaceChildren(...nodes);
+    warningsEl.hidden = false;
+  }
+
+  function renderTmdbSummary() {
+    const tmdb = tmdbInfo();
+    const flag = (label, on, onTone) => h('span', {
+      class: 'badge ' + (on ? (onTone || 'is-on') : 'badge-muted'),
+    }, label);
+    tmdbSummary.replaceChildren(
+      h('span', { class: 'field-label' }, '管理员已保存：'),
+      flag('v4 token ' + (tmdb.adminReadToken === true ? '已保存' : '未保存'), tmdb.adminReadToken === true),
+      flag('v3 key ' + (tmdb.adminApiKey === true ? '已保存' : '未保存'), tmdb.adminApiKey === true),
+      h('span', { class: 'field-label' }, '环境变量：'),
+      flag('TMDB_READ_ACCESS_TOKEN ' + (tmdb.envReadToken === true ? '存在' : '无'), tmdb.envReadToken === true, 'is-admin'),
+      flag('TMDB_API_KEY ' + (tmdb.envApiKey === true ? '存在' : '无'), tmdb.envApiKey === true, 'is-admin'),
+    );
+  }
+
+  function renderTmdbStatus() {
+    const tmdb = tmdbInfo();
+    const desc = describeTmdbStatus(tmdb, secretReady());
+    setStatusBadge(tmdbBadge, desc.label, desc.tone);
+    setStatusBadge(guideTmdbBadge, desc.label, desc.tone);
+    tmdbDetail.textContent = desc.detail;
+
+    const hasToken = tmdb.adminReadToken === true;
+    const hasKey = tmdb.adminApiKey === true;
+    tmdbTokenInput.placeholder = hasToken ? '已保存，留空保持不变' : '粘贴 v4 Read Access Token';
+    tmdbTokenHint.textContent = hasToken
+      ? '已保存，留空保持不变；填写新值将替换已保存的 token。'
+      : '尚未保存管理员的 v4 token；留空表示不改动。';
+    tmdbKeyInput.placeholder = hasKey ? '已保存，留空保持不变' : '粘贴 v3 API Key';
+    tmdbKeyHint.textContent = hasKey
+      ? '已保存，留空保持不变；填写新值将替换已保存的 key。'
+      : '尚未保存管理员的 v3 key；留空表示不改动。';
+    tmdbClearTokenBtn.hidden = !hasToken;
+    tmdbClearKeyBtn.hidden = !hasKey;
+    renderTmdbSummary();
+  }
+
+  function renderAiStatus() {
+    const desc = describeAiStatus(aiInfo(), secretReady());
+    setStatusBadge(aiBadge, desc.label, desc.tone);
+    setStatusBadge(guideAiBadge, desc.label, desc.tone);
+    aiDetail.textContent = desc.detail;
+  }
+
+  function renderProviderCard(provider) {
+    const active = provider.active === true;
+    const hasKey = provider.hasApiKey === true;
+    const name = String(provider.name || '未命名供应商');
+    const actions = h('div', { class: 'cell-actions' });
+
+    if (active) {
+      actions.append(h('button', {
+        type: 'button', class: 'btn btn-ghost btn-xs',
+        'data-ai-action': 'deactivate', 'data-ai-id': provider.id,
+        'aria-label': '取消当前：' + name,
+      }, '取消当前'));
+    } else {
+      actions.append(h('button', {
+        type: 'button', class: 'btn btn-soft btn-xs',
+        'data-ai-action': 'activate', 'data-ai-id': provider.id,
+        'aria-label': '设为当前：' + name,
+      }, '设为当前'));
+    }
+    actions.append(h('button', {
+      type: 'button', class: 'btn btn-ghost btn-xs',
+      'data-ai-action': 'edit', 'data-ai-id': provider.id,
+      'aria-label': '编辑：' + name,
+    }, '编辑'));
+    if (hasKey) {
+      actions.append(h('button', {
+        type: 'button', class: 'btn btn-ghost btn-xs',
+        'data-ai-action': 'clear-key', 'data-ai-id': provider.id,
+        'aria-label': '清除 API Key：' + name,
+      }, '清除 API Key'));
+    }
+    actions.append(h('button', {
+      type: 'button', class: 'btn btn-danger-ghost btn-xs',
+      'data-ai-action': 'delete', 'data-ai-id': provider.id,
+      'aria-label': '删除：' + name,
+    }, '删除'));
+
+    return h('article', {
+      class: 'integration-provider' + (active ? ' is-active' : ''),
+      'data-ai-provider-id': provider.id,
+    },
+      h('div', { class: 'integration-provider-head' },
+        h('div', { class: 'integration-provider-title' },
+          h('strong', { class: 'cell-strong' }, name),
+          active
+            ? h('span', { class: 'badge is-default' }, '当前')
+            : h('span', { class: 'badge badge-muted' }, '未启用'),
+          h('span', { class: 'badge ' + (hasKey ? 'is-on' : 'badge-muted') },
+            hasKey ? 'API Key 已保存' : '未保存 API Key'),
+        ),
+        actions,
+      ),
+      h('dl', { class: 'integration-provider-meta' },
+        h('div', {}, h('dt', {}, 'Base URL'), h('dd', {}, String(provider.baseUrl || '—'))),
+        h('div', {}, h('dt', {}, 'Chat URL'), h('dd', {}, String(provider.chatUrl || '—'))),
+        h('div', {}, h('dt', {}, 'Model'), h('dd', {}, String(provider.model || '—'))),
+      ),
+    );
+  }
+
+  function renderProviderList() {
+    const ai = aiInfo();
+    const providers = providerList();
+    const nodes = [];
+
+    if (!providers.length) {
+      nodes.push(h('p', { class: 'field-hint integration-empty' },
+        '还没有 AI 供应商。使用下方表单添加；第一个添加的供应商会自动设为当前。'));
+      if (ai.activeProviderId) {
+        nodes.push(h('p', { class: 'warning-box integration-inline-notice', role: 'note' },
+          '当前记录的启用供应商已不存在，请添加供应商并设为当前。'));
+      } else if (ai.envConfigured === true) {
+        nodes.push(h('p', { class: 'warning-box integration-inline-notice', role: 'note' },
+          '当前没有启用的管理供应商，正在使用旧环境变量配置；添加供应商并“设为当前”即可切换到管理配置。'));
+      } else {
+        nodes.push(h('p', { class: 'warning-box integration-inline-notice', role: 'note' },
+          '当前暂无可用 AI：请添加供应商并设为当前。'));
+      }
+      aiList.replaceChildren(...nodes);
+      return;
+    }
+
+    if (!ai.activeProviderId) {
+      nodes.push(h('p', { class: 'warning-box integration-inline-notice', role: 'note' },
+        '当前没有启用的供应商：请在下方列表中点击“设为当前”启用一个。' +
+        (ai.envConfigured === true
+          ? '（在此之前会回退使用旧环境变量配置。）'
+          : '（当前没有旧环境变量配置，AI 暂不可用。）')));
+    } else if (!providers.some((item) => item.id === ai.activeProviderId)) {
+      nodes.push(h('p', { class: 'warning-box integration-inline-notice', role: 'note' },
+        '当前记录的启用供应商已不存在，请重新添加并“设为当前”。'));
+    }
+    if (ai.decryptError === true) {
+      nodes.push(h('p', { class: 'warning-box integration-inline-notice', role: 'note' },
+        '当前启用的供应商 API Key 无法解密：请检查 CONFIG_SECRET，或编辑该供应商重新保存 API Key。'));
+    }
+    for (const provider of providers) nodes.push(renderProviderCard(provider));
+    aiList.replaceChildren(...nodes);
+  }
+
+  function applyControlState() {
+    const tmdb = tmdbInfo();
+    const locked = busy || loading || !secretReady();
+    tmdbSaveBtn.disabled = locked;
+    tmdbClearTokenBtn.disabled = locked || tmdb.adminReadToken !== true;
+    tmdbClearKeyBtn.disabled = locked || tmdb.adminApiKey !== true;
+    aiSubmitBtn.disabled = locked;
+    aiCancelEditBtn.disabled = busy || loading;
+    for (const btn of root.querySelectorAll('[data-ai-preset]')) btn.disabled = busy || loading;
+    for (const btn of aiList.querySelectorAll('[data-ai-action]')) {
+      const action = btn.getAttribute('data-ai-action');
+      const provider = providerList().find((item) => item.id === btn.getAttribute('data-ai-id'));
+      let disabled = locked || !provider;
+      if (action === 'clear-key') disabled = locked || !provider || provider.hasApiKey !== true;
+      btn.disabled = disabled;
+    }
+    if (refreshBtn.isConnected) refreshBtn.disabled = busy || loading;
+  }
+
+  function renderAll() {
+    secretBox.hidden = secretReady();
+    renderWarnings();
+    renderTmdbStatus();
+    renderAiStatus();
+    renderProviderList();
+    applyControlState();
+  }
+
+  function resetAiForm() {
+    editingId = null;
+    aiForm.reset();
+    aiIdInput.value = '';
+    aiApiKeyInput.value = '';
+    aiFormTitle.textContent = '添加供应商';
+    aiSubmitBtn.textContent = '添加供应商';
+    aiCancelEditBtn.hidden = true;
+    aiModelInput.placeholder = 'deepseek-chat';
+    aiApiKeyInput.placeholder = '可留空（无鉴权供应商）';
+    aiApiKeyHint.textContent = '添加时留空表示该供应商不需要 API Key；编辑时留空表示保持已保存的 Key 不变。';
+    aiSubmitHint.textContent = '第一个添加的供应商会自动设为当前。';
+    setFormError(aiError, '');
+    clearInvalid([aiNameInput, aiBaseUrlInput, aiModelInput, aiApiKeyInput]);
+    applyControlState();
+  }
+
+  function startEdit(provider) {
+    const name = String(provider.name || '未命名供应商');
+    const hasKey = provider.hasApiKey === true;
+    editingId = provider.id;
+    aiIdInput.value = provider.id;
+    aiNameInput.value = String(provider.name || '');
+    aiBaseUrlInput.value = String(provider.baseUrl || '');
+    aiModelInput.value = String(provider.model || '');
+    aiApiKeyInput.value = '';
+    aiModelInput.placeholder = '例如 deepseek-chat';
+    aiFormTitle.textContent = '编辑供应商：' + name;
+    aiSubmitBtn.textContent = '保存修改';
+    aiCancelEditBtn.hidden = false;
+    aiApiKeyInput.placeholder = hasKey ? '已保存，留空保持不变' : '未保存 API Key（可留空）';
+    aiApiKeyHint.textContent = hasKey
+      ? '已保存 API Key：留空保持不变；填写新值会替换它。如需移除 Key，请使用该供应商上的“清除 API Key”。'
+      : '该供应商尚未保存 API Key；留空表示不使用 Key，填写后保存即可设置。';
+    aiSubmitHint.textContent = '编辑时留空 API Key 表示保持已保存的 Key 不变；不会清除。';
+    setFormError(aiError, '');
+    clearInvalid([aiNameInput, aiBaseUrlInput, aiModelInput, aiApiKeyInput]);
+    applyControlState();
+    try { aiNameInput.focus(); } catch { /* ignore */ }
+  }
+
+  async function loadStatus(quiet) {
+    const seq = ++loadingSeq;
+    loading = true;
+    applyControlState();
+    if (!quiet) {
+      loadingEl.hidden = false;
+      contentEl.hidden = true;
+      loadingEl.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载集成配置…' }));
+    }
+    try {
+      const data = await apiRequest(INTEGRATIONS_API);
+      if (seq !== loadingSeq || !root.isConnected) return false;
+      status = data && typeof data === 'object' ? data : {};
+      loadingEl.hidden = true;
+      contentEl.hidden = false;
+      renderAll();
+      return true;
+    } catch (err) {
+      if (seq !== loadingSeq || !root.isConnected) return false;
+      if (err instanceof ApiError && err.status === 401) return false;
+      const message = (err && err.message) || '请稍后重试。';
+      if (quiet) {
+        setFeedback(feedback, '刷新状态失败：' + message, 'error');
+      } else {
+        contentEl.hidden = true;
+        loadingEl.hidden = false;
+        loadingEl.replaceChildren(makeStatePanel({
+          kind: 'error',
+          title: '无法加载集成配置',
+          detail: message,
+          retry: () => { void loadStatus(false); },
+        }));
+      }
+      return false;
+    } finally {
+      if (seq === loadingSeq) {
+        loading = false;
+        if (root.isConnected) applyControlState();
+      }
+    }
+  }
+
+  async function runWrite(action, successMessage) {
+    if (busy || loading) return false;
+    if (!secretReady()) {
+      setFeedback(feedback, 'CONFIG_SECRET 未就绪：保存或清除会返回 503。请先按上方提示设置 CONFIG_SECRET，再刷新本页。', 'error');
+      return false;
+    }
+    busy = true;
+    applyControlState();
+    let ok = false;
+    try {
+      await action();
+      ok = true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return false;
+      setFeedback(feedback, (err && err.message) || '操作失败，请稍后重试。', 'error');
+      return false;
+    } finally {
+      busy = false;
+      if (root.isConnected) applyControlState();
+    }
+    if (!ok || !root.isConnected) return false;
+    setFeedback(feedback, successMessage, 'success');
+    await loadStatus(true);
+    return true;
+  }
+
+  function clearTmdbInputs() {
+    tmdbTokenInput.value = '';
+    tmdbKeyInput.value = '';
+  }
+
+  /* ----------------------------- TMDB 表单 ----------------------------- */
+
+  tmdbForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy || loading) return;
+    setFormError(tmdbError, '');
+    clearInvalid([tmdbTokenInput, tmdbKeyInput]);
+    const payload = buildTmdbUpdatePayload({
+      readAccessToken: tmdbTokenInput.value,
+      apiKey: tmdbKeyInput.value,
+    });
+    if (!payload) {
+      setFormError(tmdbError, '请至少填写一项要保存的凭据；要清除已保存的值，请使用下方“清除”按钮。');
+      tmdbTokenInput.focus();
+      return;
+    }
+    if (!secretReady()) {
+      setFormError(tmdbError, 'CONFIG_SECRET 未就绪，保存会返回 503。请先按上方提示设置 CONFIG_SECRET，然后刷新本页。');
+      return;
+    }
+    const ok = await runWrite(
+      () => apiRequest(INTEGRATIONS_API + '/tmdb', { method: 'PATCH', body: payload }),
+      'TMDB 凭据已保存并生效。',
+    );
+    if (ok) {
+      clearTmdbInputs();
+      setFormError(tmdbError, '');
+    }
+  });
+
+  tmdbClearTokenBtn.addEventListener('click', async () => {
+    if (busy || loading) return;
+    if (tmdbInfo().adminReadToken !== true) return;
+    if (!window.confirm('确认清除管理员保存的 v4 Read Access Token？清除后若没有其他管理员 TMDB 凭据，会回退到环境变量旧配置（如存在）。')) return;
+    const payload = buildTmdbClearPayload('readAccessToken');
+    if (!payload) return;
+    const ok = await runWrite(
+      () => apiRequest(INTEGRATIONS_API + '/tmdb', { method: 'PATCH', body: payload }),
+      '已清除管理员保存的 v4 Read Access Token。',
+    );
+    if (ok) clearTmdbInputs();
+  });
+
+  tmdbClearKeyBtn.addEventListener('click', async () => {
+    if (busy || loading) return;
+    if (tmdbInfo().adminApiKey !== true) return;
+    if (!window.confirm('确认清除管理员保存的 v3 API Key？清除后若没有其他管理员 TMDB 凭据，会回退到环境变量旧配置（如存在）。')) return;
+    const payload = buildTmdbClearPayload('apiKey');
+    if (!payload) return;
+    const ok = await runWrite(
+      () => apiRequest(INTEGRATIONS_API + '/tmdb', { method: 'PATCH', body: payload }),
+      '已清除管理员保存的 v3 API Key。',
+    );
+    if (ok) clearTmdbInputs();
+  });
+
+  /* ----------------------------- AI 供应商 ----------------------------- */
+
+  aiForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy || loading) return;
+    setFormError(aiError, '');
+    clearInvalid([aiNameInput, aiBaseUrlInput, aiModelInput, aiApiKeyInput]);
+    const formValues = {
+      name: aiNameInput.value,
+      baseUrl: aiBaseUrlInput.value,
+      model: aiModelInput.value,
+      apiKey: aiApiKeyInput.value,
+    };
+    if (!integrationTrim(formValues.name)) {
+      markInvalid(aiNameInput);
+      setFormError(aiError, '请填写供应商名称。');
+      aiNameInput.focus();
+      return;
+    }
+    if (!integrationTrim(formValues.baseUrl)) {
+      markInvalid(aiBaseUrlInput);
+      setFormError(aiError, '请填写 Base URL（http/https 地址）。');
+      aiBaseUrlInput.focus();
+      return;
+    }
+    if (!integrationTrim(formValues.model)) {
+      markInvalid(aiModelInput);
+      setFormError(aiError, '请填写模型名称。');
+      aiModelInput.focus();
+      return;
+    }
+    if (!secretReady()) {
+      setFormError(aiError, 'CONFIG_SECRET 未就绪，保存会返回 503。请先按上方提示设置 CONFIG_SECRET，然后刷新本页。');
+      return;
+    }
+
+    if (editingId) {
+      const payload = buildAiProviderUpdatePayload(formValues);
+      const targetId = editingId;
+      const ok = await runWrite(
+        () => apiRequest(providerPath(targetId), { method: 'PATCH', body: payload }),
+        '供应商已更新。',
+      );
+      if (ok) {
+        resetAiForm();
+      }
+      return;
+    }
+
+    const payload = buildAiProviderCreatePayload(formValues);
+    const ok = await runWrite(
+      () => apiRequest(INTEGRATIONS_API + '/ai/providers', { method: 'POST', body: payload }),
+      '供应商已添加。若此前没有启用的供应商，它会自动成为当前。',
+    );
+    if (ok) {
+      resetAiForm();
+    }
+  });
+
+  aiCancelEditBtn.addEventListener('click', () => {
+    if (busy || loading) return;
+    resetAiForm();
+  });
+
+  for (const btn of root.querySelectorAll('[data-ai-preset]')) {
+    btn.addEventListener('click', () => {
+      if (busy || loading) return;
+      const preset = AI_PROVIDER_PRESETS.find((item) => item.id === btn.getAttribute('data-ai-preset'));
+      if (!preset) return;
+      if (!aiNameInput.value.trim()) aiNameInput.value = preset.name;
+      aiBaseUrlInput.value = preset.baseUrl;
+      aiModelInput.placeholder = preset.modelPlaceholder;
+      if (preset.model) aiModelInput.value = preset.model;
+      clearInvalid([aiNameInput, aiBaseUrlInput, aiModelInput]);
+      if (!aiModelInput.value.trim()) {
+        aiSubmitHint.textContent = '已填入 ' + preset.label + ' 的 Base URL；请补全可用的模型 ID 后再保存。';
+        try { aiModelInput.focus(); } catch { /* ignore */ }
+      } else {
+        aiSubmitHint.textContent = '已填入 ' + preset.label + ' 的地址与模型；填写 API Key 后即可保存。';
+        try { aiApiKeyInput.focus(); } catch { /* ignore */ }
+      }
+    });
+  }
+
+  aiList.addEventListener('click', async (event) => {
+    const target = event.target instanceof Element ? event.target.closest('[data-ai-action]') : null;
+    if (!target || busy || loading) return;
+    const action = target.getAttribute('data-ai-action') || '';
+    const provider = providerList().find((item) => item.id === target.getAttribute('data-ai-id'));
+    if (!provider) return;
+    const name = String(provider.name || '未命名供应商');
+
+    if (action === 'edit') {
+      startEdit(provider);
+      return;
+    }
+    if (action === 'activate') {
+      await runWrite(
+        () => apiRequest(providerPath(provider.id), {
+          method: 'PATCH', body: buildAiProviderActivePayload(true),
+        }),
+        '已将“' + name + '”设为当前供应商。',
+      );
+      return;
+    }
+    if (action === 'deactivate') {
+      await runWrite(
+        () => apiRequest(providerPath(provider.id), {
+          method: 'PATCH', body: buildAiProviderActivePayload(false),
+        }),
+        '已取消当前供应商，未自动启用下一个；需要时请重新“设为当前”。',
+      );
+      return;
+    }
+    if (action === 'clear-key') {
+      if (!window.confirm('确认清除供应商“' + name + '”已保存的 API Key？清除后该供应商将不再使用鉴权。')) return;
+      const ok = await runWrite(
+        () => apiRequest(providerPath(provider.id), {
+          method: 'PATCH', body: buildAiProviderClearKeyPayload(),
+        }),
+        '已清除“' + name + '”保存的 API Key。',
+      );
+      if (ok && editingId === provider.id) {
+        const fresh = providerList().find((item) => item.id === provider.id);
+        if (fresh) startEdit(fresh);
+      }
+      return;
+    }
+    if (action === 'delete') {
+      const wasActive = provider.active === true;
+      const warning = wasActive
+        ? '这是当前启用的供应商：删除后不会自动启用下一个；如存在旧环境变量配置会回退使用，否则 AI 暂不可用。'
+        : '';
+      if (!window.confirm('确认删除供应商“' + name + '”？' + warning)) return;
+      const ok = await runWrite(
+        () => apiRequest(providerPath(provider.id), { method: 'DELETE' }),
+        wasActive
+          ? '已删除当前供应商，未自动启用下一个。请重新“设为当前”一个供应商，或检查是否回退到旧环境变量配置。'
+          : '已删除供应商“' + name + '”。',
+      );
+      if (ok && editingId === provider.id) resetAiForm();
+      return;
+    }
+  });
+
+  /* ----------------------------- 指引跳转/刷新 ----------------------------- */
+
+  if (guideSourcesBtn) {
+    guideSourcesBtn.addEventListener('click', () => {
+      if (switchTab) switchTab('sources');
+    });
+  }
+  if (guideHealthBtn) {
+    guideHealthBtn.addEventListener('click', () => {
+      if (switchTab) switchTab('health');
+    });
+  }
+
+  refreshBtn.addEventListener('click', () => {
+    if (busy || loading) return;
+    setFeedback(feedback, '', 'info');
+    void loadStatus(true);
+  });
+
+  secretBox.hidden = true;
+  resetAiForm();
+  void loadStatus(false);
 }
 
 /* ------------------------------- 启动 ------------------------------- */

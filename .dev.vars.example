@@ -1,11 +1,18 @@
-# Copy to .dev.vars for local Wrangler dev. Use long random values.
+# Copy to .dev.vars for local Wrangler dev; .dev.vars is git-ignored.
+# Generate each value separately, e.g. `openssl rand -hex 32`. Never commit or share real values.
 SETUP_CODE=replace-with-a-long-one-time-setup-code
 SIGNING_SECRET=replace-with-at-least-32-random-bytes-base64url
 ENCRYPTION_SECRET=replace-with-at-least-32-random-bytes-base64url
-# Optional: TMDB metadata enrichment (server-side only)
+
+# MyTV 2.5: encrypts AI/TMDB credentials saved in the admin "AI 与 TMDB" tab (AES-GCM).
+# At least 24 random characters, distinct from ENCRYPTION_SECRET. Losing or changing it
+# makes previously saved credentials undecryptable; re-save them in the admin tab.
+CONFIG_SECRET=replace-with-a-random-config-secret-at-least-24-chars
+
+# Legacy environment-variable fallback (optional; new deployments should use the admin tab).
+# Only used when no admin-managed integration is configured; prefer saving API keys in the
+# admin "AI 与 TMDB" tab instead of here. These are placeholders only.
 TMDB_READ_ACCESS_TOKEN=replace-with-tmdb-v4-read-access-token
 TMDB_API_KEY=replace-with-tmdb-v3-api-key
-# Optional: MyTV in-app assistant (official DeepSeek API)
 DEEPSEEK_API_KEY=replace-with-deepseek-api-key
-# Optional: defaults to deepseek-chat
 DEEPSEEK_MODEL=deepseek-chat

@@ -5,7 +5,9 @@ import {
   TmdbUnavailableError,
   tmdbEnabled,
   tmdbLookup,
+  type TmdbDeps,
 } from "../lib/tmdb";
+import { resolveTmdbCredentials } from "../lib/integrations";
 import { one } from "./vod";
 
 // Provider ids only (e.g. iq-123). Never accept a client supplied title,
@@ -136,7 +138,12 @@ export async function proxyTmdbImage(
  * GET /api/vod/image?size=<whitelisted>&file=<tmdb filename> is the companion
  * same-origin artwork proxy (also requires login).
  */
-export async function vodMetaRoutes(request: Request, env: Env, path: string) {
+export async function vodMetaRoutes(
+  request: Request,
+  env: Env,
+  path: string,
+  deps: TmdbDeps = {},
+): Promise<Response | null> {
   if (path === IMAGE_PATH) {
     requireMethod(request, ["GET"]);
     await requireAuth(request, env);
@@ -155,11 +162,13 @@ export async function vodMetaRoutes(request: Request, env: Env, path: string) {
   // Validate the id through the provider detail path (source allow-list,
   // disabled sources, name/year/type). This is the only lookup input.
   const film = await one(id, env);
-  if (!tmdbEnabled(env)) return json({ enabled: false, matched: false });
+  // 管理员后台配置优先（解密后使用），否则回退旧 TMDB_READ_ACCESS_TOKEN/TMDB_API_KEY。
+  const tmdb = await resolveTmdbCredentials(env);
+  if (!tmdbEnabled(tmdb)) return json({ enabled: false, matched: false });
 
   let meta;
   try {
-    meta = await tmdbLookup({ name: film.name, year: film.year, type: film.type }, env);
+    meta = await tmdbLookup({ name: film.name, year: film.year, type: film.type }, tmdb, deps);
   } catch (error) {
     if (error instanceof TmdbUnavailableError) {
       throw new HttpError(502, "tmdb_unavailable", "TMDB 资料暂时不可用，请稍后重试");

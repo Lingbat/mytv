@@ -1,21 +1,36 @@
-# MyTV 2.4
+# MyTV 2.5
 
-面向电脑和手机浏览器的私人直播与点播应用，支持 TMDB 影视资料与演员检索、站内 DeepSeek AI 助手和 PWA 安装。Cloudflare Pages 托管静态页面和同源 Worker，D1 保存账号、播放配置、个人片库与全局源偏好。前端使用原生 JavaScript 和 hls.js。
+> **第一次自行部署？** 从 GitHub 自行部署与初始化 → [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
+
+面向电脑和手机浏览器的私人直播与点播应用，支持 TMDB 影视资料与演员检索、站内 AI 助手（DeepSeek 或其他 OpenAI Chat Completions 兼容服务）和 PWA 安装。Cloudflare Pages 托管静态页面和同源 Worker，D1 保存账号、播放配置、个人片库、全局源偏好以及管理员保存的加密集成凭据。前端使用原生 JavaScript 和 hls.js。
+
+上游仓库：<https://github.com/Lingbat/mytv>。自部署时请 fork 到自己的 GitHub 账号，使用自己的 Cloudflare D1、Pages 项目和密钥；完整步骤见[自部署与初始化指引](docs/SELF-HOSTING.md)。
 
 | 使用目的 | 入口 |
 | --- | --- |
 | 观看直播、查节目单 | `/live` |
 | 搜片、追剧、管理收藏 | `/vod` |
-| TMDB 影视资料 | 影片详情页内自动展示（需要配置 TMDB 凭据） |
+| TMDB 影视资料 | 影片详情页内自动展示（需要管理员配置 TMDB 凭据） |
 | 搜演员、查演员作品 | `/vod` 页的「搜演员」入口，或 TMDB 演员表中的名字 |
-| 站内 AI 助手 | 登录后顶栏「AI 助手」 |
+| 站内 AI 助手 | 登录后顶栏「AI 助手」（需要管理员配置可用的 AI 供应商） |
 | 配对手机和电脑 | 登录后选择顶部「遥控」 |
-| 管理用户、片源、线路健康及预算 | `/admin`，限管理员 |
+| 管理用户、片源、线路健康、预算及 AI/TMDB 配置 | `/admin`，限管理员；AI 与 TMDB 凭据在「AI 与 TMDB」页签配置 |
 | 首次创建管理员、日常登录 | `/setup`、`/login` |
 
 **已有站点请先读[升级与回滚](#升级与回滚)。** 本包包含项目源码和数据库结构。生产账号、观看记录、收藏、Cloudflare 密钥及 D1 数据备份均未随包分发。仅下载或解压不会改变线上服务。
 
-## 2.4 更新
+## 2.5 更新
+
+- **管理员后台新增「AI 与 TMDB」页签**：可配置多个 OpenAI Chat Completions 兼容的 AI 供应商（名称、Base URL、模型、API Key），支持新增、编辑、删除和设为当前使用；也可保存 TMDB v4 Read Access Token 或 v3 API Key（两者都填写时 v4 优先）。新部署推荐在这里配置，不再依赖 Worker 环境变量。
+- **集成凭据加密存储**：管理员保存的 AI API Key 与 TMDB 凭据使用 AES-GCM 加密后存入 D1（AI 供应商在 `ai_providers` 表，TMDB 密文与当前 AI 供应商指针在 `settings` 表）。加密密钥来自环境变量 `CONFIG_SECRET`：至少 24 个字符的随机值，必须与 `ENCRYPTION_SECRET` 不同，只放在 `.dev.vars` 或 Cloudflare Pages secrets 中。缺失或过短时，相关管理员写接口返回 503。仓库不包含任何实际 API 凭据。
+- **AI 回答的启用与回退**：仅当管理员配置了可用的当前供应商，或旧环境变量提供了可用配置时，AI 助手才可用。支持工具调用的服务可自动调用 TMDB 检索演员/影片资料；不支持工具调用的 OpenAI 兼容服务仍可普通回答。旧版 `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`、`TMDB_READ_ACCESS_TOKEN`、`TMDB_API_KEY` 仍兼容作为回退，但仅用于兼容，不是新部署的推荐方式。
+- **自部署与初始化文档**：新增 [从 GitHub 自行部署与初始化](docs/SELF-HOSTING.md)，覆盖 fork、Cloudflare Pages Git 集成（及可选的本地 Direct Upload）、D1、secrets、迁移、初始化管理员、TMDB 与 AI 供应商配置、直播源与点播接口维护、常见故障排查。
+- **数据库迁移**：新增 `0007_integrations.sql`，创建 `ai_providers` 表，并沿用 `settings` 保存 TMDB 密文与当前 AI 供应商指针。升级时需要应用该迁移；从 2.4 升级见[升级与回滚](#升级与回滚)。
+- **`CONFIG_SECRET` 运维注意**：轮换或丢失后，D1 中已保存的 AI/TMDB 凭据无法解密，需要管理员在「AI 与 TMDB」页签重新保存。如果多套 Pages 部署（例如同一站点的 A/B 两套部署）共享同一个 D1，必须使用同一个 `CONFIG_SECRET` 才能互相解密管理员凭据；各自独立的部署应分别生成随机值。
+- 新增管理员集成 API（均需管理员会话，写操作还需 CSRF 与同源校验）：`GET /api/admin/integrations`、`PATCH /api/admin/integrations/tmdb`、`POST /api/admin/integrations/ai/providers`、`PATCH/DELETE /api/admin/integrations/ai/providers/:id`。没有单独的「测试连接」接口，保存后请直接使用功能验证。
+- 仓库新增 GitHub Actions 工作流（`.github/workflows/deploy-production.yml`）：现有 Direct Upload 项目（例如原 `mytv-live`）可以配置 Cloudflare API Token 后由 GitHub 推送自动部署；未配置 secrets/variables 的 fork 只跑检查与构建，跳过部署。新部署仍推荐原生 Git 集成（见自部署文档）。`docs/SELF-HOSTING.md` 已说明两条路径。
+
+## 2.4 历史更新
 
 - **全局播放源记忆**：直播按稳定的「分组 + 频道名」记住最近一次成功播放的线路；点播按「片名 + 年份 + 类型」记住最近一次成功的片源。记忆存于 D1（跨设备/账号共享）；下次优先使用，失效仍自动回退其它线路/片源。只有实际播放成功才更新记忆。
 - **点播下一集真实分片预取**：临近本集结尾时，提前获取下一集的播放凭据、codec/清晰度清单和开头最多 2 个媒体分片（上限 6 MiB、8 秒）；切到下一集时复用预取凭据与分片字节，未命中或失败时自动回退正常加载。仅点播、非省流量、非「本集结束即停」时触发。
@@ -74,10 +89,21 @@
 
 ### TMDB 影视资料与 AI 助手
 
-- 打开影片详情时，若 Worker 已配置 TMDB 凭据，会异步补充 TMDB 资料；TMDB 不可用、无匹配或未配置时静默回退到原有片源资料。TMDB 的“相似作品”和演员作品都是站内搜索入口，能否播放仍取决于站内片源；演员头像/海报经同源 `/api/vod/image` 代理。
-- 「AI 助手」需要登录，使用 DeepSeek 官方 API。它只能依据 MyTV 当前真实功能、当前账号自己的同步记录，以及经服务端工具查询的 TMDB 演员/影片资料回答；越界请求会得到固定的边界说明。AI 不会操作播放器、不会改账号/收藏/设置，也不会访问其他账号或任意外部网站。
+- 管理员登录后进入 `/admin` 的「AI 与 TMDB」页签：TMDB 可填写 v4 Read Access Token 或 v3 API Key（同时填写时 v4 优先）；AI 可添加多个 OpenAI Chat Completions 兼容供应商（名称、Base URL、模型、API Key），并设置当前使用的供应商。没有单独的「测试连接」按钮或接口，保存后请打开影片详情或向 AI 助手提问来验证。
+- 申请 TMDB API：登录 [TMDB 账号的 API 设置](https://www.themoviedb.org/settings/api)，按页面提示申请免费 API，再把 v4 Read Access Token 或 v3 API Key 保存到管理员页签。该功能需要联网访问 TMDB。
+- 连接 AI：可使用从 DeepSeek 平台获取的 API Key，Base URL 填 `https://api.deepseek.com`，Model 填 `deepseek-chat`；也可以使用 OpenAI（Base URL 如 `https://api.openai.com/v1`）、OpenRouter（Base URL 如 `https://openrouter.ai/api/v1`）或其他 OpenAI Chat Completions 兼容服务，模型名以服务商的控制台/文档为准。Base URL 只填服务基址或完整的 `/chat/completions` 地址，不要带查询参数或片段。不支持工具调用的服务仍可普通回答，只是不会自动查询 TMDB 的演员/影片资料。
+- **新部署的 API Key 只填在管理员后台**，由 `CONFIG_SECRET` 派生密钥加密后保存到 D1；不要写进 `.dev.vars`、`wrangler.jsonc`、代码或 GitHub。旧版环境变量回退仅用于兼容已有部署。仓库不包含真实凭据；`CONFIG_SECRET` 只放 `.dev.vars` 或 Cloudflare Pages secrets。
+- 打开影片详情时，若已配置 TMDB 凭据，会异步补充 TMDB 资料；TMDB 不可用、无匹配或未配置时静默回退到原有片源资料。TMDB 的“相似作品”和演员作品都是站内搜索入口，能否播放仍取决于站内片源；演员头像/海报经同源 `/api/vod/image` 代理。
+- 「AI 助手」需要登录；未配置可用的 AI 供应商（或旧版 DeepSeek 环境变量）时发送消息会提示尚未配置。它只能依据 MyTV 当前真实功能、当前账号自己的同步记录，以及经服务端工具查询的 TMDB 演员/影片资料回答；越界请求会得到固定的边界说明。AI 不会操作播放器、不会改账号/收藏/设置，也不会访问其他账号或任意外部网站。
 - AI 回答中用到 TMDB 资料时会注明来源；工具不可用/超时/无匹配时会说明无法查证，而不是编造。配额按一次用户消息计，工具的多轮调用不重复占用配额。
 - AI 回答可能不准确；页面上有“仅回答 MyTV 相关问题”的说明。每账号每日与全局配额用尽时会返回可重试提示。
+- 凭据管理与故障排查（`CONFIG_SECRET` 缺失/变化、TMDB 401、AI 403/余额/模型错误、没有 AI 供应商、无视频源等）见 [自部署与初始化指引](docs/SELF-HOSTING.md)。
+
+### 管理员后台：直播源与点播接口
+
+- `/admin` → 「直播源」：管理员可新增或导入自己的 M3U/TXT 直播源，先预览校验再保存启用；可查看版本历史，更新内容或刷新远程源会生成新版本并立即生效（旧版本保留在版本历史中），也可启停、设为默认、调整优先级。内置直播源定义在 `src/data/default-source.m3u`，修改后运行 `npm run default:generate`；已有数据库中的直播源可在后台维护。
+- `/admin` → 「线路健康」：管理员可启停点播聚合接口（爱奇资源 `iq`、魔都资源 `md`、百度资源 `bd`、红牛资源 `hn`、iKun `ik`），查看播放成功率、首帧耗时等健康统计，并据此排查故障。
+- 只添加或导入自己有权使用的直播源；默认直播源与点播聚合接口可能随上游变化。使用前请确认当地法律、播放授权和各服务条款；不要公开分享含上游地址、私有 token 或来源不明内容的播放列表或数据库导出。
 
 ### 安装为应用（PWA）
 
@@ -88,66 +114,74 @@
 
 ## 本地开发
 
-建议使用 Node.js 24、npm 和项目锁定的 Wrangler。以下命令在解压后的项目根目录执行。Windows 用户可用文件管理器复制配置模板。
+建议使用 Node.js 24、npm 和项目锁定的 Wrangler。以下命令在项目根目录执行。Windows 用户可用文件管理器复制配置模板。
 
 ```sh
 npm ci
 cp .dev.vars.example .dev.vars
 ```
 
-编辑本地 `.dev.vars`，把前三个必需值替换为独立的随机值（可运行三次 `openssl rand -hex 32`）。TMDB 与 DeepSeek 是可选项：不填时对应功能自动隐藏/降级，不影响本地直播和点播。不要提交或公开这些值。
+编辑本地 `.dev.vars`，把 `SETUP_CODE`、`SIGNING_SECRET`、`ENCRYPTION_SECRET`、`CONFIG_SECRET` 都替换为各自独立的随机值（可运行四次 `openssl rand -hex 32`）；`CONFIG_SECRET` 至少 24 个字符，且不能与 `ENCRYPTION_SECRET` 相同。TMDB 与 AI 凭据推荐在启动后由管理员页签配置；旧版环境变量仅用于兼容。`.dev.vars` 已被 `.gitignore` 忽略，不要提交或分享任何密钥。
 
 | 变量 | 用途 |
 | --- | --- |
 | SETUP_CODE | 空库首次创建管理员时的初始化码 |
 | SIGNING_SECRET | 签发与验证临时播放凭据 |
 | ENCRYPTION_SECRET | 加密代理中的上游地址与请求头 |
-| TMDB_READ_ACCESS_TOKEN（可选） | TMDB v4 Read Access Token，用于高清影视资料 |
-| TMDB_API_KEY（可选） | TMDB v3 API key，作为 v4 token 缺失时的回退 |
-| DEEPSEEK_API_KEY（可选） | DeepSeek 官方 API key，仅 Worker 服务端调用 |
-| DEEPSEEK_MODEL（可选） | 默认 `deepseek-chat`；也可显式使用账号可用的模型 |
+| CONFIG_SECRET | 2.5 起加密管理员在后台保存的 AI/TMDB 凭据；至少 24 个字符的随机值，须与 `ENCRYPTION_SECRET` 不同 |
+| TMDB_READ_ACCESS_TOKEN（旧版兼容，可选） | TMDB v4 Read Access Token；仅在没有管理员 TMDB 配置时回退，新部署请用「AI 与 TMDB」页签 |
+| TMDB_API_KEY（旧版兼容，可选） | TMDB v3 API key；仅在没有管理员 TMDB 配置时回退，新部署请用「AI 与 TMDB」页签 |
+| DEEPSEEK_API_KEY（旧版兼容，可选） | 旧版 DeepSeek 官方 API key；仅在没有管理员 AI 供应商配置时回退 |
+| DEEPSEEK_MODEL（旧版兼容，可选） | 旧版模型配置，默认 `deepseek-chat`；与旧版 `DEEPSEEK_API_KEY` 配合使用 |
 
 ```sh
 npm run db:migrate:local
 npm run dev
 ```
 
-访问 <http://127.0.0.1:8787/setup>，输入初始化码并创建管理员。已有账号时使用 `/login`。本地 D1 与线上 D1 相互独立。前端代码修改后需重新构建并重启开发服务。
+访问 <http://127.0.0.1:8787/setup>，输入初始化码并创建管理员。已有账号时使用 `/login`。然后以管理员登录，打开 `/admin` 的「AI 与 TMDB」页签，按需保存 TMDB 凭据和 AI 供应商；不需要这些功能时可跳过，本地直播与点播不受影响。本地 D1 与线上 D1 相互独立。前端代码修改后需重新构建并重启开发服务。
 
 ## 新建 Cloudflare Pages 站点
 
-1. 运行 `npx wrangler login` 和 `npx wrangler whoami`，核对目标账号。
-2. 新项目可运行以下命令。将示例项目名和数据库名替换为自己的名称。
+**推荐通过 GitHub + Cloudflare Pages Git 集成部署**：fork、构建配置、secrets、迁移与初始化清单见 [自部署与初始化指引](docs/SELF-HOSTING.md)。下面保留命令行创建项目与本地 Direct Upload 的简短流程；两条路径都需要换成自己的项目名、D1 和密钥。
+
+1. 运行 `npx wrangler login` 和 `npx wrangler whoami`，核对目标账号。上游 `wrangler.jsonc` 中的项目名与 D1 是原站示例，部署到其他账号前必须替换。
+2. 新项目可运行以下命令（示例项目名和数据库名请替换为自己的名称）：
 
 ```sh
 npx wrangler pages project create mytv-live --production-branch main
 npx wrangler d1 create mytv-cloudflare-live
 ```
 
-3. 修改 `wrangler.jsonc` 中的 `name`、`database_name` 和 `database_id`，保留绑定名 `DB`。随包配置沿用原项目标识，部署到其他账号时必须替换。若更改 Pages 项目名，同时调整下列命令及 `package.json` 的 deploy 脚本。
-4. 初始化新数据库，按提示单独输入三个生产环境密钥，完成验证并发布。
+3. 修改 `wrangler.jsonc` 中的 `name`、`database_name` 和 `database_id`，保留绑定名 `DB` 和 `migrations_dir`。若更改 Pages 项目名，同时调整下列命令及 `package.json` 的 deploy 脚本（或直接运行 `npx wrangler pages deploy dist/pages --project-name <你的项目名> --branch main`）。
+4. 为 Pages 项目设置四个生产环境 secret。`CONFIG_SECRET` 至少 24 个字符，须与 `ENCRYPTION_SECRET` 不同，并各自使用独立随机值：
 
 ```sh
-npm run db:migrate:remote
 npx wrangler pages secret put SETUP_CODE --project-name mytv-live
 npx wrangler pages secret put SIGNING_SECRET --project-name mytv-live
 npx wrangler pages secret put ENCRYPTION_SECRET --project-name mytv-live
-# 可选（启用 TMDB 资料 / AI 助手）
-npx wrangler pages secret put TMDB_READ_ACCESS_TOKEN --project-name mytv-live
-npx wrangler pages secret put TMDB_API_KEY --project-name mytv-live
-npx wrangler pages secret put DEEPSEEK_API_KEY --project-name mytv-live
+npx wrangler pages secret put CONFIG_SECRET --project-name mytv-live
+```
+
+   AI/TMDB 的 API Key 不要在这里设置，部署后到管理员后台「AI 与 TMDB」页签保存即可。旧版 `TMDB_*` / `DEEPSEEK_*` 环境变量仅作兼容回退，新部署不需要。
+
+5. 初始化远程 D1（应用 `0001`–`0007`），再检查类型、测试和构建并发布：
+
+```sh
+npm run db:migrate:remote
 npm run typecheck
 npm test
+npm run build:pages
 npm run deploy
 ```
 
-5. 在 Pages 的生产环境配置中确认 D1 绑定 `DB` 指向目标库。使用新域名访问 `/setup` 创建管理员，完成后测试登录、直播、点播和收藏同步。初始化完成后可移除 SETUP_CODE。
+6. 在 Pages 的生产环境配置中确认 D1 绑定 `DB` 指向自己的目标库（若修改了绑定、环境变量或 secret，需要重新部署使其生效）。使用新域名访问 `/setup` 创建管理员，登录后进入 `/admin` 的「AI 与 TMDB」页签配置 TMDB 与 AI 供应商，再测试登录、直播、点播和收藏同步。初始化完成后可按需移除 `SETUP_CODE`。
 
-`npm run deploy` 会重新构建并发布到 main。仅构建可运行 `npm run build:pages`，输出为 `dist/pages/`，包含 `_worker.js` 与 `_headers`。只上传 public 目录会缺少接口和媒体代理。独立 Worker 配置仅供维护旧部署，Pages 无需另发 Worker。
+`npm run deploy` 会重新构建并发布到 main（项目名沿用 `mytv-live` 示例；改名时请使用上面的 `npx wrangler pages deploy` 命令或调整脚本）。仅构建可运行 `npm run build:pages`，输出为 `dist/pages/`，包含 `_worker.js` 与 `_headers`。只上传 public 目录会缺少接口和媒体代理。独立 Worker 配置仅供维护旧部署，Pages 无需另发 Worker。
 
 ## 升级与回滚
 
-**原站已经运行 2.4，保存此包无需再次部署。** 延用原 D1 和密钥才能保留现有账号与数据。升级前保留上一个 Pages 部署版本，并先备份数据库。将导出文件保存在项目和静态目录之外。
+**原站已经运行 2.5，保存此包无需再次部署。** 延用原 D1 和密钥才能保留现有账号与数据。升级前保留上一个 Pages 部署版本，并先备份数据库。将导出文件保存在项目和静态目录之外，不要提交或分享 D1 备份。
 
 ```sh
 npx wrangler whoami
@@ -164,6 +198,7 @@ npx wrangler d1 execute DB --remote --command "SELECT name FROM sqlite_master WH
 | 0004_remote.sql | 设备配对和短期遥控指令 |
 | 0005_ai.sql | AI 助手每日配额与 token 统计（不含聊天正文） |
 | 0006_preferences.sql | 全局直播线路/点播片源播放偏好 |
+| 0007_integrations.sql | AI 供应商配置（`ai_providers`）；TMDB 密文与当前 AI 供应商指针（`settings`） |
 
 迁移记录和实际表结构应一起检查。曾直接执行 SQL 的站点可能未登记 Wrangler 迁移历史。**已有 users 等基础表时切勿重跑 0001。** 迁移历史一致时使用 `npm run db:migrate:remote`。若历史不一致，核实缺失的表和索引后逐个补齐所需增量，例如仅缺遥控表时执行下列命令。
 
@@ -173,7 +208,7 @@ npx wrangler d1 execute DB --remote --file=migrations/0004_remote.sql
 
 完成类型检查、测试和构建后再发布。若新版异常，在 Pages 部署记录中回滚至上一个可用版本。代码回滚不会恢复 D1，新增表可先保留。数据库恢复会覆盖恢复点之后的变更，操作前另存当前数据并核对恢复时间。
 
-2.4 需要应用 `0006_preferences.sql`（全局源偏好表）；2.3 的 `0005_ai.sql` 已在上一版应用。TMDB 与 AI 的功能开关是可选 secrets，没有这些 secrets 时应用照常启动。
+2.5 需要应用 `0007_integrations.sql`；从 2.4 升级时，`0006_preferences.sql` 已在上一版应用。更早版本升级还需依次补齐 `0005_ai.sql`、`0006_preferences.sql`。2.5 还需要为 Pages 项目添加新的 `CONFIG_SECRET` secret（至少 24 个字符，不同于 `ENCRYPTION_SECRET`），并重新部署使其生效；否则在管理员后台保存 AI/TMDB 配置会返回 503。旧版 `TMDB_*` / `DEEPSEEK_*` secrets 仍可作为兼容回退保留，但推荐升级后在「AI 与 TMDB」页签重新保存凭据。
 
 ## 维护与验证
 
@@ -181,7 +216,7 @@ npx wrangler d1 execute DB --remote --file=migrations/0004_remote.sql
 - 修改 `src/data/default-source.m3u` 后运行 `npm run default:generate`。已有数据库中的直播源可通过后台维护。更换 hls.js 版本后运行 `npm run vendor:sync`。
 - PWA：修改 `public/` 的静态资源或修好新版本后，同步递增 `public/sw.js` 中的 `PWA_VERSION`。本地调试如被旧 Service Worker 缓存，可在浏览器 DevTools → Application → Service Workers 中更新/注销后刷新。
 - `npm run typecheck`、`npm test` 和 `npm run build:pages` 分别检查类型、运行测试和生成发布目录。仅在全新、可丢弃的测试数据库上运行 `npm run smoke`，该脚本会创建账号和测试数据。
-- AI 配额在 `migrations/0005_ai.sql` 的 `ai_usage` 表；每账号 20 次/日、全局 200 次/日（Asia/Shanghai）。TMDB/AI 的密钥只放在 `.dev.vars` 或 Pages secrets，不要提交或写进数据库。
+- AI 配额在 `migrations/0005_ai.sql` 的 `ai_usage` 表；每账号 20 次/日、全局 200 次/日（Asia/Shanghai）。AI 供应商在 `migrations/0007_integrations.sql` 的 `ai_providers` 表；TMDB 密文与当前 AI 供应商指针在 `settings` 表。管理员保存的凭据由 `CONFIG_SECRET` 派生密钥以 AES-GCM 加密，明文不会返回前端或写入审计；`CONFIG_SECRET` 只放在 `.dev.vars` 或 Pages secrets，不要提交到仓库。轮换或丢失后已存凭据无法解密，需在管理员页签重新保存；共享同一个 D1 的部署必须使用相同的 `CONFIG_SECRET`，独立部署各自生成随机值。旧版环境变量仅作兼容回退。
 - 全局播放源偏好保存在 `0006_preferences.sql` 的 `source_preferences` 表（无用户字段）；播放成功后才会写入，失败不会覆盖。点播分片预取仅使用当前播放租约，不额外占用并发槽，但预取已经发出的媒体请求仍按正常规则计入当日流量预算。
 - 若某一频道不可用，先检查其他线路及后台「线路健康」。大范围失败时检查代理开关、每日预算、并发数、D1 绑定、密钥和 Cloudflare 请求配额。
-- 外部片源会变化，使用前请确认播放授权和服务条款。源文件含上游地址，数据库导出含个人数据，均应妥善保管。分享代码前请检查项目标识、播放列表和私有地址。
+- 外部片源会变化，使用前请确认播放授权和服务条款。源文件含上游地址，数据库导出含个人数据和加密凭据，均应妥善保管；不要把自己的 D1 备份或 `.dev.vars` 分享或提交到公开仓库。分享代码前请检查项目标识、播放列表和私有地址。

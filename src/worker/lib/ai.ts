@@ -20,8 +20,8 @@ import {
  *      才生成回答；其他情况一律 fail-closed 返回固定的边界说明。
  *   3. 回答 prompt 只由服务端构造，用户数据只来自当前会话账号的
  *      account_items（vodHistory / vodFav），且只提取最少信息。
- *   4. 密钥只存在于 Worker 环境变量，只发送到官方 DeepSeek 端点；
- *      错误与日志绝不包含密钥、上游错误原文或聊天正文。
+ *   4. 密钥只由管理员后台加密保存（或旧版 Worker 环境变量回退），只发送到配置的
+ *      AI 端点；错误与日志绝不包含密钥、上游错误原文或聊天正文。
  * ========================================================================== */
 
 export const AI_ENDPOINT = "https://api.deepseek.com/chat/completions";
@@ -1014,6 +1014,7 @@ interface AiToolLoopResult {
 async function generateAiAnswerWithTools(params: {
   apiKey: string;
   model: string;
+  endpoint?: string;
   input: AiChatInput;
   userData: AiUserData;
   toolkit: AiTmdbToolkit;
@@ -1022,7 +1023,7 @@ async function generateAiAnswerWithTools(params: {
   answerTimeoutMs: number;
   toolTimeoutMs: number;
 }): Promise<AiToolLoopResult> {
-  const { apiKey, model, input, userData, toolkit, fetchImpl, now } = params;
+  const { apiKey, model, endpoint, input, userData, toolkit, fetchImpl, now } = params;
   const deadline = now() + Math.max(1, Math.round(params.answerTimeoutMs));
   const toolTimeoutMs = Math.max(1, Math.round(params.toolTimeoutMs));
   const baseMessages = buildAnswerMessages(input, userData);
@@ -1037,6 +1038,7 @@ async function generateAiAnswerWithTools(params: {
     const answer = await callDeepSeekChat({
       apiKey,
       model,
+      endpoint,
       messages: baseMessages,
       temperature: 0.3,
       maxTokens: AI_ANSWER_MAX_TOKENS,
@@ -1063,6 +1065,7 @@ async function generateAiAnswerWithTools(params: {
       const answer = await callDeepSeekChat({
         apiKey,
         model,
+        endpoint,
         messages,
         temperature: 0.3,
         maxTokens: AI_ANSWER_MAX_TOKENS,
@@ -1276,6 +1279,7 @@ export async function recordAiTokenUsage(
 /* ----------------------------- DeepSeek 调用 ----------------------------- */
 
 export interface AiCompletionParams {
+  /** 可为空字符串：无鉴权的本地/自建 OpenAI 兼容端点会省略 Authorization 头。 */
   apiKey: string;
   model: string;
   messages: AiChatMessage[];
@@ -1284,6 +1288,8 @@ export interface AiCompletionParams {
   jsonMode: boolean;
   timeoutMs: number;
   fetchImpl: AiFetch;
+  /** 可选：管理员配置的 OpenAI Chat Completions 兼容地址；缺省为官方 DeepSeek 端点。 */
+  endpoint?: string;
   /** 仅回答阶段可传：服务器端只读 TMDB 工具定义。 */
   tools?: readonly AiToolFunctionDefinition[];
   toolChoice?: "auto" | "none";
@@ -1386,10 +1392,18 @@ function parseCompletion(data: unknown): AiCompletionResult {
 }
 
 /**
- * 只调用官方 DeepSeek Chat Completions。使用 AbortController 控制超时，
+ * 调用 OpenAI Chat Completions 兼容端点（默认官方 DeepSeek）。endpoint 由服务端
+ * 管理员配置解析或测试注入，不来自客户端。使用 AbortController 控制超时，
  * 上游非 2xx、网络失败、格式错误与超时都变成不含敏感信息的 AiUpstreamError。
+ * apiKey 为空时省略 Authorization 头（兼容无鉴权的本地/自建 API）。
  */
 export async function callDeepSeekChat(params: AiCompletionParams): Promise<AiCompletionResult> {
+  const endpoint = params.endpoint ?? AI_ENDPOINT;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (params.apiKey) headers.Authorization = `Bearer ${params.apiKey}`;
   const body: Record<string, unknown> = {
     model: params.model,
     messages: params.messages,
@@ -1409,13 +1423,9 @@ export async function callDeepSeekChat(params: AiCompletionParams): Promise<AiCo
   try {
     let response: Response;
     try {
-      response = await params.fetchImpl(AI_ENDPOINT, {
+      response = await params.fetchImpl(endpoint, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${params.apiKey}`,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -1461,13 +1471,15 @@ export async function callDeepSeekChat(params: AiCompletionParams): Promise<AiCo
 export async function generateAiReply(params: {
   apiKey: string;
   model: string;
+  /** 可选：OpenAI Chat Completions 兼容地址；缺省为官方 DeepSeek 端点。 */
+  endpoint?: string;
   input: AiChatInput;
   userData: AiUserData;
   deps?: AiChatDeps;
   /** 服务器端只读 TMDB 工具集合；null/undefined 表示本次不使用工具。 */
   tmdbTools?: AiTmdbToolkit | null;
 }): Promise<AiChatResult> {
-  const { apiKey, model, input, userData } = params;
+  const { apiKey, model, endpoint, input, userData } = params;
   const deps = params.deps ?? {};
   const fetchImpl: AiFetch = deps.fetchImpl ?? ((url, init) => fetch(url, init));
 
@@ -1483,6 +1495,7 @@ export async function generateAiReply(params: {
   const scope = await callDeepSeekChat({
     apiKey,
     model,
+    endpoint,
     messages: buildScopeMessages(input),
     temperature: 0,
     maxTokens: AI_SCOPE_MAX_TOKENS,
@@ -1505,6 +1518,7 @@ export async function generateAiReply(params: {
     const toolAnswer = await generateAiAnswerWithTools({
       apiKey,
       model,
+      endpoint,
       input,
       userData,
       toolkit: params.tmdbTools,
@@ -1529,6 +1543,7 @@ export async function generateAiReply(params: {
   const answer = await callDeepSeekChat({
     apiKey,
     model,
+    endpoint,
     messages: buildAnswerMessages(input, userData),
     temperature: 0.3,
     maxTokens: AI_ANSWER_MAX_TOKENS,

@@ -253,7 +253,7 @@
           <div>
             <p class="eyebrow">ADMIN</p>
             <h1>管理后台</h1>
-            <p class="page-sub">管理用户、直播源与播放预算。所有操作都会由服务端再次校验权限。</p>
+            <p class="page-sub">管理用户、直播源、播放预算与 AI / TMDB 凭据。所有操作都会由服务端再次校验权限。</p>
           </div>
         </section>
         <div class="admin-layout">
@@ -273,6 +273,10 @@
             <button type="button" class="admin-tab" role="tab" id="admin-nav-settings" data-testid="admin-nav-settings" data-admin-tab="settings" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">设</span>
               <span class="admin-tab-text"><span class="admin-tab-label">设置</span><span class="admin-tab-desc">代理、并发与预算</span></span>
+            </button>
+            <button type="button" class="admin-tab" role="tab" id="admin-nav-integrations" data-testid="admin-nav-integrations" data-admin-tab="integrations" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
+              <span class="admin-tab-icon" aria-hidden="true">AI</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">AI 与 TMDB</span><span class="admin-tab-desc">供应商与资料凭据</span></span>
             </button>
             <button type="button" class="admin-tab" role="tab" id="admin-nav-audit" data-testid="admin-nav-audit" data-admin-tab="audit" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">审</span>
@@ -519,6 +523,163 @@
           </div>
           <div id="usage-content" class="data-area" aria-live="polite">
             <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载用量…</p></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </template>
+
+  <!-- ============================ 管理 · AI 与 TMDB ============================ -->
+  <template id="tpl-admin-integrations">
+    <div class="tab-view integrations-view">
+      <div class="section-head">
+        <div>
+          <h2>AI 与 TMDB</h2>
+          <p class="section-sub">在应用内管理 AI 供应商与 TMDB 资料凭据。凭据只在保存时提交给同源 Worker 并加密存储；已保存的密钥不会回显，也不会写入浏览器存储或日志。</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="integrations-refresh-btn">刷新状态</button>
+      </div>
+      <div class="feedback" id="integrations-feedback" role="status" aria-live="polite" hidden></div>
+      <div id="integrations-loading" class="state-panel">
+        <span class="spinner" aria-hidden="true"></span>
+        <p>正在加载集成配置…</p>
+      </div>
+      <div id="integrations-content" class="integrations-content" hidden>
+        <section class="card setup-guide" id="integrations-guide" data-testid="integrations-guide" aria-labelledby="integrations-guide-title">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title" id="integrations-guide-title">新部署初始化指引</h3>
+              <p class="section-sub">按下面三步完成配置。管理员保存的凭据会加密存储，并优先于旧环境变量。</p>
+            </div>
+            <span class="badge badge-muted">三步上手</span>
+          </div>
+          <div class="warning-box integration-secret-box" id="integrations-secret-box" role="note" hidden>
+            <strong>保存前需要设置 CONFIG_SECRET。</strong>
+            当前未设置或不足 24 个字符，保存 TMDB / AI 凭据会返回 503（config_secret_missing）。
+            请在 Cloudflare Pages 项目的 <strong>Settings → Variables and Secrets</strong> 添加加密变量
+            <code class="inline-code">CONFIG_SECRET</code>（至少 24 个字符的随机值，且与
+            <code class="inline-code">ENCRYPTION_SECRET</code> 不同），保存后重新部署；
+            本地开发请写入 <code class="inline-code">.dev.vars</code> 并重启。刷新本页后即可保存。
+          </div>
+          <div id="integrations-warnings" class="integration-warnings" hidden></div>
+          <ol class="setup-steps">
+            <li class="setup-step">
+              <span class="setup-step-num" aria-hidden="true">1</span>
+              <div class="setup-step-body">
+                <div class="setup-step-head">
+                  <h4>连接 AI</h4>
+                  <span class="badge badge-muted" id="guide-ai-status">加载中…</span>
+                </div>
+                <p>推荐 DeepSeek、OpenAI、OpenRouter，或任何兼容 OpenAI Chat Completions 的供应商。在下方“AI 供应商”卡片添加并设为当前，即可启用 AI 助手。</p>
+              </div>
+            </li>
+            <li class="setup-step">
+              <span class="setup-step-num" aria-hidden="true">2</span>
+              <div class="setup-step-body">
+                <div class="setup-step-head">
+                  <h4>申请并连接 TMDB</h4>
+                  <span class="badge badge-muted" id="guide-tmdb-status">加载中…</span>
+                </div>
+                <p>前往 <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">TMDB API 设置页</a> 申请凭据，然后在下方填写 v4 Read Access Token 或 v3 API Key（v4 优先）。</p>
+              </div>
+            </li>
+            <li class="setup-step">
+              <span class="setup-step-num" aria-hidden="true">3</span>
+              <div class="setup-step-body">
+                <div class="setup-step-head">
+                  <h4>维护视频源</h4>
+                  <span class="badge badge-muted">操作指引</span>
+                </div>
+                <p>在“直播源”新增或启用 M3U 播放列表与版本；在“线路健康”查看、启停点播接口。视频源状态请以对应页签为准。</p>
+                <div class="form-actions setup-step-actions">
+                  <button type="button" class="btn btn-soft btn-sm" id="guide-goto-sources">前往直播源</button>
+                  <button type="button" class="btn btn-soft btn-sm" id="guide-goto-health">前往线路健康</button>
+                  <a class="btn btn-ghost btn-sm" href="https://github.com/Lingbat/mytv/blob/main/docs/SELF-HOSTING.md" target="_blank" rel="noopener noreferrer">自部署文档</a>
+                </div>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <section class="card" data-testid="tmdb-card" aria-labelledby="tmdb-card-title">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title" id="tmdb-card-title">TMDB 凭据</h3>
+              <p class="section-sub" id="tmdb-status-detail"></p>
+            </div>
+            <span class="badge badge-muted" id="tmdb-status-badge">加载中…</span>
+          </div>
+          <div class="integration-meta" id="tmdb-saved-summary" aria-live="polite"></div>
+          <form id="tmdb-form" data-testid="tmdb-form" class="integration-form" novalidate autocomplete="off">
+            <div class="field">
+              <label for="tmdb-read-token">v4 Read Access Token <span class="label-hint">推荐</span></label>
+              <input id="tmdb-read-token" name="readAccessToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 v4 Read Access Token">
+              <p class="field-hint" id="tmdb-read-token-hint">留空表示不改动已保存的值。</p>
+            </div>
+            <div class="field">
+              <label for="tmdb-api-key">v3 API Key</label>
+              <input id="tmdb-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 v3 API Key">
+              <p class="field-hint" id="tmdb-api-key-hint">留空表示不改动已保存的值。</p>
+            </div>
+            <p class="form-error" id="tmdb-error" role="alert" hidden></p>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary" id="tmdb-save-btn">保存 TMDB 凭据</button>
+              <span class="field-hint">仅提交填写的字段，留空保持已保存的值；保存成功后输入框会清空。</span>
+            </div>
+          </form>
+          <div class="integration-clear-row">
+            <button type="button" class="btn btn-danger-ghost btn-sm" id="tmdb-clear-token-btn">清除已保存的 v4 token</button>
+            <button type="button" class="btn btn-danger-ghost btn-sm" id="tmdb-clear-key-btn">清除已保存的 v3 key</button>
+          </div>
+          <p class="field-hint">清除操作会先确认，且不会和新填写的值一起提交。清除最后一个管理员 TMDB 字段后，如环境变量中仍有旧凭据会自动回退使用；否则 TMDB 相关功能不可用。v4 Read Access Token 优先于 v3 API Key。</p>
+        </section>
+
+        <section class="card" data-testid="ai-card" aria-labelledby="ai-card-title">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title" id="ai-card-title">AI 供应商</h3>
+              <p class="section-sub" id="ai-status-detail"></p>
+            </div>
+            <span class="badge badge-muted" id="ai-status-badge">加载中…</span>
+          </div>
+          <div id="ai-provider-list" data-testid="ai-provider-list" class="integration-provider-list" aria-live="polite"></div>
+          <div class="integration-form-wrap">
+            <h4 class="integration-form-title" id="ai-form-title">添加供应商</h4>
+            <p class="field-hint">Base URL 会自动补全 <code class="inline-code">/chat/completions</code>（已包含则保持不变）。需兼容 OpenAI Chat Completions；不支持工具调用的供应商仍可普通聊天（服务端会回退）。</p>
+            <div class="integration-presets" role="group" aria-label="快速填入常用供应商">
+              <span class="field-label">快速填入：</span>
+              <button type="button" class="btn btn-soft btn-sm" data-ai-preset="deepseek">DeepSeek</button>
+              <button type="button" class="btn btn-soft btn-sm" data-ai-preset="openai">OpenAI</button>
+              <button type="button" class="btn btn-soft btn-sm" data-ai-preset="openrouter">OpenRouter</button>
+            </div>
+            <form id="ai-provider-form" data-testid="ai-provider-form" class="integration-form" novalidate autocomplete="off">
+              <input type="hidden" id="ai-provider-id" name="id" value="">
+              <div class="integration-form-grid">
+                <div class="field">
+                  <label for="ai-provider-name">名称</label>
+                  <input id="ai-provider-name" name="name" type="text" autocomplete="off" placeholder="例如 DeepSeek" maxlength="60" required>
+                </div>
+                <div class="field">
+                  <label for="ai-provider-base-url">Base URL</label>
+                  <input id="ai-provider-base-url" name="baseUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com" maxlength="500" required>
+                </div>
+                <div class="field">
+                  <label for="ai-provider-model">Model</label>
+                  <input id="ai-provider-model" name="model" type="text" autocomplete="off" spellcheck="false" placeholder="deepseek-chat" maxlength="120" required>
+                </div>
+                <div class="field">
+                  <label for="ai-provider-api-key">API Key</label>
+                  <input id="ai-provider-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="可留空（无鉴权供应商）">
+                </div>
+              </div>
+              <p class="field-hint" id="ai-provider-api-key-hint">添加时留空表示该供应商不需要 API Key；编辑时留空表示保持已保存的 Key 不变。</p>
+              <p class="form-error" id="ai-provider-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="ai-provider-submit">添加供应商</button>
+                <button type="button" class="btn btn-ghost" id="ai-provider-cancel-edit" hidden>取消编辑</button>
+                <span class="field-hint" id="ai-provider-submit-hint">第一个添加的供应商会自动设为当前。</span>
+              </div>
+            </form>
           </div>
         </section>
       </div>

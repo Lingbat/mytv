@@ -8,6 +8,7 @@ import {
   tmdbPersonSearch,
   type TmdbDeps,
 } from "../lib/tmdb";
+import { resolveTmdbCredentials } from "../lib/integrations";
 
 // Only these two query shapes are recognised. Any other query parameter is
 // ignored; the client can never supply a URL, a TMDB path or extra TMDB
@@ -66,10 +67,12 @@ export async function vodPeopleRoutes(
 
   if (rawQuery !== null) {
     const query = peopleQuery(rawQuery);
-    if (!tmdbEnabled(env)) return json({ enabled: false, people: [] });
+    // 管理员后台配置优先（解密后使用），否则回退旧 TMDB_READ_ACCESS_TOKEN/TMDB_API_KEY。
+    const tmdb = await resolveTmdbCredentials(env);
+    if (!tmdbEnabled(tmdb)) return json({ enabled: false, people: [] });
     let people;
     try {
-      people = await tmdbPersonSearch(query, env, deps);
+      people = await tmdbPersonSearch(query, tmdb, deps);
     } catch (error) {
       if (error instanceof TmdbUnavailableError) throw tmdbFailed();
       throw error;
@@ -81,10 +84,11 @@ export async function vodPeopleRoutes(
     if (!PERSON_ID.test(rawId)) throw badPeople();
     const id = Number(rawId);
     if (!Number.isSafeInteger(id) || id <= 0) throw badPeople();
-    if (!tmdbEnabled(env)) return json({ enabled: false, matched: false });
+    const tmdb = await resolveTmdbCredentials(env);
+    if (!tmdbEnabled(tmdb)) return json({ enabled: false, matched: false });
     let person;
     try {
-      person = await tmdbPersonDetails(id, env, deps);
+      person = await tmdbPersonDetails(id, tmdb, deps);
     } catch (error) {
       if (error instanceof TmdbUnavailableError) throw tmdbFailed();
       throw error;

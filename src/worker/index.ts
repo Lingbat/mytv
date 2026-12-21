@@ -11,6 +11,7 @@ import type { Env } from "./env";
 import { handleError, HttpError, assertSameOrigin } from "./lib/http";
 import { authRoutes } from "./routes/auth";
 import { adminUsersRoutes } from "./routes/admin-users";
+import { adminIntegrationsRoutes } from "./routes/admin-integrations";
 import { sourcesRoutes } from "./routes/sources";
 import { liveRoutes } from "./routes/live";
 import { playbackRoutes } from "./routes/playback";
@@ -28,6 +29,7 @@ const API_ROUTES: RouteHandler[] = [
   epgRoutes,
   syncRoutes, healthRoutes,
   adminUsersRoutes,
+  adminIntegrationsRoutes,
   sourcesRoutes,
   liveRoutes,
   vodRoutes,

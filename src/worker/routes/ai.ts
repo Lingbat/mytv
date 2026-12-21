@@ -7,7 +7,6 @@ import {
   aiDay,
   createAiTmdbToolkit,
   generateAiReply,
-  getAiConfig,
   loadAiUserData,
   parseAiChatInput,
   recordAiTokenUsage,
@@ -22,6 +21,11 @@ import {
 } from "../lib/ai";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
+import {
+  resolveAiConfig,
+  resolveTmdbCredentials,
+  type ResolvedAiConfig,
+} from "../lib/integrations";
 
 /**
  * POST /api/ai/chat
@@ -45,6 +49,10 @@ export interface AiRouteDeps {
   tmdbTools?: AiTmdbToolkit | null;
   tmdbFetch?: typeof fetch;
   tmdbTimeoutMs?: number;
+  /** 测试可注入的已解析 AI 配置；undefined 时从管理员配置/旧 env 解析。 */
+  aiConfig?: ResolvedAiConfig | null;
+  /** 测试可注入的已解析 TMDB 凭据；undefined 时从管理员配置/旧 env 解析。 */
+  tmdbCredentials?: Pick<Env, "TMDB_READ_ACCESS_TOKEN" | "TMDB_API_KEY"> | null;
 }
 
 function upstreamHttpError(error: AiUpstreamError): HttpError {
@@ -74,7 +82,9 @@ export async function handleAiChat(
   const body = await readJson<unknown>(request, AI_REQUEST_MAX_BYTES);
   const input = parseAiChatInput(body);
 
-  const config = getAiConfig(env);
+  // 在配额预占之前解析 AI 配置：管理员后台的 active 供应商优先，其次旧 env DeepSeek。
+  // 配置缺失/无法解密时返回 503，不消耗当日配额。
+  const config = deps.aiConfig !== undefined ? deps.aiConfig : await resolveAiConfig(env);
   if (!config) {
     throw new HttpError(503, "ai_unavailable", "AI 助手尚未配置，请联系管理员");
   }
@@ -117,19 +127,27 @@ export async function handleAiChat(
   const userData = await loadAiUserData(env.DB, auth.user.id);
 
   // 仅当配置了 TMDB 凭据时启用工具；无凭据/未配置时保持普通回答。
-  const tmdbTools =
-    deps.tmdbTools !== undefined
-      ? deps.tmdbTools
-      : createAiTmdbToolkit(env, {
+  // 与 /api/vod/meta、/api/vod/people 一样使用解析后的凭据（管理员配置优先）。
+  let tmdbTools = deps.tmdbTools;
+  if (tmdbTools === undefined) {
+    const tmdbCredentials =
+      deps.tmdbCredentials !== undefined
+        ? deps.tmdbCredentials
+        : await resolveTmdbCredentials(env);
+    tmdbTools = tmdbCredentials
+      ? createAiTmdbToolkit(tmdbCredentials, {
           fetch: deps.tmdbFetch,
           timeoutMs: deps.tmdbTimeoutMs,
-        });
+        })
+      : null;
+  }
 
   let result;
   try {
     result = await generateAiReply({
       apiKey: config.apiKey,
       model: config.model,
+      endpoint: config.endpoint,
       input,
       userData,
       tmdbTools,
