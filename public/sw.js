@@ -13,7 +13,7 @@
 
 const PWA_VERSION = '0.7.0';
 const CACHE_PREFIX = 'mytv-shell-';
-const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION;
+const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r2';
 
 /** 版本更新时同步修改 PWA_VERSION；这里的每个文件都必须真实存在于 public/。 */
 const SHELL_ASSETS = [
@@ -32,6 +32,7 @@ const SHELL_ASSETS = [
   '/assets/people.css',
   '/assets/vendor/hls.min.js',
   '/assets/app.js',
+  '/assets/source-inspector.js',
   '/assets/pwa.js',
   '/assets/ai.js',
   '/assets/player.js',

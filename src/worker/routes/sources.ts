@@ -5,6 +5,7 @@ import { HttpError, json, readJson } from "../lib/http";
 import { countGroups, parsePlaylist } from "../lib/playlist";
 import { safeFetchText, validateSourceUrl } from "../lib/safe-fetch";
 import { requireAdmin, requireCsrf } from "../lib/session";
+import { inspectSource, isCmsEndpoint } from "../lib/source-inspect";
 import {
   createSourceWithVersion,
   ensureDefaultSource,
@@ -24,7 +25,7 @@ const PREFIX = "/api/admin/sources";
 const MAX_BODY_BYTES = 2_500_000;
 const SAMPLE_SIZE = 10;
 
-type RouteKind = "list" | "preview" | "item" | "refresh" | "content" | "versions";
+type RouteKind = "list" | "preview" | "inspect" | "item" | "refresh" | "content" | "versions";
 
 interface RouteMatch {
   kind: RouteKind;
@@ -36,6 +37,7 @@ function matchRoute(pathname: string): RouteMatch | null {
   if (pathname !== PREFIX && !pathname.startsWith(`${PREFIX}/`)) return null;
   const rest = pathname.slice(PREFIX.length);
   if (rest === "") return { kind: "list", allowed: ["GET", "POST"] };
+  if (rest === "/inspect") return { kind: "inspect", allowed: ["POST"] };
   if (rest === "/preview") return { kind: "preview", allowed: ["POST"] };
   const match = /^\/([^/]+)(?:\/(refresh|content|versions))?$/.exec(rest);
   if (!match) return null;
@@ -156,6 +158,21 @@ async function loadLiveSourceForWrite(env: Env, id: string): Promise<SourceRow> 
 /* -------------------------------------------------------------------------- */
 /* Handlers                                                                   */
 /* -------------------------------------------------------------------------- */
+
+/** Inspect one administrator-selected document. Never follow child entries. */
+async function handleInspect(request: Request): Promise<Response> {
+  const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
+  if (body.inputKind === "text" && typeof body.text === "string") {
+    return json(inspectSource(body.text));
+  }
+  if (body.inputKind !== "url" || typeof body.remoteUrl !== "string") {
+    throw new HttpError(400, "invalid_field", "请提供订阅网址或文本");
+  }
+  const target = validateSourceUrl(body.remoteUrl);
+  if (isCmsEndpoint(target)) return json(inspectSource(target.href));
+  const { text, finalUrl } = await safeFetchText(target.href, { httpsOnly: true });
+  return json(inspectSource(text, finalUrl));
+}
 
 async function handlePreview(request: Request): Promise<Response> {
   const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
@@ -406,6 +423,7 @@ export async function sourcesRoutes(
   }
   const auth = await requireAdmin(request, env);
   if (method !== "GET") await requireCsrf(request, auth);
+  if (route.kind === "inspect") return handleInspect(request);
   await ensureDefaultSource(env);
   const id = route.id === undefined ? "" : decodeSourceId(route.id);
   switch (route.kind) {

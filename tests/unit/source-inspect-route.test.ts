@@ -1,0 +1,129 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Env } from "../../src/worker/env";
+import { safeFetchText } from "../../src/worker/lib/safe-fetch";
+import { sourcesRoutes } from "../../src/worker/routes/sources";
+
+const path = "/api/admin/sources/inspect";
+const remote = { inputKind: "url", remoteUrl: "https://1.1.1.1/index.json" };
+
+function run(body: unknown, { role = "admin", method = "POST", csrf = "test-csrf" } = {}) {
+  // Only the session query is allowed: no default-source setup or other storage.
+  const env = {
+    DB: {
+      prepare(sql: string) {
+        expect(sql).toMatch(/^SELECT[\s\S]*FROM sessions s JOIN users u/);
+        return { bind: () => ({ first: async () => ({
+          role, user_id: "tester", csrf_token: "test-csrf", disabled: 0, expires_at: Date.now() + 60_000,
+        }) }) };
+      },
+    },
+  } as unknown as Env;
+  const request = new Request("https://mytv.example" + path, {
+    method,
+    headers: {
+      cookie: role ? "mytv_session=fixture" : "",
+      "x-csrf-token": csrf,
+      "content-type": "application/json",
+    },
+    body: method === "GET" ? undefined : JSON.stringify(body),
+  });
+  return sourcesRoutes(request, env, path);
+}
+
+beforeEach(() => {
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("POST /api/admin/sources/inspect", () => {
+  it("enforces the HTTP method, administrator session and CSRF before any upstream work", async () => {
+    await expect(run(remote, { method: "GET" })).rejects.toMatchObject({ status: 405 });
+    await expect(run(remote, { role: "" })).rejects.toMatchObject({ code: "unauthorized" });
+    await expect(run(remote, { role: "user" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(run(remote, { csrf: "" })).rejects.toMatchObject({ code: "csrf_failed" });
+    await expect(run(remote, { csrf: "wrong" })).rejects.toMatchObject({ code: "csrf_failed" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("reads pasted manifest metadata without resolving local relative paths or trusting a supplied base", async () => {
+    const text = JSON.stringify({ plugins: [{ id: "sample", version: "1.4.5", url: "sample.js" }] });
+    const response = await run({ ...remote, inputKind: "text", text });
+    expect(response?.headers.get("cache-control")).toBe("no-store");
+    expect(await response?.json()).toMatchObject({
+      format: "hpp",
+      entries: [{ kind: "unsupported", url: "", reason: expect.stringMatching(/插件版本 1\.4\.5.*未执行插件.*相对路径/) }],
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("recognizes direct CMS endpoints without DNS, API search or playback probes", async () => {
+    const url = "https://cms.example/api.php/provide/vod/?ac=detail";
+    const response = await run({ ...remote, remoteUrl: url });
+    expect(await response?.json()).toMatchObject({ format: "cms", entries: [{ kind: "cms", url }] });
+    await expect(run({ ...remote, remoteUrl: url.split("?")[0] + "at/xml/" })).rejects.toMatchObject({ status: 422 });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("resolves against the final HTTPS URL without fetching children or executing plugins", async () => {
+    const finalUrl = "https://8.8.8.8/release/list.json";
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.redirect(finalUrl))
+      .mockResolvedValueOnce(Response.json({
+        urls: [{ name: "child", url: "./sub/catalog.json" }],
+        plugins: [{ name: "sample", url: "./sample.js", version: "2.1.0" }],
+      }));
+    const response = await run(remote);
+    expect(await response?.json()).toMatchObject({
+      entries: [
+        { kind: "subscription", url: "https://8.8.8.8/release/sub/catalog.json" },
+        { kind: "hpp", url: "https://8.8.8.8/release/sample.js", reason: expect.stringContaining("插件版本 2.1.0") },
+      ],
+    });
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([remote.remoteUrl, finalUrl]);
+    for (const [, init] of vi.mocked(fetch).mock.calls) {
+      expect(init?.redirect).toBe("manual");
+      expect(new Headers(init?.headers).has("cookie")).toBe(false);
+    }
+  });
+
+  it("rejects incorrect payload types, non-HTTPS URLs and restricted addresses", async () => {
+    for (const input of [
+      { inputKind: "upload", text: "unused" },
+      { inputKind: "text", text: 4 },
+      { inputKind: "url" },
+      { ...remote, remoteUrl: "http://repo.example/index.json" },
+      { ...remote, remoteUrl: "https://127.0.0.1/list" },
+    ]) await expect(run(input)).rejects.toMatchObject({ status: 400 });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("applies the same byte limit to pasted and downloaded documents", async () => {
+    const oversized = "x".repeat(1024 * 1024 + 1);
+    await expect(run({ inputKind: "text", text: oversized })).rejects.toMatchObject({ status: 413 });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(oversized));
+    await expect(run(remote)).rejects.toMatchObject({ status: 413 });
+  });
+});
+
+describe("safeFetchText HTTPS policy", () => {
+  it.each(["http://repo.example/list.json", "https://192.168.1.1/list.json"])(
+    "rejects a later redirect to %s before resolving or fetching it", async location => {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(Response.redirect("https://8.8.8.8/first"))
+        .mockResolvedValueOnce(Response.redirect(location));
+      await expect(run(remote)).rejects.toMatchObject({ code: "unsafe_source_url" });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("keeps HTTP available for the existing live playlist importer", async () => {
+    const url = "http://1.1.1.1/list.txt";
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("content"));
+    await expect(safeFetchText(url, { httpsOnly: true })).rejects.toMatchObject({ code: "unsafe_source_url" });
+    await expect(safeFetchText(url)).resolves.toMatchObject({ finalUrl: url, text: "content" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

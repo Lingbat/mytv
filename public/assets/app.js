@@ -3940,6 +3940,32 @@ function renderSourcesTab(panel) {
     }
   });
 
+  function fillLive({ name, url, text }) {
+    if (previewBusy || saveBusy || readingFile) return '请等当前直播源操作完成后再填入。';
+    if ((nameInput.value || urlInput.value || textInput.value || priorityInput.value !== '100') &&
+        !window.confirm('替换下方尚未保存的直播源表单？')) return;
+    resetAddForm();
+    form.querySelector('input[name="inputKind"][value="' + (url ? 'url' : 'text') + '"]').checked = true;
+    syncKindFields();
+    nameInput.value = name.slice(0, 80);
+    if (url) urlInput.value = url;
+    else textInput.value = text;
+    invalidatePreview('已填入直播源。请检查名称和内容，再预览并校验。');
+    form.scrollIntoView({ block: 'center' });
+    nameInput.focus({ preventScroll: true });
+  }
+
+  // A PWA update can briefly pair a cached script with another shell revision.
+  const inspection = byId('inspect-panel', root);
+  if (inspection) {
+    import('./source-inspector.js').then(({ mountSourceInspector }) => {
+      if (root.isConnected) mountSourceInspector(root, { h, apiRequest, fillLive });
+    }).catch(() => {
+      if (root.isConnected) inspection.replaceWith(h('p', { class: 'field-hint' },
+        '订阅分析暂时无法加载，请刷新重试。直播源管理仍可使用。'));
+    });
+  }
+
   refreshBtn.addEventListener('click', () => {
     if (sourceBusy) return;
     void loadSources();

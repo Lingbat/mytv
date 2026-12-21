@@ -28,6 +28,8 @@ const DNS_CACHE_MAX_ENTRIES = 200;
 const DEFAULT_USER_AGENT = "MyTV-Cloudflare/1.0 (live playlist importer)";
 
 export interface SafeFetchOptions {
+  /** Enforce HTTPS on the initial URL and every redirect, before DNS lookup. */
+  httpsOnly?: boolean;
   maxBytes?: number;
   timeoutMs?: number;
   maxRedirects?: number;
@@ -401,8 +403,9 @@ async function hostnameResolvesToBlocked(host: string): Promise<boolean | null> 
  * Full pre-fetch validation: synchronous URL/IP checks plus best-effort DoH.
  * Throws HttpError(400) when the destination is restricted.
  */
-export async function assertSafeUrl(raw: string): Promise<URL> {
+export async function assertSafeUrl(raw: string, httpsOnly = false): Promise<URL> {
   const url = validateSourceUrl(raw);
+  if (httpsOnly && url.protocol !== "https:") throw unsafeUrl("订阅地址和重定向仅支持 HTTPS");
   const classified = classifyHost(url.hostname);
   if (classified.kind === "name") {
     const blocked = await hostnameResolvesToBlocked(classified.host);
@@ -489,7 +492,7 @@ export async function safeFetchText(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    let current = await assertSafeUrl(input);
+    let current = await assertSafeUrl(input, options.httpsOnly);
     let redirects = 0;
     for (;;) {
       if (isAborted(controller.signal)) throw timeoutError();
@@ -529,7 +532,7 @@ export async function safeFetchText(
           throw new HttpError(502, "source_fetch_failed", "远程源返回了无效的重定向地址");
         }
         // Each redirect hop is validated again (including DoH for new hosts).
-        current = await assertSafeUrl(nextRaw);
+        current = await assertSafeUrl(nextRaw, options.httpsOnly);
         redirects += 1;
         continue;
       }

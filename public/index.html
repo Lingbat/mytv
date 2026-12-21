@@ -264,7 +264,7 @@
             </button>
             <button type="button" class="admin-tab" role="tab" id="admin-nav-sources" data-testid="admin-nav-sources" data-admin-tab="sources" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">源</span>
-              <span class="admin-tab-text"><span class="admin-tab-label">直播源</span><span class="admin-tab-desc">地址、内容与版本</span></span>
+              <span class="admin-tab-text"><span class="admin-tab-label">视频源</span><span class="admin-tab-desc">订阅分析与直播管理</span></span>
             </button>
             <button type="button" class="admin-tab" role="tab" id="admin-nav-health" data-testid="admin-nav-health" data-admin-tab="health" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">测</span>
@@ -361,12 +361,36 @@
     <div class="tab-view">
       <div class="section-head">
         <div>
-          <h2>直播源</h2>
-          <p class="section-sub">管理直播源与版本。新增前必须先预览并校验；v1 仅支持直播（M3U / TXT）。</p>
+          <h2>视频源</h2>
+          <p class="section-sub">分析订阅，或管理已启用和已停用的直播源。</p>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" id="sources-refresh-btn">刷新列表</button>
       </div>
       <div class="feedback" id="sources-feedback" role="status" aria-live="polite" hidden></div>
+      <section class="card add-source-card" aria-labelledby="inspect-title" id="inspect-panel" hidden>
+        <div class="card-head">
+          <div>
+            <h3 class="card-title" id="inspect-title">订阅分析</h3>
+            <p class="section-sub">识别 TVBox、影视仓、HGhub 插件清单、MacCMS 和直播列表。只读取你提交的这一层，不执行插件，也不自动保存。</p>
+          </div>
+          <span class="badge badge-muted">只读</span>
+        </div>
+        <form id="inspect-form" autocomplete="off">
+          <div class="field">
+            <label for="inspect-input">订阅地址或内容</label>
+            <textarea id="inspect-input" rows="3" spellcheck="false" required placeholder="粘贴 HTTPS 地址、JSON 清单或 M3U / TXT 文本"></textarea>
+            <p class="field-hint">最多 1 MiB，JSON 最多 500 项。含相对路径的清单请使用原始文件的 HTTPS 地址。</p>
+          </div>
+          <div class="form-actions">
+            <button class="btn btn-primary" id="inspect-submit" type="submit">分析订阅</button>
+            <button class="btn btn-ghost" id="inspect-back" type="button" hidden>返回上一级</button>
+            <button class="btn btn-ghost" type="reset">清空</button>
+          </div>
+        </form>
+        <p class="form-error" id="inspect-error" role="alert" hidden></p>
+        <div class="preview-result" id="inspect-result" aria-live="polite" hidden></div>
+      </section>
+      <h3 class="card-title">直播源列表</h3>
       <div id="sources-list" data-testid="sources-list" class="source-list" aria-live="polite">
         <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载直播源…</p></div>
       </div>
