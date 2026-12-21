@@ -29,6 +29,7 @@
 - **`CONFIG_SECRET` 运维注意**：轮换或丢失后，D1 中已保存的 AI/TMDB 凭据无法解密，需要管理员在「AI 与 TMDB」页签重新保存。如果多套 Pages 部署（例如同一站点的 A/B 两套部署）共享同一个 D1，必须使用同一个 `CONFIG_SECRET` 才能互相解密管理员凭据；各自独立的部署应分别生成随机值。
 - 新增管理员集成 API（均需管理员会话，写操作还需 CSRF 与同源校验）：`GET /api/admin/integrations`、`PATCH /api/admin/integrations/tmdb`、`POST /api/admin/integrations/ai/providers`、`PATCH/DELETE /api/admin/integrations/ai/providers/:id`。没有单独的「测试连接」接口，保存后请直接使用功能验证。
 - 仓库新增 GitHub Actions 工作流（`.github/workflows/deploy-production.yml`）：现有 Direct Upload 项目（例如原 `mytv-live`）可以配置 Cloudflare API Token 后由 GitHub 推送自动部署；未配置 secrets/variables 的 fork 只跑检查与构建，跳过部署。新部署仍推荐原生 Git 集成（见自部署文档）。`docs/SELF-HOSTING.md` 已说明两条路径。
+- 计划与验收见 [2.5 迭代计划](docs/2.5-plan.md)、[2.5 发布说明](docs/2.5-release-notes.md)。
 
 ## 2.4 历史更新
 
