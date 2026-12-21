@@ -1,12 +1,13 @@
 {
   "name": "mytv-cloudflare-live",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "private": true,
   "type": "module",
   "description": "Private live-TV and VOD web app on Cloudflare Pages with a same-origin HLS relay.",
   "scripts": {
     "dev": "npm run build:pages && wrangler pages dev --port 8787",
     "build:pages": "node scripts/build-pages.mjs",
+    "build:pages:beta": "node scripts/prepare-beta-build.mjs && npm run build:pages",
     "deploy": "npm run build:pages && wrangler pages deploy dist/pages --project-name mytv-live --branch main --commit-dirty=true",
     "deploy:worker": "wrangler deploy --config wrangler.worker.jsonc",
     "deploy:worker:temporary": "wrangler deploy --temporary --config wrangler.worker.jsonc",
@@ -16,6 +17,7 @@
     "smoke": "node scripts/smoke-test.mjs",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "db:migrate:remote:beta": "wrangler d1 migrations apply DB --remote --config wrangler.beta.jsonc",
     "vendor:sync": "node scripts/sync-vendor.mjs",
     "default:generate": "node scripts/generate-default-source.mjs"
   },

@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mytv-beta",
+  "pages_build_output_dir": "./dist/pages",
+  "compatibility_date": "2026-12-19",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mytv-cloudflare-beta",
+      "database_id": "4b6473f2-7b24-43cd-8604-6ebf3e114d13",
+      "migrations_dir": "migrations"
+    }
+  ]
+}
