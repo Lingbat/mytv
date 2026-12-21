@@ -119,7 +119,7 @@ export function metadata(r:Row,type:string,episodeCount:number){
 }
 function normalize(src:Source,r:Row){
   const name=clean(r.vod_name), type=clean(r.type_name,20);
-  if(!name || !/^\d{1,10}$/.test(String(r.vod_id)) || /伦理|理论|成人|里番|福利|情色|写真|解说|擦边|三级|两性|预告/.test(type))return null;
+  if(!name || !/^\d{1,20}$/.test(String(r.vod_id)) || /伦理|理论|成人|里番|福利|情色|写真|解说|擦边|三级|两性|预告/.test(type))return null;
   const items=episodes(src,r.vod_play_url);
   if(!items.length)return null;
   return {id:src+"-"+r.vod_id,name,type,source:providers[src].label,...metadata(r,type,items.length),items};
@@ -179,7 +179,12 @@ async function load(src:Source,params:Record<string,string>){
   try{
     const res=await fetch(u,{redirect:"manual",signal:controller.signal});
     if(!res.ok)throw unavailable();
-    const data=JSON.parse(await readTextLimited(res,3*1024*1024));
+    const text=await readTextLimited(res,3*1024*1024);
+    // Some providers (jl) use 18-digit numeric vod_id values. JSON.parse would
+    // round them and make ids unusable, so preserve vod_id digits as strings
+    // before parsing. Only the id field is rewritten; all other fields stay
+    // the provider's JSON.
+    const data=JSON.parse(text.replace(/("vod_id"\s*:\s*)(\d{1,20})(?=\s*[,}])/g,'$1"$2"'));
     if(!Array.isArray(data.list))throw unavailable();
     const rows:Row[]=data.list.slice(0,40);
     const list=rows.filter(r=>r&&typeof r==="object").map(r=>normalize(src,r)).filter(v=>v!==null);
@@ -196,7 +201,7 @@ async function load(src:Source,params:Record<string,string>){
 // Public metadata only. Never cache playback grants, sessions or provider permissions.
 const details=new Map<string,{expires:number,item:Film}>();
 export async function one(id:string,env:Env){
-  const match=/^([a-z]{2})-(\d{1,10})$/.exec(id);
+  const match=/^([a-z]{2})-(\d{1,20})$/.exec(id);
   if(!match||!sources.includes(match[1] as Source))throw new HttpError(400,"bad_vod","影片编号无效");
   if((await disabledSources(env)).includes(match[1]))throw unavailable();
   const cached=details.get(id);

@@ -994,7 +994,7 @@ export function mountVod(root,h,api,uid,sync){
       changeEpisode?.(command.action==='next'?1:-1);
       return;
     }
-    if(command.action!=='vod'||!text(command.id)||!/^[a-z0-9_]+-\d{1,10}$/i.test(command.id))return;
+    if(command.action!=='vod'||!text(command.id)||!/^[a-z0-9_]+-\d{1,20}$/i.test(command.id))return;
     if(dialog){dialog.close();dialog.remove();dialog=null}
     stop();const id=++seq;inDetail=true;
     body.replaceChildren(note('正在接收影片…'));

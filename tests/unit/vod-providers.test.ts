@@ -253,3 +253,23 @@ it("maps generic category requests to each new source's t and page",async()=>{
   await request(0,1,7);
   await request(4,0,8);
 });
+
+it("preserves 18-digit 巨量资源 film ids through search, detail and play rows",async()=>{
+  // jl returns numeric vod_id values larger than Number.MAX_SAFE_INTEGER.
+  // The provider response must keep the exact digits as a string.
+  const raw='{"pagecount":1,"list":[{"vod_id":630909289799614468,"vod_name":"长ID影片","type_name":"动作片","vod_year":"2024","vod_play_url":"正片$https://jimaoys96.com/public/playback/abc/smart.m3u8"}]}';
+  const fetchMock=vi.fn(async(input:RequestInfo|URL)=>{
+    const u=new URL(String(input));
+    if(u.hostname!=="api.juliang.live")throw Error("unexpected source "+u.hostname);
+    return new Response(raw,{headers:{"content-type":"application/json"}});
+  });
+  vi.stubGlobal("fetch",fetchMock);
+  const onlyJl=withDisabled(["iq","ik","md","bd","hn","lz","bf","js"]);
+  const response=await vodRoutes(new Request("https://example.com/api/vod?q=长ID"),onlyJl,"/api/vod");
+  const data=await response!.json() as {list:{id:string;options:{id:string}[]}[]};
+  expect(data.list[0].id).toBe("jl-630909289799614468");
+  expect(data.list[0].options[0].id).toBe("jl-630909289799614468");
+  const row=await vodRow("vod:jl-630909289799614468",onlyJl);
+  expect(row.lines_json).toContain("https://jimaoys96.com/public/playback/abc/smart.m3u8");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
