@@ -89,7 +89,7 @@ it("declares explicit bases, labels and genre maps for the four new providers",(
     hn:"https://www.hongniuzy2.com/api.php/provide/vod/",
     lz:"https://lzzyapi.com/api.php/provide/vod/",
     bf:"https://bfzyapi.com/api.php/provide/vod/",
-    js:"https://jszyapi.com/api.php/provide/vod/",
+    js:"https://www.jszyapi.com/api.php/provide/vod/",
     jl:"https://api.juliang.live/api/provide/vod",
   });
   expect(Object.values(providers).some(p=>"host" in p)).toBe(false);
@@ -117,7 +117,7 @@ it("loads the new sources from their bases, normalizes search rows and keeps new
   const catalogue={
     "lzzyapi.com":{id:101,name:"量子测试片",pic:"https://p.lzp261211.com/a.jpg",play:"https://v.lzcdn31.com/a/index.m3u8"},
     "bfzyapi.com":{id:102,name:"暴风测试片",pic:"https://p.bfp261211.com/a.jpg",play:"https://s1.bfllvip.com/a/index.m3u8"},
-    "jszyapi.com":{id:103,name:"极速测试片",pic:"https://img.jisuimage.com/a.jpg",play:"https://vv.jisuzyv.com/a/index.m3u8"},
+    "www.jszyapi.com":{id:103,name:"极速测试片",pic:"https://img.jisuimage.com/a.jpg",play:"https://vv.jisuzyv.com/a/index.m3u8"},
     "api.juliang.live":{id:104,name:"巨量测试片",pic:"https://empimage.slcache.com/a.jpg",play:"https://jimaoys96.com/a/index.m3u8"},
   } as const;
   const fetchMock=vi.fn(async(input:RequestInfo|URL)=>{
@@ -157,7 +157,7 @@ it("loads the new sources from their bases, normalizes search rows and keeps new
   const search=new URLSearchParams({ac:"detail",wd:"流浪地球2",pg:"2"}).toString();
   expect(byHost["lzzyapi.com"].href).toBe("https://lzzyapi.com/api.php/provide/vod/?"+search);
   expect(byHost["bfzyapi.com"].href).toBe("https://bfzyapi.com/api.php/provide/vod/?"+search);
-  expect(byHost["jszyapi.com"].href).toBe("https://jszyapi.com/api.php/provide/vod/?"+search);
+  expect(byHost["www.jszyapi.com"].href).toBe("https://www.jszyapi.com/api.php/provide/vod/?"+search);
   expect(byHost["api.juliang.live"].href).toBe("https://api.juliang.live/api/provide/vod?"+search);
 });
 
@@ -216,7 +216,7 @@ it("maps generic category requests to each new source's t and page",async()=>{
   const catalogue={
     "lzzyapi.com":{src:"lz",media:"v.lzcdn31.com"},
     "bfzyapi.com":{src:"bf",media:"s3.bfllvip.com"},
-    "jszyapi.com":{src:"js",media:"vv.jisuzyv.com"},
+    "www.jszyapi.com":{src:"js",media:"vv.jisuzyv.com"},
     "api.juliang.live":{src:"jl",media:"jimaoys96.com"},
   } as const;
   const fetchMock=vi.fn(async(input:RequestInfo|URL)=>{

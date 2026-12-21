@@ -19,7 +19,7 @@ export const providers = {
   hn: { base:"https://www.hongniuzy2.com/api.php/provide/vod/", label:"红牛资源", media:"bfvvs.com", genres:[[5,6,10,8,7,0],[12,13,18,15,16,14],[39,41,40,42],[36,37,38,20],[19]] },
   lz: { base:"https://lzzyapi.com/api.php/provide/vod/", label:"量子资源", media:"", genres:[[6,7,11,9,8,0,10,12],[13,14,15,16,21,22,23,24],[25,26,27,28],[29,30,31,49,32,33,52],[20]] },
   bf: { base:"https://bfzyapi.com/api.php/provide/vod/", label:"暴风资源", media:"", genres:[[21,22,26,24,25,0,23,27],[31,33,34,32,35,36,37,38],[46,47,48,49],[40,41,42,50,43,44,68],[28]] },
-  js: { base:"https://jszyapi.com/api.php/provide/vod/", label:"极速资源", media:"", genres:[[9,11,14,12,10,35,13,15,34,36,37],[20,4,5,3,28,6,7],[30,32,31,33],[24,25,26,23],[16]] },
+  js: { base:"https://www.jszyapi.com/api.php/provide/vod/", label:"极速资源", media:"", genres:[[9,11,14,12,10,35,13,15,34,36,37],[20,4,5,3,28,6,7],[30,32,31,33],[24,25,26,23],[16]] },
   jl: { base:"https://api.juliang.live/api/provide/vod", label:"巨量资源", media:"", genres:[[101,102,106,104,103,107,105,108,109,110,111,112,113,114,117,118,119,120,192,199],[201,202,204,206,203,205,207,208,299],[401,402,404,406,403,405,407,499],[301,302,303,306,304,305,307,399,701],[115,208]] },
 };
 export type Source = keyof typeof providers;
@@ -182,7 +182,7 @@ async function load(src:Source,params:Record<string,string>){
     // like a normal browser request; category/detail calls work without it.
     // Keep this override scoped to js; other providers use the default fetch.
     const headers=src==="js"
-      ? {accept:"application/json,text/plain,*/*", "user-agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131 Safari/537.36", referer:"https://jszyapi.com/"}
+      ? {accept:"application/json,text/plain,*/*", "user-agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131 Safari/537.36", referer:"https://www.jszyapi.com/"}
       : undefined;
     const res=await fetch(u,{redirect:"manual",signal:controller.signal,...(headers?{headers}:{})});
     if(!res.ok){console.error("vod_source_http_failure",src,kind,res.status);throw unavailable();}
