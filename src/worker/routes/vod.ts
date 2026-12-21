@@ -240,8 +240,17 @@ async function related(v:Film){
 }
 export async function vodRow(channelId:string,env:Env){
   const id=channelId.slice(4),v=await one(id,env);
+  const src=id.split("-")[0] as Source;
+  // These three providers' media CDNs reject playback requests that do not
+  // look like they came from the provider site. Headers stay server-side
+  // (lines_json only), are sanitized by the existing allowlist, and are
+  // inherited by child playlist/segment tokens. The referer is never a URL
+  // supplied by the upstream playlist.
+  const siteOrigin:Partial<Record<Source,string>>={bf:"https://bfzyapi.com",js:"https://www.jszyapi.com",jl:"https://juliang.live"};
+  const referer=siteOrigin[src];
+  const mediaHeaders=referer?{referer:referer+"/",origin:referer}:undefined;
   return {id,version_id:channelId,active_version_id:channelId,channel_index:0,
-    source_type:"vod",source_enabled:1,lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"hls"})))};
+    source_type:"vod",source_enabled:1,lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"hls",...(mediaHeaders?{headers:mediaHeaders}:{})})))};
 }
 export async function vodRoutes(request:Request,env:Env,path:string){
   if(path!=="/api/vod")return null;
