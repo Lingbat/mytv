@@ -12,7 +12,7 @@ import { one } from "./vod";
 
 // Provider ids only (e.g. iq-123). Never accept a client supplied title,
 // year, type or TMDB id: the lookup input comes from the provider detail.
-const FILM_ID = /^[a-z]{2}-\d{1,20}$/;
+const FILM_ID = /^[a-z]{2}-\d{1,10}$/;
 
 // Same-origin image proxy for TMDB artwork. Browsers in some networks cannot
 // reach image.tmdb.org directly, and sending their cookies there would leak

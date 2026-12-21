@@ -831,7 +831,7 @@ describe("TMDB 路由契约（/api/vod/meta 与 /api/vod/image）", () => {
   it("只接受合法片源 id，不接受额外查询参数或 TMDB id", async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
-    for (const id of ["iq-abc", "zz-1", "iq-123456789012345678901", "", "iq-1/extra", "iq-1%00"]) {
+    for (const id of ["iq-abc", "zz-1", "iq-12345678901", "", "iq-1/extra", "iq-1%00"]) {
       await expect(
         vodMetaRoutes(requestFor(id), fakeEnv(V4), "/api/vod/meta"),
       ).rejects.toMatchObject({ status: 400, code: "bad_vod" });

@@ -18,22 +18,16 @@ export const providers = {
   bd: { base:"https://api.apibdzy.com/api.php/provide/vod/", label:"百度资源", media:"bdzybf22.com", genres:[[6,7,11,9,8,0],[13,17,15,14,18,16],[25,27,26,28],[29,30,31,39],[20]] },
   hn: { base:"https://www.hongniuzy2.com/api.php/provide/vod/", label:"红牛资源", media:"bfvvs.com", genres:[[5,6,10,8,7,0],[12,13,18,15,16,14],[39,41,40,42],[36,37,38,20],[19]] },
   lz: { base:"https://lzzyapi.com/api.php/provide/vod/", label:"量子资源", media:"", genres:[[6,7,11,9,8,0,10,12],[13,14,15,16,21,22,23,24],[25,26,27,28],[29,30,31,49,32,33,52],[20]] },
-  bf: { base:"https://bfzyapi.com/api.php/provide/vod/", label:"暴风资源", media:"", genres:[[21,22,26,24,25,0,23,27],[31,33,34,32,35,36,37,38],[46,47,48,49],[40,41,42,50,43,44,68],[28]] },
-  js: { base:"https://www.jszyapi.com/api.php/provide/vod/", label:"极速资源", media:"", genres:[[9,11,14,12,10,35,13,15,34,36,37],[20,4,5,3,28,6,7],[30,32,31,33],[24,25,26,23],[16]] },
-  jl: { base:"https://api.juliang.live/api/provide/vod", label:"巨量资源", media:"", genres:[[101,102,106,104,103,107,105,108,109,110,111,112,113,114,117,118,119,120,192,199],[201,202,204,206,203,205,207,208,299],[401,402,404,406,403,405,407,499],[301,302,303,306,304,305,307,399,701],[115,208]] },
 };
 export type Source = keyof typeof providers;
 type Row = Record<string,unknown>;
-export const sources:Source[] = ["iq","md","bd","hn","ik","lz","bf","js","jl"];
+export const sources:Source[] = ["iq","md","bd","hn","ik","lz"];
 function mediaMatch(src:Source,hostname:string){
   if(src==="md")return /^(play|bf)\.modujx1[0-7]\.com$/.test(hostname);
   if(src==="hn")return hostname==="hn.bfvvs.com";
   if(src==="bd")return /^(?:ts)?b[23]\.bdzybf22\.com$/.test(hostname);
   if(src==="lz")return /^(?:[a-z0-9-]+\.)?(?:lz-cdn\d+|cdnlz\d+|lzcdnv\d+|lzcdn\d+v\d+|lzcdn\d+|lzv\d+|lzfile\d+|lfthirtytwo)\.com$/.test(hostname)
     || hostname==="svip.ryplay17.com" || hostname==="v.lz15uu.com";
-  if(src==="bf")return /^(?:[a-z0-9-]+\.)?(?:bfllvip|ddbbffcdn|rrcdnbf\d+|fengbao\d+|baofeng\d+|bfeng\d+|b8bf|bv+\d+f)\.com$/.test(hostname);
-  if(src==="js")return /^(?:[a-z0-9-]+\.)?jisuzyv\.com$/.test(hostname) || hostname==="p.jisuts.com";
-  if(src==="jl")return /^(?:jimaoys\d{2}\.com|v\d+\.wsyzyts\.vip|mujizybf\d+\.com|svip\d+\.dibgrt\.com|(?:svip\.)?ryiplay\d+\.com|(?:[a-z0-9-]+\.)?ryplay\d+\.com|(?:v\d+\.)?wujinwsyts\.com|(?:[a-z0-9-]+\.)?(?:ffzy-online\d+|ffzy-play\d+|ffzy-ting|ffzy-bofang|dyttplay\d+|dytt-kan|dytt-tv|dytt-network|dyttzyv|guoluche|360zyx)\.(?:com|vip)|(?:vod\d*\.)?maowushi\.com)$/.test(hostname);
   const host=providers[src].media;
   return hostname===host || hostname.endsWith("."+host);
 }
@@ -72,7 +66,7 @@ export function episodes(src:Source, raw:unknown) {
 }
 function artwork(value:unknown) {
   const url=clean(value,500);
-  return /^https:\/\/(?:tu\.iqiyizyimg\.com|ikunpicvrfmn\.com|tu\.ikisfyigdaisasdad\.com|ynztctv\.com|www\.mdzypic\.com|img\.bdzyimg1\.com|hongniuzyimage\.com|(?:[a-z0-9-]+\.)?lzp\d+\.com|(?:[a-z0-9-]+\.)?bfp\d+\.com|(?:[a-z0-9-]+\.)?jisuimage\.com|empimage\.slcache\.com)\/[^\s"'<>\\]+$/i.test(url)?url:"";
+  return /^https:\/\/(?:tu\.iqiyizyimg\.com|ikunpicvrfmn\.com|tu\.ikisfyigdaisasdad\.com|ynztctv\.com|www\.mdzypic\.com|img\.bdzyimg1\.com|hongniuzyimage\.com|(?:[a-z0-9-]+\.)?lzp\d+\.com)\/[^\s"'<>\\]+$/i.test(url)?url:"";
 }
 function trailerLink(value:unknown){
   // Never send an untrusted play URL or raw HLS manifest to an external player.
@@ -119,7 +113,7 @@ export function metadata(r:Row,type:string,episodeCount:number){
 }
 function normalize(src:Source,r:Row){
   const name=clean(r.vod_name), type=clean(r.type_name,20);
-  if(!name || !/^\d{1,20}$/.test(String(r.vod_id)) || /伦理|理论|成人|里番|福利|情色|写真|解说|擦边|三级|两性|预告/.test(type))return null;
+  if(!name || !/^\d{1,10}$/.test(String(r.vod_id)) || /伦理|理论|成人|里番|福利|情色|写真|解说|擦边|三级|两性|预告/.test(type))return null;
   const items=episodes(src,r.vod_play_url);
   if(!items.length)return null;
   return {id:src+"-"+r.vod_id,name,type,source:providers[src].label,...metadata(r,type,items.length),items};
@@ -178,20 +172,9 @@ async function load(src:Source,params:Record<string,string>){
   const kind=params.ids?"detail":"search";
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),params.ids?6500:4200);
   try{
-    // js blocks keyword searches from data-centre clients unless they look
-    // like a normal browser request; category/detail calls work without it.
-    // Keep this override scoped to js; other providers use the default fetch.
-    const headers=src==="js"
-      ? {accept:"application/json,text/plain,*/*", "user-agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131 Safari/537.36", referer:"https://www.jszyapi.com/"}
-      : undefined;
-    const res=await fetch(u,{redirect:"manual",signal:controller.signal,...(headers?{headers}:{})});
+    const res=await fetch(u,{redirect:"manual",signal:controller.signal});
     if(!res.ok){console.error("vod_source_http_failure",src,kind,res.status);throw unavailable();}
-    const text=await readTextLimited(res,3*1024*1024);
-    // Some providers (jl) use 18-digit numeric vod_id values. JSON.parse would
-    // round them and make ids unusable, so preserve vod_id digits as strings
-    // before parsing. Only the id field is rewritten; all other fields stay
-    // the provider's JSON.
-    const data=JSON.parse(text.replace(/("vod_id"\s*:\s*)(\d{1,20})(?=\s*[,}])/g,'$1"$2"'));
+    const data=JSON.parse(await readTextLimited(res,3*1024*1024));
     if(!Array.isArray(data.list))throw unavailable();
     const rows:Row[]=data.list.slice(0,40);
     const list=rows.filter(r=>r&&typeof r==="object").map(r=>normalize(src,r)).filter(v=>v!==null);
@@ -211,7 +194,7 @@ async function load(src:Source,params:Record<string,string>){
 // Public metadata only. Never cache playback grants, sessions or provider permissions.
 const details=new Map<string,{expires:number,item:Film}>();
 export async function one(id:string,env:Env){
-  const match=/^([a-z]{2})-(\d{1,20})$/.exec(id);
+  const match=/^([a-z]{2})-(\d{1,10})$/.exec(id);
   if(!match||!sources.includes(match[1] as Source))throw new HttpError(400,"bad_vod","影片编号无效");
   if((await disabledSources(env)).includes(match[1]))throw unavailable();
   const cached=details.get(id);
@@ -240,17 +223,8 @@ async function related(v:Film){
 }
 export async function vodRow(channelId:string,env:Env){
   const id=channelId.slice(4),v=await one(id,env);
-  const src=id.split("-")[0] as Source;
-  // These three providers' media CDNs reject playback requests that do not
-  // look like they came from the provider site. Headers stay server-side
-  // (lines_json only), are sanitized by the existing allowlist, and are
-  // inherited by child playlist/segment tokens. The referer is never a URL
-  // supplied by the upstream playlist.
-  const siteOrigin:Partial<Record<Source,string>>={bf:"https://bfzyapi.com",js:"https://www.jszyapi.com",jl:"https://juliang.live"};
-  const referer=siteOrigin[src];
-  const mediaHeaders=referer?{referer:referer+"/",origin:referer}:undefined;
   return {id,version_id:channelId,active_version_id:channelId,channel_index:0,
-    source_type:"vod",source_enabled:1,lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"hls",...(mediaHeaders?{headers:mediaHeaders}:{})})))};
+    source_type:"vod",source_enabled:1,lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"hls"})))};
 }
 export async function vodRoutes(request:Request,env:Env,path:string){
   if(path!=="/api/vod")return null;
