@@ -21,7 +21,7 @@
 
 ## 0.7.x 开发基线
 
-沿用 2.7.0 的功能和数据库，本次重新编号不需要迁移。后续开发使用 0.x，各端完成验收后统一升至 1.0.0。详见[迭代计划与验收标准](docs/ROADMAP.md)。
+项目以 0.7.0 为开发基线，沿用已有功能和数据库。后续开发使用 0.x，各端完成验收后统一升至 1.0.0。详见[迭代计划与验收标准](docs/ROADMAP.md)。
 
 - 正式站 A 由 GitHub Actions 从 `main` 发布。测试站 B 通过 Cloudflare Pages Git 集成从 `dev` 发布，使用独立 D1。两站的运行时数据不会随代码合并同步。
 - 本地 `npm run deploy` 只允许在干净的 `main` 上执行。`npm run build:pages:beta` 在本地校验并构建，不覆盖根目录的 Wrangler 配置。
@@ -34,64 +34,6 @@
 0.7.1 支持直接粘贴公开 GitHub 文件页（包含 /blob/）、Raw 地址或 JS 原文。可识别标准 plugins 清单，以及含 id、file 的 _index.json 数组。索引中的文件名是相对路径时请粘贴索引网址。点击「查看插件」才会读取该项的静态 export const meta 声明，动态计算的元数据暂不支持。仓库启停和成人标记来自第三方声明，仅供参考。
 
 分析无需保存。选择「填入直播表单」后检查名称和地址，点击「预览并校验」，最后手动确认保存。候选尚未测试播放。此版不执行插件、不自动导入点播、不改变已有六个点播源。
-
-## 2.7 历史更新
-
-- 点播聚合从 5 个接口扩展为 **6 个**：新增量子资源（`lz`），原有爱奇资源、魔都资源、百度资源、红牛资源、iKun 保留。搜索、分类筛选、换源播放、线路健康与后台启停都按原有逻辑生效；新源支持按标签对齐的分类映射，媒体/图片主机使用精确允许列表。
-- 另外检查了暴风资源（`bf`）、极速资源（`js`）、巨量资源（`jl`）：搜索/详情可通，但它们的播放 CDN 从 Cloudflare 生产出口分别返回 404/444/403（即使加站点 Referer/Origin 和浏览器 UA），无法在 MyTV 播放；按质量要求未纳入。
-- A/B 两套 D1 各新增 3 个可切换直播源：**Guovin IPTV**（610 频道/1616 条线路）、**zbds IPTV**（329/330）、**IPTV-org 中文**（231/231）。默认源仍是「精选直播源」；新源启用但非默认，可在直播页「直播源」中切换，并保留远程地址供后台刷新。两站源 ID/版本内容相同，数据互相独立。
-- 本轮还检查了用户提供的 TVBox 配置：点播配置不能直接被 MyTV 消费（其中大部分点播站依赖 TVBox 的 JS spider）；只接入了可直连的 MacCMS 接口与 M3U 直播列表。完整筛选与质量记录见 [2.7 发布说明](docs/2.7-release-notes.md)。
-- 2.7 没有新增 D1 迁移；版本与 PWA 版本升至 2.7.0，静态壳仍 26 项。
-
-## 2.6 历史更新
-
-- **A/B 的 D1 分开**：B 新建独立 D1 `mytv-cloudflare-beta`，A 保留 `mytv-cloudflare-live`。B 从 A 的持久数据快照初始化（账号/权限、AI/TMDB 加密配置、视频源、设置、收藏/历史等），清空日用计数、AI 日用量、播放租约等临时状态。之后两站的账号、历史、额度、并发和 AI 用量独立；B 仍可用原账号密码登录，AI/TMDB 配置无需重新填写。
-- **每日额度**：A 每日全局/单用户额度为 **55,000**，B 为 **44,000**（UTC 日界）。Cloudflare Workers Free 是同一 Cloudflare 账号合计 100,000 次/日的 Workers/Pages Functions 请求额度，**不是每站各 10 万**；两站额度之外还有 API、图片代理等 Function 请求，使用时应留余量，需要更多需升级 Workers Paid 或拆分 Cloudflare 账号。
-- **静态资源不进 Functions**：新增 `public/_routes.json`，只有 `/api/*` 与 `/p/*` 进入 `_worker.js`；HTML/JS/CSS/SW/图标等由 Pages 免费直接提供，不占 10 万次 Function 请求；SPA 路由继续由 Pages 的 index.html 回退。应用内代理计数仍只统计 `/p/*`。
-- **同一仓库两套 Pages**：A 使用根目录 `wrangler.jsonc`（GitHub Actions 直接部署）；B 使用 `wrangler.beta.jsonc`，Cloudflare Pages Git build command 为 `npm run build:pages:beta`（预先切换 beta 配置再构建）。B 已绑定自己的 D1；自部署者应改成自己的资源。2.6 没有新增 D1 迁移，PWA 版本 2.6.0。
-- 计划与验收见 [2.6 迭代计划](docs/2.6-plan.md)、[2.6 发布说明](docs/2.6-release-notes.md)。
-- **2.5 时 A/B 曾共用 D1；2.6 已按上面的方式分开。** `docs/2.5-release-notes.md` 记录的是当时的历史状态。
-
-## 2.5 历史更新
-
-- **管理员后台新增「AI 与 TMDB」页签**：可配置多个 OpenAI Chat Completions 兼容的 AI 供应商（名称、Base URL、模型、API Key），支持新增、编辑、删除和设为当前使用；也可保存 TMDB v4 Read Access Token 或 v3 API Key（两者都填写时 v4 优先）。新部署推荐在这里配置，不再依赖 Worker 环境变量。
-- **集成凭据加密存储**：管理员保存的 AI API Key 与 TMDB 凭据使用 AES-GCM 加密后存入 D1（AI 供应商在 `ai_providers` 表，TMDB 密文与当前 AI 供应商指针在 `settings` 表）。加密密钥来自环境变量 `CONFIG_SECRET`：至少 24 个字符的随机值，必须与 `ENCRYPTION_SECRET` 不同，只放在 `.dev.vars` 或 Cloudflare Pages secrets 中。缺失或过短时，相关管理员写接口返回 503。仓库不包含任何实际 API 凭据。
-- **AI 回答的启用与回退**：仅当管理员配置了可用的当前供应商，或旧环境变量提供了可用配置时，AI 助手才可用。支持工具调用的服务可自动调用 TMDB 检索演员/影片资料；不支持工具调用的 OpenAI 兼容服务仍可普通回答。旧版 `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`、`TMDB_READ_ACCESS_TOKEN`、`TMDB_API_KEY` 仍兼容作为回退，但仅用于兼容，不是新部署的推荐方式。
-- **自部署与初始化文档**：新增 [从 GitHub 自行部署与初始化](docs/SELF-HOSTING.md)，覆盖 fork、Cloudflare Pages Git 集成（及可选的本地 Direct Upload）、D1、secrets、迁移、初始化管理员、TMDB 与 AI 供应商配置、直播源与点播接口维护、常见故障排查。
-- **数据库迁移**：新增 `0007_integrations.sql`，创建 `ai_providers` 表，并沿用 `settings` 保存 TMDB 密文与当前 AI 供应商指针。升级时需要应用该迁移；从 2.4 升级见[升级与回滚](#升级与回滚)。
-- **`CONFIG_SECRET` 运维注意**：轮换或丢失后，D1 中已保存的 AI/TMDB 凭据无法解密，需要管理员在「AI 与 TMDB」页签重新保存。如果多套 Pages 部署（例如同一站点的 A/B 两套部署）共享同一个 D1，必须使用同一个 `CONFIG_SECRET` 才能互相解密管理员凭据；各自独立的部署应分别生成随机值。
-- 新增管理员集成 API（均需管理员会话，写操作还需 CSRF 与同源校验）：`GET /api/admin/integrations`、`PATCH /api/admin/integrations/tmdb`、`POST /api/admin/integrations/ai/providers`、`PATCH/DELETE /api/admin/integrations/ai/providers/:id`。没有单独的「测试连接」接口，保存后请直接使用功能验证。
-- 仓库新增 GitHub Actions 工作流（`.github/workflows/deploy-production.yml`）：现有 Direct Upload 项目（例如原 `mytv-live`）可以配置 Cloudflare API Token 后由 GitHub 推送自动部署；未配置 secrets/variables 的 fork 只跑检查与构建，跳过部署。新部署仍推荐原生 Git 集成（见自部署文档）。`docs/SELF-HOSTING.md` 已说明两条路径。
-- 计划与验收见 [2.5 迭代计划](docs/2.5-plan.md)、[2.5 发布说明](docs/2.5-release-notes.md)。
-
-## 2.4 历史更新
-
-- **全局播放源记忆**：直播按稳定的「分组 + 频道名」记住最近一次成功播放的线路；点播按「片名 + 年份 + 类型」记住最近一次成功的片源。记忆存于 D1（跨设备/账号共享）；下次优先使用，失效仍自动回退其它线路/片源。只有实际播放成功才更新记忆。
-- **点播下一集真实分片预取**：临近本集结尾时，提前获取下一集的播放凭据、codec/清晰度清单和开头最多 2 个媒体分片（上限 6 MiB、8 秒）；切到下一集时复用预取凭据与分片字节，未命中或失败时自动回退正常加载。仅点播、非省流量、非「本集结束即停」时触发。
-- **播放器增强**：Media Session 系统/锁屏媒体控制、播放时屏幕常亮（Wake Lock，暂停/离开时释放）、本地字幕 ±30 秒时间偏移（0.5 秒步进，记忆在浏览器本地）；HLS 文本轨暂不做偏移。
-- **直播界面清理**：移除直播中的「导入本机旧收藏」入口；点播旧历史迁移保持原样。
-- **演员检索**：新增「搜演员」，使用 TMDB 搜索演员并查看其电影/电视作品（头像/海报经同源图片代理）；TMDB 详情页的演员表可点击进入，点击作品会在站内搜索对应片名。无 TMDB 凭据或无匹配时优雅降级，不保证站内有相应片源。
-- **AI 助手可调用 TMDB**：在原有范围守卫下，回答阶段可通过服务端工具查询 TMDB 的演员搜索、演员详情/作品、影片资料；查询结果仅作资料，仍拒绝站外话题与不存在的 MyTV 能力。每人 20 次/全局 200 次日配额不变。
-- 新增 D1 迁移 `0006_preferences.sql`（全局源偏好）；PWA 缓存版本升至 2.4.0（26 项静态壳）。
-- 计划见 [2.4 迭代计划](docs/2.4-plan.md)，验收记录见 [2.4 发布说明](docs/2.4-release-notes.md)。
-
-## 2.3 历史更新
-
-- 影片详情接入 TMDB 影视资料：高清背景/海报、评分、类型、片长或季集数、简介、演员与角色头像、导演/编剧、预告片和相似作品。相似作品点击后转站内搜索，不伪造播放源；未配置或未匹配时原有详情页不受影响。
-- 新增站内 DeepSeek AI 助手（登录后顶栏「AI 助手」）：只回答 MyTV 当前功能的使用方法、当前账号自己的观看/收藏摘要、站内影片资料与推荐；采用服务端范围判定 + 严格回答提示词，明确拒绝通用写作/编程/天气/医疗等无关请求，以及对尚未上线能力的承诺。密钥只在 Worker 服务端。
-- AI 助手每账号每日 20 次、全局每日 200 次（Asia/Shanghai 日界）；需要迁移 `0005_ai.sql`。
-- 新增可选配置项：`TMDB_READ_ACCESS_TOKEN`、`TMDB_API_KEY`、`DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`。未配置时对应功能优雅降级，不影响原有直播/点播/同步。
-- 新增 [2.3 迭代计划与播放器/Android 路线](docs/2.3-plan.md)。
-- 详细实现与验收记录见 [docs/2.3-release-notes.md](docs/2.3-release-notes.md)。
-
-## 2.2 历史更新
-
-- 推荐首页增加「我的追剧 / 今日更新 / 本周热门 / 高分精选 / 因为你看过《…》/ 猜你喜欢」等发现栏目；会按当前账号的观看与收藏计算，缺少热度、评分等片源字段的栏目自动隐藏。「猜你喜欢」可换一批。
-- 支持 PWA 安装到桌面或手机主屏幕，并获得独立窗口、主题色和快捷入口；新增仅缓存静态资源壳的 Service Worker。
-- 新版本就绪时页面会显示「新版本可用 / 刷新」提示，由用户主动点击，不会自动刷新打断播放。Service Worker 不缓存 `/api/*`、`/p/*`、登录/同步响应或媒体分片；离线仅能打开应用壳，观看和同步仍需联网。
-- 2.2 没有新增 D1 迁移，沿用 `0001`–`0004`。
-
-详细实现与验收记录见 [docs/2.2-release-notes.md](docs/2.2-release-notes.md)。
 
 ## 使用指南
 
@@ -162,7 +104,7 @@ cp .dev.vars.example .dev.vars
 | SETUP_CODE | 空库首次创建管理员时的初始化码 |
 | SIGNING_SECRET | 签发与验证临时播放凭据 |
 | ENCRYPTION_SECRET | 加密代理中的上游地址与请求头 |
-| CONFIG_SECRET | 2.5 起加密管理员在后台保存的 AI/TMDB 凭据；至少 24 个字符的随机值，须与 `ENCRYPTION_SECRET` 不同 |
+| CONFIG_SECRET | 加密管理员在后台保存的 AI/TMDB 凭据；至少 24 个字符的随机值，须与 `ENCRYPTION_SECRET` 不同 |
 | TMDB_READ_ACCESS_TOKEN（旧版兼容，可选） | TMDB v4 Read Access Token；仅在没有管理员 TMDB 配置时回退，新部署请用「AI 与 TMDB」页签 |
 | TMDB_API_KEY（旧版兼容，可选） | TMDB v3 API key；仅在没有管理员 TMDB 配置时回退，新部署请用「AI 与 TMDB」页签 |
 | DEEPSEEK_API_KEY（旧版兼容，可选） | 旧版 DeepSeek 官方 API key；仅在没有管理员 AI 供应商配置时回退 |
@@ -215,7 +157,7 @@ npm run deploy
 
 ## 升级与回滚
 
-**从 2.7.0 切换到 0.7.0 不涉及数据库降级。** 沿用原 D1 和密钥才能保留现有账号与数据。升级前保留上一个 Pages 部署版本，并先备份数据库。将导出文件保存在项目和静态目录之外，不要提交或分享 D1 备份。
+**切换到 0.7.0 基线无需回退数据库。** 沿用原 D1 和密钥才能保留现有账号与数据。升级前保留上一个 Pages 部署版本，并先备份数据库。将导出文件保存在项目和静态目录之外，不要提交或分享 D1 备份。
 
 ```sh
 npx wrangler whoami
@@ -242,9 +184,9 @@ npx wrangler d1 execute DB --remote --file=migrations/0004_remote.sql
 
 完成类型检查、测试和构建后再发布。若新版异常，在 Pages 部署记录中回滚至上一个可用版本。代码回滚不会恢复 D1，新增表可先保留。数据库恢复会覆盖恢复点之后的变更，操作前另存当前数据并核对恢复时间。
 
-2.5 需要应用 `0007_integrations.sql`；从 2.4 升级时，`0006_preferences.sql` 已在上一版应用。更早版本升级还需依次补齐 `0005_ai.sql`、`0006_preferences.sql`。2.5 还需要为 Pages 项目添加新的 `CONFIG_SECRET` secret（至少 24 个字符，不同于 `ENCRYPTION_SECRET`），并重新部署使其生效；否则在管理员后台保存 AI/TMDB 配置会返回 503。旧版 `TMDB_*` / `DEEPSEEK_*` secrets 仍可作为兼容回退保留，但推荐升级后在「AI 与 TMDB」页签重新保存凭据。
+在后台保存 AI/TMDB 配置前，确认已应用 `0007_integrations.sql` 并设置 `CONFIG_SECRET`。该密钥至少 24 个字符，须与 `ENCRYPTION_SECRET` 不同。配置后重新部署使其生效。缺少密钥时保存配置会返回 503。
 
-2.7 不新增迁移；新增点播接口随代码重新部署即可生效。A/B D1 中的 3 个新直播源是本轮添加的运行时数据（不是 schema 迁移）：自部署到其他站点时，可在 `/admin` →「视频源」用 2.7 发布说明中的远程地址重新预览、保存并启用；它们不会自动出现在新部署中。
+管理员添加的直播源保存在各站点的 D1 中。新部署的站点需要在「视频源」中单独预览、保存并启用这些来源。
 
 ## 维护与验证
 
