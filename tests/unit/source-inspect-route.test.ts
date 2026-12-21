@@ -59,11 +59,17 @@ describe("POST /api/admin/sources/inspect", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("recognizes direct CMS endpoints without DNS, API search or playback probes", async () => {
+  it("recognizes direct JSON and explicit XML CMS endpoints without DNS, API search or playback probes", async () => {
     const url = "https://cms.example/api.php/provide/vod/?ac=detail";
+    const canonical = "https://cms.example/api.php/provide/vod/";
+    const xmlUrl = url.split("?")[0] + "at/xml/";
     const response = await run({ ...remote, remoteUrl: url });
-    expect(await response?.json()).toMatchObject({ format: "cms", entries: [{ kind: "cms", url }] });
-    await expect(run({ ...remote, remoteUrl: url.split("?")[0] + "at/xml/" })).rejects.toMatchObject({ status: 422 });
+    expect(await response?.json()).toMatchObject({ format: "cms", entries: [{ kind: "cms", url: canonical }] });
+    const xmlResponse = await run({ ...remote, remoteUrl: xmlUrl });
+    expect(await xmlResponse?.json()).toMatchObject({
+      format: "cms",
+      entries: [{ kind: "cms", url: xmlUrl, reason: expect.stringContaining("XML") }],
+    });
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -95,7 +101,7 @@ describe("POST /api/admin/sources/inspect", () => {
     const plugin = "export const meta = { id: 'porna91', name: '91Porna', version: '1.0.2', mature: true };";
     vi.mocked(fetch).mockImplementation(async input => {
       const url = String(input);
-      if (url.startsWith("https://cloudflare-dns.com/")) return new Response("{}", { status: 503 });
+      if (url.startsWith("https://cloudflare-dns.com/")) return Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] });
       return new Response(plugin, { status: 200, headers: { "content-type": "text/javascript" } });
     });
     const response = await run({ ...remote, remoteUrl: blob });
@@ -155,7 +161,7 @@ describe("GitHub HPP preview", () => {
     const calls: string[] = [];
     vi.mocked(fetch).mockImplementation(async input => {
       const url = String(input);
-      if (url.startsWith("https://cloudflare-dns.com/")) return Response.json({ Answer: [] });
+      if (url.startsWith("https://cloudflare-dns.com/")) return Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] });
       calls.push(url);
       return Response.json([{ id: "demo", name: "Demo", file: "demo.js", enabled: false, mature: true }]);
     });

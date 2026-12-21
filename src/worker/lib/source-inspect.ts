@@ -20,10 +20,58 @@ export interface SourceInspection {
 
 const MAX_ENTRIES = 500;
 const SECTIONS: Section[] = ["urls", "storeHouse", "sites", "lives", "plugins"];
-const CMS_REASON = "MacCMS JSON 候选，尚未验证搜索和播放";
-/** Recognize the API path before any network request. XML stays unsupported. */
+const CMS_JSON_REASON = "MacCMS JSON 候选，尚未验证搜索和播放";
+const CMS_XML_REASON = "MacCMS XML 候选，尚未验证搜索和播放";
+const CMS_PATH = /^(.*\/provide\/vod)(?:\/at\/(json|xml))?\/?$/i;
+
+export interface CmsEndpoint {
+  url: URL;
+  format: "json" | "xml";
+}
+
+function cmsPathInfo(pathname: string): { base: string; explicit: "json" | "xml" | null } | null {
+  const match = CMS_PATH.exec(pathname);
+  if (!match) return null;
+  const explicit = match[2]?.toLowerCase();
+  return {
+    base: match[1],
+    explicit: explicit === "xml" || explicit === "json" ? explicit : null,
+  };
+}
+
+/**
+ * Canonicalize a MacCMS JSON/XML endpoint to exactly the form accepted by
+ * normalizeCatalogUrl(): HTTPS default port, no credentials, and no query
+ * string. `at=xml` / `format=xml` select the explicit /at/xml/ path; all other
+ * query parameters are intentionally dropped instead of leaking into the form.
+ * Non-default ports or conflicting format markers are not fillable.
+ */
+export function resolveCmsEndpoint(target: URL): CmsEndpoint | null {
+  const url = new URL(target.href);
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  const pathInfo = cmsPathInfo(url.pathname);
+  if (!pathInfo) return null;
+  const markers = new Set<"json" | "xml">();
+  for (const key of ["at", "format"]) {
+    for (const raw of url.searchParams.getAll(key)) {
+      const value = raw.toLowerCase();
+      if (value !== "json" && value !== "xml") return null;
+      markers.add(value);
+    }
+  }
+  if (markers.size > 1) return null;
+  const queryFormat = markers.size === 1 ? [...markers][0] : null;
+  if (pathInfo.explicit && queryFormat && pathInfo.explicit !== queryFormat) return null;
+  const format = queryFormat ?? pathInfo.explicit ?? "json";
+  url.pathname = format === "xml" ? `${pathInfo.base}/at/xml/` : `${pathInfo.base}/`;
+  url.search = "";
+  url.hash = "";
+  return { url, format };
+}
+
+/** Recognize a supported MacCMS API path before any network request. */
 export function isCmsEndpoint(target: URL): boolean {
-  return /\/provide\/vod(?:\/at\/(?:json|xml))?\/?$/i.test(target.pathname);
+  return resolveCmsEndpoint(target) !== null;
 }
 
 function invalid(message: string): HttpError {
@@ -75,9 +123,67 @@ function flags(row: Row) {
   };
 }
 
-function isXml(url: URL): boolean {
-  return /(?:\.xml|\/at\/xml)\/?$/i.test(url.pathname)
-    || url.searchParams.get("at")?.toLowerCase() === "xml";
+function looksLikeXmlRequest(target: URL): boolean {
+  return /\.xml\/?$/i.test(target.pathname)
+    || /\/at\/xml\/?$/i.test(target.pathname)
+    || ["at", "format"].some(key =>
+      target.searchParams.getAll(key).some(value => value.toLowerCase() === "xml"));
+}
+
+function dependencyDetail(address: string): string | null {
+  const lower = address.toLowerCase();
+  if (/;md5;/i.test(address)) {
+    return "地址带有 ;md5; 包装或伪装后缀，可能是 TVBox/影视仓远程依赖包";
+  }
+  if (/\.(?:js|mjs|cjs)(?:[?#;]|$)/i.test(lower)) {
+    return "地址以 .js/.mjs/.cjs 结尾，可能是 JavaScript 脚本依赖";
+  }
+  if (/\.jar(?:[?#;]|$)/i.test(lower)) {
+    return "地址以 .jar 结尾，可能与 JAR 类 Spider 有关";
+  }
+  if (/\.py(?:[?#;]|$)/i.test(lower)) {
+    return "地址以 .py 结尾，可能是 Python 脚本依赖";
+  }
+  return null;
+}
+
+function dependencyReason(row: Row, address: string, section: Section): string | null {
+  if (section !== "sites" && section !== "lives") return null;
+  const type = row.type;
+  const spiderType = type === 3 || type === "3" || type === 4 || type === "4";
+  const cspEntry = /^csp_/i.test(address);
+  const proxyEntry = /^proxy:/i.test(address);
+  const detail = dependencyDetail(address);
+  if (!spiderType && !cspEntry && !proxyEntry && !detail) return null;
+  if (proxyEntry) {
+    return "需要外部运行器：proxy: 直播地址需要外部代理或协议解析器；仅做静态识别，未连接或执行。";
+  }
+  if (spiderType || cspEntry) {
+    const declared = type === 4 || type === "4"
+      ? "type: 4 声明为远程 Spider/站点类型"
+      : type === 3 || type === "3"
+        ? "type: 3 声明为 Spider/脚本站点"
+        : "";
+    const source = declared && cspEntry
+      ? `${declared}，且使用 csp_ 入口`
+      : declared || "csp_ 是 Spider 入口标识";
+    const observed = detail
+      ? `${detail}，但不能仅凭扩展名或包装后缀确认具体运行时`
+      : "具体运行时需由兼容运行器确认";
+    return `需要外部运行器：${source}，${observed}；仅做静态识别，未下载或执行外部代码。`;
+  }
+  if (detail) {
+    return `需要外部运行器：${detail}，但不能仅凭扩展名或包装后缀确认具体运行时；仅做静态识别，未下载或执行外部代码。`;
+  }
+  return null;
+}
+
+function spiderDependencyReason(address: string): string {
+  const observed = dependencyDetail(address);
+  const detail = observed
+    ? `${observed}，但不能仅凭扩展名或包装后缀确认具体运行时`
+    : "具体运行时需由兼容运行器确认";
+  return `需要外部运行器：顶层 spider 声明了共享 Spider/脚本依赖，${detail}；仅做静态识别，未下载或执行外部代码。`;
 }
 
 function unsupported(name: string, reason: string) {
@@ -90,13 +196,11 @@ function inspectEntry(section: Section, item: unknown, base?: URL, declaredCms =
   const raw = section === "sites" ? row.api
     : typeof item === "string" ? item : row.url ?? row.sourceUrl;
   const address = typeof raw === "string" ? raw.trim() : "";
-  if (section === "sites" || section === "lives") {
-    if (row.type === 3 || row.type === "3" || /^(?:csp_|proxy:)|\.(?:js|jar|py)(?:[?#;]|$)/i.test(address)) {
-      return unsupported(name, "依赖 Spider 或脚本运行环境");
-    }
-    if (section === "sites" && !declaredCms && row.type !== 1 && row.type !== "1") {
-      return unsupported(name, row.type === 0 || row.type === "0" ? "暂不支持 XML 采集接口" : "暂不支持此站点类型");
-    }
+  const dependency = dependencyReason(row, address, section);
+  if (dependency) return unsupported(name, dependency);
+  if (section === "sites" && !declaredCms && row.type !== 1 && row.type !== "1"
+    && row.type !== 0 && row.type !== "0") {
+    return unsupported(name, "暂不支持此站点类型");
   }
   const version = label(row.version, "");
   const hppStatus = version ? `插件版本 ${version}，仅识别 HPP 清单，未执行插件` : "仅识别 HPP 清单，未执行插件";
@@ -121,12 +225,32 @@ function inspectEntry(section: Section, item: unknown, base?: URL, declaredCms =
       return { kind: "hpp", name, url, reason: hppStatus, ...flags(row) };
     case "lives":
       return { kind: "live", name, url, reason: "直播列表候选，需预览频道" };
-    case "sites":
-      if (isXml(target)) return unsupported(name, "暂不支持 XML 采集接口");
-      if (!declaredCms && !isCmsEndpoint(target)) {
-        return unsupported(name, "无法确认是直连 MacCMS JSON 接口");
+    case "sites": {
+      const endpoint = resolveCmsEndpoint(target);
+      if (row.type === 0 || row.type === "0") {
+        if (!endpoint || endpoint.format !== "xml") {
+          return unsupported(name, "Type 0 站点需提供显式 XML 接口：/provide/vod/at/xml/、?at=xml 或 ?format=xml");
+        }
       }
-      return { kind: "cms", name, url, reason: CMS_REASON };
+      if (endpoint) {
+        return {
+          kind: "cms",
+          name,
+          url: endpoint.url.href,
+          reason: endpoint.format === "xml" ? CMS_XML_REASON : CMS_JSON_REASON,
+        };
+      }
+      if (target.port) {
+        return unsupported(name, "点播接口仅支持 HTTPS 默认端口，当前地址不能填入点播表单");
+      }
+      if (looksLikeXmlRequest(target)) {
+        return unsupported(name, "XML 接口仅支持 HTTPS 默认端口及 /provide/vod/at/xml/、at=xml 或 format=xml，且查询参数会被移除");
+      }
+      if (declaredCms) {
+        return unsupported(name, "已声明 CMS，但地址不符合可保存表单规则：需为 HTTPS 默认端口及 /provide/vod/ 路径");
+      }
+      return unsupported(name, "无法确认是直连 MacCMS JSON 或 XML 接口");
+    }
   }
 }
 
@@ -154,8 +278,22 @@ function inspectJson(text: string, base?: URL): SourceInspection {
     };
   }
   const sections = SECTIONS.filter(key => Array.isArray(data[key]));
+  const spider = typeof data.spider === "string" ? data.spider.trim() : "";
+  const spiderEntry = spider
+    ? { kind: "unsupported" as const, name: "Spider 运行器", url: "", reason: spiderDependencyReason(spider) }
+    : null;
   if (!sections.length) {
-    if (data.type !== "cms") throw invalid("没有识别到支持的订阅结构");
+    if (data.type !== "cms") {
+      if (spiderEntry) {
+        return {
+          format: "tvbox",
+          name: label(data.name, "TVBox / 影视仓"),
+          entries: [spiderEntry],
+          warnings: [],
+        };
+      }
+      throw invalid("没有识别到支持的订阅结构");
+    }
     const entry = inspectEntry("sites", data, base, true);
     return { format: "cms", name: entry.name, entries: [entry], warnings: [] };
   }
@@ -164,8 +302,9 @@ function inspectJson(text: string, base?: URL): SourceInspection {
     : sections.includes("sites") || sections.includes("lives") ? "tvbox" : "hpp";
   const name = label(data.name, { multi: "多仓订阅", tvbox: "TVBox / 影视仓", hpp: "HGhub 插件清单" }[format]);
   const entries: SourceInspection["entries"] = [];
+  if (format === "tvbox" && spiderEntry) entries.push(spiderEntry);
   const seen = new Set<string>();
-  let total = 0;
+  let total = entries.length;
   let duplicates = 0;
   for (const section of sections) {
     const items = data[section] as unknown[];
@@ -201,9 +340,20 @@ export function inspectSource(text: string, baseUrl?: string): SourceInspection 
   if (input.startsWith("{") || (input.startsWith("[") && input.endsWith("]"))) return inspectJson(input, base);
   if (/^https?:\/\//i.test(input) && !/[\r\n]/.test(input)) {
     const target = httpsUrl(input);
-    if (!isCmsEndpoint(target) || isXml(target)) throw invalid("未识别到直连 MacCMS JSON 接口");
+    const endpoint = resolveCmsEndpoint(target);
+    if (!endpoint) throw invalid("未识别到可保存的 MacCMS JSON 或 XML 接口（仅支持 HTTPS 默认端口与 /provide/vod/ 路径）");
     const name = target.hostname;
-    return { format: "cms", name, entries: [{ kind: "cms", name, url: target.href, reason: CMS_REASON }], warnings: [] };
+    return {
+      format: "cms",
+      name,
+      entries: [{
+        kind: "cms",
+        name,
+        url: endpoint.url.href,
+        reason: endpoint.format === "xml" ? CMS_XML_REASON : CMS_JSON_REASON,
+      }],
+      warnings: [],
+    };
   }
 
   if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(input)) {

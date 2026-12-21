@@ -161,7 +161,18 @@ export async function vodMetaRoutes(
 
   // Validate the id through the provider detail path (source allow-list,
   // disabled sources, name/year/type). This is the only lookup input.
-  const film = await one(id, env);
+  // Unknown/restricted dynamic sources are both rejected by `one` with the
+  // same hidden 404 `bad_vod`; TMDB maps that validation failure to its own
+  // 400 contract so restricted and nonexistent sources remain indistinguishable.
+  let film: Awaited<ReturnType<typeof one>>;
+  try {
+    film = await one(id, env);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404 && error.code === "bad_vod") {
+      throw new HttpError(400, "bad_vod", "影片编号无效");
+    }
+    throw error;
+  }
   // 管理员后台配置优先（解密后使用），否则回退旧 TMDB_READ_ACCESS_TOKEN/TMDB_API_KEY。
   const tmdb = await resolveTmdbCredentials(env);
   if (!tmdbEnabled(tmdb)) return json({ enabled: false, matched: false });

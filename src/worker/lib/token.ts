@@ -2,6 +2,7 @@ import type { Env } from "../env";
 import { base64UrlToBytes, bytesToBase64Url, timingSafeEqual } from "./crypto";
 import { HttpError } from "./http";
 import { sanitizeUpstreamHeaders } from "./upstream";
+import { derivePrivacyGrantBinding } from "./privacy-binding";
 
 /**
  * Playback tokens.
@@ -18,6 +19,8 @@ import { sanitizeUpstreamHeaders } from "./upstream";
  *   k    token kind: "top" (returned by /api/play) or "child" (rewritten HLS URI)
  *   rk   upstream resource kind hint: "hls" | "progressive" | "unknown"
  *   exp  absolute expiry, ms since epoch
+ *   pg   optional HMAC-derived privacy grant binding (never the raw grant_id),
+ *        checked live against the current grant on every private request
  *   r    AES-GCM encrypted resource (URL, request headers, kind)
  *
  * The upstream URL/headers only appear inside `r`, which is authenticated
@@ -47,6 +50,8 @@ export interface PlaybackTokenPayload {
   k: PlaybackTokenKind;
   rk: PlaybackResourceKind;
   exp: number;
+  /** Opaque HMAC binding to the privacy grant; inherited by top/child tokens. */
+  pg?: string;
   r: string;
 }
 
@@ -63,6 +68,10 @@ export interface CreatePlaybackTokenInput {
   ttlMs?: number;
   kind: PlaybackTokenKind;
   resource: PlaybackResource;
+  /** Bound to every top/child token for a private playback session. */
+  grantId?: string;
+  /** @deprecated Compatibility alias for grantId. */
+  privacyGrantId?: string;
   /** Injectable clock for tests. */
   now?: number;
 }
@@ -268,6 +277,14 @@ export async function createPlaybackToken(
     throw new HttpError(401, "session_expired", "登录已过期，请重新登录");
   }
   if (
+    input.grantId !== undefined &&
+    input.privacyGrantId !== undefined &&
+    input.grantId !== input.privacyGrantId
+  ) {
+    throw new HttpError(400, "invalid_token_input", "播放凭据参数无效");
+  }
+  const grantId = input.grantId ?? input.privacyGrantId;
+  if (
     !input.userId ||
     !input.sessionHash ||
     !input.leaseId ||
@@ -276,12 +293,21 @@ export async function createPlaybackToken(
     input.channelIndex < 0 ||
     !Number.isInteger(input.lineIndex) ||
     input.lineIndex < 0 ||
-    (input.kind !== "top" && input.kind !== "child")
+    (input.kind !== "top" && input.kind !== "child") ||
+    (grantId !== undefined && (
+      typeof grantId !== "string" ||
+      !grantId ||
+      grantId.length > 128 ||
+      /[\u0000-\u001f\u007f]/.test(grantId)
+    ))
   ) {
     throw new HttpError(400, "invalid_token_input", "播放凭据参数无效");
   }
 
   const expiresAt = Math.min(now + ttlMs, input.sessionExpiresAt);
+  // Never put the raw grant_id in a client-readable token payload: derive an
+  // irreversible binding from it with the server-only signing secret.
+  const pg = grantId ? await derivePrivacyGrantBinding(env, grantId) : undefined;
   const r = await encryptResource(env, input.resource);
   const payload: PlaybackTokenPayload = {
     v: 1,
@@ -294,6 +320,7 @@ export async function createPlaybackToken(
     k: input.kind,
     rk: normalizeKind(input.resource?.kind),
     exp: expiresAt,
+    ...(pg ? { pg } : {}),
     r,
   };
   const payloadPart = bytesToBase64Url(encoder.encode(JSON.stringify(payload)));
@@ -307,6 +334,21 @@ function parsePayload(value: unknown): PlaybackTokenPayload {
   const isNonEmptyString = (v: unknown): v is string =>
     typeof v === "string" && v.length > 0 && v.length <= 512;
   if (obj.v !== 1) throw invalidToken();
+  // `pg` is the current field and carries the HMAC-derived grant binding.
+  // Accept the earlier signed `pid` spelling as an alias during rollout; child
+  // tokens re-minted by the proxy always use `pg`.
+  const rawGrantIds = [obj.pg, obj.pid].filter(value => value !== undefined);
+  if (rawGrantIds.length > 0) {
+    if (rawGrantIds.some(value =>
+      !isNonEmptyString(value) ||
+      value.length > 128 ||
+      /[\u0000-\u001f\u007f]/.test(value)
+    )) throw invalidToken();
+    if (rawGrantIds.length === 2 && rawGrantIds[0] !== rawGrantIds[1]) {
+      throw invalidToken();
+    }
+  }
+  const grantBinding = typeof obj.pg === "string" ? obj.pg : typeof obj.pid === "string" ? obj.pid : undefined;
   if (
     !isNonEmptyString(obj.uid) ||
     !isNonEmptyString(obj.sid) ||
@@ -337,6 +379,7 @@ function parsePayload(value: unknown): PlaybackTokenPayload {
     k: obj.k,
     rk: obj.rk,
     exp: obj.exp,
+    ...(grantBinding ? { pg: grantBinding } : {}),
     r: obj.r,
   };
 }

@@ -1,9 +1,12 @@
 import type { Env } from "../env";
+import type { AuthContext } from "../types";
 import { HttpError, json, readJson } from "../lib/http";
 import { writeAudit } from "../lib/audit";
 import { requireAdmin, requireCsrf } from "../lib/session";
+import { requirePrivateGrant } from "../lib/privacy";
 import {
   createDynamic,
+  getDynamic,
   listDynamic,
   normalizeCandidate,
   normalizeRating,
@@ -68,9 +71,9 @@ async function createSource(request: Request, env: Env, actorId: string) {
   return json({ source }, 201);
 }
 
-async function updateSource(request: Request, env: Env, id: string, actorId: string) {
+async function updateSource(request: Request, env: Env, auth: AuthContext, id: string) {
   const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
-  const patch: { rating?: VodRating; enabled?: boolean } = {};
+  const patch: { rating?: VodRating; enabled?: boolean; privateEnabled?: boolean } = {};
   if (body.rating !== undefined) patch.rating = normalizeRating(body.rating);
   if (body.enabled !== undefined) {
     if (typeof body.enabled !== "boolean") {
@@ -78,11 +81,25 @@ async function updateSource(request: Request, env: Env, id: string, actorId: str
     }
     patch.enabled = body.enabled;
   }
+  if (body.privateEnabled !== undefined) {
+    if (typeof body.privateEnabled !== "boolean") {
+      throw new HttpError(400, "invalid_private_enabled", "privateEnabled 必须为布尔值");
+    }
+    patch.privateEnabled = body.privateEnabled;
+  }
+
+  const current = await getDynamic(env, id);
+  if (!current) throw new HttpError(404, "vod_source_not_found", "点播源不存在");
+  const touchesPrivate = patch.privateEnabled !== undefined ||
+    (patch.rating !== undefined && current.privateEnabled === true);
+  if (touchesPrivate) await requirePrivateGrant(env, auth);
+
   const source = await patchDynamic(env, id, patch);
-  await writeAudit(env, actorId, "vod_source.update", "vod_source", source.id, {
+  await writeAudit(env, auth.user.id, "vod_source.update", "vod_source", source.id, {
     fields: Object.keys(patch),
     rating: source.rating,
     enabled: source.enabled,
+    privateEnabled: source.privateEnabled === true,
   });
   return json({ source });
 }
@@ -105,9 +122,14 @@ export async function vodAdminRoutes(
   if (method !== "GET") await requireCsrf(request, auth);
 
   if (route.kind === "collection") {
-    return method === "GET"
-      ? json({ sources: await listDynamic(env) })
-      : createSource(request, env, auth.user.id);
+    if (method === "GET") {
+      const sources = (await listDynamic(env)).map(source => ({
+        ...source,
+        privateEnabled: source.privateEnabled === true,
+      }));
+      return json({ sources });
+    }
+    return createSource(request, env, auth.user.id);
   }
-  return updateSource(request, env, decodeSourceId(route.rawId), auth.user.id);
+  return updateSource(request, env, auth, decodeSourceId(route.rawId));
 }

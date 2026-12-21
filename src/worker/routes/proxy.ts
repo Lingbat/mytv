@@ -5,6 +5,7 @@ import { eligible, requestMedia } from "../lib/ip-media";
 import type { Env } from "../env";
 import { HttpError } from "../lib/http";
 import { requireAuth } from "../lib/session";
+import { requirePrivateGrant } from "../lib/privacy";
 import { getSettings } from "../lib/settings";
 import {
   bodyLooksLikePlaylist,
@@ -115,16 +116,54 @@ export async function proxyRoutes(
   ) {
     throw new HttpError(403, "lease_invalid", "播放会话已失效，请重新获取播放地址");
   }
-  // 4. Admin proxy switch.
+
+  // 4. Re-check the live privacy grant on every top-level, child playlist,
+  //    segment, key and HEAD request after session/token/lease validation.
+  //    Locking, expiry or re-unlocking with a new grant immediately invalidates
+  //    the old binding. Ordinary tokens without pg skip this path completely.
+  let grantId: string | null = null;
+  const privateMode = Boolean(payload.pg);
+  if (privateMode) {
+    if (!payload.sv.startsWith("vod:")) {
+      throw new HttpError(403, "invalid_private_token", "隐私播放凭据无效");
+    }
+    // Compare the token's HMAC-derived binding against a fresh derivation of
+    // the currently valid grant (timing-safe, no raw grant_id in tokens).
+    grantId = await requirePrivateGrant(env, auth, payload.pg, { binding: true });
+  }
+
+  // 5. Admin proxy switch.
   if (!settings.proxyEnabled) {
     throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
   }
 
-  // 5. Count and atomically enforce daily per-user + global budgets. Every
+  // Resolve the source policy before consuming quota or renewing the lease.
+  // A private flag/rating change or a general source being disabled therefore
+  // invalidates already-issued tokens without touching upstream.
+  const vod = payload.sv.startsWith("vod:");
+  const sourceKey = vod ? payload.sv.slice(4).split("-")[0] : "live";
+  let allowed: ((url: URL) => boolean) | undefined;
+  if (vod) {
+    try {
+      allowed = await mediaPolicy(sourceKey, env, privateMode);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        if (privateMode && error.status >= 400 && error.status < 500) {
+          throw new HttpError(403, "private_source_locked", "隐私片源已锁定或不再开放");
+        }
+        if (!privateMode && [400, 403, 404].includes(error.status)) {
+          throw new HttpError(403, "vod_source_locked", "点播片源已停用或不可用");
+        }
+      }
+      throw error;
+    }
+  }
+
+  // 6. Count and atomically enforce daily per-user + global budgets. Every
   //    valid proxy request (playlist, segment, key, HEAD) counts once.
   await consumeDailyRequest(env, auth.user.id, settings, now);
 
-  // 6. Renew the idle lease on every valid request (never past session expiry).
+  // 7. Renew the idle lease on every valid request (never past session expiry).
   const renewedExpiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
   const renewed = await env.DB.prepare(
     `UPDATE playback_leases SET last_seen_at = ?, expires_at = ?
@@ -136,23 +175,21 @@ export async function proxyRoutes(
     throw new HttpError(403, "lease_invalid", "播放会话已失效，请重新获取播放地址");
   }
 
-  // 7. Fetch upstream. Range is forwarded only for non-playlist resources so
+  // 8. Fetch upstream. Range is forwarded only for non-playlist resources so
   //    a partial playlist body can never be mistaken for a full one.
   const rangeHeader = isClearlyPlaylistUrl(resource.kind, resource.url)
     ? null
     : request.headers.get("range");
-  const vod = payload.sv.startsWith("vod:");
   const target = new URL(resource.url);
 
   const headers = buildUpstreamHeaders(resource.headers, rangeHeader);
   let upstream: Response;
-  const sourceKey = payload.sv.startsWith("vod:") ? payload.sv.slice(4).split("-")[0] : "live";
   try {
-    const allowed = vod ? await mediaPolicy(sourceKey, env) : undefined;
     if (allowed && !allowed(target)) throw upstreamUnavailable();
     if (vod && /^[xyz]/.test(sourceKey)) await assertSafeUrl(target.href, true);
     upstream = await requestMedia(target, method, headers, allowed);
   } catch (error) {
+    if (error instanceof HttpError && error.status === 403) throw error;
     // Safe diagnostics only: source key, hostname and error class. No token,
     // upstream URL, response body or user data.
     console.error("vod_media_fetch_failure", sourceKey, target.hostname, error instanceof Error ? error.name : "unknown");
@@ -239,6 +276,7 @@ export async function proxyRoutes(
               headers: childHeaders,
               kind: kindHint as PlaybackResourceKind,
             },
+            ...(grantId ? { grantId } : {}),
           });
           return (await childPath(payload.lid,resolvedUrl)) + "?t=" + encodeURIComponent(child.token);
         },

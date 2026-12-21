@@ -10,6 +10,14 @@ const tabs = ['推荐',...genres,'榜单','追剧','收藏','历史'];
 const clock = t => [Math.floor(t/3600),Math.floor(t/60)%60,Math.floor(t)%60].map(n=>String(n).padStart(2,'0')).join(':').replace(/^00:/,'');
 const H='vodHistory',F='vodFav',G='vodGroup',Q='vodSearch',L='vodLine';
 const text=x=>typeof x==='string';
+const sourceIdOf=value=>{
+  if(value&&text(value.sourceId)&&value.sourceId)return value.sourceId;
+  const id=text(value)?value:(value&&typeof value==='object'?value.id:'');
+  if(!text(id))return '';
+  const cut=id.indexOf('-');
+  const head=cut>0?id.slice(0,cut):id;
+  return /^[a-z]{2}$/.test(head)?head:'';
+};
 const valid=v=>v&&text(v.id)&&text(v.name)&&Array.isArray(v.options)&&v.options.length&&v.options.every(o=>text(o?.id)&&text(o.source));
 const title=name=>name.normalize('NFKC').replace(/\s+/g,'').toLowerCase();
 const same=(a,b)=>a.id===b.id||a.options.some(x=>b.options.some(y=>x.id===y.id));
@@ -26,7 +34,7 @@ export function tmdbArtworkUrl(value){
 }
 function summary(v,options){
   const {id,name,pic,year,type,area,note,updated}=v;
-  return {id,name,pic,year,type,area,note,updated,genres:v.genres?.slice(0,6),actors:v.actors?.slice(0,6),status:v.status,weekday:v.weekday,options:options.map(({id,source})=>({id,source})),playId:id};
+  return {id,sourceId:sourceIdOf(v),name,pic,year,type,area,note,updated,genres:v.genres?.slice(0,6),actors:v.actors?.slice(0,6),status:v.status,weekday:v.weekday,options:options.map(({id,source,sourceId})=>({id,source,sourceId:sourceIdOf({id,sourceId})})),playId:id};
 }
 
 /* --------------------------------------------------------------------------
@@ -191,6 +199,1516 @@ export function guessYouLike(pool,prior,limit=6){
   ranked.sort((a,b)=>b[1]-a[1]||num(b[0].hits)-num(a[0].hits)||num(b[0].updated)-num(a[0].updated));
   return ranked.slice(0,limit).map(row=>row[0]);
 }
+export const PRIVACY_IDLE_OPTIONS = [5, 15, 30, 60];
+export const PRIVACY_DEFAULT_IDLE_MINUTES = 15;
+
+const EVENT_STORAGE_KEY = 'mytv.privacy.events.v1';
+const BROADCAST_CHANNEL = 'mytv-privacy-v1';
+const TOUCH_INTERVAL_MS = 15000;
+const PIN_PATTERN = /^\d{6}$/;
+
+let sharedState = {
+  pinSet: false,
+  unlocked: false,
+  expiresAt: 0,
+  remainingMs: 0,
+  idleMinutes: PRIVACY_DEFAULT_IDLE_MINUTES,
+  loaded: false,
+};
+const sharedListeners = new Set();
+
+function rawStatusObject(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  if (raw.privacy && typeof raw.privacy === 'object' && !Array.isArray(raw.privacy)) return raw.privacy;
+  if (raw.status && typeof raw.status === 'object' && !Array.isArray(raw.status)) return raw.status;
+  return raw;
+}
+
+function asTimestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return numeric < 1e12 ? numeric * 1000 : numeric;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function durationFromFields(source) {
+  if (!source || typeof source !== 'object') return 0;
+  const msFields = [source.remainingMs, source.remaining_ms, source.ttlMs];
+  for (const value of msFields) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  const secondFields = [
+    source.remainingSeconds, source.remaining_seconds, source.ttlSeconds,
+    source.expiresIn, source.expires_in,
+  ];
+  for (const value of secondFields) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) return n * 1000;
+  }
+  return 0;
+}
+
+function hasDurationField(source) {
+  if (!source || typeof source !== 'object') return false;
+  return [
+    source.remainingMs, source.remaining_ms, source.ttlMs,
+    source.remainingSeconds, source.remaining_seconds, source.ttlSeconds,
+    source.expiresIn, source.expires_in,
+  ].some(value => value !== undefined && value !== null && value !== '');
+}
+
+function idleMinutesFrom(source) {
+  const raw = Number(source && (source.idleMinutes ?? source.idleTimeoutMinutes ?? source.autoLockMinutes));
+  return PRIVACY_IDLE_OPTIONS.includes(raw) ? raw : PRIVACY_DEFAULT_IDLE_MINUTES;
+}
+
+/** Normalize the public /api/privacy status shape without retaining secrets. */
+export function normalizePrivacyStatus(raw, now = Date.now()) {
+  const source = rawStatusObject(raw);
+  const unlockedRaw = source.unlocked ?? source.privateUnlocked ?? source.isUnlocked;
+  let unlocked = unlockedRaw === true;
+  const pinRaw = source.pinSet ?? source.hasPin ?? source.pinConfigured ?? source.requiresPin ??
+    source.configured ?? source.isSet;
+  let pinSet = pinRaw === true || (pinRaw !== false && unlocked);
+  if (raw && typeof raw === 'object' && raw.pinSet === true) pinSet = true;
+  if (unlockedRaw === undefined && pinSet && (source.locked === false || source.isLocked === false)) {
+    unlocked = true;
+  }
+
+  const idleMinutes = idleMinutesFrom(source);
+  const rawExpiresAt = source.expiresAt ?? source.expires_at ?? source.unlockExpiresAt ??
+    source.privateExpiresAt ?? source.validUntil ?? source.expires;
+  let expiresAt = asTimestamp(rawExpiresAt);
+  const durationMs = durationFromFields(source);
+  if (!expiresAt && durationMs > 0) expiresAt = now + durationMs;
+  if (unlocked && !expiresAt && hasDurationField(source) && durationMs <= 0) unlocked = false;
+  if (unlocked && !expiresAt) expiresAt = now + idleMinutes * 60000;
+  if (expiresAt && now >= expiresAt) unlocked = false;
+  if (unlocked) pinSet = true;
+
+  return {
+    pinSet,
+    unlocked,
+    expiresAt: unlocked ? expiresAt : 0,
+    remainingMs: unlocked ? Math.max(0, expiresAt - now) : 0,
+    idleMinutes,
+    loaded: true,
+  };
+}
+
+export function isPrivacyStatusValid(status, now = Date.now()) {
+  return Boolean(status && status.pinSet && status.unlocked && Number(status.expiresAt) > now);
+}
+
+export function formatPrivacyRemaining(ms) {
+  const total = Math.max(0, Math.ceil(Number(ms) / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const seconds = total % 60;
+  const pad = value => String(value).padStart(2, '0');
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${pad(minutes)}:${pad(seconds)}`;
+}
+
+export function getPrivacySnapshot() {
+  const next = {...sharedState};
+  if (next.unlocked && !(next.expiresAt > Date.now())) {
+    next.unlocked = false;
+    next.expiresAt = 0;
+    next.remainingMs = 0;
+  }
+  return next;
+}
+
+export function subscribePrivacy(listener) {
+  if (typeof listener !== 'function') return () => {};
+  sharedListeners.add(listener);
+  return () => sharedListeners.delete(listener);
+}
+
+function publishSharedStatus(status) {
+  sharedState = {
+    pinSet: Boolean(status.pinSet),
+    unlocked: Boolean(status.unlocked && status.expiresAt > Date.now()),
+    expiresAt: status.unlocked ? Number(status.expiresAt) || 0 : 0,
+    remainingMs: status.unlocked ? Math.max(0, (Number(status.expiresAt) || 0) - Date.now()) : 0,
+    idleMinutes: PRIVACY_IDLE_OPTIONS.includes(Number(status.idleMinutes))
+      ? Number(status.idleMinutes) : PRIVACY_DEFAULT_IDLE_MINUTES,
+    loaded: status.loaded !== false,
+  };
+  const snapshot = getPrivacySnapshot();
+  for (const listener of [...sharedListeners]) {
+    try { listener(snapshot); } catch { /* A view listener must not break privacy state. */ }
+  }
+}
+
+/** Drop local unlock state after a forbidden or cross-tab lock, without sending a request. */
+export function clearPrivacyAccess() {
+  publishSharedStatus({...getPrivacySnapshot(), unlocked: false, expiresAt: 0, remainingMs: 0, loaded: true});
+}
+
+export function broadcastPrivacyLock() {
+  if (typeof window === 'undefined') return;
+  const payload = {type: 'lock', at: Date.now(), id: eventNonce()};
+  try {
+    const BroadcastChannelImpl = window.BroadcastChannel || globalThis.BroadcastChannel;
+    if (typeof BroadcastChannelImpl === 'function') {
+      const channel = new BroadcastChannelImpl(BROADCAST_CHANNEL);
+      try { channel.postMessage?.(payload); } catch { /* best effort */ }
+      try { channel.close?.(); } catch { /* ignore */ }
+    }
+  } catch { /* BroadcastChannel may be unavailable or disabled. */ }
+  try {
+    const storage = window.localStorage;
+    if (storage && typeof storage.setItem === 'function') {
+      storage.setItem(EVENT_STORAGE_KEY, JSON.stringify(payload));
+      if (typeof storage.removeItem === 'function') storage.removeItem(EVENT_STORAGE_KEY);
+    }
+  } catch { /* Storage may be disabled; broadcast carries no sensitive data. */ }
+}
+
+export function validatePrivacyPin(pin) {
+  return typeof pin === 'string' && PIN_PATTERN.test(pin);
+}
+
+export async function unlockPrivacyPin(api, pin, options = {}) {
+  if (!validatePrivacyPin(pin)) throw new Error('PIN 必须为六位数字。');
+  if (options.signal && options.signal.aborted) {
+    throw Object.assign(new Error('unlock aborted'), {name: 'AbortError'});
+  }
+  const init = {method: 'POST', body: {action: 'unlock', pin}, redirectOn401: false};
+  if (options.signal) init.signal = options.signal;
+  let data;
+  try {
+    data = await api('/api/privacy', init);
+  } catch (err) {
+    if (err && err.status === 401) {
+      throw Object.assign(new Error((err && err.message) || 'PIN 不正确，或当前无法解锁。'), {
+        status: 403,
+        cause: err,
+      });
+    }
+    throw err;
+  }
+  if (options.signal && options.signal.aborted) {
+    throw Object.assign(new Error('unlock aborted'), {name: 'AbortError'});
+  }
+  const now = Date.now();
+  const source = rawStatusObject(data);
+  const hasExplicitUnlock = typeof source.unlocked === 'boolean' || typeof data?.unlocked === 'boolean';
+  let next = normalizePrivacyStatus(data, now);
+  if (!hasExplicitUnlock) {
+    next = {
+      ...next,
+      pinSet: true,
+      unlocked: true,
+      expiresAt: now + (next.remainingMs || next.idleMinutes * 60000),
+      remainingMs: next.remainingMs || next.idleMinutes * 60000,
+      loaded: true,
+    };
+  }
+  if (!isPrivacyStatusValid(next, now)) throw new Error('解锁状态无效，请重试。');
+  publishSharedStatus(next);
+  return getPrivacySnapshot();
+}
+
+export async function setupPrivacyPin(api, {password, pin, idleMinutes} = {}) {
+  if (typeof password !== 'string' || !password) throw new Error('请输入当前登录密码。');
+  if (!validatePrivacyPin(pin)) throw new Error('PIN 必须为六位数字。');
+  const idle = Number(idleMinutes);
+  if (!PRIVACY_IDLE_OPTIONS.includes(idle)) throw new Error('空闲时长只能选择 5、15、30 或 60 分钟。');
+  try {
+    await api('/api/privacy', {
+      method: 'POST',
+      body: {action: 'setup', password, pin, idleMinutes: idle},
+      redirectOn401: false,
+    });
+  } catch (err) {
+    if (err && err.status === 401) {
+      throw Object.assign(new Error((err && err.message) || '当前登录密码不正确，或当前无法设置隐私 PIN。'), {
+        status: 403,
+        cause: err,
+      });
+    }
+    throw err;
+  }
+  publishSharedStatus({
+    pinSet: true,
+    unlocked: false,
+    expiresAt: 0,
+    remainingMs: 0,
+    idleMinutes: idle,
+    loaded: true,
+  });
+  broadcastPrivacyLock();
+  return getPrivacySnapshot();
+}
+
+export function sendPrivacyLock(api, {keepalive = false} = {}) {
+  clearPrivacyAccess();
+  try {
+    return Promise.resolve(api('/api/privacy', {
+      method: 'POST',
+      body: {action: 'lock'},
+      keepalive: Boolean(keepalive),
+      redirectOn401: false,
+    })).then(() => true).catch(() => false);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
+function eventNonce() {
+  try {
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID();
+    }
+  } catch { /* fall through to a non-sensitive event marker */ }
+  return String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+function publishLockSignal(win, channel) {
+  const payload = {type: 'lock', at: Date.now(), id: eventNonce()};
+  try { channel?.postMessage?.(payload); } catch { /* Cross-tab notification is best effort. */ }
+  try {
+    const storage = win && win.localStorage;
+    if (storage && typeof storage.setItem === 'function') {
+      storage.setItem(EVENT_STORAGE_KEY, JSON.stringify(payload));
+      if (typeof storage.removeItem === 'function') storage.removeItem(EVENT_STORAGE_KEY);
+    }
+  } catch { /* Storage may be disabled; never retain sensitive data here. */ }
+}
+
+function isLockPayload(value) {
+  if (!value || typeof value !== 'object') return false;
+  return value.type === 'lock';
+}
+
+function safeRemove(node) {
+  try { node?.remove?.(); } catch { /* ignore detached element */ }
+}
+
+function clip(value, limit = 160) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  return text.length > limit ? text.slice(0, limit) + '…' : text;
+}
+
+function normalizedPrivateSources(payload) {
+  const raw = Array.isArray(payload) ? payload
+    : (payload && typeof payload === 'object' && Array.isArray(payload.sources) ? payload.sources : []);
+  const seen = new Set();
+  const rows = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    if (item.privateEnabled === false) continue;
+    if (item.rating === 'unknown' || item.rating === 'general') continue;
+    seen.add(id);
+    rows.push({
+      id,
+      name: clip(item.name, 80) || id,
+      rating: typeof item.rating === 'string' ? item.rating : '',
+      privateEnabled: item.privateEnabled === true || item.privateEnabled === undefined,
+    });
+  }
+  return rows;
+}
+
+function normalizedPrivateList(payload) {
+  const src = payload && typeof payload === 'object' ? payload : {};
+  const list = Array.isArray(src.list) ? src.list.filter(item => item && typeof item === 'object' &&
+    typeof item.id === 'string' && item.id.trim() && typeof item.name === 'string') : [];
+  const categories = Array.isArray(src.categories) ? src.categories.filter(item =>
+    item && typeof item === 'object' && typeof item.id === 'string' && item.id.trim()) : [];
+  return {
+    list,
+    categories: categories.map(item => ({
+      id: item.id,
+      name: clip(item.name, 80) || item.id,
+    })),
+    more: src.more === true,
+    partial: src.partial === true,
+    listingUnavailable: src.listingUnavailable === true,
+  };
+}
+
+/**
+ * Mount the VOD privacy entry, unlock UI and the isolated single-source zone.
+ * The module never uses normal VOD history/favorites/search/sync/remote/health/TMDB/prefetch.
+ */
+export function mountPrivateVod(options = {}) {
+  const {root, container, h, api, normalNodes = []} = options;
+  if (!root || typeof root.append !== 'function') throw new TypeError('mountPrivateVod 需要点播页容器');
+  if (!container || typeof container.append !== 'function') throw new TypeError('mountPrivateVod 需要隐私入口容器');
+  if (typeof h !== 'function') throw new TypeError('mountPrivateVod 需要 DOM 创建函数');
+  if (typeof api !== 'function') throw new TypeError('mountPrivateVod 需要请求接口');
+
+  const doc = options.documentRef || (typeof document !== 'undefined' ? document : null);
+  const win = options.windowRef || (typeof window !== 'undefined' ? window : doc?.defaultView || null);
+  const enhance = typeof options.enhancePlayerImpl === 'function' ? options.enhancePlayerImpl : enhancePlayer;
+  const onEnterPrivate = typeof options.onEnterPrivate === 'function' ? options.onEnterPrivate : null;
+  const onLeavePrivate = typeof options.onLeavePrivate === 'function' ? options.onLeavePrivate : null;
+  const onLocked = typeof options.onLocked === 'function' ? options.onLocked : null;
+  const BroadcastChannelImpl = options.BroadcastChannelImpl ||
+    (typeof globalThis.BroadcastChannel === 'function' ? globalThis.BroadcastChannel : null);
+
+  let destroyed = false;
+  let state = normalizePrivacyStatus(null);
+  let stateLoaded = false;
+  let statusError = '';
+  let detailsOpen = false;
+  let expiryTimer = null;
+  let statusEpoch = 0;
+  let statusController = null;
+  let unlockController = null;
+  let generation = 0;
+  let privateController = null;
+  let touchController = null;
+  let touchInFlight = false;
+  let lastTouchAt = 0;
+  let privateActive = false;
+  let normalSavedHidden = null;
+  let channel = null;
+  let channelHandler = null;
+  const lifecycleCleanups = [];
+
+  let selectedSource = '';
+  let privateSources = [];
+  let category = '';
+  let query = '';
+  let page = 1;
+  let listData = null;
+  let detailData = null;
+  let sourceSelect = null;
+  let searchInput = null;
+  let messageEl = null;
+  let contentEl = null;
+  let activeVideo = null;
+  let activeStatusEl = null;
+  let activeEnhancerDispose = null;
+  let activeHls = null;
+  let lease = null;
+  let playSequence = 0;
+  let mediaListenerCleanups = [];
+  const privateImages = new Set();
+
+  const statusText = h('span', {
+    class: 'vprivacy-status',
+    role: 'status',
+    'aria-live': 'polite',
+  }, '正在读取隐私状态…');
+  const entryButton = h('button', {
+    type: 'button',
+    class: 'vprivacy-entry',
+    'aria-expanded': 'false',
+    'aria-controls': 'privacy-details',
+    on: {click: () => toggleDetails()},
+  }, '内容与隐私');
+  const details = h('div', {
+    class: 'vprivacy-panel',
+    id: 'privacy-details',
+    hidden: true,
+  });
+  const bar = h('section', {
+    class: 'vprivacy',
+    'aria-label': '内容与隐私',
+  }, h('div', {class: 'vprivacy-summary'}, entryButton, statusText), details);
+  const zone = h('section', {
+    class: 'vprivate',
+    'aria-label': '隐私专区',
+    hidden: true,
+  });
+
+  container.append(bar, zone);
+
+  function isAuthorized(now = Date.now()) {
+    return isPrivacyStatusValid(state, now);
+  }
+
+  function updateStatusText() {
+    if (!stateLoaded) {
+      statusText.textContent = statusError ? '隐私状态暂不可用' : '正在读取隐私状态…';
+      return;
+    }
+    if (!state.pinSet) {
+      statusText.textContent = '未设置 PIN · 已锁定';
+      return;
+    }
+    if (isAuthorized()) {
+      statusText.textContent = '已设置 PIN · 已解锁 · 剩余 ' + formatPrivacyRemaining(state.expiresAt - Date.now());
+      return;
+    }
+    statusText.textContent = state.unlocked ? '已设置 PIN · 已锁定 · 授权已到期' : '已设置 PIN · 已锁定';
+  }
+
+  function updateExpiryTimer() {
+    if (expiryTimer !== null) {
+      clearInterval(expiryTimer);
+      expiryTimer = null;
+    }
+    if (!isAuthorized() || destroyed) return;
+    expiryTimer = setInterval(() => {
+      if (destroyed) return;
+      if (!isAuthorized()) {
+        lock({notify: false, broadcast: true, reason: 'idle'});
+        return;
+      }
+      updateStatusText();
+    }, 1000);
+  }
+
+  function replaceDetails(...children) {
+    details.replaceChildren(...children);
+  }
+
+  function errorNode() {
+    return h('p', {class: 'form-error vprivacy-error', role: 'alert', hidden: true});
+  }
+
+  function showPanelError(node, text) {
+    if (!node) return;
+    node.textContent = text || '';
+    node.hidden = !text;
+  }
+
+  function setRemoteGate() {
+    try {
+      const blocked = privateActive || (state.pinSet && !isAuthorized());
+      if (blocked) {
+        root.dataset.mytvRemoteGate = 'blocked';
+        zone.dataset.remoteBlocked = '1';
+      } else {
+        delete root.dataset.mytvRemoteGate;
+        delete zone.dataset.remoteBlocked;
+      }
+    } catch { /* DOM attributes are a best-effort gate; the video marker still applies. */ }
+  }
+
+  function renderBar() {
+    updateStatusText();
+    setRemoteGate();
+    if (privateActive) {
+      replaceDetails(
+        h('div', {class: 'vprivacy-copy'},
+          h('strong', {}, '隐私专区已开启'),
+          h('p', {class: 'field-hint'}, '仅浏览所选单一来源，不写入普通历史、收藏、搜索、记忆、推荐、预取、健康或同步。')),
+        h('div', {class: 'vprivacy-actions'},
+          h('button', {
+            type: 'button', class: 'btn btn-soft btn-sm',
+            on: {click: () => exitPrivate({lockSession: true, reason: 'leave'})},
+          }, '返回普通点播'),
+          h('button', {
+            type: 'button', class: 'btn btn-ghost btn-sm',
+            on: {click: () => lock({notify: true, broadcast: true, reason: 'manual'})},
+          }, '手动锁定')),
+      );
+      return;
+    }
+    if (isAuthorized()) {
+      replaceDetails(
+        h('div', {class: 'vprivacy-copy'},
+          h('strong', {}, '当前已解锁'),
+          h('p', {class: 'field-hint'}, '隐私专区与普通点播完全隔离；切到后台、离开或空闲到期会自动锁定。')),
+        h('div', {class: 'vprivacy-actions'},
+          h('button', {
+            type: 'button', class: 'btn btn-primary btn-sm',
+            on: {click: () => enterPrivate()},
+          }, '进入隐私专区'),
+          h('button', {
+            type: 'button', class: 'btn btn-ghost btn-sm',
+            on: {click: () => lock({notify: true, broadcast: true, reason: 'manual'})},
+          }, '手动锁定')),
+      );
+      return;
+    }
+    if (!stateLoaded) {
+      replaceDetails(
+        h('p', {class: 'field-hint'}, statusError
+          ? '暂时无法读取隐私状态：' + statusError
+          : '正在读取隐私状态…'),
+        h('button', {
+          type: 'button', class: 'btn btn-soft btn-sm',
+          on: {click: () => void refreshStatus()},
+        }, '重试'),
+      );
+      return;
+    }
+    if (!state.pinSet) {
+      replaceDetails(h('p', {class: 'field-hint'},
+        '尚未设置隐私 PIN，请管理员在来源管理 → 点播源 → 内容与隐私中设置。'));
+      return;
+    }
+
+    const pinInput = h('input', {
+      type: 'password',
+      class: 'vprivacy-pin',
+      inputmode: 'numeric',
+      pattern: '[0-9]{6}',
+      maxlength: 6,
+      autocomplete: 'off',
+      'aria-label': '六位内容与隐私 PIN',
+      placeholder: '输入六位 PIN',
+    });
+    const unlockButton = h('button', {
+      type: 'submit', class: 'btn btn-primary btn-sm',
+    }, '解锁');
+    const error = errorNode();
+    const form = h('form', {
+      class: 'vprivacy-unlock',
+      autocomplete: 'off',
+      on: {
+        submit: event => {
+          event.preventDefault();
+          void handleUnlock(pinInput, unlockButton, error);
+        },
+      },
+    }, pinInput, unlockButton, error);
+    replaceDetails(
+      h('p', {class: 'field-hint'}, '输入六位 PIN 后才会渲染隐私专区；PIN 仅用于本次请求，不会保存到浏览器存储。'),
+      form);
+  }
+
+  function toggleDetails() {
+    detailsOpen = !detailsOpen;
+    details.hidden = !detailsOpen;
+    entryButton.setAttribute('aria-expanded', String(detailsOpen));
+    if (detailsOpen) renderBar();
+  }
+
+  async function handleUnlock(pinInput, unlockButton, error) {
+    const pin = typeof pinInput.value === 'string' ? pinInput.value.trim() : '';
+    showPanelError(error, '');
+    if (!validatePrivacyPin(pin)) {
+      showPanelError(error, '请输入六位数字 PIN。');
+      pinInput.value = '';
+      try { pinInput.focus?.(); } catch { /* ignore */ }
+      return;
+    }
+    pinInput.disabled = true;
+    unlockButton.disabled = true;
+    unlockButton.textContent = '解锁中…';
+    const expectedGeneration = generation;
+    const controller = new AbortController();
+    unlockController?.abort?.();
+    unlockController = controller;
+    try {
+      const next = await unlockPrivacyPin(api, pin, {signal: controller.signal});
+      pinInput.value = '';
+      if (destroyed || controller.signal.aborted || expectedGeneration !== generation) return;
+      state = {...state, ...next, loaded: true};
+      stateLoaded = true;
+      statusError = '';
+      lastTouchAt = Date.now();
+      updateExpiryTimer();
+      renderBar();
+      if (isAuthorized()) enterPrivate();
+    } catch (err) {
+      pinInput.value = '';
+      if (destroyed) return;
+      showPanelError(error, (err && (err.status === 401 || err.status === 403))
+        ? 'PIN 不正确，或当前无法解锁。'
+        : ((err && err.message) || '解锁失败，请稍后重试。'));
+      pinInput.disabled = false;
+      unlockButton.disabled = false;
+      unlockButton.textContent = '解锁';
+      try { pinInput.focus?.(); } catch { /* ignore */ }
+    } finally {
+      if (unlockController === controller) unlockController = null;
+    }
+  }
+
+  async function refreshStatus() {
+    if (destroyed) return null;
+    const epoch = ++statusEpoch;
+    statusController?.abort?.();
+    const controller = new AbortController();
+    statusController = controller;
+    try {
+      const raw = await api('/api/privacy', {
+        redirectOn401: false,
+        signal: controller.signal,
+      });
+      if (destroyed || epoch !== statusEpoch || controller.signal.aborted) return null;
+      let pageHidden = false;
+      try { pageHidden = Boolean(doc && (doc.hidden || doc.visibilityState === 'hidden')); } catch { /* ignore */ }
+      if (pageHidden) {
+        lock({notify: true, broadcast: true, reason: 'visibility'});
+        return null;
+      }
+      const next = normalizePrivacyStatus(raw, Date.now());
+      state = {...state, ...next, loaded: true};
+      stateLoaded = true;
+      statusError = '';
+      publishSharedStatus(state);
+      updateExpiryTimer();
+      if (!isAuthorized() && privateActive) {
+        lock({notify: false, broadcast: true, reason: 'status'});
+      } else {
+        renderBar();
+      }
+      return getPrivacySnapshot();
+    } catch (err) {
+      if (destroyed || epoch !== statusEpoch || controller.signal.aborted) return null;
+      if (err && err.status === 403) {
+        statusError = '隐私状态读取被拒绝';
+        lock({notify: false, broadcast: true, reason: 'forbidden'});
+      } else if (!stateLoaded) {
+        statusError = (err && err.message) || '请求失败';
+        renderBar();
+      }
+      return null;
+    } finally {
+      if (statusController === controller) statusController = null;
+    }
+  }
+
+  function rotatePrivateContext() {
+    generation += 1;
+    privateController?.abort?.();
+    privateController = new AbortController();
+    return generation;
+  }
+
+  function privateRequest(path, init, expectedGeneration) {
+    if (destroyed || !privateActive || expectedGeneration !== generation || !isAuthorized() ||
+        !privateController || privateController.signal.aborted) {
+      return Promise.reject(Object.assign(new Error('stale privacy request'), {stale: true}));
+    }
+    const signal = privateController.signal;
+    return Promise.resolve()
+      .then(() => {
+        if (destroyed || !privateActive || expectedGeneration !== generation || signal.aborted || !isAuthorized()) {
+          throw Object.assign(new Error('stale privacy request'), {stale: true});
+        }
+        return api(path, {...init, signal, redirectOn401: false});
+      })
+      .then(data => {
+        if (destroyed || !privateActive || expectedGeneration !== generation || signal.aborted || !isAuthorized()) {
+          throw Object.assign(new Error('stale privacy response'), {stale: true});
+        }
+        return data;
+      })
+      .catch(err => {
+        if (err && (err.status === 403 || err.status === 401)) {
+          if (!destroyed && (expectedGeneration === generation || privateActive)) {
+            lock({notify: false, broadcast: true, reason: err.status === 403 ? 'forbidden' : 'unauthorized'});
+          }
+          throw Object.assign(new Error('privacy authorization expired'), {stale: true, status: err.status});
+        }
+        throw err;
+      });
+  }
+
+  function canTouchState() {
+    return !destroyed && isAuthorized() && (state.unlocked || privateActive);
+  }
+
+  async function touch() {
+    if (!canTouchState()) return false;
+    const now = Date.now();
+    if (touchInFlight || now - lastTouchAt < TOUCH_INTERVAL_MS) return false;
+    lastTouchAt = now;
+    touchInFlight = true;
+    touchController?.abort?.();
+    const controller = new AbortController();
+    touchController = controller;
+    const expectedGeneration = generation;
+    try {
+      const raw = await api('/api/privacy', {
+        method: 'POST',
+        body: {action: 'touch'},
+        signal: controller.signal,
+        redirectOn401: false,
+      });
+      if (destroyed || controller.signal.aborted || expectedGeneration !== generation && privateActive) return false;
+      if (!isAuthorized()) return false;
+      const source = rawStatusObject(raw);
+      const hasStatus = typeof source.unlocked === 'boolean' || asTimestamp(source.expiresAt) > 0 ||
+        durationFromFields(source) > 0;
+      if (hasStatus) {
+        const next = normalizePrivacyStatus(raw, Date.now());
+        if (!next.unlocked) {
+          lock({notify: false, broadcast: true, reason: 'idle'});
+          return false;
+        }
+        state = {...state, ...next, pinSet: true, loaded: true};
+      } else {
+        state.expiresAt = Date.now() + state.idleMinutes * 60000;
+        state.remainingMs = state.expiresAt - Date.now();
+      }
+      publishSharedStatus(state);
+      updateExpiryTimer();
+      updateStatusText();
+      return true;
+    } catch (err) {
+      if (!destroyed && err && err.status === 403 && expectedGeneration === generation) {
+        lock({notify: false, broadcast: true, reason: 'forbidden'});
+      }
+      return false;
+    } finally {
+      if (touchController === controller) touchController = null;
+      touchInFlight = false;
+    }
+  }
+
+  function rememberNormalVisibility(hide) {
+    if (hide) {
+      if (normalSavedHidden) return;
+      normalSavedHidden = normalNodes.filter(Boolean).map(node => [node, Boolean(node.hidden)]);
+      for (const [node] of normalSavedHidden) node.hidden = true;
+    } else if (normalSavedHidden) {
+      for (const [node, wasHidden] of normalSavedHidden) node.hidden = wasHidden;
+      normalSavedHidden = null;
+    }
+  }
+
+  function removeMediaListeners() {
+    for (const cleanup of mediaListenerCleanups) {
+      try { cleanup(); } catch { /* ignore */ }
+    }
+    mediaListenerCleanups = [];
+  }
+
+  function releaseLease(keepalive = false) {
+    const id = lease;
+    lease = null;
+    if (!id) return;
+    try {
+      Promise.resolve(api('/api/play/stop', {
+        method: 'POST',
+        body: {leaseId: id},
+        keepalive: Boolean(keepalive),
+        redirectOn401: false,
+      })).catch(() => {});
+    } catch { /* ignore cleanup failures */ }
+  }
+
+  function stopMedia({keepEnhancer = false, removeVideo = false, release = false, keepalive = false} = {}) {
+    playSequence += 1;
+    removeMediaListeners();
+    try { activeHls?.destroy?.(); } catch { /* ignore */ }
+    activeHls = null;
+    const video = activeVideo;
+    if (video) {
+      try { video.pause?.(); } catch { /* ignore */ }
+      try { video.removeAttribute?.('src'); } catch { /* ignore */ }
+      try { video.load?.(); } catch { /* ignore */ }
+    }
+    if (!keepEnhancer && activeEnhancerDispose) {
+      try { activeEnhancerDispose(); } catch { /* ignore */ }
+      activeEnhancerDispose = null;
+    }
+    if (removeVideo) {
+      safeRemove(video);
+      activeVideo = null;
+      activeStatusEl = null;
+    }
+    if (release) releaseLease(keepalive);
+  }
+
+  function clearPrivateDom() {
+    stopMedia({keepEnhancer: false, removeVideo: true, release: false});
+    try {
+      for (const img of zone.querySelectorAll?.('img') || []) {
+        img.removeAttribute?.('src');
+      }
+    } catch { /* ignore detached image cleanup */ }
+    for (const img of privateImages) {
+      try { img.removeAttribute?.('src'); } catch { /* ignore detached image */ }
+    }
+    privateImages.clear();
+    zone.replaceChildren();
+    zone.hidden = true;
+    selectedSource = '';
+    privateSources = [];
+    category = '';
+    query = '';
+    page = 1;
+    listData = null;
+    detailData = null;
+    sourceSelect = null;
+    searchInput = null;
+    messageEl = null;
+    contentEl = null;
+  }
+
+  function lock(opts = {}) {
+    const {notify = false, broadcast = false, reason = 'manual', forceNotify = false, skipCallbacks = false} = opts;
+    const now = Date.now();
+    const wasUnlocked = state.unlocked && state.expiresAt > now;
+    const wasPrivate = privateActive;
+    const wasActive = wasUnlocked || wasPrivate;
+    const keepalive = reason === 'pagehide' || reason === 'beforeunload' ||
+      reason === 'visibility' || reason === 'destroy';
+
+    if (statusController) {
+      statusEpoch += 1;
+      try { statusController.abort?.(); } catch { /* ignore */ }
+      statusController = null;
+    }
+    if (unlockController) {
+      try { unlockController.abort?.(); } catch { /* ignore */ }
+      unlockController = null;
+    }
+    if (touchController) {
+      try { touchController.abort?.(); } catch { /* ignore */ }
+      touchController = null;
+    }
+    generation += 1;
+    if (privateController) {
+      try { privateController.abort?.(); } catch { /* ignore */ }
+      privateController = null;
+    }
+    if (expiryTimer !== null) {
+      clearInterval(expiryTimer);
+      expiryTimer = null;
+    }
+    touchInFlight = false;
+    lastTouchAt = 0;
+
+    clearPrivateDom();
+    releaseLease(keepalive);
+    rememberNormalVisibility(false);
+    privateActive = false;
+    state = {
+      ...state,
+      unlocked: false,
+      expiresAt: 0,
+      remainingMs: 0,
+      loaded: true,
+    };
+    publishSharedStatus(state);
+    renderBar();
+
+    if (notify && (forceNotify || wasActive || reason === 'manual')) {
+      sendPrivacyLock(api, {keepalive});
+    }
+    if (broadcast && (forceNotify || wasActive)) {
+      publishLockSignal(win, channel);
+    }
+    if (!skipCallbacks && wasActive) {
+      try { onLocked?.({reason, wasPrivate, wasUnlocked}); } catch { /* ignore */ }
+      if (wasPrivate) {
+        try { onLeavePrivate?.(); } catch { /* ignore */ }
+      }
+    }
+    return wasActive;
+  }
+
+  function setMessage(text) {
+    if (messageEl) messageEl.textContent = text || '';
+  }
+
+  function privatePosterUrl(item) {
+    const pic = typeof item.pic === 'string' ? item.pic : '';
+    if (!pic) return '';
+    // The Worker returns a same-origin proxy path in private /api/vod responses.
+    // Older/mocked responses may still carry an HTTPS URL: wrap it in the
+    // same-origin proxy instead of ever assigning it directly to <img>.
+    if (pic.startsWith('/api/vod/image/private?')) return pic;
+    if (!/^https:\/\//i.test(pic) || !selectedSource || typeof item.id !== 'string') return '';
+    return '/api/vod/image/private?' + new URLSearchParams({
+      private: '1', source: selectedSource, id: item.id, url: pic,
+    }).toString();
+  }
+
+  function posterNode(item) {
+    const cover = h('div', {class: 'vposter'},
+      h('span', {'aria-hidden': 'true'}, clip(item.name, 80) || '影片'));
+    const src = privatePosterUrl(item);
+    if (src) {
+      const img = h('img', {
+        src,
+        alt: '',
+        loading: 'lazy',
+        referrerpolicy: 'no-referrer',
+        on: {error: () => { privateImages.delete(img); img.remove(); }},
+      });
+      privateImages.add(img);
+      cover.append(img);
+    }
+    return cover;
+  }
+
+  function buildZoneSkeleton(gen) {
+    void gen;
+    sourceSelect = h('select', {
+      class: 'vod-picker-select vprivate-source-select',
+      'aria-label': '选择隐私片源',
+      disabled: true,
+      on: {
+        change: () => {
+          if (!privateActive) return;
+          selectedSource = typeof sourceSelect.value === 'string' ? sourceSelect.value : '';
+          if (!privateSources.some(row => row.id === selectedSource)) selectedSource = '';
+          category = '';
+          query = '';
+          if (searchInput) searchInput.value = '';
+          page = 1;
+          listData = null;
+          detailData = null;
+          stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+          const nextGen = rotatePrivateContext();
+          if (selectedSource) void loadList(nextGen);
+          else if (contentEl) contentEl.replaceChildren();
+        },
+      },
+    }, h('option', {value: ''}, '请选择隐私片源'));
+
+    searchInput = h('input', {
+      type: 'search',
+      class: 'vprivate-search-input',
+      maxlength: 50,
+      placeholder: '仅在当前选中来源内搜索',
+      'aria-label': '在隐私片源内搜索片名',
+      autocomplete: 'off',
+    });
+    const searchButton = h('button', {type: 'submit', class: 'btn btn-soft btn-sm'}, '搜索');
+    const searchForm = h('form', {
+      class: 'vprivate-search',
+      role: 'search',
+      on: {
+        submit: event => {
+          event.preventDefault();
+          if (!privateActive) return;
+          if (!selectedSource) {
+            setMessage('请先选择一个隐私片源。');
+            return;
+          }
+          query = typeof searchInput.value === 'string' ? searchInput.value.trim() : '';
+          category = '';
+          page = 1;
+          listData = null;
+          detailData = null;
+          stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+          const nextGen = rotatePrivateContext();
+          void loadList(nextGen);
+        },
+      },
+    }, searchInput, searchButton);
+
+    const refreshButton = h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      on: {
+        click: () => {
+          if (!privateActive) return;
+          stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+          selectedSource = '';
+          privateSources = [];
+          category = '';
+          query = '';
+          page = 1;
+          listData = null;
+          detailData = null;
+          const nextGen = rotatePrivateContext();
+          if (sourceSelect) {
+            sourceSelect.replaceChildren(h('option', {value: ''}, '请选择隐私片源'));
+            sourceSelect.value = '';
+            sourceSelect.disabled = true;
+          }
+          if (searchInput) searchInput.value = '';
+          if (contentEl) contentEl.replaceChildren();
+          void loadSources(nextGen);
+        },
+      },
+    }, '刷新片源');
+
+    messageEl = h('p', {class: 'vprivate-status', role: 'status', 'aria-live': 'polite'}, '正在加载隐私片源…');
+    contentEl = h('div', {class: 'vprivate-content'});
+    zone.replaceChildren(
+      h('div', {class: 'vprivate-head'},
+        h('div', {},
+          h('h2', {}, '隐私专区'),
+          h('p', {class: 'field-hint'}, '仅浏览当前所选的单一来源。分类、搜索、详情与播放都不会合并其他来源。'))),
+      h('div', {class: 'vprivate-source'},
+        h('label', {class: 'vod-picker-field'},
+          h('span', {class: 'vod-picker-label'}, '隐私片源'),
+          sourceSelect),
+        searchForm,
+        refreshButton),
+      messageEl,
+      contentEl,
+    );
+  }
+
+  async function loadSources(gen) {
+    if (!privateActive || gen !== generation) return;
+    setMessage('正在加载隐私片源…');
+    try {
+      const payload = await privateRequest('/api/vod/sources?private=1', {method: 'GET'}, gen);
+      if (destroyed || !privateActive || gen !== generation || !sourceSelect) return;
+      privateSources = normalizedPrivateSources(payload);
+      const options = [h('option', {value: ''}, privateSources.length ? '请选择隐私片源' : '暂无可用隐私片源')];
+      for (const row of privateSources) {
+        options.push(h('option', {value: row.id}, row.name));
+      }
+      sourceSelect.replaceChildren(...options);
+      sourceSelect.value = '';
+      sourceSelect.disabled = privateSources.length === 0;
+      if (!privateSources.length) {
+        setMessage('没有可用的隐私片源。请管理员解锁后，为成人或混合分级来源开启隐私专区。');
+        contentEl?.replaceChildren();
+        return;
+      }
+      setMessage('请选择隐私片源；受限内容不会进入普通点播列表或记忆。');
+    } catch (err) {
+      if (err && err.stale) return;
+      if (destroyed || !privateActive || gen !== generation) return;
+      setMessage((err && err.message) || '隐私片源加载失败，请稍后重试。');
+    }
+  }
+
+  function detailButton(item) {
+    const card = h('button', {
+      type: 'button',
+      class: 'vcard vprivate-card',
+      title: clip(item.name, 120),
+      on: {click: () => void openDetail(item)},
+    },
+      posterNode(item),
+      h('strong', {}, clip(item.name, 120)),
+      h('span', {class: 'vhint'}, [item.year, item.type].filter(Boolean).join(' · ') || '隐私片源'));
+    return card;
+  }
+
+  function categoryControl(data, gen) {
+    if (!data.categories.length) {
+      return h('div', {class: 'vprivate-toolbar'},
+        h('span', {class: 'field-hint'}, query ? '当前为搜索模式' : '当前片源未提供分类，可使用站内搜索。'));
+    }
+    const select = h('select', {
+      class: 'vod-picker-select',
+      'aria-label': '选择当前隐私片源分类',
+      on: {
+        change: () => {
+          if (!privateActive || gen !== generation) return;
+          category = typeof select.value === 'string' ? select.value : '';
+          query = '';
+          if (searchInput) searchInput.value = '';
+          page = 1;
+          listData = null;
+          const nextGen = rotatePrivateContext();
+          void loadList(nextGen);
+        },
+      },
+    }, h('option', {value: ''}, '全部分类'),
+    ...data.categories.map(row => h('option', {value: row.id}, row.name)));
+    select.value = category;
+    return h('div', {class: 'vprivate-toolbar'},
+      h('label', {class: 'vod-picker-field'},
+        h('span', {class: 'vod-picker-label'}, '分类'),
+        select),
+      h('span', {class: 'field-hint'}, '仅当前来源'));
+  }
+
+  async function loadList(gen) {
+    if (!privateActive || gen !== generation) return;
+    if (!selectedSource) {
+      setMessage('请先选择一个隐私片源。');
+      return;
+    }
+    const requestedSource = selectedSource;
+    const requestedPage = page;
+    const requestedQuery = query;
+    const requestedCategory = category;
+    if (contentEl) contentEl.replaceChildren();
+    setMessage('正在加载当前隐私片源…');
+    const params = new URLSearchParams({private: '1', source: requestedSource, page: String(requestedPage)});
+    if (requestedQuery) params.set('q', requestedQuery);
+    else if (requestedCategory) params.set('category', requestedCategory);
+    try {
+      const payload = await privateRequest('/api/vod?' + params.toString(), {method: 'GET'}, gen);
+      if (destroyed || !privateActive || gen !== generation || requestedSource !== selectedSource || !contentEl) return;
+      const data = normalizedPrivateList(payload);
+      listData = data;
+      const nodes = [];
+      if (data.partial) nodes.push(h('p', {class: 'vnote'}, '隐私片源部分数据暂不可用。'));
+      if (data.listingUnavailable) {
+        nodes.push(h('p', {class: 'vnote'}, '当前分类暂时不可用，请切换分类或搜索。'),
+          h('button', {type: 'button', class: 'btn btn-soft btn-sm', on: {click: () => {
+            const nextGen = rotatePrivateContext();
+            void loadList(nextGen);
+          }}}, '重试'));
+      } else {
+        nodes.push(categoryControl(data, gen));
+        if (requestedQuery) nodes.push(h('h2', {}, '“' + requestedQuery + '”的当前片源搜索结果'));
+        nodes.push(h('p', {class: 'vnote'}, '当前片源共返回 ' + data.list.length + ' 部 · 第 ' + requestedPage + ' 页'));
+        if (data.list.length) {
+          nodes.push(h('div', {class: 'vgrid vprivate-grid'}, ...data.list.map(detailButton)));
+        } else {
+          nodes.push(h('p', {class: 'vnote'}, '当前隐私片源没有匹配影片，请尝试其他关键词或分类。'));
+        }
+        const pagerChildren = [];
+        if (requestedPage > 1) {
+          pagerChildren.push(h('button', {type: 'button', on: {click: () => {
+            page = Math.max(1, requestedPage - 1);
+            const nextGen = rotatePrivateContext();
+            void loadList(nextGen);
+          }}}, '‹ 上一页'));
+        }
+        pagerChildren.push(h('span', {}, '第 ' + requestedPage + ' 页'));
+        if (data.more) {
+          pagerChildren.push(h('button', {type: 'button', on: {click: () => {
+            page = requestedPage + 1;
+            const nextGen = rotatePrivateContext();
+            void loadList(nextGen);
+          }}}, '下一页 ›'));
+        }
+        nodes.push(h('div', {class: 'vpager'}, ...pagerChildren));
+      }
+      setMessage('隐私专区 · 仅显示当前片源');
+      contentEl.replaceChildren(...nodes);
+    } catch (err) {
+      if (err && err.stale) return;
+      if (destroyed || !privateActive || gen !== generation) return;
+      setMessage((err && err.message) || '当前隐私片源暂时不可用，请稍后重试。');
+    }
+  }
+
+  async function openDetail(item) {
+    if (!privateActive || !selectedSource || !item || typeof item.id !== 'string') return;
+    const requestedSource = selectedSource;
+    stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+    detailData = null;
+    listData = null;
+    const gen = rotatePrivateContext();
+    if (contentEl) contentEl.replaceChildren(h('p', {class: 'vnote'}, '正在获取影片详情…'));
+    setMessage('正在获取当前来源的影片详情…');
+    const params = new URLSearchParams({private: '1', source: requestedSource, id: item.id});
+    try {
+      const payload = await privateRequest('/api/vod?' + params.toString(), {method: 'GET'}, gen);
+      if (destroyed || !privateActive || gen !== generation || requestedSource !== selectedSource || !contentEl) return;
+      renderDetail(payload, item, gen);
+      setMessage('隐私专区 · 当前仅浏览一个来源');
+    } catch (err) {
+      if (err && err.stale) return;
+      if (destroyed || !privateActive || gen !== generation) return;
+      setMessage((err && err.message) || '影片详情暂时不可用。');
+      const back = h('button', {type: 'button', class: 'vback', on: {click: () => {
+        const nextGen = rotatePrivateContext();
+        void loadList(nextGen);
+      }}}, '‹ 返回当前片源列表');
+      contentEl.replaceChildren(back);
+    }
+  }
+
+  function mediaActivity() {
+    if (activeVideo && !activeVideo.paused) void touch();
+  }
+
+  function bindMediaActivity(video) {
+    const add = (event, handler) => {
+      if (typeof video.addEventListener !== 'function') return;
+      video.addEventListener(event, handler);
+      mediaListenerCleanups.push(() => video.removeEventListener?.(event, handler));
+    };
+    add('playing', mediaActivity);
+    add('timeupdate', mediaActivity);
+  }
+
+  function handlePlaybackFailure(code) {
+    if (Number(code) === 403) {
+      lock({notify: false, broadcast: true, reason: 'forbidden'});
+      return;
+    }
+    if (activeStatusEl) activeStatusEl.textContent = '播放失败，请重试或切换其他影片。';
+  }
+
+  function renderDetail(payload, fallback, gen) {
+    const data = payload && typeof payload === 'object' ? {...payload} : {};
+    if (typeof data.id !== 'string' || !data.id) data.id = fallback.id;
+    if (typeof data.name !== 'string' || !data.name) data.name = fallback.name;
+    data.episodes = Array.isArray(data.episodes)
+      ? data.episodes.filter(episode => typeof episode === 'string' && episode.trim()) : [];
+    detailData = data;
+
+    const back = h('button', {
+      type: 'button', class: 'vback',
+      on: {click: () => {
+        if (!privateActive) return;
+        stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+        detailData = null;
+        const nextGen = rotatePrivateContext();
+        void loadList(nextGen);
+      }},
+    }, '‹ 返回当前片源列表');
+
+    const metaTags = [data.year, data.area, data.language, data.type, ...(Array.isArray(data.genres) ? data.genres : [])]
+      .filter(Boolean).slice(0, 12);
+    const intro = h('div', {class: 'vintro vprivate-intro'},
+      posterNode(data),
+      h('div', {class: 'vinfo'},
+        h('h1', {}, clip(data.name, 160)),
+        metaTags.length ? h('div', {class: 'vtags'}, ...metaTags.map(tag => h('span', {}, clip(String(tag), 80)))) : null,
+        h('p', {class: 'vsynopsis'}, clip(data.desc, 1200) || '暂无简介。'),
+        h('p', {class: 'field-hint'}, '本详情仅来自当前所选隐私片源，不附带普通收藏、历史、推荐或 TMDB 资料。')));
+
+    const video = h('video', {controls: true, playsinline: true, preload: 'metadata'});
+    video.dataset.vodId = String(data.id);
+    video.dataset.remoteBlocked = '1';
+    video.setAttribute('data-remote-blocked', '1');
+    activeVideo = video;
+    const status = h('p', {class: 'vnote', role: 'status'}, '选择剧集开始播放');
+    activeStatusEl = status;
+    const stage = h('div', {class: 'vstage vprivate-stage', hidden: true}, video, status);
+    const episodes = h('div', {class: 'vepisodes vprivate-episodes'});
+    data.episodes.forEach((label, index) => {
+      episodes.append(h('button', {
+        type: 'button',
+        on: {click: () => void startPlayback(index)},
+      }, clip(label, 120)));
+    });
+    const episodeBlock = h('section', {class: 'vprivate-episodes-wrap'},
+      h('div', {class: 'vtitle'}, h('h2', {}, '选集'),
+        h('span', {class: 'field-hint'}, '共 ' + data.episodes.length + ' 集')),
+      episodes);
+
+    contentEl.replaceChildren(back, intro, stage, episodeBlock);
+    activeEnhancerDispose = enhance(video, {live: false, getHls: () => activeHls, timerState: {}}) || null;
+
+    async function startPlayback(index) {
+      if (destroyed || !privateActive || gen !== generation || !isAuthorized() || detailData !== data) return;
+      const episodeCount = data.episodes.length;
+      if (!Number.isInteger(index) || index < 0 || index >= episodeCount) return;
+      stopMedia({keepEnhancer: true, removeVideo: false, release: false});
+      const token = ++playSequence;
+      stage.hidden = false;
+      status.textContent = '正在申请隐私播放地址…';
+      const body = {private: true, channelId: 'vod:' + String(data.id), lineIndex: index};
+      if (lease) body.leaseId = lease;
+      try {
+        const grant = await privateRequest('/api/play', {method: 'POST', body}, gen);
+        if (destroyed || !privateActive || gen !== generation || token !== playSequence ||
+            !isAuthorized() || detailData !== data) return;
+        if (grant && typeof grant.leaseId === 'string' && grant.leaseId) lease = grant.leaseId;
+        const url = grant && typeof grant.url === 'string' ? grant.url : '';
+        if (!url.startsWith('/p/')) {
+          status.textContent = '服务端未返回受保护的 /p/ 播放地址。';
+          return;
+        }
+        const videoEl = activeVideo;
+        if (!videoEl) return;
+        bindMediaActivity(videoEl);
+        const HlsImpl = win && win.Hls;
+        if (HlsImpl && typeof HlsImpl.isSupported === 'function' && HlsImpl.isSupported()) {
+          const inst = new HlsImpl({
+            maxBufferLength: 24,
+            backBufferLength: 30,
+            lowLatencyMode: false,
+          });
+          activeHls = inst;
+          const events = HlsImpl.Events || {};
+          if (typeof inst.on === 'function') {
+            inst.on(events.ERROR || 'hlsError', (_, detail) => {
+              if (!detail || !detail.fatal) return;
+              if (destroyed || gen !== generation || token !== playSequence) return;
+              handlePlaybackFailure(detail.response && detail.response.code);
+            });
+            inst.on(events.MANIFEST_PARSED || 'hlsManifestParsed', () => {
+              if (destroyed || gen !== generation || token !== playSequence || !isAuthorized()) return;
+              Promise.resolve().then(() => videoEl.play?.()).catch(() => {
+                if (activeStatusEl) activeStatusEl.textContent = '点击播放器开始播放。';
+              });
+            });
+          }
+          inst.attachMedia?.(videoEl);
+          inst.loadSource?.(url);
+        } else {
+          videoEl.src = url;
+          try { videoEl.load?.(); } catch { /* ignore */ }
+          Promise.resolve().then(() => videoEl.play?.()).catch(() => {
+            if (activeStatusEl) activeStatusEl.textContent = '点击播放器开始播放。';
+          });
+        }
+        if (typeof status.textContent === 'string') status.textContent = '正在播放 · ' + clip(data.name, 80);
+        void touch();
+      } catch (err) {
+        if (err && (err.stale || err.status === 403)) return;
+        if (destroyed || gen !== generation || token !== playSequence) return;
+        status.textContent = (err && err.message) || '无法获取播放地址，请稍后重试。';
+      }
+    }
+  }
+
+  function enterPrivate() {
+    if (destroyed) return false;
+    if (!isAuthorized()) {
+      if (privateActive) lock({notify: false, broadcast: true, reason: 'idle'});
+      else renderBar();
+      return false;
+    }
+    stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+    privateActive = true;
+    rememberNormalVisibility(true);
+    zone.hidden = false;
+    zone.replaceChildren();
+    const gen = rotatePrivateContext();
+    buildZoneSkeleton(gen);
+    if (!detailsOpen) {
+      detailsOpen = true;
+      details.hidden = false;
+      entryButton.setAttribute('aria-expanded', 'true');
+    }
+    renderBar();
+    setRemoteGate();
+    try { onEnterPrivate?.(); } catch { /* ignore */ }
+    void loadSources(gen);
+    return true;
+  }
+
+  function exitPrivate({lockSession = true, reason = 'leave'} = {}) {
+    if (lockSession) {
+      lock({notify: true, broadcast: true, reason, forceNotify: true});
+      return;
+    }
+    generation += 1;
+    privateController?.abort?.();
+    privateController = null;
+    clearPrivateDom();
+    releaseLease(false);
+    rememberNormalVisibility(false);
+    privateActive = false;
+    renderBar();
+    setRemoteGate();
+    try { onLeavePrivate?.(); } catch { /* ignore */ }
+  }
+
+  function onActivity() {
+    if (canTouchState()) void touch();
+  }
+
+  function listen(target, type, handler, opts) {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler, opts);
+    lifecycleCleanups.push(() => {
+      try { target.removeEventListener?.(type, handler, opts); } catch { /* ignore */ }
+    });
+  }
+
+  const onVisibility = () => {
+    let hidden = false;
+    try { hidden = Boolean(doc && (doc.hidden || doc.visibilityState === 'hidden')); } catch { /* ignore */ }
+    if (hidden) lock({notify: true, broadcast: true, reason: 'visibility'});
+  };
+  const onPageHide = () => lock({notify: true, broadcast: true, reason: 'pagehide'});
+  const onBeforeUnload = () => lock({notify: true, broadcast: true, reason: 'beforeunload'});
+  const onStorage = event => {
+    if (!event || event.key !== EVENT_STORAGE_KEY || !event.newValue) return;
+    try {
+      if (isLockPayload(JSON.parse(event.newValue))) {
+        lock({notify: false, broadcast: false, reason: 'storage'});
+      }
+    } catch { /* ignore malformed non-sensitive marker */ }
+  };
+
+  listen(doc, 'visibilitychange', onVisibility);
+  listen(win, 'pagehide', onPageHide);
+  listen(win, 'beforeunload', onBeforeUnload);
+  listen(win, 'storage', onStorage);
+  listen(root, 'pointerdown', onActivity, {passive: true});
+  listen(root, 'keydown', onActivity);
+  listen(root, 'input', onActivity);
+  listen(win, 'scroll', onActivity, {passive: true, capture: true});
+
+  if (BroadcastChannelImpl) {
+    try {
+      channel = new BroadcastChannelImpl(BROADCAST_CHANNEL);
+      channelHandler = event => {
+        if (isLockPayload(event && event.data)) {
+          lock({notify: false, broadcast: false, reason: 'broadcast'});
+        }
+      };
+      if (typeof channel.addEventListener === 'function') {
+        channel.addEventListener('message', channelHandler);
+        lifecycleCleanups.push(() => {
+          try { channel.removeEventListener?.('message', channelHandler); } catch { /* ignore */ }
+          try { channel.close?.(); } catch { /* ignore */ }
+          channel = null;
+        });
+      } else {
+        channel.onmessage = channelHandler;
+        lifecycleCleanups.push(() => {
+          channel.onmessage = null;
+          try { channel.close?.(); } catch { /* ignore */ }
+          channel = null;
+        });
+      }
+    } catch { channel = null; }
+  }
+
+  const unsubscribeShared = subscribePrivacy(next => {
+    if (destroyed) return;
+    if (!next.unlocked) {
+      if (state.unlocked || privateActive) {
+        lock({notify: false, broadcast: false, reason: 'shared'});
+      }
+      return;
+    }
+    state = {...state, ...next, loaded: true};
+    stateLoaded = true;
+    statusError = '';
+    updateExpiryTimer();
+    renderBar();
+  });
+
+  renderBar();
+  void refreshStatus();
+
+  function destroy() {
+    if (destroyed) return;
+    lock({notify: true, broadcast: true, reason: 'destroy', skipCallbacks: true});
+    destroyed = true;
+    unsubscribeShared();
+    for (const cleanup of lifecycleCleanups.splice(0)) {
+      try { cleanup(); } catch { /* ignore */ }
+    }
+    if (statusController) {
+      try { statusController.abort?.(); } catch { /* ignore */ }
+      statusController = null;
+    }
+    if (unlockController) {
+      try { unlockController.abort?.(); } catch { /* ignore */ }
+      unlockController = null;
+    }
+    if (touchController) {
+      try { touchController.abort?.(); } catch { /* ignore */ }
+      touchController = null;
+    }
+    try {
+      delete root.dataset.mytvRemoteGate;
+      delete zone.dataset.remoteBlocked;
+    } catch { /* ignore */ }
+    safeRemove(bar);
+    safeRemove(zone);
+  }
+
+  return {
+    bar,
+    zone,
+    entry: entryButton,
+    refresh: refreshStatus,
+    enter: enterPrivate,
+    exit: exitPrivate,
+    lock,
+    touch,
+    destroy,
+    isActive: () => privateActive,
+    isUnlocked: () => isAuthorized(),
+    getState: () => ({...state}),
+  };
+}
+
 export function mountVod(root,h,api,uid,sync){
   const memory=new Map(),timerState={};
   // Global playback preferences are optional; load in the background so a slow
@@ -225,6 +1743,7 @@ export function mountVod(root,h,api,uid,sync){
   let prefetch=null,prefetchAbort=null,prefetchTask=0,playingCache=null;
   let group='',sort='added',batch=false,inDetail=false,dialog=null;
   let filter={},rankKey='hits',followView='all',detachPlayer=null,changeEpisode=null;
+  let privateView=null;
   const chosen=new Set(),checked=new Set();
   const box=(cls,...kids)=>h('div',{class:cls},kids);
   const button=(label,fn,cls='')=>h('button',{type:'button',class:cls,on:{click:fn}},label);
@@ -253,6 +1772,8 @@ export function mountVod(root,h,api,uid,sync){
   root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
   root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,body);
+  const privacySlot=box('vprivacy-slot');
+  if(recent.parentNode&&typeof recent.parentNode.insertBefore==='function')recent.parentNode.insertBefore(privacySlot,recent);else root.append(privacySlot);
   // 演员检索是独立面板：只接管 .vhead/.vtabs/.vbody 的显隐，不调用 render()，
   // 所以关闭后原来的推荐/搜索/详情（含播放与预取）仍保持原样。
   const peopleView=createPeopleView({
@@ -262,6 +1783,22 @@ export function mountVod(root,h,api,uid,sync){
     goSearch:()=>go('搜索'),
     onOpen:()=>{recent.hidden=true;picker.element.hidden=true;search.blur()},
     onClose:()=>{picker.element.hidden=false},
+  });
+  privateView=mountPrivateVod({
+    root,
+    container:privacySlot,
+    h,
+    api,
+    normalNodes:[form,recent,picker.element,nav,body,peopleView.elements?.entry,peopleView.elements?.panel].filter(Boolean),
+    onEnterPrivate:()=>{
+      recent.hidden=true;
+      peopleView.close({restoreFocus:false,restoreScroll:false});
+      stop();
+      inDetail=false;
+      seq++;
+    },
+    onLeavePrivate:()=>{if(!closed){inDetail=false;render()}},
+    onLocked:()=>{stop()},
   });
   // Drop any completed or in-flight prefetch. The prefetch uses the playing
   // lease, so it must never release that lease here (proxy keeps existing
@@ -747,11 +2284,11 @@ export function mountVod(root,h,api,uid,sync){
     const memoryKey=titleKey(item);
     const remembered=preferredVodSource(memoryKey);
     function score(o){
-      const line=pref.find(l=>l.id===o.source);
+      const line=pref.find(l=>l.id===sourceIdOf(o)||l.id===o.source);
       if(line?.failed>Date.now()-180000)return 1e7;
       // The globally remembered provider for this title outranks per-device
       // history/favorites and raw latency; a just-failed line still goes last.
-      if(remembered&&o.source===remembered)return -3;
+      if(remembered&&(sourceIdOf(o)===remembered||o.source===remembered))return -3;
       if(o.id===prev?.playId)return -2;
       if(o.id===fav?.playId)return -1;
       return line?.latency||4000;
@@ -801,7 +2338,7 @@ export function mountVod(root,h,api,uid,sync){
     const canonicalKey=titleKey(v);
     if(!forced&&canonicalKey!==memoryKey){
       const wanted=preferredVodSource(canonicalKey);
-      const target=wanted&&wanted!==v.source?options.find(o=>o.source===wanted&&!tried.has(o.id)):null;
+      const target=wanted&&wanted!==v.source?options.find(o=>(sourceIdOf(o)===wanted||o.source===wanted)&&!tried.has(o.id)):null;
       if(target)return detail({...item,options},resume,offset,fallback,tried,target.id);
     }
     const data={...summary(v,scope?storedOptions:options),count:v.episodes.length};
@@ -919,10 +2456,11 @@ export function mountVod(root,h,api,uid,sync){
         const latency=Date.now()-started;
         if(!reported)recordHealth('vod',v.source,ok,latency);
         reported=true;
-        sync.put(L,{id:v.source,latency,failed:ok?0:Date.now()});
+        const stableSource=sourceIdOf(v)||v.source;
+        sync.put(L,{id:stableSource,source:v.source,latency,failed:ok?0:Date.now()});
         // Only onPlaying's report(true) records the globally remembered source;
         // failures/fallbacks keep the previous value until a provider succeeds.
-        if(ok)void rememberSource(api,'vod',canonicalKey,v.source);
+        if(ok)void rememberSource(api,'vod',canonicalKey,stableSource);
       };
       const failure=(code=0)=>{
         if(!current()||handled)return;
@@ -1040,7 +2578,7 @@ export function mountVod(root,h,api,uid,sync){
   }
   async function remote(e){
     const command=e.detail;
-    if(!command||closed)return;
+    if(!command||closed||privateView?.isActive())return;
     if(command.action==='next'||command.action==='prev'){
       changeEpisode?.(command.action==='next'?1:-1);
       return;
@@ -1056,8 +2594,9 @@ export function mountVod(root,h,api,uid,sync){
     }catch{if(seq===id)body.replaceChildren(note('暂时无法打开这部影片。'),button('返回',render))}
   }
   window.addEventListener('mytv:remote',remote);
-  const onHide=()=>{save?.();void sync.flush()};
+  const onHide=()=>{if(privateView?.isActive())return;save?.();void sync.flush()};
   const unsubscribe=sync.subscribe(kinds=>{
+    if(privateView?.isActive())return;
     if(!inDetail&&!batch&&!dialog&&[H,F,G].some(k=>kinds.has(k)))render();
   });
   const visibility=()=>{if(document.hidden)onHide()};
@@ -1065,5 +2604,5 @@ export function mountVod(root,h,api,uid,sync){
   window.addEventListener('mytv:save',onHide);
   window.addEventListener('pagehide',onHide);
   render();
-  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);unsubscribe();picker.destroy();closed=true;seq++;stop();void sync.flush();window.removeEventListener('pagehide',onHide);peopleView.destroy()};
+  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);window.removeEventListener('pagehide',onHide);unsubscribe();closed=true;privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush()};
 }

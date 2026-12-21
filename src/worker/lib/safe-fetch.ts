@@ -1,4 +1,5 @@
 import { HttpError } from "./http";
+import { decodeRemoteText, type RemoteTextEncoding } from "./text-encoding";
 
 /**
  * Server-side fetch for admin-supplied source URLs.
@@ -7,11 +8,11 @@ import { HttpError } from "./http";
  *  1. Synchronous URL checks: scheme, embedded credentials, restricted
  *     hostnames and IP-literal ranges (including legacy decimal/hex/octal
  *     IPv4 forms and private/reserved IPv6 ranges).
- *  2. Best-effort DNS-over-HTTPS lookup for hostnames BEFORE the real fetch.
- *     If the DoH service itself is unavailable the lookup fails open (the
- *     request still goes through the normal fetch) so a DoH outage does not
- *     break legitimate sources. This leaves a DNS-rebinding window between
- *     the lookup and connect; see the handoff notes.
+ *  2. Fail-closed DNS-over-HTTPS lookup for hostnames BEFORE the real fetch.
+ *     DoH outage, timeout, malformed data or a hostname that yields no public
+ *     address rejects the request. Application code cannot bind the runtime's
+ *     later connection to this resolved answer, so DNS rebinding remains a
+ *     platform egress-isolation concern rather than an application guarantee.
  *
  * Redirects are followed manually (max 4 by default) and every hop is
  * re-validated with the same checks. Bodies are read as a stream and aborted
@@ -40,6 +41,8 @@ export interface SafeFetchResult {
   text: string;
   finalUrl?: string;
   contentType?: string;
+  /** Concrete encoding selected by BOM / XML declaration / Content-Type. */
+  encoding?: RemoteTextEncoding;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -352,56 +355,74 @@ async function fetchDoHJson(host: string, type: "A" | "AAAA"): Promise<unknown |
   }
 }
 
-function answerIndicatesBlocked(data: unknown, type: "A" | "AAAA"): boolean | null {
-  if (!data || typeof data !== "object") return null;
-  const answers = (data as { Answer?: unknown }).Answer;
-  if (!Array.isArray(answers)) return null;
+type DohAnswerState = "blocked" | "allowed" | "empty" | "unavailable";
+
+function classifyDohAnswer(data: unknown, type: "A" | "AAAA"): DohAnswerState {
+  if (!data || typeof data !== "object") return "unavailable";
+  const payload = data as { Answer?: unknown; Status?: unknown };
+  if (payload.Answer !== undefined && !Array.isArray(payload.Answer)) return "unavailable";
+  // NXDOMAIN (3), SERVFAIL (2), REFUSED (5), etc. are not usable answers.
+  if (typeof payload.Status === "number" && payload.Status !== 0) return "empty";
+  const answers = payload.Answer;
+  if (!Array.isArray(answers)) return typeof payload.Status === "number" ? "empty" : "unavailable";
   let sawAddress = false;
   for (const entry of answers) {
-    if (!entry || typeof entry !== "object") continue;
+    if (!entry || typeof entry !== "object") return "unavailable";
     const record = entry as { type?: unknown; data?: unknown };
-    if (typeof record.data !== "string") continue;
     if (type === "A" && record.type === 1) {
+      if (typeof record.data !== "string") return "unavailable";
       const value = parseDottedIpv4(record.data.trim());
-      if (value === null) continue;
+      if (value === null) return "unavailable";
       sawAddress = true;
-      if (isBlockedIpv4(value)) return true;
+      if (isBlockedIpv4(value)) return "blocked";
     } else if (type === "AAAA" && record.type === 28) {
+      if (typeof record.data !== "string") return "unavailable";
       const bytes = parseIpv6(record.data.trim());
-      if (!bytes) continue;
+      if (!bytes) return "unavailable";
       sawAddress = true;
-      if (isBlockedIpv6(bytes)) return true;
+      if (isBlockedIpv6(bytes)) return "blocked";
     }
   }
-  return sawAddress ? false : null;
+  return sawAddress ? "allowed" : "empty";
+}
+
+function dnsUnavailable(): HttpError {
+  return new HttpError(
+    502,
+    "source_dns_unavailable",
+    "无法确认远程源域名解析到公网地址，已拒绝访问",
+  );
 }
 
 /**
- * Ask Cloudflare DoH (with DNS-over-HTTPS JSON) whether a hostname resolves
- * to a restricted address. Returns true when it does, false when it resolved
- * only to allowed addresses, and null when DoH gave no usable answer (outage,
- * timeout, NXDOMAIN, bad JSON). Callers fail open on null.
+ * Ask Cloudflare DoH whether a hostname resolves to a restricted address.
+ * Fail closed on DoH errors, partial family failures, malformed answers and a
+ * hostname with no public A/AAAA answer. A successful empty answer for one
+ * family is allowed only when the other family produced a public address.
  */
-async function hostnameResolvesToBlocked(host: string): Promise<boolean | null> {
+async function hostnameResolvesToBlocked(host: string): Promise<boolean> {
   const cached = dnsCache.get(host);
   if (cached && cached.expiresAt > Date.now()) return cached.blocked;
   const results = await Promise.all([fetchDoHJson(host, "A"), fetchDoHJson(host, "AAAA")]);
-  const aResult = answerIndicatesBlocked(results[0], "A");
-  const aaaaResult = answerIndicatesBlocked(results[1], "AAAA");
-  if (aResult === true || aaaaResult === true) {
+  const states: DohAnswerState[] = [
+    classifyDohAnswer(results[0], "A"),
+    classifyDohAnswer(results[1], "AAAA"),
+  ];
+  if (states.includes("blocked")) {
     cacheDns(host, true);
     return true;
   }
-  if (aResult === false || aaaaResult === false) {
-    cacheDns(host, false);
-    return false;
-  }
-  return null;
+  if (states.includes("unavailable")) throw dnsUnavailable();
+  if (states.every((state) => state === "empty")) throw dnsUnavailable();
+  if (!states.includes("allowed")) throw dnsUnavailable();
+  cacheDns(host, false);
+  return false;
 }
 
 /**
- * Full pre-fetch validation: synchronous URL/IP checks plus best-effort DoH.
- * Throws HttpError(400) when the destination is restricted.
+ * Full pre-fetch validation: synchronous URL/IP checks plus fail-closed DoH.
+ * Throws HttpError(400) for restricted destinations and HttpError(502) when
+ * DNS cannot prove that a hostname resolves to a public address.
  */
 export async function assertSafeUrl(raw: string, httpsOnly = false): Promise<URL> {
   const url = validateSourceUrl(raw);
@@ -409,7 +430,7 @@ export async function assertSafeUrl(raw: string, httpsOnly = false): Promise<URL
   const classified = classifyHost(url.hostname);
   if (classified.kind === "name") {
     const blocked = await hostnameResolvesToBlocked(classified.host);
-    if (blocked === true) {
+    if (blocked) {
       throw unsafeUrl("远程源域名解析到了本机、内网或保留 IP 地址，已拒绝访问");
     }
   }
@@ -428,8 +449,9 @@ async function readTextBounded(
   response: Response,
   maxBytes: number,
   signal: AbortSignal,
-): Promise<string> {
-  if (!response.body) return "";
+  contentType?: string,
+): Promise<{ text: string; encoding: RemoteTextEncoding }> {
+  if (!response.body) return decodeRemoteText(new Uint8Array(), contentType);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -468,7 +490,7 @@ async function readTextBounded(
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8").decode(merged);
+  return decodeRemoteText(merged, contentType);
 }
 
 function timeoutError(): HttpError {
@@ -557,8 +579,12 @@ export async function safeFetchText(
         }
       }
       const contentType = response.headers.get("content-type") || undefined;
-      const text = await readTextBounded(response, maxBytes, controller.signal);
-      const result: SafeFetchResult = { text, finalUrl: current.toString() };
+      const decoded = await readTextBounded(response, maxBytes, controller.signal, contentType);
+      const result: SafeFetchResult = {
+        text: decoded.text,
+        finalUrl: current.toString(),
+        encoding: decoded.encoding,
+      };
       if (contentType) result.contentType = contentType;
       return result;
     }

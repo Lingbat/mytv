@@ -116,9 +116,11 @@ beforeEach(async () => {
 afterEach(() => db.close());
 
 describe("候选规范化", () => {
-  it("接受显式 JSON 接口", () => {
-    const url = "https://cms.example/api.php/provide/vod/at/json/";
-    expect(normalizeCandidate({url, mediaHost: "cdn.example"}).url).toBe(url);
+  it("接受显式 JSON 与 XML 接口", () => {
+    const jsonUrl = "https://cms.example/api.php/provide/vod/at/json/";
+    const xmlUrl = "https://cms.example/api.php/provide/vod/at/xml/";
+    expect(normalizeCandidate({url: jsonUrl, mediaHost: "cdn.example"}).url).toBe(jsonUrl);
+    expect(normalizeCandidate({url: xmlUrl, mediaHost: "cdn.example"}).url).toBe(xmlUrl);
   });
 
   it("规范化 HTTPS MacCMS 基础接口和单一媒体主机名", () => {
@@ -156,7 +158,7 @@ describe("候选规范化", () => {
     "https://cms.example/api.php/provide/vod/?ac=list",
     "https://cms.example/api.php/provide/vod/?",
     "https://cms.example/api.php/provide/vod/#x",
-    "https://cms.example/api.php/provide/vod/at/xml/",
+    "https://cms.example/api.php/provide/vod/?at=xml",
     "https://cms.example/api.php/provide/vod/extra",
     "https://cms.example/api.php\\provide\\vod\\",
     "https://cms.\nexample/api.php/provide/vod/",
@@ -252,6 +254,7 @@ describe("动态源存储与迁移约束", () => {
         mediaHost: "a.example",
         rating: "unknown",
         enabled: false,
+        privateEnabled: false,
       },
       {
         id: "xb",
@@ -260,6 +263,7 @@ describe("动态源存储与迁移约束", () => {
         mediaHost: "b.example",
         rating: "general",
         enabled: true,
+        privateEnabled: false,
       },
     ]);
   });
@@ -325,6 +329,12 @@ describe("动态源存储与迁移约束", () => {
       mediaHost: "cdn2.example",
       rating: "unknown",
     })).rejects.toMatchObject({ status: 409, code: "vod_source_duplicate" });
+    await expect(createDynamic(env, {
+      name: "同一基础接口的 XML 路径",
+      url: "https://cms.example/api.php/provide/vod/at/xml/",
+      mediaHost: "cdn3.example",
+      rating: "unknown",
+    })).rejects.toMatchObject({ status: 409, code: "vod_source_duplicate" });
 
     for (const url of [
       "https://iqiyizyapi.com/api.php/provide/vod/",
@@ -384,6 +394,7 @@ describe("管理员动态片源路由", () => {
         mediaHost: CANDIDATE.mediaHost,
         rating: "unknown",
         enabled: false,
+        privateEnabled: false,
       },
     });
 
@@ -417,6 +428,7 @@ describe("管理员动态片源路由", () => {
         mediaHost: "video.general.example",
         rating: "general",
         enabled: false,
+        privateEnabled: false,
       },
     });
   });

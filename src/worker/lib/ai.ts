@@ -1,5 +1,6 @@
 import type { Env } from "../env";
 import { HttpError } from "./http";
+import { providers, sources } from "./vod-builtins";
 import {
   tmdbEnabled,
   tmdbLookup,
@@ -357,6 +358,224 @@ function parsePayload(payload: string | null): Record<string, unknown> | null {
   }
 }
 
+/* ------------------------- 受限点播来源隔离策略 ------------------------- */
+
+/**
+ * 普通同步、全局偏好与 AI 上下文共享的只读来源可见性策略。
+ *
+ * 隔离只使用稳定 sourceId（内置源 key 或动态源的 `[xyz][a-z]` ID），
+ * 绝不使用显示名：动态源名称没有唯一约束，如果按名称过滤，管理员创建一个
+ * 与内置源同名的受限源就会误伤普通数据。公开白名单包含六个内置源以及当前
+ * rating=general 且未被 private_vod_sources 标记的动态源；白名单之外的
+ * 动态源 ID（受限、停用 private 标记、已删除或从未存在的 `zz`）在普通接口
+ * 中一律按同一方式隐藏/拒绝，避免暴露存在性。
+ *
+ * 旧库没有 0008/0009 表时不报错，按只有内置源公开继续运行。
+ */
+export interface PublicVodSource {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface RestrictedVodSources {
+  /** 非公开动态源 ID（受限、私有标记或未知分级）；仅用于内部策略与兼容断言。 */
+  readonly ids: ReadonlySet<string>;
+  /** 受限动态源显示名；仅用于策略自省，隔离判断不再依赖显示名。 */
+  readonly names: ReadonlySet<string>;
+  /** 普通接口允许引用的稳定来源 ID（内置源 + 公开动态源）。 */
+  readonly publicIds: ReadonlySet<string>;
+  /** 公开来源目录（内置源顺序在前，动态源按 ID 排序）。 */
+  readonly publicSources: ReadonlyArray<PublicVodSource>;
+}
+
+const BUILTIN_PUBLIC_SOURCES: ReadonlyArray<PublicVodSource> = sources.map((id) => ({
+  id,
+  name: providers[id].label,
+}));
+
+const EMPTY_RESTRICTED_VOD_SOURCES: RestrictedVodSources = {
+  ids: new Set<string>(),
+  names: new Set<string>(),
+  publicIds: new Set<string>(sources),
+  publicSources: BUILTIN_PUBLIC_SOURCES,
+};
+const DYNAMIC_VOD_SOURCE_ID = /^[xyz][a-z]$/;
+const SOURCE_IDENTIFIER_FIELDS = new Set([
+  "id",
+  "playId",
+  "filmId",
+  "channelId",
+  "sourceId",
+]);
+
+function missingLegacyTable(error: unknown, table: "vod_sources" | "private_vod_sources"): boolean {
+  const message = (error instanceof Error ? error.message : String(error))
+    .toLowerCase()
+    .replace(/[`"\[\]]/g, "");
+  return message.includes(`no such table: ${table}`) ||
+    message.includes(`no such table: main.${table}`);
+}
+
+function canonicalRestrictedVodName(value: string): string {
+  return cleanAiText(value).replace(/\s+/g, " ").toLowerCase();
+}
+
+function canonicalSourceToken(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.toLowerCase().startsWith("vod:") ? trimmed.slice(4).trim().toLowerCase() : trimmed.toLowerCase();
+}
+
+function sourceKeyFromIdentifier(value: string): string | null {
+  const token = canonicalSourceToken(value);
+  if (!token) return null;
+  // 动态源两位数 ID（x/y/z 开头）与内置源 key 都是稳定来源标识。
+  if (/^[xyz][a-z]$/.test(token)) return token;
+  if ((sources as readonly string[]).includes(token)) return token;
+  const film = /^([a-z]{2})-\d{1,10}$/.exec(token);
+  return film ? film[1] : null;
+}
+
+/**
+ * 读取当前来源可见性策略。两表分开读取，使缺少
+ * private_vod_sources 的旧库仍能按分级降级并保留内置源。
+ */
+export async function loadRestrictedVodSources(
+  db: Pick<D1Database, "prepare">,
+): Promise<RestrictedVodSources> {
+  type SourceIsolationRow = { id?: unknown; name?: unknown; rating?: unknown };
+  let sourceRows: SourceIsolationRow[] = [];
+  try {
+    const result = await db
+      .prepare("SELECT id, name, rating FROM vod_sources ORDER BY id ASC")
+      .bind()
+      .all<SourceIsolationRow>();
+    sourceRows = result.results ?? [];
+  } catch (error) {
+    if (!missingLegacyTable(error, "vod_sources")) throw error;
+  }
+
+  const privateIds = new Set<string>();
+  try {
+    const result = await db
+      .prepare("SELECT source_id FROM private_vod_sources")
+      .bind()
+      .all<{ source_id?: unknown }>();
+    for (const row of result.results ?? []) {
+      if (typeof row.source_id === "string" && DYNAMIC_VOD_SOURCE_ID.test(row.source_id)) {
+        privateIds.add(row.source_id);
+      }
+    }
+  } catch (error) {
+    if (!missingLegacyTable(error, "private_vod_sources")) throw error;
+  }
+
+  const ids = new Set<string>(privateIds);
+  const rowsById = new Map<string, SourceIsolationRow>();
+  for (const row of sourceRows) {
+    if (typeof row.id !== "string" || !DYNAMIC_VOD_SOURCE_ID.test(row.id)) continue;
+    rowsById.set(row.id, row);
+    // 未知或拼写异常的分级也 fail-closed，避免旧数据绕过隔离。
+    if (row.rating !== "general") ids.add(row.id);
+  }
+
+  const names = new Set<string>();
+  for (const id of ids) {
+    const row = rowsById.get(id);
+    if (typeof row?.name !== "string") continue;
+    const name = canonicalRestrictedVodName(row.name);
+    if (name) names.add(name);
+  }
+
+  const publicDynamic: PublicVodSource[] = [];
+  for (const [id, row] of [...rowsById.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (ids.has(id) || row.rating !== "general") continue;
+    publicDynamic.push({ id, name: typeof row.name === "string" ? row.name : id });
+  }
+  const publicSources = [...BUILTIN_PUBLIC_SOURCES, ...publicDynamic];
+  return {
+    ids,
+    names,
+    publicIds: new Set(publicSources.map((source) => source.id)),
+    publicSources,
+  };
+}
+
+/**
+ * 旧的按显示名判断工具。保留导出仅供策略自省/旧调用兼容，隔离判断不得再
+ * 调用它：显示名不唯一，会把同名公开源的普通数据误判为受限。
+ */
+export function isRestrictedVodSourceName(
+  value: unknown,
+  restricted: RestrictedVodSources,
+): boolean {
+  return typeof value === "string" &&
+    restricted.names.has(canonicalRestrictedVodName(value));
+}
+
+/**
+ * 稳定 sourceId 白名单判定：`xa`、`xa-123`、`vod:xa-123` 等引用只有在
+ * 来源仍在公开白名单内才允许；受限、私密、删除或从未存在的来源返回 true，
+ * 两类不可用来源对外不可区分。
+ */
+export function isRestrictedVodIdentifier(
+  value: unknown,
+  restricted: RestrictedVodSources,
+): boolean {
+  if (typeof value !== "string") return false;
+  const key = sourceKeyFromIdentifier(value);
+  return key !== null && !restricted.publicIds.has(key);
+}
+
+/**
+ * 检查同步/AI 数据中的非公开来源引用：任意层级的稳定标识字段
+ * id/playId/filmId/channelId/sourceId，以及 options 内的字符串/对象引用。
+ * 不读取 source/sourceName 显示名，也不扫描普通片名文本。
+ */
+export function containsRestrictedVodData(
+  value: unknown,
+  restricted: RestrictedVodSources,
+): boolean {
+  if (!value || typeof value !== "object") return false;
+  const seen = new WeakSet<object>();
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const current = stack.pop();
+    if (!current || typeof current !== "object" || seen.has(current)) continue;
+    seen.add(current);
+    if (Array.isArray(current)) {
+      for (const entry of current) {
+        if (entry && typeof entry === "object") stack.push(entry);
+      }
+      continue;
+    }
+    for (const [key, child] of Object.entries(current as Record<string, unknown>)) {
+      if (SOURCE_IDENTIFIER_FIELDS.has(key)) {
+        if (typeof child === "string" && isRestrictedVodIdentifier(child, restricted)) {
+          return true;
+        }
+        if (key === "sourceId" && Array.isArray(child)) {
+          for (const entry of child) {
+            if (typeof entry === "string" && isRestrictedVodIdentifier(entry, restricted)) {
+              return true;
+            }
+          }
+        }
+      }
+      if (key === "options" && Array.isArray(child)) {
+        for (const option of child) {
+          if (typeof option === "string" && isRestrictedVodIdentifier(option, restricted)) {
+            return true;
+          }
+          if (option && typeof option === "object") stack.push(option);
+        }
+        continue;
+      }
+      if (child && typeof child === "object") stack.push(child);
+    }
+  }
+  return false;
+}
+
 function commonFilmFields(row: Record<string, unknown>): Pick<AiHistoryRecord, "year" | "type" | "genres"> {
   const out: Pick<AiHistoryRecord, "year" | "type" | "genres"> = {};
   const year = oneLine(row.year, 8);
@@ -368,16 +587,29 @@ function commonFilmFields(row: Record<string, unknown>): Pick<AiHistoryRecord, "
   return out;
 }
 
+type AiAccountRow = { kind: string; item_id?: unknown; payload: string | null };
+
+function isRestrictedAiAccountRow(row: AiAccountRow, restricted: RestrictedVodSources): boolean {
+  if (isRestrictedVodIdentifier(row.item_id, restricted)) return true;
+  const payload = parsePayload(row.payload);
+  return payload !== null && containsRestrictedVodData(payload, restricted);
+}
+
 /**
  * 把 account_items 的 payload 收敛成最小片名/年份/类型/集数/进度信息。
- * 绝不保留图片 URL、播放地址、演员、备注、收藏分组等字段。
+ * 绝不保留图片 URL、播放地址、演员、备注、收藏分组等字段；受限点播来源的
+ * 旧污染记录也会在提取前整行丢弃。
  */
-export function extractAiUserData(rows: Array<{ kind: string; payload: string | null }>): AiUserData {
+export function extractAiUserData(
+  rows: AiAccountRow[],
+  restricted: RestrictedVodSources = EMPTY_RESTRICTED_VOD_SOURCES,
+): AiUserData {
   const history: AiHistoryRecord[] = [];
   const favorites: AiFavoriteRecord[] = [];
 
   for (const row of rows) {
     if (row.kind === "vodHistory" && history.length < AI_MAX_USER_ITEMS_PER_KIND) {
+      if (isRestrictedAiAccountRow(row, restricted)) continue;
       const payload = parsePayload(row.payload);
       if (!payload) continue;
       const name = oneLine(payload.name, 80);
@@ -412,6 +644,7 @@ export function extractAiUserData(rows: Array<{ kind: string; payload: string | 
     }
 
     if (row.kind === "vodFav" && favorites.length < AI_MAX_USER_ITEMS_PER_KIND) {
+      if (isRestrictedAiAccountRow(row, restricted)) continue;
       const payload = parsePayload(row.payload);
       if (!payload) continue;
       const name = oneLine(payload.name, 80);
@@ -428,31 +661,58 @@ export function extractAiUserData(rows: Array<{ kind: string; payload: string | 
   return { history, favorites };
 }
 
+const AI_ACCOUNT_SCAN_PAGE = 100;
+// 与 loadAiUserData 返回对象关联的内部策略；WeakMap 不进入 JSON prompt、日志或响应。
+const RESTRICTED_CONTEXT_POLICIES = new WeakMap<AiUserData, RestrictedVodSources>();
+
+async function loadSafeAiRows(
+  db: D1Database,
+  userId: string,
+  kind: "vodHistory" | "vodFav",
+  restricted: RestrictedVodSources,
+): Promise<AiAccountRow[]> {
+  const rows: AiAccountRow[] = [];
+  let offset = 0;
+  while (rows.length < AI_MAX_USER_ITEMS_PER_KIND) {
+    const page = await db
+      .prepare(
+        `SELECT kind, item_id, payload FROM account_items
+         WHERE user_id = ? AND kind = ? AND payload IS NOT NULL
+         ORDER BY stamp DESC, rev DESC LIMIT ? OFFSET ?`,
+      )
+      .bind(userId, kind, AI_ACCOUNT_SCAN_PAGE, offset)
+      .all<AiAccountRow>();
+    const pageRows = page.results ?? [];
+    for (const row of pageRows) {
+      if (isRestrictedAiAccountRow(row, restricted)) continue;
+      rows.push(row);
+      if (rows.length >= AI_MAX_USER_ITEMS_PER_KIND) break;
+    }
+    if (pageRows.length < AI_ACCOUNT_SCAN_PAGE) break;
+    offset += pageRows.length;
+  }
+  return rows;
+}
+
 /**
  * 只按认证会话的 user.id 读取该用户自己的 vodHistory / vodFav。
- * 各取最近更新的最多 10 条（stamp 随同步更新而递增）。
+ * 先排除受限点播来源的 ID/名称，再各取最近更新的最多 10 条；因此旧污染行
+ * 不会挤占正常记录名额，普通用户历史/收藏仍保持原有顺序与上限。
  */
-export async function loadAiUserData(db: D1Database, userId: string): Promise<AiUserData> {
-  const historyRows = await db
-    .prepare(
-      `SELECT kind, payload FROM account_items
-       WHERE user_id = ? AND kind = 'vodHistory' AND payload IS NOT NULL
-       ORDER BY stamp DESC LIMIT ?`,
-    )
-    .bind(userId, AI_MAX_USER_ITEMS_PER_KIND)
-    .all<{ kind: string; payload: string | null }>();
-  const favoriteRows = await db
-    .prepare(
-      `SELECT kind, payload FROM account_items
-       WHERE user_id = ? AND kind = 'vodFav' AND payload IS NOT NULL
-       ORDER BY stamp DESC LIMIT ?`,
-    )
-    .bind(userId, AI_MAX_USER_ITEMS_PER_KIND)
-    .all<{ kind: string; payload: string | null }>();
-  return extractAiUserData([
-    ...(historyRows.results ?? []),
-    ...(favoriteRows.results ?? []),
-  ]);
+export async function loadAiUserData(
+  db: D1Database,
+  userId: string,
+  restricted?: RestrictedVodSources,
+): Promise<AiUserData> {
+  const policy = restricted ?? await loadRestrictedVodSources(db);
+  const historyRows = await loadSafeAiRows(db, userId, "vodHistory", policy);
+  const favoriteRows = await loadSafeAiRows(db, userId, "vodFav", policy);
+  const data = extractAiUserData([
+    ...historyRows,
+    ...favoriteRows,
+  ], policy);
+  RESTRICTED_CONTEXT_POLICIES.set(data, policy);
+  return data;
 }
 
 /* ------------------------------ 提示词构造 ------------------------------ */
@@ -541,8 +801,15 @@ export function buildAnswerMessages(
   input: AiChatInput,
   userData: AiUserData,
 ): AiChatMessage[] {
+  const restricted = RESTRICTED_CONTEXT_POLICIES.get(userData);
+  let pageContext = input.context;
+  if (restricted && input.context.filmId &&
+      isRestrictedVodIdentifier(input.context.filmId, restricted)) {
+    pageContext = { ...input.context };
+    delete pageContext.filmId;
+  }
   const data = {
-    pageContext: input.context,
+    pageContext,
     currentUserData: userData,
     recentConversation: input.history,
     latestUserMessage: input.message,

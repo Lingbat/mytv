@@ -223,12 +223,13 @@ describe("preferencesRoutes", () => {
     expect(liveRow.updated_at).toBeGreaterThan(0);
     const vodRow = rows.find((row) => row.kind === "vod")!;
     expect(vodRow.target_key).toBe(vodKey);
-    expect(vodRow.value).toBe("百度资源");
+    // Storage uses the stable sourceId; GET still returns the source's display label.
+    expect(vodRow.value).toBe("bd");
   });
 
   it("returns 400 for invalid bodies and 413 for bodies over 4 KiB without touching stored values", async () => {
     await post({ kind: "live", key: "g::t", value: 3 });
-    await post({ kind: "vod", key: "g::t", value: "原片源" });
+    await post({ kind: "vod", key: "g::t", value: "爱奇资源" });
     const before = storedRows();
 
     const invalid: unknown[] = [
@@ -261,7 +262,14 @@ describe("preferencesRoutes", () => {
       .rejects.toMatchObject({ status: 413 });
 
     expect(storedRows()).toEqual(before);
-    expect(await readAll()).toEqual({ live: { "g::t": 3 }, vod: { "g::t": "原片源" } });
+    expect(await readAll()).toEqual({ live: { "g::t": 3 }, vod: { "g::t": "爱奇资源" } });
+    // Unknown and restricted source ids/names are indistinguishable (same 403,
+    // no write) and never overwrite the existing public preference.
+    const unknown = await post({ kind: "vod", key: "g::t", value: "zz" }).catch(error => error);
+    const unknownName = await post({ kind: "vod", key: "g::t", value: "不存在的来源" }).catch(error => error);
+    expect(unknown).toMatchObject({ status: 403, code: "private_preference_forbidden" });
+    expect(unknownName).toMatchObject({ status: 403, code: "private_preference_forbidden" });
+    expect(storedRows()).toEqual(before);
   });
 });
 
@@ -463,11 +471,12 @@ describe("front-end integration", () => {
     expect(vod).toContain("const memoryKey=titleKey(item)");
     expect(vod).toContain("const remembered=preferredVodSource(memoryKey)");
     expect(vod).toContain("preferredVodSource(canonicalKey)");
-    expect(vod).toContain("if(ok)void rememberSource(api,'vod',canonicalKey,v.source);");
+    expect(vod).toContain("const stableSource=sourceIdOf(v)||v.source;");
+    expect(vod).toContain("if(ok)void rememberSource(api,'vod',canonicalKey,stableSource);");
     expect(vod.split("rememberSource(").length - 1).toBe(1);
     // Existing health write, sync history/favorite playId logic and the VOD
     // legacy-history migration remain in place.
-    expect(vod).toContain("sync.put(L,{id:v.source,latency,failed:ok?0:Date.now()})");
+    expect(vod).toContain("sync.put(L,{id:stableSource,source:v.source,latency,failed:ok?0:Date.now()})");
     expect(vod).toContain("sync.importLegacy(H,row)");
     expect(vod).toContain("fav.playId");
     expect(vod).toContain("prev?.playId");

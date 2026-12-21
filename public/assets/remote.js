@@ -13,6 +13,20 @@ export function createRemote(h,api,navigate,toast){
     mode=token=code='';seq=0;paired=false;paint();
     dialog?.remove();dialog=null;
   }
+  // Explicit controllability gate: private view state is published by vod.js
+  // through DOM attributes. Direct video commands (play/pause/volume/seek) are
+  // never applied to a private video or while the private gate is blocked.
+  function controllableVideo(){
+    const v=document.querySelector('#video-player,main video');
+    if(!v)return null;
+    try{
+      if(document.querySelector?.('[data-mytv-remote-gate="blocked"]'))return null;
+      if(document.documentElement?.getAttribute?.('data-mytv-remote-gate')==='blocked')return null;
+      if(v.getAttribute?.('data-remote-blocked')==='1'||v.hasAttribute?.('data-remote-blocked'))return null;
+      if(v.closest?.('[data-remote-blocked="1"],.vprivate,[data-mytv-remote-gate="blocked"]'))return null;
+      return v;
+    }catch{return null}
+  }
   function dispatch(e){
     if(disposed||mode!=='host'||location.pathname==='/admin')return;
     const emit=()=>window.dispatchEvent(new CustomEvent('mytv:remote',{detail:e}));
@@ -25,7 +39,7 @@ export function createRemote(h,api,navigate,toast){
     }
     if(e.action==='vod'&&location.pathname!=='/vod')navigate('/vod');
     if(['vod','channel','prev','next'].includes(e.action))return emit();
-    const v=document.querySelector('#video-player,main video');
+    const v=controllableVideo();
     if(!v)return;
     switch(e.action){
       case 'play':v.play().catch(()=>toast('请先在电脑上点击播放'));break;

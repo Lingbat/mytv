@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { createHmac } from "node:crypto";
 import type { Env } from "../../src/worker/env";
 import { HttpError } from "../../src/worker/lib/http";
+import { derivePrivacyGrantBinding } from "../../src/worker/lib/privacy-binding";
 import {
   CHILD_TOKEN_TTL_MS,
   createPlaybackToken,
@@ -134,5 +136,98 @@ describe("playback token protection", () => {
       now,
     })).rejects.toBeInstanceOf(HttpError);
     await expect(verifyPlaybackToken(missing, issued.token)).rejects.toMatchObject({ status: 503 });
+  });
+
+  it("binds optional grantId as an opaque pg HMAC and verifies legacy pid alias", async () => {
+    const now = Date.now();
+    const resource = { url: "https://upstream.example/a.m3u8", headers: {}, kind: "hls" as const };
+    const ordinary = await createPlaybackToken(env, {
+      userId: "u",
+      sessionHash: "s",
+      leaseId: "l",
+      versionId: "vod:xb-1",
+      channelIndex: 0,
+      lineIndex: 0,
+      sessionExpiresAt: now + 8 * TOP_TOKEN_TTL_MS,
+      kind: "top",
+      resource,
+      now,
+    });
+    expect((await verifyPlaybackToken(env, ordinary.token)).payload.pg).toBeUndefined();
+
+    const privateTop = await createPlaybackToken(env, {
+      userId: "u",
+      sessionHash: "s",
+      leaseId: "l",
+      versionId: "vod:xa-1",
+      channelIndex: 0,
+      lineIndex: 0,
+      sessionExpiresAt: now + 8 * TOP_TOKEN_TTL_MS,
+      kind: "top",
+      resource,
+      grantId: "grant-current",
+      now,
+    });
+    const binding = await derivePrivacyGrantBinding(env, "grant-current");
+    expect((await verifyPlaybackToken(env, privateTop.token)).payload.pg).toBe(binding);
+    expect(privateTop.token).not.toContain("grant-current");
+    const topPayload = JSON.parse(Buffer.from(privateTop.token.split(".")[0], "base64url").toString("utf8"));
+    expect(JSON.stringify(topPayload)).not.toContain("grant-current");
+    expect(topPayload.pg).toBe(binding);
+
+    const privateChild = await createPlaybackToken(env, {
+      userId: "u",
+      sessionHash: "s",
+      leaseId: "l",
+      versionId: "vod:xa-1",
+      channelIndex: 0,
+      lineIndex: 0,
+      sessionExpiresAt: now + 8 * TOP_TOKEN_TTL_MS,
+      kind: "child",
+      resource,
+      grantId: "grant-current",
+      now,
+    });
+    expect((await verifyPlaybackToken(env, privateChild.token)).payload.pg).toBe(binding);
+    expect(privateChild.token).not.toContain("grant-current");
+
+    await expect(createPlaybackToken(env, {
+      userId: "u",
+      sessionHash: "s",
+      leaseId: "l",
+      versionId: "vod:xa-1",
+      channelIndex: 0,
+      lineIndex: 0,
+      sessionExpiresAt: now + 8 * TOP_TOKEN_TTL_MS,
+      kind: "top",
+      resource,
+      grantId: "grant-a",
+      privacyGrantId: "grant-b",
+      now,
+    })).rejects.toMatchObject({ status: 400, code: "invalid_token_input" });
+
+    const legacy = {
+      v: 1,
+      uid: "u",
+      sid: "s",
+      lid: "l",
+      sv: "vod:xa-1",
+      ci: 0,
+      li: 0,
+      k: "top",
+      rk: "hls",
+      exp: now + 60_000,
+      pid: "legacy-grant",
+      r: await encryptResource(env, resource),
+    };
+    const payloadPart = Buffer.from(JSON.stringify(legacy)).toString("base64url");
+    const signature = createHmac("sha256", env.SIGNING_SECRET!)
+      .update(payloadPart)
+      .digest("base64url");
+    const verified = await verifyPlaybackToken(env, `${payloadPart}.${signature}`);
+    // `pid` is only a legacy field-name alias; the proxy always compares it
+    // against a fresh HMAC derivation of the current grant.
+    expect(verified.payload.pg).toBe("legacy-grant");
+    expect(verified.payload).not.toHaveProperty("pid");
   });
 });

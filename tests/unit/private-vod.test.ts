@@ -1,0 +1,1423 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const privacyModule = await import(pathToFileURL(resolve("public/assets/vod.js")).href);
+const { mountPrivateVod, normalizePrivacyStatus, formatPrivacyRemaining, mountVod } = privacyModule;
+const { mountVodSources } = await import(pathToFileURL(resolve("public/assets/source-inspector.js")).href);
+const { createRemote } = await import(pathToFileURL(resolve("public/assets/remote.js")).href);
+
+class FakeNode extends EventTarget {
+  tagName: string;
+  children: Array<FakeNode | string> = [];
+  attributes = new Map<string, string>();
+  dataset: Record<string, string> = {};
+  parentNode: FakeNode | null = null;
+  ownerDocument: FakeDocument | null = null;
+  hidden = false;
+  disabled = false;
+  paused = true;
+  value = "";
+  selected = false;
+  focused = false;
+  removed = false;
+  pauseCount = 0;
+  playCount = 0;
+  loadCount = 0;
+  volume = 1;
+  muted = false;
+  currentTime = 0;
+  seekable: { length: number; start: (i: number) => number; end: (i: number) => number } = {
+    length: 1, start: () => 0, end: () => 100,
+  };
+  open = false;
+  removedAttributes: string[] = [];
+  private text = "";
+  private connectedRoot = false;
+
+  constructor(tag: string) {
+    super();
+    this.tagName = tag.toUpperCase();
+  }
+
+  markConnected() {
+    this.connectedRoot = true;
+  }
+
+  get isConnected(): boolean {
+    let cursor: FakeNode | null = this;
+    while (cursor) {
+      if (cursor.connectedRoot) return true;
+      cursor = cursor.parentNode;
+    }
+    return false;
+  }
+
+  get className(): string {
+    return this.attributes.get("class") || "";
+  }
+
+  set className(value: string) {
+    this.attributes.set("class", String(value));
+  }
+
+  get classList() {
+    const names = () => this.className.split(/\s+/).filter(Boolean);
+    const write = (list: string[]) => { this.className = list.join(" "); };
+    return {
+      add: (...items: string[]) => {
+        const list = names();
+        for (const item of items) if (!list.includes(item)) list.push(item);
+        write(list);
+      },
+      remove: (...items: string[]) => write(names().filter(item => !items.includes(item))),
+      contains: (item: string) => names().includes(item),
+      toggle: (item: string, force?: boolean) => {
+        const has = names().includes(item);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next && !has) write([...names(), item]);
+        else if (!next && has) write(names().filter(name => name !== item));
+        return next;
+      },
+    };
+  }
+
+  get childNodes(): Array<FakeNode | string> {
+    return this.children;
+  }
+
+  get firstChild(): FakeNode | string | null {
+    return this.children[0] ?? null;
+  }
+
+  get lastChild(): FakeNode | string | null {
+    return this.children[this.children.length - 1] ?? null;
+  }
+
+  get textContent(): string {
+    if (this.children.length) {
+      return this.children.map(child => typeof child === "string" ? child : child.textContent).join("");
+    }
+    return this.text;
+  }
+
+  set textContent(value: unknown) {
+    this.children = [];
+    this.text = String(value ?? "");
+  }
+
+  setAttribute(name: string, value: unknown) {
+    const key = String(name);
+    const text = String(value);
+    this.attributes.set(key, text);
+    if (key === "value") this.value = text;
+    if (key === "hidden") this.hidden = true;
+    if (key === "disabled") this.disabled = true;
+    if (key === "selected") this.selected = true;
+  }
+
+  removeAttribute(name: string) {
+    const key = String(name);
+    this.attributes.delete(key);
+    this.removedAttributes.push(key);
+    if (key === "hidden") this.hidden = false;
+    if (key === "disabled") this.disabled = false;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(String(name)) ?? null;
+  }
+
+  private detach(child: FakeNode | string) {
+    if (typeof child !== "string" && child.parentNode === this) child.parentNode = null;
+  }
+
+  append(...items: unknown[]) {
+    for (const item of items.flat(Infinity)) {
+      if (item === null || item === undefined || item === false) continue;
+      if (item instanceof FakeNode) {
+        if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(child => child !== item);
+        item.parentNode = this;
+        if (!item.ownerDocument) item.ownerDocument = this.ownerDocument;
+        this.children.push(item);
+      } else {
+        this.children.push(String(item));
+      }
+    }
+  }
+
+  appendChild(item: FakeNode) {
+    this.append(item);
+    return item;
+  }
+
+  insertBefore(item: FakeNode, reference: FakeNode | string | null) {
+    if (!reference) return this.appendChild(item);
+    const index = this.children.indexOf(reference);
+    if (index < 0) return this.appendChild(item);
+    if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(child => child !== item);
+    item.parentNode = this;
+    this.children.splice(index, 0, item);
+    return item;
+  }
+
+  replaceChildren(...items: unknown[]) {
+    for (const child of this.children) if (typeof child !== "string") child.parentNode = null;
+    this.children = [];
+    this.text = "";
+    this.append(...items);
+  }
+
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+      this.parentNode = null;
+    }
+    this.removed = true;
+  }
+
+  before(...items: FakeNode[]) {
+    if (!this.parentNode) return;
+    const parent = this.parentNode;
+    const index = parent.children.indexOf(this);
+    for (const item of items) {
+      if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(child => child !== item);
+      item.parentNode = parent;
+      parent.children.splice(index, 0, item);
+    }
+  }
+
+  after(...items: FakeNode[]) {
+    if (!this.parentNode) return;
+    const parent = this.parentNode;
+    const index = parent.children.indexOf(this) + 1;
+    for (const item of items) {
+      if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(child => child !== item);
+      item.parentNode = parent;
+      parent.children.splice(index, 0, item);
+    }
+  }
+
+  replaceWith(...items: FakeNode[]) {
+    if (!this.parentNode) return;
+    this.before(...items);
+    this.remove();
+  }
+
+  contains(node: FakeNode | null): boolean {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.children.some(child => typeof child !== "string" && child.contains(node));
+  }
+
+  matches(selector: string): boolean {
+    return selector.split(",").map(part => part.trim()).filter(Boolean).some(part => {
+      if (part.startsWith(".")) return this.classList.contains(part.slice(1));
+      if (part.startsWith("#")) return this.getAttribute("id") === part.slice(1);
+      const attr = /^([a-z0-9]+)?\[([^=\]]+)(?:="([^"]*)")?\]$/i.exec(part);
+      if (attr) {
+        if (attr[1] && this.tagName !== attr[1].toUpperCase()) return false;
+        if (attr[2] === "data-vod-id") {
+          const actual = this.dataset.vodId ?? this.getAttribute("data-vod-id");
+          return attr[3] === undefined ? actual !== undefined && actual !== null : actual === attr[3];
+        }
+        const dataKey = attr[2].startsWith("data-")
+          ? attr[2].slice(5).replace(/-([a-z])/g, (_m, c) => c.toUpperCase())
+          : null;
+        const actual = this.getAttribute(attr[2]) ?? (dataKey ? this.dataset[dataKey] : null);
+        return attr[3] === undefined ? actual !== null && actual !== undefined : actual === attr[3];
+      }
+      return this.tagName === part.toUpperCase();
+    });
+  }
+
+  querySelector(selector: string): FakeNode | null {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  querySelectorAll(selector: string): FakeNode[] {
+    const found: FakeNode[] = [];
+    const walk = (node: FakeNode) => {
+      for (const child of node.children) {
+        if (typeof child === "string") continue;
+        if (child.matches(selector)) found.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return found;
+  }
+
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+
+  closest(selector: string): FakeNode | null {
+    let cursor: FakeNode | null = this;
+    while (cursor) {
+      if (cursor.matches(selector)) return cursor;
+      cursor = cursor.parentNode;
+    }
+    return null;
+  }
+
+  focus() { this.focused = true; }
+  blur() { this.focused = false; }
+  scrollIntoView() { /* no-op */ }
+  pause() { this.paused = true; this.pauseCount += 1; }
+  play() { this.paused = false; this.playCount += 1; return Promise.resolve(); }
+  load() { this.loadCount += 1; }
+}
+
+class FakeDocument extends EventTarget {
+  hidden = false;
+  visibilityState = "visible";
+  defaultView: FakeWindow | null = null;
+  activeElement: FakeNode | null = null;
+  documentElement: FakeNode;
+  body: FakeNode;
+
+  constructor() {
+    super();
+    this.documentElement = new FakeNode("html");
+    this.documentElement.ownerDocument = this;
+    this.documentElement.markConnected();
+    this.body = new FakeNode("body");
+    this.body.ownerDocument = this;
+    this.body.markConnected();
+    this.documentElement.append(this.body);
+  }
+
+  createElement(tag: string) {
+    const node = new FakeNode(tag);
+    node.ownerDocument = this;
+    return node;
+  }
+
+  getElementById(id: string): FakeNode | null {
+    return this.querySelector("#" + id);
+  }
+
+  querySelector(selector: string): FakeNode | null {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  querySelectorAll(selector: string): FakeNode[] {
+    const groups = selector.split(",").map(part => part.trim()).filter(Boolean);
+    const found: FakeNode[] = [];
+    const matchesChain = (node: FakeNode, chain: string[]): boolean => {
+      if (!node.matches(chain[chain.length - 1])) return false;
+      let ancestor = node.parentNode;
+      for (let index = chain.length - 2; index >= 0; index -= 1) {
+        while (ancestor && !ancestor.matches(chain[index])) ancestor = ancestor.parentNode;
+        if (!ancestor) return false;
+        ancestor = ancestor.parentNode;
+      }
+      return true;
+    };
+    const walk = (node: FakeNode) => {
+      for (const child of node.children) {
+        if (typeof child === "string") continue;
+        for (const group of groups) {
+          if (matchesChain(child, group.split(/\s+/))) {
+            found.push(child);
+            break;
+          }
+        }
+        walk(child);
+      }
+    };
+    walk(this.documentElement);
+    return found;
+  }
+}
+
+class FakeWindow extends EventTarget {
+  document: FakeDocument;
+  localStorage: ReturnType<typeof createStorage>;
+  scrollY = 0;
+  scrollTo = vi.fn();
+  Hls: unknown = null;
+
+  constructor(doc: FakeDocument, storage: ReturnType<typeof createStorage>) {
+    super();
+    this.document = doc;
+    this.localStorage = storage;
+    doc.defaultView = this;
+  }
+}
+
+function createStorage() {
+  const values = new Map<string, string>();
+  return {
+    values,
+    getItem: (key: string) => values.has(key) ? values.get(key)! : null,
+    setItem: (key: string, value: string) => { values.set(String(key), String(value)); },
+    removeItem: (key: string) => { values.delete(String(key)); },
+    clear: () => values.clear(),
+  };
+}
+
+function fakeH(tag: string, attrs?: Record<string, unknown> | null, ...children: unknown[]) {
+  const node = new FakeNode(tag);
+  node.ownerDocument = (globalThis as any).document || null;
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") node.className = String(value);
+    else if (key === "text") node.textContent = String(value);
+    else if (key === "dataset") node.dataset = {...(value as Record<string, string>)};
+    else if (key === "on") {
+      for (const [event, handler] of Object.entries(value as Record<string, EventListener>)) {
+        node.addEventListener(event, handler);
+      }
+    } else if (key === "value") {
+      node.value = String(value);
+      node.setAttribute("value", value);
+    } else if (key === "hidden") node.hidden = Boolean(value);
+    else if (key === "disabled") node.disabled = Boolean(value);
+    else if (key === "selected") {
+      node.selected = Boolean(value);
+      if (value) node.setAttribute("selected", "");
+    } else if (value === true) node.setAttribute(key, "");
+    else node.setAttribute(key, String(value));
+  }
+  node.append(...children);
+  return node;
+}
+
+function findAll(root: FakeNode, predicate: (node: FakeNode) => boolean): FakeNode[] {
+  const matches: FakeNode[] = [];
+  const walk = (node: FakeNode) => {
+    if (predicate(node)) matches.push(node);
+    for (const child of node.children) if (typeof child !== "string") walk(child);
+  };
+  walk(root);
+  return matches;
+}
+
+function findClass(root: FakeNode, name: string): FakeNode[] {
+  return findAll(root, node => node.classList.contains(name));
+}
+
+function findButton(root: FakeNode, text: string): FakeNode | undefined {
+  return findAll(root, node => node.tagName === "BUTTON" && node.textContent.trim() === text)[0];
+}
+
+async function flush(rounds = 10) {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+}
+
+function createMediaHarness() {
+  const doc = new FakeDocument();
+  const storage = createStorage();
+  const win = new FakeWindow(doc, storage);
+  class FakeHls extends EventTarget {
+    static instances: FakeHls[] = [];
+    static Events = {ERROR: "hlsError", MANIFEST_PARSED: "hlsManifestParsed"};
+    static isSupported() { return true; }
+    handlers = new Map<string, Array<(event: unknown, data: any) => void>>();
+    destroy = vi.fn();
+    attachMedia = vi.fn();
+    loadSource = vi.fn((url: string) => { this.url = url; });
+    url = "";
+    constructor(public config: Record<string, unknown>) {
+      super();
+      FakeHls.instances.push(this);
+    }
+    on(event: string, handler: (event: unknown, data: any) => void) {
+      const list = this.handlers.get(event) || [];
+      list.push(handler);
+      this.handlers.set(event, list);
+    }
+    emit(event: string, data?: unknown) {
+      for (const handler of this.handlers.get(event) || []) handler({}, data);
+    }
+  }
+  win.Hls = FakeHls;
+  const dispose = vi.fn();
+  const enhancePlayerImpl = vi.fn((video: FakeNode) => {
+    video.dataset.enhanced = "1";
+    return dispose;
+  });
+  return {doc, storage, win, FakeHls, dispose, enhancePlayerImpl};
+}
+
+function createPrivateView(
+  api: ReturnType<typeof vi.fn>,
+  harness = createMediaHarness(),
+  BroadcastChannelImpl: unknown = null,
+) {
+  const root = new FakeNode("main");
+  root.markConnected();
+  const container = new FakeNode("div");
+  const normalList = new FakeNode("div");
+  normalList.textContent = "普通点播列表";
+  const normalSearch = new FakeNode("form");
+  root.append(container, normalList, normalSearch);
+  const view = mountPrivateVod({
+    root,
+    container,
+    h: fakeH,
+    api,
+    normalNodes: [normalList, normalSearch],
+    documentRef: harness.doc,
+    windowRef: harness.win,
+    enhancePlayerImpl: harness.enhancePlayerImpl,
+    BroadcastChannelImpl,
+  });
+  mountedViews.push(view);
+  return {root, container, normalList, normalSearch, view, harness};
+}
+
+const mountedViews: any[] = [];
+
+async function openUnlockedDetail(api: ReturnType<typeof vi.fn>, harness = createMediaHarness()) {
+  const ctx = createPrivateView(api, harness);
+  await flush();
+  ctx.view.entry.dispatchEvent(new Event("click"));
+  const pin = findAll(ctx.view.bar, node => node.getAttribute("type") === "password")[0];
+  pin.value = "123456";
+  pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+  await flush();
+  const select = findAll(ctx.view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")[0];
+  select.value = "s1";
+  select.dispatchEvent(new Event("change"));
+  await flush();
+  const card = findAll(ctx.view.zone, node => node.classList.contains("vprivate-card"))[0];
+  card.dispatchEvent(new Event("click"));
+  await flush();
+  return ctx;
+}
+
+function baseApi(options: {unlockStatus?: Record<string, unknown>; privateList?: Record<string, unknown>; privateDetailPic?: string} = {}) {
+  return vi.fn(async (path: string, init?: Record<string, any>) => {
+    if (path === "/api/privacy" && (!init || !init.method || init.method === "GET")) {
+      return {pinSet: true, unlocked: false, idleMinutes: 15};
+    }
+    if (path === "/api/privacy" && init?.method === "POST") {
+      if (init.body.action === "unlock") {
+        return options.unlockStatus || {
+          pinSet: true, unlocked: true, idleMinutes: 15,
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        };
+      }
+      if (init.body.action === "lock") return {ok: true};
+      if (init.body.action === "touch") return {
+        pinSet: true, unlocked: true, idleMinutes: 15,
+        expiresAt: Date.now() + 15 * 60 * 1000,
+      };
+    }
+    if (path === "/api/vod/sources?private=1") {
+      return {
+        sources: [
+          {id: "s1", name: "隐私来源一", rating: "adult", privateEnabled: true},
+          {id: "s2", name: "隐私来源二", rating: "mixed", privateEnabled: true},
+        ],
+      };
+    }
+    if (path.startsWith("/api/vod?private=1&source=s1&id=s1-1")) {
+      return {
+        id: "s1-1", name: "隐私影片", year: 2026, type: "电影", desc: "仅当前来源可见",
+        pic: options.privateDetailPic || "",
+        episodes: ["第1集", "第2集"], source: "s1", options: [{id: "s1-1", source: "s1"}],
+      };
+    }
+    if (path.startsWith("/api/vod?private=1&source=s1")) {
+      return options.privateList || {
+        categories: [{id: "cat1", name: "隐私分类"}],
+        list: [{id: "s1-1", name: "隐私影片", year: 2026, type: "电影"}],
+        more: true,
+      };
+    }
+    if (path === "/api/play" && init?.method === "POST") {
+      return {leaseId: "lease-1", url: "/p/protected-top-token", lineIndex: 0};
+    }
+    if (path === "/api/play/stop") return {ok: true};
+    throw new Error("unexpected request " + path);
+  });
+}
+
+afterEach(() => {
+  for (const view of mountedViews.splice(0)) {
+    try { view.destroy(); } catch { /* ignore cleanup after failed assertions */ }
+  }
+  try { privacyModule.clearPrivacyAccess(); } catch { /* ignore */ }
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("VOD content and privacy", () => {
+  it("starts with the privacy zone hidden and renders status from /api/privacy", async () => {
+    const api = vi.fn(async (path: string) => {
+      if (path === "/api/privacy") return {pinSet: true, unlocked: false, idleMinutes: 15};
+      throw new Error("unexpected request " + path);
+    });
+    const {view, harness} = createPrivateView(api as any);
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    await flush();
+    const status = findClass(view.bar, "vprivacy-status")[0];
+    expect(status.textContent).toContain("已设置 PIN");
+    expect(status.textContent).toContain("已锁定");
+    expect(findButton(view.bar, "内容与隐私")).toBeTruthy();
+    expect(view.zone.hidden).toBe(true);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      redirectOn401: false,
+      signal: expect.any(AbortSignal),
+    }));
+    expect(harness.doc.hidden).toBe(false);
+  });
+
+  it("unlocks with a six-digit PIN and keeps private browsing single-source and isolated", async () => {
+    const api = baseApi();
+    const {view, normalList, normalSearch} = createPrivateView(api as any);
+    await flush();
+    findButton(view.bar, "内容与隐私")!.dispatchEvent(new Event("click"));
+    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    pin.value = "123456";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST", body: {action: "unlock", pin: "123456"}, redirectOn401: false,
+    }));
+    expect(view.zone.hidden).toBe(false);
+    expect(normalList.hidden).toBe(true);
+    expect(normalSearch.hidden).toBe(true);
+    expect(normalList.textContent).toBe("普通点播列表");
+    expect(api).toHaveBeenCalledWith("/api/vod/sources?private=1", expect.objectContaining({
+      signal: expect.any(AbortSignal),
+    }));
+
+    const sourceSelect = findAll(view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")[0];
+    expect(sourceSelect.textContent).toContain("隐私来源一");
+    expect(sourceSelect.textContent).toContain("隐私来源二");
+    sourceSelect.value = "s1";
+    sourceSelect.dispatchEvent(new Event("change"));
+    await flush();
+
+    const categorySelect = findAll(view.zone, node =>
+      node.getAttribute("aria-label") === "选择当前隐私片源分类")[0];
+    categorySelect.value = "cat1";
+    categorySelect.dispatchEvent(new Event("change"));
+    await flush();
+
+    const privateSearch = findAll(view.zone, node => node.getAttribute("aria-label") === "在隐私片源内搜索片名")[0];
+    privateSearch.value = "隐私";
+    privateSearch.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+
+    const card = findAll(view.zone, node => node.classList.contains("vprivate-card"))[0];
+    card.dispatchEvent(new Event("click"));
+    await flush();
+    expect(view.zone.textContent).toContain("隐私影片");
+    expect(view.zone.textContent).toContain("第1集");
+    expect(findClass(view.zone, "vtmdb")).toHaveLength(0);
+
+    const privateCalls = api.mock.calls.filter(([path]) => String(path).includes("private=1"));
+    expect(privateCalls.length).toBeGreaterThanOrEqual(5);
+    for (const [path, init] of privateCalls) {
+      const url = new URL(String(path), "https://mytv.test");
+      expect(url.searchParams.get("private")).toBe("1");
+      if (url.pathname === "/api/vod") expect(url.searchParams.get("source")).toBe("s1");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+    }
+    expect(privateCalls.at(-1)?.[1]?.signal.aborted).toBe(false);
+    const vodCalls = api.mock.calls.map(([path]) => String(path)).filter(path => path.startsWith("/api/vod"));
+    expect(vodCalls.some(path => path.startsWith("/api/vod?private=1") && !path.includes("source=s1"))).toBe(false);
+    expect(api.mock.calls.some(([path]) => String(path).includes("relatedTo") ||
+      String(path).includes("/api/vod/meta"))).toBe(false);
+  });
+
+  it("私有卡片与详情只使用同源图片代理，锁定后移除 img 并清空 src", async () => {
+    const api = baseApi({
+      privateList: {
+        categories: [{id: "cat1", name: "隐私分类"}],
+        list: [{id: "s1-1", name: "隐私影片", year: 2026, type: "电影", pic: "https://third.example/poster.jpg"}],
+        more: false,
+      },
+      privateDetailPic: "https://third.example/detail.jpg",
+    });
+    const {view} = createPrivateView(api as any);
+    await flush();
+    view.entry.dispatchEvent(new Event("click"));
+    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    pin.value = "123456";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    const select = findAll(view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")[0];
+    select.value = "s1";
+    select.dispatchEvent(new Event("change"));
+    await flush();
+
+    const card = findAll(view.zone, node => node.classList.contains("vprivate-card"))[0];
+    const cardImg = findAll(card, node => node.tagName === "IMG")[0];
+    expect(cardImg).toBeTruthy();
+    const cardSrc = cardImg.getAttribute("src") || "";
+    expect(cardSrc.startsWith("/api/vod/image/private?")).toBe(true);
+    expect(cardSrc.startsWith("https://")).toBe(false);
+    expect(cardSrc).not.toBe("https://third.example/poster.jpg");
+    const cardUrl = new URL(cardSrc, "https://mytv.test");
+    expect(cardUrl.searchParams.get("private")).toBe("1");
+    expect(cardUrl.searchParams.get("source")).toBe("s1");
+    expect(cardUrl.searchParams.get("id")).toBe("s1-1");
+    expect(cardUrl.searchParams.get("url")).toBe("https://third.example/poster.jpg");
+
+    card.dispatchEvent(new Event("click"));
+    await flush();
+    const detailImg = findAll(view.zone, node => node.tagName === "IMG")[0];
+    expect(detailImg).toBeTruthy();
+    const detailSrc = detailImg.getAttribute("src") || "";
+    expect(detailSrc.startsWith("/api/vod/image/private?")).toBe(true);
+    expect(detailSrc.startsWith("https://")).toBe(false);
+    const detailUrl = new URL(detailSrc, "https://mytv.test");
+    expect(detailUrl.searchParams.get("source")).toBe("s1");
+    expect(detailUrl.searchParams.get("id")).toBe("s1-1");
+    expect(detailUrl.searchParams.get("url")).toBe("https://third.example/detail.jpg");
+    for (const img of findAll(view.zone, node => node.tagName === "IMG")) {
+      expect(String(img.getAttribute("src") || "").startsWith("https://")).toBe(false);
+    }
+
+    findButton(view.bar, "手动锁定")!.dispatchEvent(new Event("click"));
+    await flush();
+    expect(view.zone.children).toHaveLength(0);
+    expect(cardImg.getAttribute("src")).toBeNull();
+    expect(detailImg.getAttribute("src")).toBeNull();
+    expect(cardImg.removedAttributes).toContain("src");
+    expect(detailImg.removedAttributes).toContain("src");
+    expect(findAll(view.zone, node => node.tagName === "IMG")).toHaveLength(0);
+  });
+
+  it("真实 createRemote 在私密活动或锁定态拒绝 video 控制，普通播放器仍可遥控", async () => {
+    const harness = createMediaHarness();
+    const doc = harness.doc;
+    const win = harness.win;
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("location", {pathname: "/vod"});
+    try {
+      const api = baseApi();
+      const ctx = await openUnlockedDetail(api as any, harness);
+      doc.documentElement.append(ctx.root);
+      findButton(ctx.view.zone, "第1集")!.dispatchEvent(new Event("click"));
+      await flush();
+      const privateVideo = findAll(ctx.view.zone, node => node.tagName === "VIDEO")[0];
+      expect(privateVideo).toBeTruthy();
+      expect(privateVideo.getAttribute("data-remote-blocked")).toBe("1");
+      expect(ctx.root.dataset.mytvRemoteGate).toBe("blocked");
+      privateVideo.volume = 0.5;
+      privateVideo.currentTime = 10;
+      const before = {
+        paused: privateVideo.paused,
+        playCount: privateVideo.playCount,
+        volume: privateVideo.volume,
+        muted: privateVideo.muted,
+        currentTime: privateVideo.currentTime,
+      };
+
+      let sent = false;
+      const remoteApi = vi.fn(async (path: string, init?: Record<string, any>) => {
+        expect(path).toBe("/api/remote");
+        const action = init?.body?.action;
+        if (action === "open") return {token: "host-token", code: "123456"};
+        if (action === "poll") {
+          if (!sent) {
+            sent = true;
+            return {
+              paired: true,
+              events: ["play", "pause", "volumeUp", "volumeDown", "forward", "back"]
+                .map((action, index) => ({seq: index + 1, action})),
+            };
+          }
+          return {paired: true, events: []};
+        }
+        return {ok: true};
+      });
+      const remote = createRemote(fakeH, remoteApi, vi.fn(), vi.fn());
+      try {
+        remote.open();
+        await flush();
+        findButton(doc.body, "在这台电脑上生成配对码")!.dispatchEvent(new Event("click"));
+        await flush(20);
+        expect(sent).toBe(true);
+        expect(privateVideo.paused).toBe(before.paused);
+        expect(privateVideo.playCount).toBe(before.playCount);
+        expect(privateVideo.volume).toBe(before.volume);
+        expect(privateVideo.muted).toBe(before.muted);
+        expect(privateVideo.currentTime).toBe(before.currentTime);
+      } finally {
+        remote.dispose();
+      }
+
+      // Locked privacy state: even a leftover/ordinary player is not controllable
+      // while the private view publishes its explicit blocked gate.
+      findButton(ctx.view.bar, "手动锁定")!.dispatchEvent(new Event("click"));
+      await flush();
+      expect(ctx.root.dataset.mytvRemoteGate).toBe("blocked");
+      const lockedVideo = doc.createElement("video");
+      lockedVideo.setAttribute("id", "video-player");
+      lockedVideo.markConnected();
+      lockedVideo.volume = 0.5;
+      lockedVideo.currentTime = 10;
+      ctx.root.append(lockedVideo);
+      let sentLocked = false;
+      const lockedApi = vi.fn(async (_path: string, init?: Record<string, any>) => {
+        const action = init?.body?.action;
+        if (action === "open") return {token: "host-locked", code: "654321"};
+        if (action === "poll") {
+          if (!sentLocked) {
+            sentLocked = true;
+            return {
+              paired: true,
+              events: ["play", "pause", "volumeUp", "forward"].map((action, index) => ({seq: index + 1, action})),
+            };
+          }
+          return {paired: true, events: []};
+        }
+        return {ok: true};
+      });
+      const lockedRemote = createRemote(fakeH, lockedApi, vi.fn(), vi.fn());
+      try {
+        lockedRemote.open();
+        await flush();
+        findButton(doc.body, "在这台电脑上生成配对码")!.dispatchEvent(new Event("click"));
+        await flush(20);
+        expect(sentLocked).toBe(true);
+        expect(lockedVideo.paused).toBe(true);
+        expect(lockedVideo.playCount).toBe(0);
+        expect(lockedVideo.volume).toBe(0.5);
+        expect(lockedVideo.currentTime).toBe(10);
+      } finally {
+        lockedRemote.dispose();
+      }
+
+      // Without any privacy gate the same remote commands still control an
+      // ordinary video normally (the gate is conditional, not a global ban).
+      ctx.root.remove();
+      const ordinaryVideo = doc.createElement("video");
+      ordinaryVideo.setAttribute("id", "video-player");
+      ordinaryVideo.markConnected();
+      ordinaryVideo.volume = 0.5;
+      ordinaryVideo.currentTime = 10;
+      doc.body.append(ordinaryVideo);
+      let sentOrdinary = false;
+      const ordinaryApi = vi.fn(async (_path: string, init?: Record<string, any>) => {
+        const action = init?.body?.action;
+        if (action === "open") return {token: "host-normal", code: "111222"};
+        if (action === "poll") {
+          if (!sentOrdinary) {
+            sentOrdinary = true;
+            return {
+              paired: true,
+              events: [{seq: 1, action: "play"}, {seq: 2, action: "volumeUp"}, {seq: 3, action: "forward"}],
+            };
+          }
+          return {paired: true, events: []};
+        }
+        return {ok: true};
+      });
+      const ordinaryRemote = createRemote(fakeH, ordinaryApi, vi.fn(), vi.fn());
+      try {
+        ordinaryRemote.open();
+        await flush();
+        findButton(doc.body, "在这台电脑上生成配对码")!.dispatchEvent(new Event("click"));
+        await flush(20);
+        expect(sentOrdinary).toBe(true);
+        expect(ordinaryVideo.playCount).toBe(1);
+        expect(ordinaryVideo.paused).toBe(false);
+        expect(ordinaryVideo.volume).toBeCloseTo(0.6, 5);
+        expect(ordinaryVideo.currentTime).toBe(25);
+      } finally {
+        ordinaryRemote.dispose();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows a PIN error without redirecting or logging out when unlock returns 401", async () => {
+    let unauthorizedLogouts = 0;
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/privacy" && !init?.method) {
+        return {pinSet: true, unlocked: false, idleMinutes: 15};
+      }
+      if (path === "/api/privacy" && init?.body?.action === "unlock") {
+        if (init.redirectOn401 !== false) unauthorizedLogouts += 1;
+        throw Object.assign(new Error("PIN 不正确"), {status: 401});
+      }
+      throw new Error("unexpected request " + path);
+    });
+    const {view} = createPrivateView(api as any);
+    await flush();
+    view.entry.dispatchEvent(new Event("click"));
+    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    pin.value = "000000";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+
+    expect(unauthorizedLogouts).toBe(0);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST", body: {action: "unlock", pin: "000000"}, redirectOn401: false,
+    }));
+    expect(view.zone.hidden).toBe(true);
+    expect(view.isUnlocked()).toBe(false);
+    expect(privacyModule.getPrivacySnapshot().unlocked).toBe(false);
+    const error = findClass(view.bar, "vprivacy-error")[0];
+    expect(error.hidden).toBe(false);
+    expect(error.textContent).toContain("PIN 不正确");
+    expect(pin.disabled).toBe(false);
+    expect(findButton(view.bar, "解锁")).toBeTruthy();
+  });
+
+  it("locks immediately by destroying HLS, clearing src and removing the restricted DOM", async () => {
+    const harness = createMediaHarness();
+    const api = baseApi();
+    const {view, normalList} = await openUnlockedDetail(api as any, harness);
+    const playButton = findButton(view.zone, "第1集")!;
+    playButton.dispatchEvent(new Event("click"));
+    await flush();
+
+    expect(api).toHaveBeenCalledWith("/api/play", expect.objectContaining({
+      method: "POST",
+      body: {private: true, channelId: "vod:s1-1", lineIndex: 0},
+    }));
+    expect(harness.FakeHls.instances).toHaveLength(1);
+    const hls = harness.FakeHls.instances[0];
+    expect(hls.url).toBe("/p/protected-top-token");
+    const video = findAll(view.zone, node => node.tagName === "VIDEO")[0];
+    expect(video).toBeTruthy();
+    expect(harness.enhancePlayerImpl).toHaveBeenCalledWith(video, expect.objectContaining({
+      live: false,
+      getHls: expect.any(Function),
+    }));
+    const requestSignals = api.mock.calls
+      .filter(([path]) => String(path).includes("private=1") || path === "/api/play")
+      .map(([, init]) => init?.signal)
+      .filter(Boolean);
+    expect(requestSignals.length).toBeGreaterThan(0);
+
+    findButton(view.bar, "手动锁定")!.dispatchEvent(new Event("click"));
+    await flush();
+
+    expect(hls.destroy).toHaveBeenCalledTimes(1);
+    expect(harness.dispose).toHaveBeenCalledTimes(1);
+    expect(video.pauseCount).toBeGreaterThanOrEqual(1);
+    expect(video.removedAttributes).toContain("src");
+    expect(video.loadCount).toBeGreaterThanOrEqual(1);
+    expect(video.removed).toBe(true);
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    expect(view.isActive()).toBe(false);
+    expect(view.isUnlocked()).toBe(false);
+    expect(view.getState().unlocked).toBe(false);
+    expect(normalList.hidden).toBe(false);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST", body: {action: "lock"}, keepalive: false, redirectOn401: false,
+    }));
+    expect(api).toHaveBeenCalledWith("/api/play/stop", expect.objectContaining({
+      method: "POST", body: {leaseId: "lease-1"},
+    }));
+    for (const signal of requestSignals) expect(signal.aborted).toBe(true);
+  });
+
+  it("treats a fatal 403 from private HLS playback as a lock event", async () => {
+    const harness = createMediaHarness();
+    const api = baseApi();
+    const {view} = await openUnlockedDetail(api as any, harness);
+    findButton(view.zone, "第1集")!.dispatchEvent(new Event("click"));
+    await flush();
+    const hls = harness.FakeHls.instances[0];
+    const video = findAll(view.zone, node => node.tagName === "VIDEO")[0];
+    expect(hls).toBeTruthy();
+
+    hls.emit("hlsError", {fatal: true, response: {code: 403}});
+    await flush();
+
+    expect(view.isActive()).toBe(false);
+    expect(view.isUnlocked()).toBe(false);
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    expect(hls.destroy).toHaveBeenCalledTimes(1);
+    expect(harness.dispose).toHaveBeenCalledTimes(1);
+    expect(video.removed).toBe(true);
+  });
+
+  it("aborts and ignores a stale private response that arrives after locking", async () => {
+    let resolveSources!: (value: Record<string, unknown>) => void;
+    const pendingSources = new Promise<Record<string, unknown>>(resolve => { resolveSources = resolve; });
+    const api = baseApi();
+    const original = api.getMockImplementation()!;
+    api.mockImplementation(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/vod/sources?private=1") return pendingSources;
+      return original(path, init);
+    });
+    const {view} = createPrivateView(api as any);
+    await flush();
+    view.entry.dispatchEvent(new Event("click"));
+    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    pin.value = "654321";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+
+    const sourceCall = api.mock.calls.find(([path]) => path === "/api/vod/sources?private=1");
+    const signal = sourceCall?.[1]?.signal as AbortSignal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(view.isActive()).toBe(true);
+
+    view.lock({notify: false, broadcast: true, reason: "manual"});
+    expect(signal.aborted).toBe(true);
+    expect(view.zone.hidden).toBe(true);
+    resolveSources({sources: [{id: "late", name: "迟到来源"}]});
+    await flush(20);
+
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    expect(view.zone.textContent).not.toContain("迟到来源");
+    expect(findAll(view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")).toHaveLength(0);
+  });
+
+  it("ignores a late unlock response after a visibility lock", async () => {
+    let resolveUnlock!: (value: Record<string, unknown>) => void;
+    const pendingUnlock = new Promise<Record<string, unknown>>(resolve => { resolveUnlock = resolve; });
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/privacy" && !init?.method) return {pinSet: true, unlocked: false, idleMinutes: 15};
+      if (path === "/api/privacy" && init?.body?.action === "unlock") return pendingUnlock;
+      if (path === "/api/privacy" && init?.body?.action === "lock") return {ok: true};
+      throw new Error("unexpected request " + path);
+    });
+    const {view, harness} = createPrivateView(api as any);
+    await flush();
+    view.entry.dispatchEvent(new Event("click"));
+    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    pin.value = "123456";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    const unlockCall = api.mock.calls.find(([, init]) => init?.body?.action === "unlock");
+    const signal = unlockCall?.[1]?.signal as AbortSignal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+
+    harness.doc.hidden = true;
+    harness.doc.visibilityState = "hidden";
+    harness.doc.dispatchEvent(new Event("visibilitychange"));
+    expect(signal.aborted).toBe(true);
+    resolveUnlock({pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: Date.now() + 900000});
+    await flush(20);
+
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    expect(view.isUnlocked()).toBe(false);
+    expect(view.getState().unlocked).toBe(false);
+    expect(privacyModule.getPrivacySnapshot().unlocked).toBe(false);
+  });
+
+  it("locks and clears DOM when a restricted request returns 403", async () => {
+    const api = baseApi();
+    const original = api.getMockImplementation()!;
+    api.mockImplementation(async (path: string, init?: Record<string, any>) => {
+      if (String(path).startsWith("/api/vod?private=1&source=s1")) {
+        throw Object.assign(new Error("forbidden"), {status: 403});
+      }
+      return original(path, init);
+    });
+    const {view, normalList} = createPrivateView(api as any);
+    await flush();
+    view.entry.dispatchEvent(new Event("click"));
+    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    pin.value = "123456";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    const select = findAll(view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")[0];
+    select.value = "s1";
+    select.dispatchEvent(new Event("change"));
+    await flush(20);
+
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    expect(view.isActive()).toBe(false);
+    expect(view.isUnlocked()).toBe(false);
+    expect(normalList.hidden).toBe(false);
+  });
+
+  it("broadcasts only non-sensitive lock events and obeys locks from other tabs", async () => {
+    class FakeBroadcastChannel {
+      static instances: FakeBroadcastChannel[] = [];
+      listeners: Array<(event: {data: unknown}) => void> = [];
+      postMessage = vi.fn();
+      close = vi.fn();
+      constructor(public name: string) { FakeBroadcastChannel.instances.push(this); }
+      addEventListener(type: string, listener: (event: {data: unknown}) => void) {
+        if (type === "message") this.listeners.push(listener);
+      }
+      removeEventListener(type: string, listener: (event: {data: unknown}) => void) {
+        if (type === "message") this.listeners = this.listeners.filter(item => item !== listener);
+      }
+      emit(data: unknown) {
+        for (const listener of this.listeners) listener({data});
+      }
+    }
+    const now = 1_800_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/privacy" && !init?.method) {
+        return {pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: Date.now() + 900000};
+      }
+      if (path === "/api/privacy" && init?.body?.action === "lock") return {ok: true};
+      if (path === "/api/vod/sources?private=1") return {sources: [{id: "s1", name: "来源一", rating: "adult", privateEnabled: true}]};
+      if (path === "/api/play/stop") return {ok: true};
+      throw new Error("unexpected request " + path);
+    });
+    const {view, harness} = createPrivateView(api as any, createMediaHarness(), FakeBroadcastChannel);
+    await flush();
+    view.enter();
+    await flush();
+    expect(view.isActive()).toBe(true);
+
+    view.lock({notify: true, broadcast: true, reason: "manual"});
+    await flush();
+    const channel = FakeBroadcastChannel.instances[0];
+    expect(channel.name).toBe("mytv-privacy-v1");
+    const posted = channel.postMessage.mock.calls[0][0];
+    expect(Object.keys(posted).sort()).toEqual(["at", "id", "type"]);
+    expect(posted.type).toBe("lock");
+    expect(JSON.stringify(posted)).not.toMatch(/pin|password/i);
+    expect(harness.storage.values.size).toBe(0);
+
+    await view.refresh();
+    view.enter();
+    await flush();
+    channel.emit({type: "lock", at: Date.now(), id: "other-tab"});
+    expect(view.isActive()).toBe(false);
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+
+    await view.refresh();
+    view.enter();
+    await flush();
+    const storageLock = Object.assign(new Event("storage"), {
+      key: "mytv.privacy.events.v1",
+      newValue: JSON.stringify({type: "lock", at: Date.now(), id: "storage-tab"}),
+    });
+    harness.win.dispatchEvent(storageLock);
+    expect(view.isActive()).toBe(false);
+    expect(view.zone.children).toHaveLength(0);
+  });
+
+  it("uses a 15 minute default idle window and locks on visibility change without retrying", async () => {
+    const harness = createMediaHarness();
+    const now = 1_800_000_000_000;
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/privacy" && !init?.method) return {pinSet: true, unlocked: true, idleMinutes: 15};
+      if (path === "/api/privacy" && init?.method === "POST" && init.body.action === "touch") {
+        return {pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: now + 15 * 60 * 1000};
+      }
+      if (path === "/api/privacy" && init?.method === "POST" && init.body.action === "lock") return {ok: true};
+      if (path === "/api/vod/sources?private=1") return {sources: [{id: "s1", name: "来源一", rating: "adult", privateEnabled: true}]};
+      if (path === "/api/play/stop") return {ok: true};
+      throw new Error("unexpected request " + path);
+    });
+    const {view, harness: media} = createPrivateView(api as any, harness);
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    await flush();
+    const state = view.getState();
+    expect(state.idleMinutes).toBe(15);
+    expect(state.expiresAt).toBe(now + 15 * 60 * 1000);
+    expect(formatPrivacyRemaining(15 * 60 * 1000)).toBe("15:00");
+    expect(normalizePrivacyStatus({unlocked: true}, now).idleMinutes).toBe(15);
+
+    view.enter();
+    await flush();
+    expect(view.isActive()).toBe(true);
+    media.doc.hidden = true;
+    media.doc.visibilityState = "hidden";
+    media.doc.dispatchEvent(new Event("visibilitychange"));
+    await flush();
+
+    expect(view.isActive()).toBe(false);
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST", body: {action: "lock"}, keepalive: true, redirectOn401: false,
+    }));
+    const lockWrites = [...media.storage.values.entries()];
+    expect(lockWrites).toEqual([]);
+    const lockCalls = api.mock.calls.filter(([path, init]) =>
+      path === "/api/privacy" && init?.method === "POST" && init?.body?.action === "lock");
+    expect(lockCalls).toHaveLength(1);
+    expect(JSON.stringify(lockCalls)).not.toContain("123456");
+  });
+
+  it("automatically locks and clears timers when the default idle expiry is reached", async () => {
+    vi.useFakeTimers();
+    const now = 1_800_000_000_000;
+    vi.setSystemTime(now);
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/privacy" && !init?.method) return {pinSet: true, unlocked: true, idleMinutes: 15};
+      if (path === "/api/vod/sources?private=1") return {sources: [{id: "s1", name: "来源一", rating: "adult", privateEnabled: true}]};
+      if (path === "/api/play/stop") return {ok: true};
+      throw new Error("unexpected request " + path);
+    });
+    const {view} = createPrivateView(api as any);
+    await flush();
+    expect(view.getState().expiresAt).toBe(now + 15 * 60 * 1000);
+    view.enter();
+    await flush();
+    expect(view.isActive()).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+    await flush();
+
+    expect(view.isUnlocked()).toBe(false);
+    expect(view.isActive()).toBe(false);
+    expect(view.zone.hidden).toBe(true);
+    expect(view.zone.children).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sends a throttled touch on valid user activity and extends the idle expiry", async () => {
+    vi.useFakeTimers();
+    const now = 1_800_000_000_000;
+    vi.setSystemTime(now);
+    const touchCalls: Array<Record<string, unknown>> = [];
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/privacy" && !init?.method) {
+        return {pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: now + 15 * 60 * 1000};
+      }
+      if (path === "/api/privacy" && init?.body?.action === "touch") {
+        touchCalls.push(init.body);
+        return {pinSet: true, unlocked: true, expiresAt: Date.now() + 15 * 60 * 1000};
+      }
+      if (path === "/api/vod/sources?private=1") return {sources: [{id: "s1", name: "来源一", rating: "adult", privateEnabled: true}]};
+      if (path === "/api/play/stop") return {ok: true};
+      throw new Error("unexpected request " + path);
+    });
+    const {root, view} = createPrivateView(api as any);
+    await flush();
+    view.enter();
+    await flush();
+
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    root.dispatchEvent(new Event("pointerdown"));
+    await flush();
+    expect(touchCalls).toEqual([{action: "touch"}]);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST", body: {action: "touch"}, redirectOn401: false,
+    }));
+    for (const [, init] of api.mock.calls.filter(([path]) => path === "/api/privacy")) {
+      expect(init?.redirectOn401).toBe(false);
+    }
+    expect(view.getState().expiresAt).toBe(now + 25 * 60 * 1000);
+
+    root.dispatchEvent(new Event("pointerdown"));
+    await flush();
+    expect(touchCalls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(14 * 60 * 1000);
+    await flush();
+    expect(view.isActive()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2 * 60 * 1000);
+    await flush();
+    expect(view.isActive()).toBe(false);
+  });
+
+  it("keeps normal VOD requests free of the private query parameter", async () => {
+    const doc = new FakeDocument();
+    const storage = createStorage();
+    const win = new FakeWindow(doc, storage);
+    const api = vi.fn(async (path: string) => {
+      if (path === "/api/preferences") return {live: {}, vod: {}};
+      if (path === "/api/privacy") return {pinSet: true, unlocked: false, idleMinutes: 15};
+      if (path === "/api/vod/sources") return {sources: []};
+      if (path.startsWith("/api/vod?")) return {list: [], categories: [], more: false};
+      throw new Error("unexpected request " + path);
+    });
+    const sync = {
+      list: vi.fn(() => []),
+      put: vi.fn(),
+      remove: vi.fn(),
+      subscribe: vi.fn(() => () => {}),
+      flush: vi.fn(async () => {}),
+      importLegacy: vi.fn(),
+    };
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("localStorage", storage);
+    const root = new FakeNode("main");
+    root.markConnected();
+    root.ownerDocument = doc;
+    const cleanup = mountVod(root, fakeH, api, "user-1", sync);
+    await flush(30);
+
+    const requests = api.mock.calls.map(([path]) => String(path));
+    expect(requests).toContain("/api/privacy");
+    expect(requests).toContain("/api/vod/sources");
+    expect(requests.some(path => path === "/api/vod/sources?private=1")).toBe(false);
+    expect(requests.filter(path => path.startsWith("/api/vod?")).length).toBeGreaterThan(0);
+    for (const path of requests) {
+      if (path.startsWith("/api/privacy")) continue;
+      if (path.startsWith("/api/vod")) expect(path).not.toContain("private=");
+    }
+    const zones = findClass(root, "vprivate");
+    expect(zones).toHaveLength(1);
+    expect(zones[0].hidden).toBe(true);
+    expect(zones[0].children).toHaveLength(0);
+    expect(sync.put).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({private: true}));
+    cleanup();
+  });
+
+  it("lets an admin set or reset the PIN and toggles private sources only after unlock", async () => {
+    const nodes: Record<string, FakeNode> = {
+      "vod-source-form": new FakeNode("form"),
+      "vod-source-name": new FakeNode("input"),
+      "vod-source-url": new FakeNode("input"),
+      "vod-source-media-host": new FakeNode("input"),
+      "vod-source-keyword": new FakeNode("input"),
+      "vod-source-rating": new FakeNode("select"),
+      "vod-source-check": new FakeNode("button"),
+      "vod-source-save": new FakeNode("button"),
+      "vod-source-error": new FakeNode("p"),
+      "vod-source-check-result": new FakeNode("section"),
+      "vod-source-list": new FakeNode("div"),
+      "vod-source-refresh": new FakeNode("button"),
+      "vod-source-feedback": new FakeNode("p"),
+      "vod-source-hint": new FakeNode("span"),
+    };
+    nodes["vod-source-rating"].value = "unknown";
+    nodes["vod-source-save"].disabled = true;
+    const host = new FakeNode("div");
+    host.append(nodes["vod-source-list"]);
+    const root = new FakeNode("section");
+    root.markConnected();
+    root.append(host);
+    const querySelector = (selector: string) => selector.startsWith("#") ? nodes[selector.slice(1)] || null : null;
+    Object.defineProperty(root, "querySelector", {value: querySelector});
+
+    let sources = [
+      {id: "s1", name: "成人来源", url: "https://a.example/api.php/provide/vod/", mediaHost: "a.example", rating: "adult", enabled: false, privateEnabled: false},
+      {id: "s2", name: "混合来源", url: "https://b.example/api.php/provide/vod/", mediaHost: "b.example", rating: "mixed", enabled: false, privateEnabled: true},
+      {id: "s3", name: "未分级来源", url: "https://c.example/api.php/provide/vod/", mediaHost: "c.example", rating: "unknown", enabled: false, privateEnabled: false},
+    ];
+    const setupBodies: Array<Record<string, unknown>> = [];
+    const unlockBodies: Array<Record<string, unknown>> = [];
+    const patches: Array<{id: string; body: Record<string, unknown>}> = [];
+    let unauthorizedLogouts = 0;
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/admin/vod-sources" && !init) return {sources};
+      if (path === "/api/privacy" && init?.body?.action === "setup") {
+        setupBodies.push(init.body);
+        return {ok: true};
+      }
+      if (path === "/api/privacy" && init?.body?.action === "unlock") {
+        unlockBodies.push(init.body);
+        if (init.body.pin !== "246810") {
+          if (init.redirectOn401 !== false) unauthorizedLogouts += 1;
+          throw Object.assign(new Error("PIN 不正确"), {status: 401});
+        }
+        return {pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: Date.now() + 900000};
+      }
+      if (path.startsWith("/api/admin/vod-sources/") && init?.method === "PATCH") {
+        const id = path.split("/").pop()!;
+        patches.push({id, body: init.body});
+        const current = sources.find(source => source.id === id)!;
+        const next = {...current, ...init.body};
+        if (next.rating !== "adult" && next.rating !== "mixed") next.privateEnabled = false;
+        sources = sources.map(source => source.id === id ? next : source);
+        return {source: next};
+      }
+      throw new Error("unexpected request " + path);
+    });
+
+    const cleanup = mountVodSources(root as any, {h: fakeH, apiRequest: api});
+    await flush();
+    const panel = findClass(host, "vod-privacy-admin")[0];
+    expect(panel).toBeTruthy();
+    const password = findAll(panel, node => node.getAttribute("aria-label") === "当前登录密码")[0];
+    const pin = findAll(panel, node => node.getAttribute("aria-label") === "六位隐私 PIN")[0];
+    const idle = findAll(panel, node => node.getAttribute("aria-label") === "空闲自动上锁时长")[0];
+    expect(idle.value).toBe("15");
+    password.value = "current-login-password";
+    pin.value = "246810";
+    password.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    expect(setupBodies).toEqual([{action: "setup", password: "current-login-password", pin: "246810", idleMinutes: 15}]);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST",
+      body: {action: "setup", password: "current-login-password", pin: "246810", idleMinutes: 15},
+      redirectOn401: false,
+    }));
+    expect(password.value).toBe("");
+    expect(pin.value).toBe("");
+
+    const adminPin = findAll(panel, node => node.getAttribute("aria-label") === "验证管理员隐私 PIN")[0];
+    adminPin.value = "000000";
+    adminPin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    expect(unauthorizedLogouts).toBe(0);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST", body: {action: "unlock", pin: "000000"}, redirectOn401: false,
+    }));
+    expect(findAll(host, node => node.classList.contains("vod-privacy-admin-status"))[0].textContent)
+      .toContain("PIN 不正确");
+    expect(adminPin.value).toBe("");
+    expect(findButton(host, "解锁隐私管理")!.disabled).toBe(false);
+
+    adminPin.value = "246810";
+    adminPin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    expect(unlockBodies).toEqual([
+      {action: "unlock", pin: "000000"},
+      {action: "unlock", pin: "246810"},
+    ]);
+    expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
+      method: "POST", body: {action: "unlock", pin: "246810"}, redirectOn401: false,
+    }));
+    expect(adminPin.value).toBe("");
+    expect(findAll(host, node => node.classList.contains("vod-privacy-admin-status"))[0].textContent)
+      .toContain("已解锁隐私管理");
+
+    const sourceCard = (id: string) => findAll(nodes["vod-source-list"], node =>
+      node.getAttribute("data-source-id") === id)[0];
+    const enablePrivate = findButton(sourceCard("s1"), "启用隐私专区");
+    expect(enablePrivate).toBeTruthy();
+    enablePrivate!.dispatchEvent(new Event("click"));
+    await flush();
+    expect(patches[0]).toEqual({id: "s1", body: {privateEnabled: true}});
+    expect(sourceCard("s1").textContent).toContain("隐私专区已开启");
+    expect(findButton(sourceCard("s3"), "启用隐私专区")).toBeUndefined();
+    expect(sourceCard("s3").textContent).toContain("未分级不可启用");
+
+    const rating = findAll(sourceCard("s1"), node => node.tagName === "SELECT")[0];
+    rating.value = "general";
+    rating.dispatchEvent(new Event("change"));
+    await flush();
+    expect(patches[1]).toEqual({id: "s1", body: {rating: "general"}});
+    expect(findAll(sourceCard("s1"), node => node.tagName === "BUTTON" &&
+      /隐私专区|需 PIN/.test(node.textContent))).toHaveLength(0);
+    expect(findButton(sourceCard("s1"), "启用")).toBeTruthy();
+    for (const [, init] of api.mock.calls.filter(([path]) => path === "/api/privacy")) {
+      expect(init?.redirectOn401).toBe(false);
+    }
+    cleanup?.();
+  });
+
+  it("uses only DOM creation and text nodes in the privacy implementation", () => {
+    for (const file of [
+      "public/assets/vod.js",
+      "public/assets/source-inspector.js",
+    ]) {
+      const source = readFileSync(file, "utf8");
+      expect(source).not.toMatch(/innerHTML|insertAdjacentHTML/);
+    }
+    const sourceInspector = readFileSync("public/assets/source-inspector.js", "utf8");
+    expect(sourceInspector).not.toMatch(/private-vod(?:\.js)?/);
+    const importBlock = sourceInspector.match(/import\s*\{([\s\S]*?)\}\s*from\s*['"]\.\/vod\.js['"]/);
+    expect(importBlock).toBeTruthy();
+    const importedNames = (importBlock?.[1] || "").split(",").map(name => name.trim()).filter(Boolean);
+    expect(importedNames.length).toBeGreaterThan(0);
+    const vodSource = readFileSync("public/assets/vod.js", "utf8");
+    const exportedNames = new Set(
+      [...vodSource.matchAll(/export\s+(?:async\s+)?(?:function|const|let|var)\s+([A-Za-z_$][\w$]*)/g)]
+        .map(match => match[1]),
+    );
+    for (const name of importedNames) expect(exportedNames.has(name)).toBe(true);
+  });
+});

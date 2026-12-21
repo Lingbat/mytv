@@ -1,16 +1,24 @@
 import type { Env } from "../env";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
+import {
+  loadRestrictedVodSources,
+  type PublicVodSource,
+  type RestrictedVodSources,
+} from "../lib/ai";
 
 /**
  * 全局播放源记忆（与账号无关，跨账号/设备共用；D1 为唯一 source of truth）。
  *
- *   GET  /api/preferences          （登录）→ { live: { [key]: number }, vod: { [key]: string } }
+ *   GET  /api/preferences          （登录）→ { live: { [key]: number }, vod: { [key]: sourceLabel } }
  *   POST /api/preferences          （登录 + CSRF）body { kind, key, value } → { ok: true }
  *
  * kind 只能是 "live" | "vod"。
  *   live: key 非空（≤400 字符、无控制字符），value 为 0..255 的整数（JSON number）；
- *   vod:  key 同上，value 为非空字符串（≤120 字符、无控制字符）。
+ *   vod:  key 同上，value 为公开点播来源的稳定 sourceId 或兼容的显示名称；
+ *         服务端只在“当前公开来源白名单”内解析并持久化稳定 sourceId，
+ *         显示名仅用于 GET 响应展示。受限、私密、删除或从未存在的来源统一
+ *         返回同一个 403 且不落库，不能借状态码/响应差异探测来源存在性。
  * key 不做 trim/规范化：调用方用稳定的 group::title / titleKey 原样读写。
  * 非法 body → 400；超过 4 KiB → readJson 的 413；未登录 → 401；CSRF 不匹配 → 403；
  * 其它方法 → 405。POST 只有一次原子 UPSERT，任何校验失败都不会改动旧值。
@@ -83,9 +91,32 @@ function defineOwn<T extends object>(target: T, key: string, value: number | str
   Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
 }
 
+/**
+ * Resolve a VOD preference value to a currently public source. The value may
+ * be a stable sourceId (`iq`, `xe`) from new clients or a legacy display name
+ * (`爱奇资源`, `普通动态`). Only entries in the public allowlist resolve:
+ * restricted/private/removed/unknown sources all return null, so callers can
+ * treat them identically. Names are matched against public sources only, so a
+ * private source sharing a public source's name cannot hide/misroute the
+ * public source.
+ */
+export function resolvePublicVodSource(
+  policy: RestrictedVodSources,
+  value: unknown,
+): PublicVodSource | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const byId = policy.publicSources.find((source) => source.id === trimmed);
+  if (byId) return byId;
+  const byName = policy.publicSources.find((source) => source.name === trimmed);
+  return byName ?? null;
+}
+
 /** 把 D1 行（live 的 value 是十进制字符串）整理成稳定的 GET 响应契约。 */
 export function formatPreferences(
   rows: ReadonlyArray<{ kind: string; key: string; value: string | number }>,
+  policy?: RestrictedVodSources,
 ): PreferenceSnapshot {
   const live: Record<string, number> = {};
   const vod: Record<string, string> = {};
@@ -100,7 +131,13 @@ export function formatPreferences(
       defineOwn(live, row.key, index);
     } else if (row.kind === "vod") {
       if (!isValidPreferenceValue("vod", row.value)) continue;
-      defineOwn(vod, row.key, row.value as string);
+      if (policy) {
+        const resolved = resolvePublicVodSource(policy, row.value);
+        if (!resolved) continue;
+        defineOwn(vod, row.key, resolved.name);
+      } else {
+        defineOwn(vod, row.key, row.value as string);
+      }
     }
   }
   return { live, vod };
@@ -119,7 +156,8 @@ export async function preferencesRoutes(
     const page = await env.DB.prepare(
       "SELECT kind, target_key AS key, value FROM source_preferences ORDER BY kind, target_key",
     ).all<{ kind: string; key: string; value: string }>();
-    return json(formatPreferences(page.results));
+    const policy = await loadRestrictedVodSources(env.DB);
+    return json(formatPreferences(page.results, policy));
   }
 
   await requireCsrf(request, auth);
@@ -127,13 +165,26 @@ export async function preferencesRoutes(
   const input = validatePreference(body);
   if (!input) throw new HttpError(400, "invalid_preference", "播放源偏好无效");
 
+  let storedValue: string;
+  if (input.kind === "vod") {
+    const policy = await loadRestrictedVodSources(env.DB);
+    const resolved = resolvePublicVodSource(policy, input.value);
+    if (!resolved) {
+      // 固定文案不包含来源 ID 或名称；受限与不存在来源返回完全一致的响应。
+      throw new HttpError(403, "private_preference_forbidden", "不能将受限点播来源保存为普通偏好");
+    }
+    storedValue = resolved.id;
+  } else {
+    storedValue = String(input.value);
+  }
+
   // 校验全部通过后才写入；单条 UPSERT 原子替换旧值。
   await env.DB.prepare(
     `INSERT INTO source_preferences (kind, target_key, value, updated_at) VALUES (?, ?, ?, ?)
      ON CONFLICT (kind, target_key) DO UPDATE SET
        value = excluded.value, updated_at = excluded.updated_at`,
   )
-    .bind(input.kind, input.key, String(input.value), Date.now())
+    .bind(input.kind, input.key, storedValue, Date.now())
     .run();
   return json({ ok: true });
 }

@@ -9,6 +9,7 @@ beforeEach(()=>{
   vi.stubGlobal("localStorage",{
     setItem: (k:string,v:string)=>values.set(k,v),
     getItem: (k:string)=>values.get(k)??null,
+    removeItem: (k:string)=>values.delete(k),
     get length(){ return values.size; },
     key: (i:number)=>[...values.keys()][i],
   });
@@ -93,3 +94,72 @@ function gatePromise(){
   const promise = new Promise<void>(r=>{resolve=r});
   return {resolve,promise};
 }
+
+function stamp(n:number){
+  return "1"+String(n).padStart(13,"0")+":"+"a".repeat(32);
+}
+
+it("clears old VOD cache and re-pulls from zero when the server policy changes", async()=>{
+  const requests:string[]=[];
+  let phase=1;
+  const api=async (path:string,options:{body?:unknown[]}={})=>{
+    if(options.body)return {uid:"a",accepted:options.body.map(()=>true)};
+    requests.push(path);
+    if(phase===1){
+      return {uid:"a",more:false,policy:"p1",cursor:2,rows:[
+        {rev:1,kind:"vodFav",id:"xe-1",stamp:stamp(1),value:{id:"xe-1",name:"旧受限收藏"}},
+        {rev:2,kind:"liveFav",id:"live-1",stamp:stamp(2),value:{id:"live-1",groups:[""]}},
+      ]};
+    }
+    if(new URL(path,"https://test").searchParams.get("after")==="0"){
+      return {uid:"a",more:false,policy:"p2",cursor:3,rows:[
+        {rev:3,kind:"vodFav",id:"iq-1",stamp:stamp(3),value:{id:"iq-1",name:"普通收藏"}},
+      ]};
+    }
+    return {uid:"a",rows:[],more:false,reset:true,policy:"p2",cursor:2};
+  };
+  const client=await openSync(api,"a");
+  expect(client.list("vodFav").map((v:{id:string})=>v.id)).toEqual(["xe-1"]);
+  expect(client.list("liveFav").map((v:{id:string})=>v.id)).toEqual(["live-1"]);
+
+  phase=2;
+  await client.refresh();
+  expect(requests.some(path=>path.includes("after=0"))).toBe(true);
+  expect(requests.at(-1)).toContain("after=0");
+  expect(client.list("vodFav").map((v:{id:string})=>v.id)).toEqual(["iq-1"]);
+  expect(client.list("liveFav").map((v:{id:string})=>v.id)).toEqual(["live-1"]);
+  expect(localStorage.getItem("mytv.sync.v1.a/vodFav/xe-1")).toBeNull();
+  expect(localStorage.getItem("mytv.sync.v1.a/liveFav/live-1")).not.toBeNull();
+  client.close();
+});
+
+it("removes permanently rejected dirty rows and keeps later sync flowing", async()=>{
+  const posts:Array<Array<{id:string;value:unknown}>>=[];
+  const api=async (path:string,options:{body?:Array<{id:string;value:unknown}>}={})=>{
+    if(options.body){
+      posts.push(options.body);
+      if(options.body.some(entry=>entry.id==="xa-1")){
+        throw Object.assign(new Error("同步内容包含不可用的点播来源"),{status:403,code:"private_sync_forbidden"});
+      }
+      return {uid:"a",accepted:options.body.map(()=>true)};
+    }
+    return {uid:"a",rows:[],more:false,policy:"p1",cursor:0};
+  };
+  const client=await openSync(api,"a");
+  expect(client.put("vodFav",{id:"xa-1",name:"受限收藏"})).toBe(true);
+  expect(client.put("vodFav",{id:"iq-1",name:"普通收藏"})).toBe(true);
+  await client.flush();
+  // The first batch is rejected as a whole; the client isolates each item,
+  // drops only the permanently rejected row and keeps the valid one.
+  expect(posts.length).toBeGreaterThanOrEqual(2);
+  expect(client.list("vodFav").map((v:{id:string})=>v.id)).toEqual(["iq-1"]);
+  expect(localStorage.getItem("mytv.sync.v1.a/vodFav/xa-1")).toBeNull();
+  expect(localStorage.getItem("mytv.sync.v1.a/vodFav/iq-1")).not.toBeNull();
+
+  // Subsequent ordinary writes are not blocked by the discarded poison.
+  expect(client.put("vodFav",{id:"iq-2",name:"普通收藏二"})).toBe(true);
+  await client.flush();
+  expect(client.list("vodFav").map((v:{id:string})=>v.id).sort()).toEqual(["iq-1","iq-2"]);
+  expect(localStorage.getItem("mytv.sync.v1.a/vodFav/iq-2")).not.toBeNull();
+  client.close();
+});

@@ -1,3 +1,16 @@
+import {
+  PRIVACY_DEFAULT_IDLE_MINUTES,
+  PRIVACY_IDLE_OPTIONS,
+  broadcastPrivacyLock,
+  clearPrivacyAccess,
+  getPrivacySnapshot,
+  isPrivacyStatusValid,
+  setupPrivacyPin,
+  subscribePrivacy,
+  unlockPrivacyPin,
+} from './vod.js';
+import { mountSubscriptions } from './subscriptions.js';
+
 // Only keep the current tab's short navigation history. No browser storage.
 const LABELS = {
   cms: '点播候选', live: '直播列表', subscription: '子订阅',
@@ -124,8 +137,13 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod }) {
         }
         if (flags.length) info.append(h('div', { class: 'preview-chips' }, ...flags));
 
+        const chipLabel = entry.kind === 'unsupported'
+          && typeof entry.reason === 'string'
+          && entry.reason.includes('需要外部运行器')
+          ? '需要外部运行器'
+          : (LABELS[entry.kind] || LABELS.unsupported);
         const row = h('div', { class: 'inspection-row' },
-          h('span', { class: 'chip' }, LABELS[entry.kind] || LABELS.unsupported), info);
+          h('span', { class: 'chip' }, chipLabel), info);
         const action = (title, click) => row.append(h('button', {
           class: 'btn btn-soft btn-sm', type: 'button', on: { click },
         }, title));
@@ -240,6 +258,8 @@ export function mountVodSources(root, { h, apiRequest }) {
   let saving = false;
   let actionBusy = false;
   let sources = [];
+  let privacyUnlocked = isPrivacyStatusValid(getPrivacySnapshot());
+  let privacyUnsubscribe = null;
 
   function setError(message = '') {
     error.textContent = message;
@@ -253,6 +273,165 @@ export function mountVodSources(root, { h, apiRequest }) {
     if (typeof feedback.setAttribute === 'function') {
       feedback.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     }
+  }
+
+  function privacyIsUnlocked() {
+    privacyUnlocked = isPrivacyStatusValid(getPrivacySnapshot());
+    return privacyUnlocked;
+  }
+
+  function mountPrivacyAdminPanel() {
+    const canInsert = typeof list.before === 'function' ||
+      (list.parentNode && typeof list.parentNode.insertBefore === 'function');
+    if (!canInsert) return;
+
+    const passwordInput = h('input', {
+      type: 'password', name: 'password', maxlength: '256', autocomplete: 'off', required: true,
+      placeholder: '当前登录密码', 'aria-label': '当前登录密码',
+    });
+    const pinInput = h('input', {
+      type: 'password', name: 'pin', inputmode: 'numeric', pattern: '[0-9]{6}', maxlength: '6',
+      autocomplete: 'off', required: true, placeholder: '六位数字 PIN', 'aria-label': '六位隐私 PIN',
+    });
+    const idleSelect = h('select', {
+      name: 'idleMinutes', 'aria-label': '空闲自动上锁时长',
+    }, ...PRIVACY_IDLE_OPTIONS.map(value => h('option', {
+      value: String(value), selected: value === PRIVACY_DEFAULT_IDLE_MINUTES,
+    }, String(value) + ' 分钟')));
+    idleSelect.value = String(PRIVACY_DEFAULT_IDLE_MINUTES);
+    const setupButton = h('button', {type: 'submit', class: 'btn btn-soft btn-sm'}, '设置 / 重置 PIN');
+    const unlockPin = h('input', {
+      type: 'password', name: 'adminUnlockPin', inputmode: 'numeric', pattern: '[0-9]{6}',
+      maxlength: '6', autocomplete: 'off', required: true,
+      placeholder: '管理员六位 PIN', 'aria-label': '验证管理员隐私 PIN',
+    });
+    const adminUnlockButton = h('button', {type: 'submit', class: 'btn btn-primary btn-sm'}, '解锁隐私管理');
+    const accessBadge = h('span', {class: 'badge badge-muted'}, '管理员未解锁');
+    const panelStatus = h('p', {class: 'feedback vod-privacy-admin-status', role: 'status', 'aria-live': 'polite', hidden: true});
+
+    function showStatus(message = '', kind = 'info') {
+      panelStatus.textContent = message;
+      panelStatus.className = 'feedback vod-privacy-admin-status' + (message ? ' is-' + kind : '');
+      panelStatus.hidden = !message;
+      panelStatus.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    }
+
+    function paintAccess() {
+      const unlocked = privacyIsUnlocked();
+      accessBadge.textContent = unlocked ? '管理员已解锁' : '管理员未解锁';
+      accessBadge.className = 'badge ' + (unlocked ? 'is-on' : 'badge-muted');
+    }
+
+    const setupForm = h('form', {
+      class: 'vod-privacy-setup',
+      autocomplete: 'off',
+      novalidate: true,
+      on: {
+        submit: event => {
+          event.preventDefault();
+          if (setupButton.disabled) return;
+          showStatus('');
+          const password = passwordInput.value;
+          const pin = pinInput.value.trim();
+          const idleMinutes = Number(idleSelect.value);
+          setupButton.disabled = true;
+          setupButton.textContent = '设置中…';
+          void setupPrivacyPin(apiRequest, {password, pin, idleMinutes})
+            .then(() => {
+              if (!root.isConnected) return;
+              privacyUnlocked = false;
+              showStatus('已设置或重置隐私 PIN，隐私会话保持锁定。', 'success');
+              paintAccess();
+              renderSources();
+            })
+            .catch(err => {
+              if (!root.isConnected) return;
+              if (err && err.status === 401) return;
+              showStatus((err && err.message) || '设置隐私 PIN 失败，请稍后重试。', 'error');
+            })
+            .finally(() => {
+              passwordInput.value = '';
+              pinInput.value = '';
+              setupButton.disabled = false;
+              setupButton.textContent = '设置 / 重置 PIN';
+            });
+        },
+      },
+    },
+    h('label', {}, h('span', {class: 'field-hint'}, '当前登录密码'), passwordInput),
+    h('label', {}, h('span', {class: 'field-hint'}, '六位 PIN'), pinInput),
+    h('label', {}, h('span', {class: 'field-hint'}, '空闲上锁'), idleSelect),
+    setupButton);
+
+    const unlockForm = h('form', {
+      class: 'vod-privacy-admin-unlock',
+      autocomplete: 'off',
+      on: {
+        submit: event => {
+          event.preventDefault();
+          if (adminUnlockButton.disabled) return;
+          showStatus('');
+          const pin = unlockPin.value.trim();
+          adminUnlockButton.disabled = true;
+          adminUnlockButton.textContent = '验证中…';
+          void unlockPrivacyPin(apiRequest, pin)
+            .then(status => {
+              unlockPin.value = '';
+              if (!root.isConnected) return;
+              privacyUnlocked = isPrivacyStatusValid(status);
+              showStatus('已解锁隐私管理，可切换成人或混合分级来源的隐私专区。', 'success');
+              paintAccess();
+              renderSources();
+            })
+            .catch(err => {
+              unlockPin.value = '';
+              if (!root.isConnected) return;
+              if (err && err.status === 401) return;
+              showStatus(err && err.status === 403
+                ? 'PIN 不正确，无法解锁隐私管理。'
+                : ((err && err.message) || '解锁失败，请稍后重试。'), 'error');
+            })
+            .finally(() => {
+              adminUnlockButton.disabled = false;
+              adminUnlockButton.textContent = '解锁隐私管理';
+            });
+        },
+      },
+    },
+    h('label', {}, h('span', {class: 'field-hint'}, '管理员验证'), unlockPin),
+    adminUnlockButton);
+
+    const panel = h('section', {
+      class: 'vod-privacy-admin', 'aria-label': '点播内容与隐私管理员设置',
+    },
+    h('div', {class: 'vod-privacy-admin-head'},
+      h('div', {},
+        h('h4', {}, '内容与隐私'),
+        h('p', {class: 'field-hint'}, '用当前登录密码加六位数字 PIN 设置或重置隐私保护；默认空闲 15 分钟自动上锁。密码与 PIN 只随提交请求发送，不写入浏览器存储。')),
+      accessBadge),
+    setupForm,
+    h('div', {class: 'vod-privacy-admin-divider'}),
+    h('div', {class: 'vod-privacy-admin-copy'},
+      h('strong', {}, '管理员解锁'),
+      h('p', {class: 'field-hint'}, '解锁后可切换成人或混合分级来源的「隐私专区」；未分级来源不可启用。')),
+    unlockForm,
+    panelStatus);
+
+    if (list.parentNode && typeof list.parentNode.insertBefore === 'function') {
+      list.parentNode.insertBefore(panel, list.parentNode.firstChild || list);
+    } else list.before(panel);
+    paintAccess();
+
+    const unsubscribe = subscribePrivacy(status => {
+      if (!root.isConnected) {
+        unsubscribe();
+        return;
+      }
+      privacyUnlocked = isPrivacyStatusValid(status);
+      paintAccess();
+      renderSources();
+    });
+    privacyUnsubscribe = unsubscribe;
   }
 
   function signature() {
@@ -349,7 +528,7 @@ export function mountVodSources(root, { h, apiRequest }) {
     const keyword = valueOf(keywordInput);
     const mediaHost = valueOf(mediaHostInput);
     if (!url) {
-      setError('请填写 MacCMS JSON 基础接口。');
+      setError('请填写 MacCMS JSON 或 XML 基础接口。');
       if (typeof urlInput.focus === 'function') urlInput.focus();
       return;
     }
@@ -449,6 +628,8 @@ export function mountVodSources(root, { h, apiRequest }) {
     if (actionBusy || !source || !source.id) return;
     actionBusy = true;
     if (control) control.disabled = true;
+    const privacyPatch = Object.prototype.hasOwnProperty.call(patch, 'privateEnabled');
+    const ratingPatch = Object.prototype.hasOwnProperty.call(patch, 'rating');
     try {
       const data = await apiRequest('/api/admin/vod-sources/' + encodeURIComponent(source.id), {
         method: 'PATCH',
@@ -456,13 +637,40 @@ export function mountVodSources(root, { h, apiRequest }) {
       });
       if (!root.isConnected) return;
       const updated = data && data.source ? data.source : null;
+      if (updated && typeof updated === 'object') {
+        sources = sources.map(item => {
+          if (item.id !== source.id) return item;
+          const merged = {...item, ...updated, id: item.id};
+          if (privacyPatch && typeof updated.privateEnabled !== 'boolean') {
+            merged.privateEnabled = Boolean(patch.privateEnabled);
+          }
+          if (merged.rating !== 'adult' && merged.rating !== 'mixed') merged.privateEnabled = false;
+          return merged;
+        });
+        renderSources();
+      } else {
+        await loadSources();
+      }
       const label = updated && updated.name ? updated.name : source.name;
-      const state = updated && updated.enabled ? '已启用' : '已停用';
-      setFeedback('已更新点播源“' + label + '”，当前' + state + '。', 'success');
-      await loadSources();
+      if (privacyPatch) {
+        const on = updated && typeof updated.privateEnabled === 'boolean'
+          ? updated.privateEnabled : Boolean(patch.privateEnabled);
+        setFeedback('已更新点播源“' + label + '”，隐私专区' + (on ? '已开启' : '已关闭') + '。', 'success');
+      } else if (ratingPatch) {
+        const rating = ratingOf(updated && updated.rating ? updated.rating : patch.rating);
+        setFeedback('已更新点播源“' + label + '”的内容分级，当前以后端返回为' + ratingLabel(rating) + '。', 'success');
+      } else {
+        const state = updated && updated.enabled ? '已启用' : '已停用';
+        setFeedback('已更新点播源“' + label + '”，当前' + state + '。', 'success');
+      }
     } catch (err) {
       if (!root.isConnected) return;
       if (err && err.status === 401) return;
+      if (err && err.status === 403 && privacyPatch) {
+        clearPrivacyAccess();
+        broadcastPrivacyLock();
+        privacyUnlocked = false;
+      }
       setFeedback((err && err.message) || '更新点播源失败，请稍后重试。', 'error');
       if (control) {
         control.disabled = false;
@@ -470,6 +678,7 @@ export function mountVodSources(root, { h, apiRequest }) {
           control.value = ratingOf(source.rating);
         }
       }
+      if (privacyPatch || ratingPatch) renderSources();
     } finally {
       actionBusy = false;
     }
@@ -479,9 +688,15 @@ export function mountVodSources(root, { h, apiRequest }) {
     const name = String(source.name || '未命名点播源');
     const rating = ratingOf(source.rating);
     const enabled = rating === 'general' && Boolean(source.enabled);
+    const privateEligible = rating === 'adult' || rating === 'mixed';
+    const privateEnabled = privateEligible && source.privateEnabled === true;
     const badges = h('div', { class: 'preview-chips' },
       h('span', { class: 'badge badge-muted' }, '分级：' + ratingLabel(rating)),
       h('span', { class: 'badge ' + (enabled ? 'is-on' : 'is-off') }, enabled ? '已启用' : '已停用'));
+    if (privateEligible) {
+      badges.append(h('span', { class: 'badge ' + (privateEnabled ? 'is-on' : 'is-off') },
+        privateEnabled ? '隐私专区已开启' : '隐私专区未开启'));
+    }
     const info = h('div', { class: 'vod-source-info' },
       h('strong', {}, name),
       h('p', { class: 'field-hint' }, '媒体主机：' + String(source.mediaHost || '未设置')),
@@ -510,13 +725,32 @@ export function mountVodSources(root, { h, apiRequest }) {
         class: 'btn btn-sm ' + (enabled ? 'btn-ghost' : 'btn-soft'),
         on: { click: () => void updateSource(source, { enabled: !enabled }, null) },
       }, enabled ? '停用' : '启用'));
+    } else if (privateEligible) {
+      if (privacyIsUnlocked()) {
+        const privateButton = h('button', {
+          type: 'button',
+          class: 'btn btn-sm ' + (privateEnabled ? 'btn-ghost' : 'btn-soft'),
+          'aria-pressed': String(privateEnabled),
+          title: privateEnabled ? '关闭此来源的隐私专区' : '仅在隐私解锁后于受限专区展示此来源',
+          on: {
+            click: () => {
+              if (actionBusy) return;
+              void updateSource(source, {privateEnabled: !privateEnabled}, privateButton);
+            },
+          },
+        }, privateEnabled ? '隐私专区：已开启' : '启用隐私专区');
+        actions.append(privateButton);
+      } else {
+        const protectedButton = h('button', {
+          type: 'button', class: 'btn btn-ghost btn-sm', disabled: true,
+          title: '请管理员先在“内容与隐私”中验证六位 PIN，再切换隐私专区',
+        }, '需 PIN');
+        protectedButton.disabled = true;
+        actions.append(protectedButton);
+      }
     } else {
-      const protectedButton = h('button', {
-        type: 'button', class: 'btn btn-ghost btn-sm', disabled: true,
-        title: '非普通分级在 PIN 与隐私隔离完成前不能启用',
-      }, '需 PIN');
-      protectedButton.disabled = true;
-      actions.append(protectedButton);
+      actions.append(h('span', {class: 'badge badge-muted', title: '未分级来源不能启用隐私专区'},
+        '未分级不可启用'));
     }
     return h('article', { class: 'vod-source-item', 'data-source-id': String(source.id || '') },
       info, actions);
@@ -525,7 +759,7 @@ export function mountVodSources(root, { h, apiRequest }) {
   function renderSources() {
     if (!sources.length) {
       list.replaceChildren(h('p', { class: 'field-hint' },
-        '还没有自定义点播源。可先分析订阅并填入表单，或手工添加 MacCMS JSON 接口。'));
+        '还没有自定义点播源。可先分析订阅并填入表单，或手工添加 MacCMS JSON / XML 接口。'));
       return;
     }
     list.replaceChildren(...sources.map(buildSourceCard));
@@ -576,7 +810,12 @@ export function mountVodSources(root, { h, apiRequest }) {
 
   ratingInput.value = ratingOf(ratingInput.value);
   updateButtons();
+  mountPrivacyAdminPanel();
   void loadSources();
+  return () => {
+    try { privacyUnsubscribe?.(); } catch { /* ignore */ }
+    privacyUnsubscribe = null;
+  };
 }
 
 export function mountSourceInspector(root, options = {}) {
@@ -586,4 +825,5 @@ export function mountSourceInspector(root, options = {}) {
     : candidate => fillVodCandidate(root, candidate);
   mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod });
   mountVodSources(root, { h, apiRequest });
+  mountSubscriptions(root, { h, apiRequest, fillVod, fillLive });
 }

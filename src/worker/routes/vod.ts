@@ -2,6 +2,7 @@ import { readCategories, isExcludedType } from "../lib/vod-categories";
 import type { Env } from "../env";
 import { HttpError, json, requireMethod } from "../lib/http";
 import { requireAuth } from "../lib/session";
+import { requirePrivateGrant } from "../lib/privacy";
 import { readTextLimited } from "../lib/upstream";
 
 import { disabledSources } from "../lib/provider-settings";
@@ -9,6 +10,12 @@ import { disabledSources } from "../lib/provider-settings";
 import { providers, sources, type Source } from "../lib/vod-builtins";
 import { getDynamic, listDynamic, type DynamicSource } from "../lib/vod-registry";
 import { assertSafeUrl } from "../lib/safe-fetch";
+import {
+  PRIVATE_IMAGE_PATH,
+  fetchPrivateImage,
+  privateImageProxyUrl,
+  validatePrivateImageRequest,
+} from "../lib/private-image";
 export { providers, sources, type Source };
 
 type Catalogue = Source | DynamicSource;
@@ -18,21 +25,39 @@ export async function availableDynamic(env: Env) {
   return (await listDynamic(env)).filter(row => row.enabled && row.rating === "general");
 }
 
+export async function availablePrivateDynamic(env: Env) {
+  return (await listDynamic(env)).filter(row =>
+    row.privateEnabled === true && (row.rating === "adult" || row.rating === "mixed"));
+}
+
 // Resolve permissions per request, including already issued media grants.
-async function resolveCatalogue(key: string, env: Env): Promise<Catalogue> {
+async function resolveCatalogue(
+  key: string,
+  env: Env,
+  privateMode = false,
+): Promise<Catalogue> {
   if (sources.includes(key as Source)) {
+    if (privateMode) throw new HttpError(400, "bad_vod", "影片编号无效或来源不可用");
     if ((await disabledSources(env)).includes(key)) throw unavailable();
     return key as Source;
   }
   if (/^[xyz][a-z]$/.test(key)) {
     const source = await getDynamic(env, key);
-    if (source?.enabled && source.rating === "general") return source;
+    if (privateMode && source?.privateEnabled === true &&
+        (source.rating === "adult" || source.rating === "mixed")) {
+      return source;
+    }
+    if (!privateMode && source?.enabled && source.rating === "general") return source;
+    // Syntactically valid dynamic IDs share one hidden response whether the row
+    // is missing, disabled, restricted, or private-only. This prevents ordinary
+    // browsing from probing which private or restricted sources exist.
+    throw new HttpError(404, "bad_vod", "影片编号无效或来源不可用");
   }
   throw new HttpError(400, "bad_vod", "影片编号无效或来源不可用");
 }
 
-export async function mediaPolicy(key: string, env: Env) {
-  const source = await resolveCatalogue(key, env);
+export async function mediaPolicy(key: string, env: Env, privateMode = false) {
+  const source = await resolveCatalogue(key, env, privateMode);
   if (typeof source === "string") return vodHost;
   return (u: URL) => u.protocol === "https:" && !u.username && !u.password &&
     !u.port && u.hostname === source.mediaHost;
@@ -130,20 +155,35 @@ export function metadata(r:Row,type:string,episodeCount:number){
 }
 function normalize(src:Catalogue,r:Row){
   const name=clean(r.vod_name), type=clean(r.type_name,20);
-  if(!name || !/^\d{1,10}$/.test(String(r.vod_id)) || isExcludedType(r.type_name))return null;
+  const privateSource = typeof src !== "string" && src.privateEnabled === true;
+  if(!name || !/^\d{1,10}$/.test(String(r.vod_id)) || (!privateSource && isExcludedType(r.type_name)))return null;
   const items=episodes(src,r.vod_play_url);
   if(!items.length)return null;
   const key = typeof src === "string" ? src : src.id;
   const source = typeof src === "string" ? providers[src].label : src.name;
-  return {id:key+"-"+r.vod_id,name,type,source,...metadata(r,type,items.length),items};
+  return {id:key+"-"+r.vod_id,sourceId:key,name,type,source,...metadata(r,type,items.length),items};
 }
 export type Film=NonNullable<ReturnType<typeof normalize>>;
+/**
+ * Private artwork must never be loaded from the third-party CDN by the browser:
+ * rewrite it to the same-origin, grant-checked, no-store proxy. Ordinary
+ * browsing keeps the original artwork URLs unchanged.
+ */
+function rewritePrivateArtwork<T extends {id:string;pic?:string;backdrop?:string}>(item:T,sourceId:string):T{
+  if(!sourceId)return item;
+  const pic=typeof item.pic==="string"&&item.pic ? privateImageProxyUrl(sourceId,item.id,item.pic) : item.pic;
+  const backdrop=typeof item.backdrop==="string"&&item.backdrop ? privateImageProxyUrl(sourceId,item.id,item.backdrop) : item.backdrop;
+  return {...item,pic,backdrop};
+}
+function privateArtworkSourceId(source:Catalogue):string{
+  return typeof source==="string" ? "" : source.id;
+}
 function summary(v:Film){
   const {items,...info}=v;
   return {...info,options:[option(v)]};
 }
 function option(v:Film){
-  return {id:v.id,source:v.source,episodesCount:v.episodesCount,updated:v.updated};
+  return {id:v.id,sourceId:v.sourceId,source:v.source,episodesCount:v.episodesCount,updated:v.updated};
 }
 type Card=ReturnType<typeof summary>;
 function merge(other:Card,v:Film){
@@ -214,10 +254,10 @@ async function load(src:Catalogue,params:Record<string,string>){
 }
 // Public metadata only. Never cache playback grants, sessions or provider permissions.
 const details=new Map<string,{expires:number,item:Film}>();
-export async function one(id:string,env:Env){
+export async function one(id:string,env:Env,privateMode=false){
   const match=/^([a-z]{2})-(\d{1,10})$/.exec(id);
   if(!match)throw new HttpError(400,"bad_vod","影片编号无效");
-  const source = await resolveCatalogue(match[1], env);
+  const source = await resolveCatalogue(match[1], env, privateMode);
   const cached=typeof source === "string" ? details.get(id) : undefined;
   if(cached&&cached.expires>Date.now())return cached.item;
   const result=await load(source,{ids:match[2]}).catch(()=>{throw unavailable()});
@@ -229,9 +269,9 @@ export async function one(id:string,env:Env){
   }
   return item;
 }
-async function related(v:Film,env:Env){
+async function related(v:Film,env:Env,privateMode=false){
   if(!v.typeId)return [];
-  const src=await resolveCatalogue(v.id.split("-")[0],env);
+  const src=await resolveCatalogue(v.id.split("-")[0],env,privateMode);
   const result=await load(src,{t:String(v.typeId),pg:"1"}).catch(()=>null);
   if(!result)return [];
   const affinity=(other:Film)=>
@@ -242,16 +282,29 @@ async function related(v:Film,env:Env){
   return result.list.filter(x=>x.id!==v.id&&titleKey(v)!==titleKey(x))
     .sort((a,b)=>affinity(b)-affinity(a)||b.updated-a.updated).slice(0,12).map(summary);
 }
-export async function vodRow(channelId:string,env:Env){
-  const id=channelId.slice(4),v=await one(id,env);
+export async function vodRow(channelId:string,env:Env,privateMode=false){
+  const id=channelId.slice(4),v=await one(id,env,privateMode);
   return {id,version_id:channelId,active_version_id:channelId,channel_index:0,
     source_type:"vod",source_enabled:1,lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"hls"})))};
 }
 // The client receives stable IDs and capabilities only. API addresses and
 // media policy stay on the server, and every lookup resolves permissions anew.
-async function sourceDirectory(env: Env) {
-  const [disabled, custom] = await Promise.all([disabledSources(env), availableDynamic(env)]);
+async function sourceDirectory(env: Env, privateMode = false) {
   const capabilities = { search: true, categories: "discover", filters: "page" };
+  if (privateMode) {
+    const custom = await availablePrivateDynamic(env);
+    return json({
+      sources: custom.map(({id, name}) => ({
+        id,
+        name,
+        builtin: false,
+        private: true,
+        adapter: "maccms",
+        capabilities,
+      })),
+    });
+  }
+  const [disabled, custom] = await Promise.all([disabledSources(env), availableDynamic(env)]);
   const entries = [
     ...sources.filter(id => !disabled.includes(id)).map(id => ({id, name: providers[id].label, builtin: true})),
     ...custom.map(({id, name}) => ({id, name, builtin: false})),
@@ -259,7 +312,7 @@ async function sourceDirectory(env: Env) {
   return json({sources: entries.map(row => ({...row, adapter: "maccms", capabilities}))});
 }
 
-async function browseSource(source: Catalogue, params: URLSearchParams) {
+async function browseSource(source: Catalogue, params: URLSearchParams, privateMode = false) {
   const category = params.get("category") || "";
   const keyword = (params.get("q") || "").trim().slice(0, 50);
   const page = Number(params.get("page") ?? 1);
@@ -269,7 +322,7 @@ async function browseSource(source: Catalogue, params: URLSearchParams) {
 
   const base = typeof source === "string" ? providers[source].base : source.url;
   // Search remains available when a catalogue only implements ac=detail.
-  const categories = await readCategories(base).catch(() => {
+  const categories = await readCategories(base, privateMode).catch(() => {
     if (keyword) return [];
     throw unavailable();
   });
@@ -285,34 +338,77 @@ async function browseSource(source: Catalogue, params: URLSearchParams) {
     // Keep other categories usable if only the selected listing fails.
     return json({categories, list: [], more: false, partial: true, listingUnavailable: true});
   }
+  const sourceId = privateArtworkSourceId(source);
   const cards = result.list
     .filter(film => (keyword && (!categories.length || film.typeId === null)) || allowed.has(String(film.typeId)))
-    .map(summary);
+    .map(summary)
+    .map(card => privateMode ? rewritePrivateArtwork(card, sourceId) : card);
   return json({categories, list: discover(cards, params), more: page < 200 && page < result.pages, partial: false});
 }
 
+function parsePrivateFlag(params: URLSearchParams): boolean {
+  if (!params.has("private")) return false;
+  if (params.getAll("private").length !== 1) {
+    throw new HttpError(400, "bad_private", "隐私专区参数无效");
+  }
+  const value = params.get("private");
+  if (value === "1") return true;
+  if (value === "0") return false;
+  throw new HttpError(400, "bad_private", "隐私专区参数无效");
+}
+
 export async function vodRoutes(request:Request,env:Env,path:string){
-  if(path!=="/api/vod" && path!=="/api/vod/sources")return null;
+  if(path!=="/api/vod" && path!=="/api/vod/sources" && path!==PRIVATE_IMAGE_PATH)return null;
   requireMethod(request,["GET"]);
-  await requireAuth(request,env);
-  if(path==="/api/vod/sources") return sourceDirectory(env);
-  const p=new URL(request.url).searchParams,id=p.get("id");
+  const auth=await requireAuth(request,env);
+  const p=new URL(request.url).searchParams;
+  if(path===PRIVATE_IMAGE_PATH) {
+    // The grant check happens before parameter/source validation so locked
+    // users learn nothing about private sources or artwork URLs.
+    await requirePrivateGrant(env,auth);
+    const target=await validatePrivateImageRequest(p,async sourceId=>{
+      try{
+        const resolved=await resolveCatalogue(sourceId,env,true);
+        return typeof resolved!=="string";
+      }catch{return false}
+    });
+    return fetchPrivateImage(target);
+  }
+  const privateMode=parsePrivateFlag(p);
+  if(path==="/api/vod/sources") {
+    if(privateMode) await requirePrivateGrant(env,auth);
+    return sourceDirectory(env, privateMode);
+  }
+  if(privateMode) {
+    await requirePrivateGrant(env,auth);
+    if(!p.has("source")) {
+      throw new HttpError(400,"private_source_required","隐私专区只支持指定来源浏览、搜索和详情");
+    }
+  }
+  const id=p.get("id");
   const seed=p.get("relatedTo");
   if (p.has("source")) {
     const key = p.get("source") || "";
-    if (!/^[a-z]{2}$/.test(key) || p.getAll("source").length !== 1 ||
+    const keyPattern = privateMode ? /^[xyz][a-z]$/ : /^[a-z]{2}$/;
+    if (!keyPattern.test(key) || p.getAll("source").length !== 1 ||
         [id, seed].some(value => value !== null && !value.startsWith(key + "-"))) {
       throw new HttpError(400, "bad_vod", "片源与影片编号不一致");
     }
-    if (!id && !seed) return browseSource(await resolveCatalogue(key, env), p);
+    if (!id && !seed) return browseSource(await resolveCatalogue(key, env, privateMode), p, privateMode);
   } else if (p.has("category")) {
     throw new HttpError(400, "bad_category", "请先选择片源");
   }
-  if(seed)return json({list:await related(await one(seed,env),env),more:false});
+  if(seed){
+    const film=await one(seed,env,privateMode);
+    const list=await related(film,env,privateMode);
+    const sourceId=privateMode ? film.sourceId : "";
+    return json({list:privateMode ? list.map(card=>rewritePrivateArtwork(card,sourceId)) : list,more:false});
+  }
   if(id){
-    const film=await one(id,env);
+    const film=await one(id,env,privateMode);
     const {items,...detail}=film;
-    return json({...detail,episodes:items.map(x=>x.label),related:[]});
+    const payload=privateMode ? rewritePrivateArtwork(detail,detail.sourceId) : detail;
+    return json({...payload,episodes:items.map(x=>x.label),related:[]});
   }
   const q=(p.get("q")||"").trim().slice(0,50);
   const cat=Number(p.get("cat")||0),sub=Number(p.get("sub")||0),page=Number(p.get("page")||1);

@@ -219,3 +219,73 @@
 
 .cinema .vod-source-picker{margin-bottom:14px}
 .cinema .vod-category-picker{margin-bottom:16px}
+
+/* Isolated VOD content and privacy controls (0.8.2). */
+.vprivacy-slot{display:block}
+.vprivacy{border:1px solid var(--border-strong);border-radius:16px;background:linear-gradient(120deg,var(--surface),var(--surface-2));margin:0 0 16px;overflow:hidden}
+.vprivacy-summary{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;min-height:48px;flex-wrap:wrap}
+.cinema .vprivacy-entry{border:1px solid var(--accent-border);border-radius:11px;background:var(--accent-soft);color:var(--accent);font-weight:700;padding:7px 13px}
+.cinema .vprivacy-entry:hover,.cinema .vprivacy-entry:focus-visible{background:rgba(94,234,212,.17);color:#ccfbf1}
+.vprivacy-status{color:var(--text-muted);font-size:13px;line-height:1.5;margin-left:auto;font-variant-numeric:tabular-nums}
+.vprivacy-panel{padding:0 14px 14px;border-top:1px solid var(--border);display:grid;gap:10px}
+.vprivacy-copy strong{display:block;margin-top:12px;font-size:15px}
+.vprivacy-copy .field-hint{margin-top:4px}
+.vprivacy-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.vprivacy-unlock{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cinema .vprivacy-pin,.vprivacy-pin{width:min(190px,100%);height:38px;padding:7px 12px;border:1px solid var(--border-strong);border-radius:11px;background:var(--surface-solid);color:var(--text);font:inherit;letter-spacing:.18em;color-scheme:dark}
+.cinema .vprivacy-pin:focus-visible,.vprivacy-pin:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-color:var(--accent)}
+.cinema .vprivacy-pin[aria-invalid="true"],.vprivacy-pin[aria-invalid="true"]{border-color:#f87171}
+.vprivacy-error{grid-column:1/-1;margin:0}
+.vprivate{margin:0 0 20px;padding:clamp(14px,2vw,24px);border:1px solid var(--accent-border);border-radius:20px;background:linear-gradient(150deg,rgba(17,45,53,.92),var(--surface-solid));display:grid;gap:16px}
+.vprivate-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.vprivate-head h2{margin:0 0 6px}
+.vprivate-head .field-hint{max-width:780px}
+.vprivate-source{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.vprivate-search{display:flex;align-items:center;gap:8px;flex:1 1 260px;min-width:0;background:var(--surface-solid);border:1px solid var(--border-strong);border-radius:14px;padding:4px}
+.vprivate-search:focus-within{border-color:var(--accent)}
+.cinema .vprivate-search-input,.vprivate-search-input{flex:1;min-width:0;height:34px;border:0;background:transparent;color:var(--text);font:inherit;padding:4px 10px;outline:none}
+.vprivate-status{min-height:20px;margin:0;color:var(--text-muted);font-size:13px;line-height:1.6}
+.vprivate-content{display:grid;gap:16px;min-width:0}
+.vprivate-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.vprivate-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+.cinema .vprivate-card{background:transparent;padding:0;text-align:left;min-width:0;width:100%}
+.cinema .vprivate-card:hover{background:transparent;color:var(--text)}
+.cinema .vprivate-card:hover strong{color:var(--accent)}
+.vprivate-intro{margin-top:4px}
+.vprivate-stage{margin-top:8px}
+.vprivate-stage video{width:100%;height:min(62vh,53vw);background:#000;border-radius:14px;display:block}
+.vprivate-episodes-wrap{display:grid;gap:8px}
+.vprivate-episodes-wrap .title{margin:0}
+.vprivate-episodes{display:flex;flex-wrap:wrap;gap:10px}
+.vprivate-episodes button{font-size:14px;min-width:84px}
+.vprivate .vback{margin-bottom:0}
+.vprivate .vpager{margin-top:4px}
+.vod-privacy-admin{margin:0 0 16px;padding:16px;border:1px solid var(--border-strong);border-radius:14px;background:var(--surface);display:grid;gap:12px}
+.vod-privacy-admin-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.vod-privacy-admin-head h4{margin:0 0 4px;font-size:15px}
+.vod-privacy-admin-head .field-hint{margin:0}
+.vod-privacy-admin-divider{height:1px;background:var(--border)}
+.vod-privacy-admin-copy strong{display:block;font-size:14px}
+.vod-privacy-admin-copy .field-hint{margin:4px 0 0}
+.vod-privacy-setup,.vod-privacy-admin-unlock{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
+.vod-privacy-setup label,.vod-privacy-admin-unlock label{display:grid;gap:4px;min-width:150px;flex:1 1 170px}
+.vod-privacy-setup input,.vod-privacy-setup select,.vod-privacy-admin-unlock input{width:100%;height:38px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:10px;background:var(--surface-solid);color:var(--text);font:inherit;color-scheme:dark}
+.vod-privacy-admin-unlock label{flex:0 1 260px}
+.vod-privacy-admin-status{margin:0}
+@media(max-width:1000px){
+  .vprivate-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+}
+@media(max-width:690px){
+  .vprivacy-summary{align-items:flex-start}
+  .vprivacy-status{flex:1 1 100%;margin-left:0}
+  .vprivate{padding:14px;border-radius:16px}
+  .vprivate-head{display:block}
+  .vprivate-source{align-items:stretch}
+  .vprivate-search{flex-basis:100%}
+  .vprivate-grid{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:16px}
+  .vprivate-stage video{height:min(58vh,70vw)}
+  .vod-privacy-admin{padding:12px}
+  .vod-privacy-admin-head{display:block}
+  .vod-privacy-admin-head .badge{margin-top:8px}
+  .vod-privacy-setup label,.vod-privacy-admin-unlock label{flex-basis:100%}
+}

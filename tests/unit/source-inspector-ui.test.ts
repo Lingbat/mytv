@@ -250,6 +250,28 @@ describe("admin source inspector", () => {
     expect(fillLive).toHaveBeenCalledWith({ name: "M3U 直播列表", url: rawUrl, text: "" });
   });
 
+  it("labels Type 4 / external-runner dependencies explicitly in the preview", async () => {
+    const apiRequest = vi.fn().mockResolvedValue({
+      format: "tvbox",
+      name: "外部运行器依赖",
+      entries: [{
+        kind: "unsupported",
+        name: "Type 4 站点",
+        url: "",
+        reason: "需要外部运行器：type: 4 声明为远程 Spider/站点类型；仅做静态识别",
+      }],
+      warnings: [],
+    });
+    const ui = createInspector(apiRequest);
+    ui.input.value = JSON.stringify({ sites: [{ type: 4, api: "https://cms.example/provide/vod/" }] });
+    ui.form.dispatchEvent(new Event("submit"));
+    await settle();
+    const chips = findAll(ui.result, node => node.className.split(/\s+/).includes("chip"));
+    expect(chips.map(node => node.textContent)).toContain("需要外部运行器");
+    expect(findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === "填入点播表单")).toHaveLength(0);
+  });
+
   it("does not add a self-loop button when a single GitHub plugin resolves to its raw URL", async () => {
     const blobUrl = "https://github.com/example/hghub/blob/main/plugins/porna91.js";
     const rawUrl = "https://raw.githubusercontent.com/example/hghub/main/plugins/porna91.js";

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { inspectionUrl, inspectSource } from "../../src/worker/lib/source-inspect";
+import { inspectionUrl, inspectSource, resolveCmsEndpoint } from "../../src/worker/lib/source-inspect";
 import { HttpError } from "../../src/worker/lib/http";
+import { normalizeCatalogUrl } from "../../src/worker/lib/vod-registry";
 
 const base = "https://repo.example/final/index.json?session=abc";
 const api = "https://cms.example/api.php/provide/vod/";
@@ -24,14 +25,116 @@ describe("static subscription inspection", () => {
     }, base);
     expect(result.format).toBe("tvbox");
     expect(result.entries.map(e => e.kind)).toEqual([
-      "cms", "unsupported", "unsupported", "unsupported", "unsupported", "unsupported",
+      "cms", "unsupported", "cms", "unsupported", "unsupported", "unsupported",
       "unsupported", "cms", "live", "unsupported",
     ]);
     expect(result.entries[0]).toMatchObject({ name: "main", url: api });
     expect(result.entries[1].reason).toContain("XML");
+    expect(result.entries[2]).toMatchObject({
+      url: api + "at/xml/",
+      reason: expect.stringContaining("XML"),
+    });
     expect(result.entries[3].reason).toContain("Spider");
+    expect(result.entries[5].reason).toContain("type: 4");
+    expect(result.entries[5].reason).toContain("需要外部运行器");
     expect(result.entries[8]).toMatchObject({ name: "电视", url: "https://repo.example/final/channels.m3u" });
     expect(result.warnings[0]).toContain("1 个重复");
+  });
+
+  it("normalizes at/format XML markers into form-saveable endpoints and handles ports explicitly", () => {
+    const xml = api + "at/xml/";
+    const formatApi = "https://format.example/api.php/provide/vod/";
+    const result = inspect({
+      sites: [
+        { name: "xml-path", type: 0, api: xml },
+        { name: "xml-query", type: 0, api: api + "?ac=list&at=xml" },
+        { name: "xml-format", type: 0, api: formatApi + "?ac=list&format=xml" },
+        { name: "port", type: 1, api: "https://port.example:8443/api.php/provide/vod/at/xml/" },
+        { name: "generic-xml", type: 0, api: "https://cms.example/vod.xml" },
+        { name: "plain-type0", type: 0, api },
+      ],
+    });
+    // The two forms for the same api host canonicalize to one URL and dedupe.
+    expect(result.entries.map(e => e.kind)).toEqual(["cms", "cms", "unsupported", "unsupported", "unsupported"]);
+    expect(result.entries[0]).toMatchObject({ name: "xml-path", url: xml, reason: expect.stringContaining("XML") });
+    expect(result.entries[1]).toMatchObject({
+      name: "xml-format",
+      url: formatApi + "at/xml/",
+      reason: expect.stringContaining("XML"),
+    });
+    expect(result.entries[2].reason).toContain("默认端口");
+    expect(result.entries[3].reason).toContain("/provide/vod/at/xml/");
+    expect(result.entries[4].reason).toContain("Type 0");
+    expect(result.warnings[0]).toContain("1 个重复");
+
+    const queryCases = [
+      [api + "?at=xml", "xml", xml],
+      [api + "?format=xml&ac=list&pg=2", "xml", xml],
+      [formatApi + "?format=json&ac=list", "json", formatApi],
+    ] as const;
+    for (const [input, format, expectedUrl] of queryCases) {
+      const endpoint = resolveCmsEndpoint(new URL(input));
+      expect(endpoint).toMatchObject({
+        format,
+        url: expect.objectContaining({ href: expectedUrl }),
+      });
+      expect(normalizeCatalogUrl(endpoint!.url.href)).toBe(expectedUrl);
+    }
+    expect(resolveCmsEndpoint(new URL(xml + "?at=json&ac=list"))).toBeNull();
+    expect(resolveCmsEndpoint(new URL("https://port.example:8443/api.php/provide/vod/at/xml/"))).toBeNull();
+    expect(inspectSource(api + "?format=xml&ac=list&token=secret")).toMatchObject({
+      format: "cms",
+      entries: [{ kind: "cms", url: xml, reason: expect.stringContaining("XML") }],
+    });
+    expect(JSON.stringify(inspectSource(api + "?format=xml&ac=list&token=secret"))).not.toContain("secret");
+    expect(inspectSource(api + "?format=json")).toMatchObject({
+      format: "cms",
+      entries: [{ kind: "cms", url: api, reason: expect.stringContaining("JSON") }],
+    });
+  });
+
+  it("describes Spider and script dependencies without downloading or executing them", () => {
+    const result = inspect({
+      sites: [
+        { name: "csp", type: 3, api: "csp_Demo" },
+        { name: "jar", type: 3, api: "https://deps.example/spider.jar" },
+        { name: "js", type: 1, api: "https://deps.example/helper.js" },
+        { name: "py", type: 1, api: "https://deps.example/helper.py" },
+        { name: "wrapped", type: 3, api: "https://deps.example/package.jpg;md5;secret" },
+      ],
+    });
+    expect(result.entries.every(entry => entry.kind === "unsupported" && entry.url === "")).toBe(true);
+    expect(result.entries.every(entry => entry.reason.includes("需要外部运行器"))).toBe(true);
+    expect(result.entries[0].reason).toContain("csp_");
+    expect(result.entries[1].reason).toContain(".jar");
+    expect(result.entries[1].reason).toContain("不能仅凭扩展名");
+    expect(result.entries[2].reason).toContain(".js");
+    expect(result.entries[3].reason).toContain(".py");
+    expect(result.entries[4].reason).toContain(";md5;");
+    expect(JSON.stringify(result)).not.toContain("deps.example");
+    expect(JSON.stringify(result)).not.toContain("secret");
+  });
+
+  it("reports a top-level TVBox spider wrapper as an external runtime dependency", () => {
+    const result = inspect({
+      spider: "https://deps.example/runner.jpg;md5;private-hash",
+      sites: [{ name: "main", type: 1, api }],
+    });
+    expect(result.format).toBe("tvbox");
+    expect(result.entries[0]).toMatchObject({ kind: "unsupported", name: "Spider 运行器", url: "" });
+    expect(result.entries[0].reason).toContain("需要外部运行器");
+    expect(result.entries[0].reason).toContain(";md5;");
+    expect(result.entries[1]).toMatchObject({ kind: "cms", name: "main" });
+    expect(JSON.stringify(result)).not.toContain("deps.example");
+    expect(JSON.stringify(result)).not.toContain("private-hash");
+    expect(inspect({ spider: "https://deps.example/runner.jpg;md5;private-hash" })).toMatchObject({
+      format: "tvbox",
+      entries: [{ kind: "unsupported", name: "Spider 运行器" }],
+    });
+    expect(() => inspect({
+      spider: "https://deps.example/runner.jar",
+      sites: Array.from({ length: 500 }, (_, i) => ({ type: 1, api: `${api}${i}/` })),
+    })).toThrow(/500/);
   });
 
   it("resolves one level of both warehouse formats, without fetching nested entries", () => {
@@ -62,6 +165,8 @@ describe("static subscription inspection", () => {
     expect(result.format).toBe("hpp");
     expect(result.entries[0]).toMatchObject({ kind: "hpp", name: "示例", url: "https://repo.example/final/plugins/hello.js" });
     expect(result.entries[0].reason).toContain("1.2.3");
+    expect(result.entries[0].reason).toContain("仅识别");
+    expect(result.entries[0].reason).not.toContain("需要外部运行器");
     expect(JSON.stringify(result)).not.toContain(item.code);
     expect(inspect({ plugins: [item] }).entries[0]).toMatchObject({ kind: "unsupported", url: "" });
   });
@@ -110,12 +215,15 @@ describe("static subscription inspection", () => {
     expect(() => inspectSource("export const meta = buildMeta();", base)).toThrow(HttpError);
   });
 
-  it("accepts a standalone JSON description or direct MacCMS endpoint", () => {
-    expect(inspectSource("\uFEFF " + api + "?format=json").entries[0]).toMatchObject({ kind: "cms", url: api + "?format=json" });
-    expect(inspect({ name: "自建", type: "cms", api: "https://cms.example/vod" })).toMatchObject({
-      format: "cms", entries: [{ kind: "cms", name: "自建", url: "https://cms.example/vod" }],
+  it("only offers fillable canonical MacCMS endpoints and strips non-contract queries", () => {
+    expect(inspectSource("\uFEFF " + api + "?format=json").entries[0]).toMatchObject({ kind: "cms", url: api });
+    const nonContract = inspect({ name: "自建", type: "cms", api: "https://cms.example/vod" });
+    expect(nonContract.entries[0]).toMatchObject({ kind: "unsupported", url: "" });
+    expect(nonContract.entries[0].reason).toContain("/provide/vod/");
+    expect(inspect({ name: "自建", type: "cms", api: api + "at/xml/" })).toMatchObject({
+      format: "cms",
+      entries: [{ kind: "cms", url: api + "at/xml/", reason: expect.stringContaining("XML") }],
     });
-    expect(inspect({ name: "自建", type: "cms", api: api + "at/xml/" }).entries[0].kind).toBe("unsupported");
     expect(() => inspectSource("https://cms.example/")).toThrow(HttpError);
   });
 
@@ -134,6 +242,7 @@ describe("static subscription inspection", () => {
     expect(() => inspect({ urls: ["list.json"] }, "http://source.example/")).toThrow(HttpError);
     expect(() => inspect({ urls: ["list.json"] }, "https://localhost/")).toThrow(HttpError);
     expect(() => inspectSource("https://127.1/api.php/provide/vod/")).toThrow(HttpError);
+    expect(() => inspectSource("https://cms.example:8443/api.php/provide/vod/at/xml/")).toThrow(HttpError);
   });
 
   it("previews M3U and TXT as single playlists, without emitting channel URLs", () => {

@@ -85,7 +85,7 @@ describe("动态点播源接入", () => {
 
     const dynamicFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") return new Response("{}", { status: 503 });
+      if (url.hostname === "cloudflare-dns.com") return Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] });
       if (url.hostname !== "cms.example") throw new Error("unexpected host " + url.hostname);
       return Response.json({
         page: 1,
@@ -143,12 +143,12 @@ describe("动态点播源接入", () => {
     expect(allowed(new URL("https://sub.cdn.example/video/seg.ts"))).toBe(false);
     expect(allowed(new URL("http://cdn.example/video/seg.ts"))).toBe(false);
     expect(allowed(new URL("https://cdn.example:8443/video/seg.ts"))).toBe(false);
-    await expect(mediaPolicy("xb", env)).rejects.toMatchObject({ status: 400 });
+    await expect(mediaPolicy("xb", env)).rejects.toMatchObject({ status: 404 });
 
     db.prepare("UPDATE vod_sources SET enabled = 0 WHERE id = 'xa'").run();
-    await expect(mediaPolicy("xa", env)).rejects.toMatchObject({ status: 400 });
+    await expect(mediaPolicy("xa", env)).rejects.toMatchObject({ status: 404 });
     await expect(vodRoutes(request("/api/vod?id=xa-7"), env, "/api/vod"))
-      .rejects.toMatchObject({ status: 400, code: "bad_vod" });
+      .rejects.toMatchObject({ status: 404, code: "bad_vod" });
   });
 
   it("隐藏的分级来源即使被外部写库也无法进入搜索或播放", async () => {
@@ -171,7 +171,7 @@ describe("动态点播源接入", () => {
     await expect(vodRoutes(request("/api/vod?q=test"), env, "/api/vod"))
       .rejects.toMatchObject({ status: 502, code: "vod_unavailable" });
     expect(fetchMock).not.toHaveBeenCalled();
-    await expect(mediaPolicy("xa", env)).rejects.toMatchObject({ status: 400 });
+    await expect(mediaPolicy("xa", env)).rejects.toMatchObject({ status: 404 });
   });
 });
 
@@ -197,7 +197,10 @@ describe("独立片源浏览", () => {
   it("在请求上游前拒绝停用源、受限源、跨源详情和非法参数",async()=>{
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
-    for(const query of ["source=xb","source=xc&q=x","source=zz","source=iq&source=xa",
+    for(const query of ["source=xb","source=xc&q=x","source=zz"]) {
+      await expect(read(query)).rejects.toMatchObject({status:404});
+    }
+    for(const query of ["source=iq&source=xa",
       "source=iq&id=xa-4","source=iq&relatedTo=xa-3","source=xa&category=0","category=2",
       "source=xa&page=201","source=xa&q=test&category=2"]) {
       await expect(read(query)).rejects.toMatchObject({status:400});
@@ -208,7 +211,7 @@ describe("独立片源浏览", () => {
     const calls:URL[]=[];
     vi.stubGlobal("fetch",async (input:RequestInfo|URL)=>{
       const u=new URL(String(input));
-      if(u.hostname==="cloudflare-dns.com")return Response.json({Answer:[]});
+      if(u.hostname==="cloudflare-dns.com")return Response.json({Answer:[{type:1,data:"93.184.216.34"}]});
       calls.push(u);
       if(u.searchParams.get("ac")==="list")return Response.json({class:[
         {type_id:101,type_name:"特别放映"},{type_id:102,type_name:"成人"},{type_id:103,type_pid:102,type_name:"其他"},
@@ -240,7 +243,7 @@ it("单源列表故障时保留可切换的分类", async () => {
   db.exec("DELETE FROM vod_disabled WHERE provider='iq'");
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
-    if(url.hostname==="cloudflare-dns.com") return Response.json({Answer:[]});
+    if(url.hostname==="cloudflare-dns.com") return Response.json({Answer:[{type:1,data:"93.184.216.34"}]});
     if(url.searchParams.get("ac")==="list") return Response.json({class:[{type_id:22,type_name:"纪录片"}]});
     return new Response(null,{status:503});
   });

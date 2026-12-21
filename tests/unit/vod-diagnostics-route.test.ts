@@ -131,6 +131,17 @@ describe("POST /api/admin/vod-sources/check", () => {
     });
   });
 
+  it("显式 XML 接口也会规范化后交给格式检测", async () => {
+    const xmlUrl = "https://cms.example/api.php/provide/vod/at/xml/";
+    const response = await call({ url: xmlUrl, keyword: "XML 测试" });
+    expect(response.status).toBe(200);
+    expect(checkVod).toHaveBeenCalledWith({
+      url: xmlUrl,
+      mediaHost: "",
+      keyword: "XML 测试",
+    });
+  });
+
   it("管理员明确提交媒体主机后才将规范化主机交给检测", async () => {
     const response = await call({
       url: "https://cms.example/api.php/provide/vod/",

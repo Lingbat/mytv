@@ -9,11 +9,13 @@ import {vodMetaRoutes} from "./routes/vod-meta";
 import {aiRoutes} from "./routes/ai";
 import {vodPeopleRoutes} from "./routes/vod-people";
 import {preferencesRoutes} from "./routes/preferences";
+import { privacyRoutes } from "./routes/privacy";
 import type { Env } from "./env";
 import { handleError, HttpError, assertSameOrigin } from "./lib/http";
 import { authRoutes } from "./routes/auth";
 import { adminUsersRoutes } from "./routes/admin-users";
 import { adminIntegrationsRoutes } from "./routes/admin-integrations";
+import { subscriptionsRoutes } from "./routes/subscriptions";
 import { sourcesRoutes } from "./routes/sources";
 import { liveRoutes } from "./routes/live";
 import { playbackRoutes } from "./routes/playback";
@@ -27,11 +29,13 @@ type RouteHandler = (
 
 const API_ROUTES: RouteHandler[] = [
   authRoutes,
+  privacyRoutes,
   remoteRoutes,
   epgRoutes,
   syncRoutes, healthRoutes,
   adminUsersRoutes,
   adminIntegrationsRoutes,
+  subscriptionsRoutes,
   vodDiagnostics,
   vodAdminRoutes,
   sourcesRoutes,

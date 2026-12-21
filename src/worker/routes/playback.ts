@@ -3,6 +3,7 @@ import {vodRow} from "./vod";
 import type { Env } from "../env";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
+import { requirePrivateGrant } from "../lib/privacy";
 import { getSettings } from "../lib/settings";
 import {
   assertDailyBudget,
@@ -30,6 +31,7 @@ interface PlayBody {
   channelId?: unknown;
   lineIndex?: unknown;
   leaseId?: unknown;
+  private?: unknown;
 }
 
 interface StopBody {
@@ -91,13 +93,20 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new HttpError(400, "invalid_request", "请求内容格式不正确");
   }
-  const { channelId, lineIndex: rawLineIndex, leaseId: rawLeaseId } = body;
+  const { channelId, lineIndex: rawLineIndex, leaseId: rawLeaseId, private: rawPrivate } = body;
   if (
     typeof channelId !== "string" ||
     !channelId ||
     channelId.length > MAX_CHANNEL_ID_LENGTH
   ) {
     throw new HttpError(400, "invalid_channel", "缺少有效的频道标识");
+  }
+  if (rawPrivate !== undefined && typeof rawPrivate !== "boolean") {
+    throw new HttpError(400, "invalid_private", "private 必须为布尔值");
+  }
+  const privateMode = rawPrivate === true;
+  if (privateMode && !channelId.startsWith("vod:")) {
+    throw new HttpError(400, "invalid_private_channel", "只有点播片源可以使用隐私专区");
   }
   const lineIndex = rawLineIndex === undefined || rawLineIndex === null ? 0 : rawLineIndex;
   if (typeof lineIndex !== "number" || !Number.isInteger(lineIndex) || lineIndex < 0) {
@@ -118,10 +127,14 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
   // The channel id is the opaque source_channels.id; never trust a URL here.
   // Validate it is live, enabled, and belongs to the source's active version.
   const vod=channelId.startsWith("vod:");
+  // Verify the live PIN grant before resolving/fetching any private VOD source.
+  // vodRow(..., privateMode) then enforces privateEnabled + adult/mixed, so a
+  // general source can never obtain a grant-bound token.
+  const grantId = privateMode ? await requirePrivateGrant(env, auth) : null;
   const [settings, usage, row] = await Promise.all([
     getSettings(env),
     getDailyUsage(env, auth.user.id, Date.now()),
-    vod ? vodRow(channelId,env) : env.DB.prepare(
+    vod ? vodRow(channelId,env,privateMode) : env.DB.prepare(
     `SELECT
        sc.id, sc.name, sc.version_id, sc.channel_index, sc.lines_json,
        s.type AS source_type, s.enabled AS source_enabled, s.active_version_id
@@ -248,6 +261,7 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     ttlMs: vod ? 6*TOP_TOKEN_TTL_MS : TOP_TOKEN_TTL_MS,
     kind: "top",
     resource,
+    ...(grantId ? { grantId } : {}),
     now,
   });
 

@@ -2,20 +2,34 @@
 // refresh, network failure or another tab saving a different item cannot erase it.
 const bytes = obj => new TextEncoder().encode(JSON.stringify(obj)).length;
 const keyOf = ({kind,id}) => kind + '/' + id;
+const isVodKind = kind => typeof kind === 'string' && kind.toLowerCase().startsWith('vod');
 const valid = ({kind,id,value,stamp}) =>
   typeof kind === 'string' && /^[A-Za-z][\w-]{0,31}$/.test(kind) &&
   typeof id === 'string' && id.length > 0 && id.length <= 512 && !id.includes('\0') &&
   (value === null || (value && value.id === id && bytes(value) <= 8192)) &&
   typeof stamp === 'string' && /^[01]\d{13}:[a-f0-9]{32}$/.test(stamp);
+// A permanent server rejection means those rows can never be accepted as-is.
+const isPermanentRejection = error => Boolean(error) &&
+  ((error.status === 403 && error.code === 'private_sync_forbidden') || error.status === 400);
 
 export async function openSync(api, userId, onAccountChanged) {
   if (!userId || typeof userId !== 'string') throw new Error('同步需要登录');
   const prefix = 'mytv.sync.v1.' + encodeURIComponent(userId) + '/';
+  const policyKey = 'mytv.sync.policy.v1.' + encodeURIComponent(userId);
   const path = '/api/sync?uid=' + encodeURIComponent(userId);
   const records = new Map(), listeners = new Set();
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,'0')).join('');
   let cursor = 0, offset = 0, latest = 0, closed = false;
-  let writing, pulling, timer;
+  let writing, pulling, timer, lastPolicy = null;
+  try {
+    const storedPolicy = localStorage.getItem(policyKey);
+    if (typeof storedPolicy === 'string' && storedPolicy) lastPolicy = storedPolicy;
+  } catch {}
+  function savePolicy(value) {
+    if (typeof value !== 'string' || !value || value === lastPolicy) return;
+    lastPolicy = value;
+    try { localStorage.setItem(policyKey, value); } catch {}
+  }
   function handleFailure(error) {
     // A revoked session or changed cookie must not leave another account's
     // cached history on screen. Network errors keep the offline queue intact.
@@ -61,6 +75,41 @@ export async function openSync(api, userId, onAccountChanged) {
       if (key?.startsWith(prefix)) restore(key,localStorage.getItem(key));
     }
   } catch {}
+  /**
+   * Revoke cached VOD records after the server reports filtered rows or a
+   * changed public-source policy. Clean rows are dropped from memory/storage;
+   * pending dirty edits are kept so the permanent-rejection path can discard
+   * only the poisoned ones. Live records are never touched.
+   */
+  function clearVodCache() {
+    const cleared = new Set();
+    for (const [key, entry] of [...records]) {
+      if (!isVodKind(entry.kind) || entry.dirty) continue;
+      records.delete(key);
+      try { localStorage.removeItem(prefix + key); } catch {}
+      cleared.add(entry.kind);
+    }
+    try {
+      const orphaned = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key?.startsWith(prefix)) continue;
+        const suffix = key.slice(prefix.length);
+        const kind = suffix.split('/')[0];
+        if (isVodKind(kind) && !records.has(suffix)) orphaned.push(key);
+      }
+      for (const key of orphaned) localStorage.removeItem(key);
+    } catch {}
+    return cleared;
+  }
+  function discard(entry) {
+    const key = keyOf(entry);
+    if (records.get(key) !== entry) return false;
+    records.delete(key);
+    try { localStorage.removeItem(prefix + key); } catch {}
+    notify(new Set([entry.kind]));
+    return true;
+  }
   function edit(kind,id,value,legacy=false) {
     if (closed || (legacy && records.has(keyOf({kind,id})))) return false;
     const now = Date.now() + offset;
@@ -74,11 +123,29 @@ export async function openSync(api, userId, onAccountChanged) {
   }
   async function pull() {
     const changed = new Set();
+    let resyncing = false;
     try {
-      do {
-        const result = await api(path + '&after=' + cursor,{redirectOn401:false});
+      while (!closed) {
+        const requestedAfter = cursor;
+        const result = await api(path + '&after=' + requestedAfter,{redirectOn401:false});
         if (closed || result.uid !== userId || !Array.isArray(result.rows)) return;
         if (Number.isSafeInteger(result.now)) offset = result.now - Date.now();
+        const policy = typeof result.policy === 'string' && result.policy ? result.policy : null;
+        const policyChanged = policy !== null && lastPolicy !== null && lastPolicy !== policy;
+        if ((result.reset === true || policyChanged) && !resyncing) {
+          const cleared = clearVodCache();
+          for (const kind of cleared) changed.add(kind);
+          notify(cleared);
+          cursor = 0;
+          resyncing = true;
+          if (policy !== null) savePolicy(policy);
+          // A tail response after a policy change is discarded: re-pull the
+          // complete visible snapshot from cursor 0. A response that already
+          // started at 0 is the fresh snapshot and can be applied directly.
+          if (requestedAfter !== 0) continue;
+        } else if (policy !== null) {
+          savePolicy(policy);
+        }
         for (const {rev,kind,id,stamp,value} of result.rows) {
           if (!Number.isSafeInteger(rev) || rev <= cursor) continue;
           cursor = rev;
@@ -91,8 +158,11 @@ export async function openSync(api, userId, onAccountChanged) {
           store(row);
           changed.add(kind);
         }
+        // `cursor` from the server covers hidden rows that were scanned after
+        // the last visible row, preventing the same reset on every refresh.
+        if (Number.isSafeInteger(result.cursor) && result.cursor > cursor) cursor = result.cursor;
         if (!result.more || !result.rows.length) break;
-      } while (!closed);
+      }
     } catch (error) { handleFailure(error); }
     finally { notify(changed); }
   }
@@ -100,9 +170,27 @@ export async function openSync(api, userId, onAccountChanged) {
     if (!closed && !pulling) pulling = pull().finally(()=>{pulling = null});
     return pulling || Promise.resolve();
   }
+  async function discardPoison(batch) {
+    if (batch.length === 1) { discard(batch[0]); return; }
+    // Isolate the permanently rejected rows without dropping valid peer edits
+    // in the same batch. Both restricted and unknown ids fail with the same
+    // 403, so this retry cannot distinguish them.
+    for (const entry of batch) {
+      if (records.get(keyOf(entry)) !== entry) continue;
+      try {
+        const reply = await api(path,{method:'POST',body:[entry],redirectOn401:false,keepalive:true});
+        if (reply.uid !== userId || reply.accepted?.length !== 1) continue;
+        if (reply.accepted[0]) store({...entry,dirty:false});
+        else discard(entry);
+      } catch (error) {
+        if (isPermanentRejection(error)) discard(entry);
+        else throw error;
+      }
+    }
+  }
   async function send() {
     try {
-      do {
+      while (!closed) {
         const batch = [];
         let size = 2;
         for (const row of records.values()) {
@@ -112,7 +200,16 @@ export async function openSync(api, userId, onAccountChanged) {
           batch.push(row);
         }
         if (!batch.length) return;
-        const reply = await api(path,{method:'POST',body:batch,redirectOn401:false,keepalive:true});
+        let reply;
+        try {
+          reply = await api(path,{method:'POST',body:batch,redirectOn401:false,keepalive:true});
+        } catch (error) {
+          if (isPermanentRejection(error)) {
+            await discardPoison(batch);
+            continue;
+          }
+          throw error;
+        }
         if (reply.uid !== userId || reply.accepted?.length !== batch.length) return;
         let conflict = false;
         batch.forEach((entry,i)=>{
@@ -126,7 +223,7 @@ export async function openSync(api, userId, onAccountChanged) {
           await refresh();
           if (batch.some(e=>records.get(keyOf(e)) === e)) return;
         }
-      } while (!closed);
+      }
     } catch (error) { handleFailure(error); }
   }
   function flush() {

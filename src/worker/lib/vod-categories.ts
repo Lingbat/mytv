@@ -1,4 +1,6 @@
+import { HttpError } from "./http";
 import { safeFetchText } from "./safe-fetch";
+import { fetchXmlCatalogue, isXmlCatalogUrl } from "./xml-catalog";
 
 const CATEGORY_TIMEOUT_MS = 4_000;
 const CATEGORY_MAX_BYTES = 1024 * 1024;
@@ -83,13 +85,16 @@ function parseNode(value: unknown): RawCategory | null {
 }
 
 /**
- * Read the native category list from a MacCMS `?ac=list` response.
+ * Read the native category list from a MacCMS `?ac=list` response. Explicit
+ * XML endpoints use the bounded XML collector and go through the same parent
+ * graph and restricted-category filtering as JSON responses.
  *
- * Every valid row participates in the parent graph before filtering. A
- * restricted label therefore excludes its descendants even when another row
- * reuses the same ID with a harmless name or a different parent.
+ * Every valid row participates in the parent graph before filtering. In normal
+ * browsing a restricted label therefore excludes its descendants even when
+ * another row reuses the same ID with a harmless name or a different parent.
+ * The private section opts in explicitly after a live PIN grant is verified.
  */
-export async function readCategories(base: string): Promise<Array<{
+export async function readCategories(base: string, allowRestricted = false): Promise<Array<{
   id: string;
   name: string;
   parentId: string;
@@ -100,30 +105,49 @@ export async function readCategories(base: string): Promise<Array<{
   } catch {
     return [];
   }
-  endpoint.searchParams.set("ac", "list");
-  endpoint.hash = "";
 
-  const fetched = await safeFetchText(endpoint.toString(), {
-    httpsOnly: true,
-    timeoutMs: CATEGORY_TIMEOUT_MS,
-    maxRedirects: 0,
-    maxBytes: CATEGORY_MAX_BYTES,
-  });
+  let rows: unknown[];
+  if (isXmlCatalogUrl(endpoint)) {
+    try {
+      const parsed = await fetchXmlCatalogue(base, { ac: "list" }, { timeoutMs: CATEGORY_TIMEOUT_MS });
+      rows = parsed.categories.map((item) => ({
+        type_id: item.id,
+        type_name: item.name,
+        ...(item.parentId ? { type_pid: item.parentId } : {}),
+      }));
+    } catch (error) {
+      // Match the JSON path: a structurally invalid catalogue yields no
+      // categories, while transport and size failures stay visible to callers.
+      if (error instanceof HttpError && error.status === 422) return [];
+      throw error;
+    }
+  } else {
+    endpoint.searchParams.set("ac", "list");
+    endpoint.hash = "";
 
-  let payload: unknown;
-  try {
-    payload = JSON.parse(fetched.text.replace(/^\uFEFF/, ""));
-  } catch {
-    return [];
+    const fetched = await safeFetchText(endpoint.toString(), {
+      httpsOnly: true,
+      timeoutMs: CATEGORY_TIMEOUT_MS,
+      maxRedirects: 0,
+      maxBytes: CATEGORY_MAX_BYTES,
+    });
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(fetched.text.replace(/^\uFEFF/, ""));
+    } catch {
+      return [];
+    }
+    rows = categoryRows(payload);
   }
 
   const nodes = new Map<string, CategoryNode>();
   const excluded = new Set<string>();
 
-  for (const raw of categoryRows(payload)) {
+  for (const raw of rows) {
     const parsed = parseNode(raw);
     if (!parsed) continue;
-    if (parsed.excluded) excluded.add(parsed.id);
+    if (!allowRestricted && parsed.excluded) excluded.add(parsed.id);
     const existing = nodes.get(parsed.id);
     if (existing) {
       if (parsed.parentId) existing.parentIds.add(parsed.parentId);

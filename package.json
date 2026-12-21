@@ -1,6 +1,6 @@
 {
   "name": "mytv-cloudflare-live",
-  "version": "0.8.1",
+  "version": "0.8.3",
   "private": true,
   "type": "module",
   "description": "Private live-TV and VOD web app on Cloudflare Pages with a same-origin HLS relay.",
@@ -22,7 +22,9 @@
     "default:generate": "node scripts/generate-default-source.mjs"
   },
   "dependencies": {
-    "hls.js": "1.7.5"
+    "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
+    "hls.js": "1.7.5",
+    "quickjs-emscripten-core": "0.32.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261217.1",

@@ -14,6 +14,8 @@ export interface DynamicSource {
   mediaHost: string;
   rating: SourceRating;
   enabled: boolean;
+  /** True only for adult/mixed sources opted into the PIN section. */
+  privateEnabled: boolean;
 }
 
 export interface DynamicSourceInput {
@@ -26,6 +28,7 @@ export interface DynamicSourceInput {
 export interface VodSourcePatch {
   rating?: SourceRating;
   enabled?: boolean;
+  privateEnabled?: boolean;
 }
 
 export const MAX_DYNAMIC_SOURCES = 20;
@@ -40,7 +43,7 @@ const PUBLIC_SUFFIXES = new Set([
   "co.jp", "ne.jp", "or.jp",
   "com.br", "com.tw", "com.hk", "com.sg",
 ]);
-const MAC_CMS_PATH = /\/provide\/vod(?:\/at\/json)?\/?$/;
+const MAC_CMS_PATH = /\/provide\/vod(?:\/at\/(?:json|xml))?\/?$/i;
 const IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const DNS_NAME = /^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -56,6 +59,37 @@ function missingTable(error: unknown): boolean {
   return /no such table:[\s\S]*\bvod_sources\b/i.test(
     error instanceof Error ? error.message : String(error),
   );
+}
+
+function missingPrivateTable(error: unknown): boolean {
+  return /no such table:[\s\S]*\bprivate_vod_sources\b/i.test(
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+async function privateSourceState(env: Env): Promise<{ available: boolean; ids: Set<string> }> {
+  try {
+    const result = await env.DB.prepare(
+      "SELECT source_id FROM private_vod_sources",
+    ).all<{ source_id: string }>();
+    return {
+      available: true,
+      ids: new Set(
+        (result.results ?? [])
+          .map(row => row.source_id)
+          .filter((value): value is string => typeof value === "string" && /^[xyz][a-z]$/.test(value)),
+      ),
+    };
+  } catch (error) {
+    // Migration 0009 owns this table. Older databases behave as having no
+    // private sources until the migration is applied.
+    if (missingPrivateTable(error)) return { available: false, ids: new Set() };
+    throw error;
+  }
+}
+
+async function privateSourceIds(env: Env): Promise<Set<string>> {
+  return (await privateSourceState(env)).ids;
 }
 
 export function normalizeVodSourceName(value: unknown): string {
@@ -78,12 +112,13 @@ export function normalizeRating(value: unknown, fallback?: SourceRating): Source
 }
 
 /**
- * Validate and canonicalize a MacCMS JSON base endpoint. Admin input cannot
- * smuggle queries, fragments, credentials, alternate ports or XML paths.
+ * Validate and canonicalize a MacCMS JSON/XML base endpoint. Admin input cannot
+ * smuggle queries, fragments, credentials, alternate ports or arbitrary paths.
+ * XML is accepted only through the explicit /at/xml/ path form.
  */
 export function normalizeCatalogUrl(value: unknown): string {
   if (typeof value !== "string" || !value.trim()) {
-    throw invalid("请填写 MacCMS JSON 点播接口地址", "invalid_vod_source_url");
+    throw invalid("请填写 MacCMS JSON 或 XML 点播接口地址", "invalid_vod_source_url");
   }
   const raw = value.trim();
   if (raw.length > 4096 || /[\u0000-\u0020\u007f-\u009f?#\\]/.test(raw)) {
@@ -103,7 +138,7 @@ export function normalizeCatalogUrl(value: unknown): string {
     throw invalid("点播源接口只接受 HTTPS 默认端口", "invalid_vod_source_url");
   }
   if (!MAC_CMS_PATH.test(parsed.pathname)) {
-    throw invalid("请填写以 MacCMS /provide/vod/ 结尾的 JSON 基础接口", "invalid_vod_source_url");
+    throw invalid("请填写以 MacCMS /provide/vod/ 或显式 /at/xml/、/at/json/ 结尾的基础接口", "invalid_vod_source_url");
   }
   if (parsed.hostname.endsWith(".")) parsed.hostname = parsed.hostname.replace(/\.$/, "");
   if (!parsed.pathname.endsWith("/")) parsed.pathname += "/";
@@ -172,7 +207,7 @@ export function catalogUrlKey(raw: string): string {
   url.hash = "";
   url.search = "";
   if (url.hostname.endsWith(".")) url.hostname = url.hostname.replace(/\.$/, "");
-  return (url.origin + url.pathname.replace(/\/+$/, "").replace(/\/at\/json$/, "")).toLowerCase();
+  return (url.origin + url.pathname.replace(/\/+$/, "").replace(/\/at\/(?:json|xml)$/i, "")).toLowerCase();
 }
 
 const BUILTIN_KEYS = new Set(BUILTIN_VOD_ENDPOINTS.map(url => catalogUrlKey(url)));
@@ -186,7 +221,7 @@ type DynamicRow = {
   enabled: number;
 };
 
-function toDynamic(row: DynamicRow): DynamicSource {
+function toDynamic(row: DynamicRow, privateEnabled = false): DynamicSource {
   const rating = isRating(row.rating) ? row.rating : "unknown";
   return {
     id: row.id,
@@ -195,6 +230,7 @@ function toDynamic(row: DynamicRow): DynamicSource {
     mediaHost: row.media_host,
     rating,
     enabled: Number(row.enabled) === 1 && rating === "general",
+    privateEnabled: Boolean(privateEnabled) && (rating === "adult" || rating === "mixed"),
   };
 }
 
@@ -205,7 +241,9 @@ export async function listDynamic(env: Env): Promise<DynamicSource[]> {
       `SELECT id, name, url, media_host, rating, enabled
        FROM vod_sources ORDER BY created_at ASC, id ASC`,
     ).all<DynamicRow>();
-    return result.results.map(toDynamic);
+    if (!result.results?.length) return [];
+    const privateIds = await privateSourceIds(env);
+    return result.results.map(row => toDynamic(row, privateIds.has(row.id)));
   } catch (error) {
     if (missingTable(error)) return [];
     throw error;
@@ -219,7 +257,9 @@ export async function getDynamic(env: Env, id: string): Promise<DynamicSource | 
       `SELECT id, name, url, media_host, rating, enabled
        FROM vod_sources WHERE id = ? LIMIT 1`,
     ).bind(id).first<DynamicRow>();
-    return row ? toDynamic(row) : null;
+    if (!row) return null;
+    const privateIds = await privateSourceIds(env);
+    return toDynamic(row, privateIds.has(id));
   } catch (error) {
     if (missingTable(error)) return null;
     throw error;
@@ -277,6 +317,7 @@ export async function createDynamic(env: Env, input: DynamicSourceInput): Promis
         mediaHost: input.mediaHost,
         rating: input.rating,
         enabled: false,
+        privateEnabled: false,
       };
     } catch (error) {
       if (error instanceof HttpError) throw error;
@@ -301,20 +342,108 @@ export async function patchDynamic(
 ): Promise<DynamicSource> {
   const current = await getDynamic(env, id);
   if (!current) throw new HttpError(404, "vod_source_not_found", "点播源不存在");
-  const rating = patch.rating ?? current.rating;
+  if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+    throw invalid("enabled 必须为布尔值", "invalid_enabled");
+  }
+  if (patch.privateEnabled !== undefined && typeof patch.privateEnabled !== "boolean") {
+    throw invalid("privateEnabled 必须为布尔值", "invalid_private_enabled");
+  }
+  const rating = patch.rating === undefined
+    ? current.rating
+    : normalizeRating(patch.rating);
+  const ratingChanged = rating !== current.rating;
   if (patch.enabled === true && rating !== "general") {
-    throw invalid("非普通分级来源在 PIN 与隐私隔离完成前不能启用", "vod_source_not_general");
+    throw invalid("非普通分级来源不能通过普通启用开关开放", "vod_source_not_general");
+  }
+  const privateAllowed = rating === "adult" || rating === "mixed";
+  if (patch.privateEnabled === true && !privateAllowed) {
+    throw invalid("只有 adult 或 mixed 分级来源可以加入隐私专区", "vod_source_not_private");
   }
   const enabled = rating === "general"
     ? (patch.enabled === undefined ? current.enabled : patch.enabled)
     : false;
-  const result = await env.DB.prepare(
+  // Any rating change clears the previous opt-in unless the same request
+  // explicitly opts the new restricted rating back in.
+  const privateEnabled = patch.privateEnabled !== undefined
+    ? patch.privateEnabled && privateAllowed
+    : ratingChanged ? false : current.privateEnabled === true;
+  const privateState = await privateSourceState(env);
+  if (privateEnabled && !privateState.available) {
+    throw new HttpError(503, "vod_registry_unavailable", "隐私专区数据表尚未迁移，请先完成数据库升级");
+  }
+
+  const now = Date.now();
+  const oldEnabled = current.enabled ? 1 : 0;
+  const newEnabled = enabled ? 1 : 0;
+  const update = env.DB.prepare(
     `UPDATE vod_sources
      SET rating = ?, enabled = ?, updated_at = ?
      WHERE id = ? AND rating = ? AND enabled = ?`,
-  ).bind(rating, enabled ? 1 : 0, Date.now(), id, current.rating, Number(current.enabled)).run();
-  if (!result.meta.changes) {
-    throw new HttpError(409, "vod_source_changed", "来源状态已改变，请刷新后再操作");
+  ).bind(rating, newEnabled, now, id, current.rating, oldEnabled);
+
+  let results: D1Result<unknown>[];
+  try {
+    if (!privateState.available) {
+      // Legacy DB without 0009: only vod_sources exists, so the conditional
+      // single UPDATE is already atomic.
+      results = [await update.run()];
+    } else if (privateEnabled) {
+      // Enabling: first move the row into the restricted state, then only mark
+      // it private if the optimistic UPDATE produced exactly this row state.
+      const mark = env.DB.prepare(
+        `INSERT OR IGNORE INTO private_vod_sources (source_id)
+         SELECT ? WHERE EXISTS (
+           SELECT 1 FROM vod_sources
+            WHERE id = ? AND rating = ? AND enabled = ? AND updated_at = ?
+         )`,
+      ).bind(id, id, rating, newEnabled, now);
+      results = await env.DB.batch([update, mark]);
+      if (Number(results[0]?.meta?.changes ?? 0) === 0) {
+        throw new HttpError(409, "vod_source_changed", "来源状态已改变，请刷新后再操作");
+      }
+    } else {
+      // Revoking / changing away / disabling: revoke the private marker FIRST,
+      // then switch the source row. In D1 batch both statements are one atomic
+      // transaction; if a caller/mock applies them sequentially a failure can
+      // only fail closed (no private marker, no newly public row).
+      const revoke = env.DB.prepare(
+        `DELETE FROM private_vod_sources
+          WHERE source_id = ?
+            AND EXISTS (
+              SELECT 1 FROM vod_sources
+               WHERE id = ? AND rating = ? AND enabled = ?
+            )`,
+      ).bind(id, id, current.rating, oldEnabled);
+      results = await env.DB.batch([revoke, update]);
+      if (Number(results[1]?.meta?.changes ?? 0) === 0) {
+        throw new HttpError(409, "vod_source_changed", "来源状态已改变，请刷新后再操作");
+      }
+    }
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    if (missingPrivateTable(error)) {
+      if (privateEnabled) {
+        throw new HttpError(503, "vod_registry_unavailable", "隐私专区数据表尚未迁移，请先完成数据库升级");
+      }
+      // The legacy fallback above normally prevents this; keep a single
+      // atomic UPDATE for a table that vanished between the probe and batch.
+      const fallback = await update.run();
+      if (Number(fallback.meta?.changes ?? 0) === 0) {
+        throw new HttpError(409, "vod_source_changed", "来源状态已改变，请刷新后再操作");
+      }
+      results = [fallback];
+    } else {
+      throw error;
+    }
   }
-  return { ...current, rating, enabled };
+
+  return {
+    id: current.id,
+    name: current.name,
+    url: current.url,
+    mediaHost: current.mediaHost,
+    rating,
+    enabled,
+    privateEnabled,
+  };
 }

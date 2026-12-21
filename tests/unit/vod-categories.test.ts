@@ -177,6 +177,25 @@ describe("readCategories", () => {
     ]);
   });
 
+  it("only includes restricted categories when the caller explicitly opts in", async () => {
+    mocks.safeFetchText.mockResolvedValue(reply({
+      class: [
+        { type_id: 1, type_name: "电影", type_pid: 0 },
+        { type_id: 2, type_name: "成人", type_pid: 0 },
+        { type_id: 3, type_name: "其他", type_pid: 2 },
+      ],
+    }));
+
+    await expect(readCategories(API)).resolves.toEqual([
+      { id: "1", name: "电影", parentId: "" },
+    ]);
+    await expect(readCategories(API, true)).resolves.toEqual([
+      { id: "1", name: "电影", parentId: "" },
+      { id: "2", name: "成人", parentId: "" },
+      { id: "3", name: "其他", parentId: "2" },
+    ]);
+  });
+
   it.each([
     ["restricted row before a benign duplicate", [
       { type_id: 1, type_name: "成人", type_pid: 0 },
@@ -256,6 +275,47 @@ describe("readCategories", () => {
     });
 
     await expect(readCategories(API)).resolves.toEqual([{ id: "1", name: "电影", parentId: "" }]);
+  });
+
+  it("collects explicit XML categories with the bounded collector and keeps private opt-in filtering", async () => {
+    const xmlApi = API + "at/xml/";
+    const xml = `<rss name="XML 分类"><class><ty id="1" pid="0">电影</ty><ty id="2" pid="1">动作</ty><ty id="3" pid="0">成人</ty><ty id="4" pid="3">其他</ty></class></rss>`;
+    mocks.safeFetchText.mockResolvedValue({ text: xml, finalUrl: xmlApi });
+
+    await expect(readCategories(xmlApi)).resolves.toEqual([
+      { id: "1", name: "电影", parentId: "" },
+      { id: "2", name: "动作", parentId: "1" },
+    ]);
+    const [url, options] = mocks.safeFetchText.mock.calls[0];
+    const requested = new URL(url);
+    expect(requested.pathname).toBe("/api.php/provide/vod/at/xml/");
+    expect(requested.searchParams.get("ac")).toBe("list");
+    expect(options).toEqual({
+      httpsOnly: true,
+      timeoutMs: 4000,
+      maxRedirects: 0,
+      maxBytes: 1024 * 1024,
+    });
+
+    mocks.safeFetchText.mockResolvedValue({ text: xml, finalUrl: xmlApi });
+    await expect(readCategories(xmlApi, true)).resolves.toEqual([
+      { id: "1", name: "电影", parentId: "" },
+      { id: "2", name: "动作", parentId: "1" },
+      { id: "3", name: "成人", parentId: "" },
+      { id: "4", name: "其他", parentId: "3" },
+    ]);
+  });
+
+  it("returns [] for malformed XML while keeping transport errors visible", async () => {
+    const xmlApi = API + "at/xml/";
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<rss><list><video><name>broken</video></list></rss>`,
+      finalUrl: xmlApi,
+    });
+    await expect(readCategories(xmlApi)).resolves.toEqual([]);
+
+    mocks.safeFetchText.mockRejectedValue(new Error("xml upstream unavailable"));
+    await expect(readCategories(xmlApi)).rejects.toMatchObject({ status: 502, code: "xml_fetch_failed" });
   });
 
   it("returns [] for an invalid base URL without issuing a request", async () => {

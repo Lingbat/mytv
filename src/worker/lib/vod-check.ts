@@ -1,3 +1,4 @@
+import { parseCms } from "./cms-format";
 import { HttpError } from "./http";
 import { safeFetchSample, safeFetchText, validateSourceUrl } from "./safe-fetch";
 
@@ -95,20 +96,13 @@ async function fetchCmsRows(url: string): Promise<CmsRow[]> {
   const text = result.text.replace(/^\uFEFF/, "").trimStart();
   if (!text) throw new CheckFailure("MacCMS 返回了空内容");
   if (/^(?:<!doctype\s+html|<html\b)/i.test(text)) {
-    throw new CheckFailure("上游返回了 HTML 网页，不是 MacCMS JSON");
+    throw new CheckFailure("上游返回了 HTML 网页，不是 MacCMS");
   }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    return parseCms(text).list;
   } catch {
-    throw new CheckFailure("上游返回的不是合法 MacCMS JSON");
+    throw new CheckFailure("上游返回的不是合法 MacCMS JSON 或 XML");
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new CheckFailure("MacCMS 响应结构不正确");
-  }
-  const list = (parsed as { list?: unknown }).list;
-  if (!Array.isArray(list)) throw new CheckFailure("MacCMS 响应缺少影片列表");
-  return list.filter((row): row is CmsRow => !!row && typeof row === "object" && !Array.isArray(row));
 }
 
 function rowId(row: CmsRow): string | null {
