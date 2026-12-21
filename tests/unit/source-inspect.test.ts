@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { inspectSource } from "../../src/worker/lib/source-inspect";
+import { inspectionUrl, inspectSource } from "../../src/worker/lib/source-inspect";
 import { HttpError } from "../../src/worker/lib/http";
 
 const base = "https://repo.example/final/index.json?session=abc";
@@ -66,6 +66,50 @@ describe("static subscription inspection", () => {
     expect(inspect({ plugins: [item] }).entries[0]).toMatchObject({ kind: "unsupported", url: "" });
   });
 
+  it("reads HGhub top-level plugin indexes and normalizes GitHub blob files to Raw", () => {
+    const index = [
+      { id: "demo", file: "./plugins/demo.js", name: "演示", version: "1.0.2", enabled: false, mature: true },
+      { id: "blob", file: "https://github.com/example/hghub/blob/main/plugins/blob.js", name: "Blob", version: "2.0.0" },
+      { id: "missing", file: "not-a-plugin.txt", name: "忽略" },
+    ];
+    const result = inspectSource(JSON.stringify(index), base);
+    expect(result).toMatchObject({
+      format: "hpp",
+      name: "HGhub 插件索引",
+      entries: [
+        {
+          kind: "hpp", id: "demo", name: "演示", enabled: false, mature: true,
+          url: "https://repo.example/final/plugins/demo.js", reason: expect.stringContaining("1.0.2"),
+        },
+        {
+          kind: "hpp", id: "blob", name: "Blob",
+          url: "https://raw.githubusercontent.com/example/hghub/main/plugins/blob.js",
+        },
+        { kind: "unsupported", name: "忽略", url: "" },
+      ],
+    });
+    expect(() => inspectSource(JSON.stringify(Array.from({ length: 501 }, (_, i) => (
+      { id: `p${i}`, file: `${i}.js`, version: "1" }
+    ))))).toThrow(/500/);
+    expect(inspectionUrl(new URL("https://github.com/example/hghub/blob/main/plugins/porna91.js?tab=raw")).href)
+      .toBe("https://raw.githubusercontent.com/example/hghub/main/plugins/porna91.js");
+    expect(inspectionUrl(new URL("https://raw.githubusercontent.com/example/hghub/main/plugins/a.js")).href)
+      .toBe("https://raw.githubusercontent.com/example/hghub/main/plugins/a.js");
+    expect(() => inspectionUrl(new URL("https://github.com/example/hghub"))).toThrow(/GitHub/);
+  });
+
+  it("returns only declared metadata for one HGhub plugin and rejects HTML or unknown scripts", () => {
+    const plugin = `export const meta = { id: 'porna91', name: '91Porna', version: '1.0.2', mature: true, enabled: false };
+      export default function () { throw new Error('must never execute'); }`;
+    expect(inspectSource(plugin, "https://raw.githubusercontent.com/example/hghub/main/plugins/porna91.js"))
+      .toMatchObject({
+        format: "hpp", singlePlugin: true, name: "91Porna", warnings: [],
+        entries: [{ kind: "hpp", id: "porna91", mature: true, enabled: false, url: "https://raw.githubusercontent.com/example/hghub/main/plugins/porna91.js" }],
+      });
+    expect(() => inspectSource("<!DOCTYPE html><html><body>GitHub page</body></html>", base)).toThrow(/HTML/);
+    expect(() => inspectSource("export const meta = buildMeta();", base)).toThrow(HttpError);
+  });
+
   it("accepts a standalone JSON description or direct MacCMS endpoint", () => {
     expect(inspectSource("\uFEFF " + api + "?format=json").entries[0]).toMatchObject({ kind: "cms", url: api + "?format=json" });
     expect(inspect({ name: "自建", type: "cms", api: "https://cms.example/vod" })).toMatchObject({
@@ -128,5 +172,26 @@ describe("直播目录边界", () => {
   it.each(["TARGETDURATION", "MEDIA-SEQUENCE", "STREAM-INF"])("rejects HLS %s as channel list", tag => {
     expect(() => inspectSource("#EXTM3U\n#EXT-X-" + tag + ":6\n#EXTINF:6,\nhttps://cdn.example/01.ts"))
       .toThrow(/单条 HLS/);
+  });
+});
+
+describe("HPP files and indexes", () => {
+  it("reads a single script as metadata only", () => {
+    const js = "export const meta={id:'demo',version:'1',name:'Demo',mature:true}; throw Error('private body')";
+    const result = inspectSource(js);
+    expect(result).toMatchObject({ format: "hpp", singlePlugin: true,
+      entries: [{ kind: "hpp", url: "", id: "demo", name: "Demo", mature: true }] });
+    expect(JSON.stringify(result)).not.toContain("private body");
+    expect(inspectSource(js, base).entries[0].url).toBe(base);
+    expect(() => inspectSource("channel,https://one.example/live", "https://repo.example/not-hpp.js")).toThrow(/meta/);
+  });
+  it("preserves index metadata and handles mixed rows without forwarding untrusted fields", () => {
+    const row = { id: "demo", file: "demo.js", version: "1", enabled: false, mature: true };
+    const result = inspect([row, row, null, { ...row, file: "http://localhost/file.js" }], base);
+    expect(result.entries.map(e => e.kind)).toEqual(["hpp", "unsupported", "unsupported"]);
+    expect(result.entries[0]).toMatchObject({ id: "demo", enabled: false, mature: true, url: "https://repo.example/final/demo.js" });
+    expect(inspect([row]).entries[0].reason).toContain("相对路径");
+    expect(() => inspect(Array(501).fill(row))).toThrow(/500/);
+    expect(() => inspect([{ file: "movie.mp4" }])).toThrow(/订阅结构/);
   });
 });

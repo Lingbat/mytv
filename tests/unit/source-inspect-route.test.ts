@@ -89,6 +89,26 @@ describe("POST /api/admin/sources/inspect", () => {
     }
   });
 
+  it("converts a GitHub blob plugin page to Raw and returns read-only metadata", async () => {
+    const blob = "https://github.com/leizhicheng00000/hghub-multi-source/blob/main/plugins/porna91.js";
+    const raw = "https://raw.githubusercontent.com/leizhicheng00000/hghub-multi-source/main/plugins/porna91.js";
+    const plugin = "export const meta = { id: 'porna91', name: '91Porna', version: '1.0.2', mature: true };";
+    vi.mocked(fetch).mockImplementation(async input => {
+      const url = String(input);
+      if (url.startsWith("https://cloudflare-dns.com/")) return new Response("{}", { status: 503 });
+      return new Response(plugin, { status: 200, headers: { "content-type": "text/javascript" } });
+    });
+    const response = await run({ ...remote, remoteUrl: blob });
+    expect(await response?.json()).toMatchObject({
+      format: "hpp", singlePlugin: true, name: "91Porna", rawUrl: raw,
+      entries: [{ kind: "hpp", id: "porna91", mature: true, url: raw, reason: expect.stringContaining("1.0.2") }],
+      warnings: [expect.stringContaining("Raw")],
+    });
+    const requested = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    expect(requested).toContain(raw);
+    expect(requested).not.toContain(blob);
+  });
+
   it("rejects incorrect payload types, non-HTTPS URLs and restricted addresses", async () => {
     for (const input of [
       { inputKind: "upload", text: "unused" },
@@ -125,5 +145,30 @@ describe("safeFetchText HTTPS policy", () => {
     await expect(safeFetchText(url, { httpsOnly: true })).rejects.toMatchObject({ code: "unsafe_source_url" });
     await expect(safeFetchText(url)).resolves.toMatchObject({ finalUrl: url, text: "content" });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("GitHub HPP preview", () => {
+  const page = "https://github.com/example/media/blob/main/plugins/";
+  const raw = "https://raw.githubusercontent.com/example/media/main/plugins/";
+  it("converts the file page, drops page parameters, then resolves the index without reading child scripts", async () => {
+    const calls: string[] = [];
+    vi.mocked(fetch).mockImplementation(async input => {
+      const url = String(input);
+      if (url.startsWith("https://cloudflare-dns.com/")) return Response.json({ Answer: [] });
+      calls.push(url);
+      return Response.json([{ id: "demo", name: "Demo", file: "demo.js", enabled: false, mature: true }]);
+    });
+    const response = await run({ ...remote, remoteUrl: page + "_index.json?plain=1#L8" });
+    expect(calls).toEqual([raw + "_index.json"]);
+    expect(await response?.json()).toMatchObject({
+      format: "hpp", rawUrl: raw + "_index.json",
+      entries: [{ id: "demo", kind: "hpp", url: raw + "demo.js", enabled: false, mature: true }],
+    });
+  });
+  it("explains repository links and rejects credentials before any request", async () => {
+    await expect(run({ ...remote, remoteUrl: "https://github.com/example/media/tree/main" })).rejects.toThrow(/具体文件/);
+    await expect(run({ ...remote, remoteUrl: page.replace("github.com", "user@github.com") })).rejects.toMatchObject({ status: 400 });
+    expect(fetch).not.toHaveBeenCalled();
   });
 });

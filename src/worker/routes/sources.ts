@@ -5,7 +5,7 @@ import { HttpError, json, readJson } from "../lib/http";
 import { countGroups, parsePlaylist } from "../lib/playlist";
 import { safeFetchText, validateSourceUrl } from "../lib/safe-fetch";
 import { requireAdmin, requireCsrf } from "../lib/session";
-import { inspectSource, isCmsEndpoint } from "../lib/source-inspect";
+import { inspectionUrl, inspectSource, isCmsEndpoint } from "../lib/source-inspect";
 import {
   createSourceWithVersion,
   ensureDefaultSource,
@@ -168,10 +168,16 @@ async function handleInspect(request: Request): Promise<Response> {
   if (body.inputKind !== "url" || typeof body.remoteUrl !== "string") {
     throw new HttpError(400, "invalid_field", "请提供订阅网址或文本");
   }
-  const target = validateSourceUrl(body.remoteUrl);
+  const original = validateSourceUrl(body.remoteUrl);
+  const target = inspectionUrl(original);
   if (isCmsEndpoint(target)) return json(inspectSource(target.href));
   const { text, finalUrl } = await safeFetchText(target.href, { httpsOnly: true });
-  return json(inspectSource(text, finalUrl));
+  const result = inspectSource(text, finalUrl);
+  if (target !== original) {
+    result.rawUrl = target.href;
+    result.warnings.unshift("已将 GitHub 文件页面转换为 Raw 原文地址");
+  }
+  return json(result);
 }
 
 async function handlePreview(request: Request): Promise<Response> {

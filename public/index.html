@@ -371,15 +371,15 @@
         <div class="card-head">
           <div>
             <h3 class="card-title" id="inspect-title">订阅分析</h3>
-            <p class="section-sub">识别 TVBox、影视仓、HGhub 插件清单、MacCMS 和直播列表。只读取你提交的这一层，不执行插件，也不自动保存。</p>
+            <p class="section-sub">识别 TVBox、影视仓、HGhub 插件清单与单插件、MacCMS 和直播列表。只读预览，不执行脚本，也不安装或保存插件。</p>
           </div>
           <span class="badge badge-muted">只读</span>
         </div>
         <form id="inspect-form" autocomplete="off">
           <div class="field">
             <label for="inspect-input">订阅地址或内容</label>
-            <textarea id="inspect-input" rows="3" spellcheck="false" required placeholder="粘贴 HTTPS 地址、JSON 清单或 M3U / TXT 文本"></textarea>
-            <p class="field-hint">最多 1 MiB，JSON 最多 500 项。含相对路径的清单请使用原始文件的 HTTPS 地址。</p>
+            <textarea id="inspect-input" rows="3" spellcheck="false" required placeholder="粘贴 HTTPS 地址、GitHub 文件链接、单个 HGhub JS、JSON 清单或 M3U / TXT 文本"></textarea>
+            <p class="field-hint">支持 GitHub blob / raw 文件、GitHub 上的单个 HGhub JS、plugins/_index.json、标准订阅清单与直播文本；最多 1 MiB，JSON 最多 500 项，含相对路径的清单请使用原始文件地址。</p>
           </div>
           <div class="form-actions">
             <button class="btn btn-primary" id="inspect-submit" type="submit">分析订阅</button>

@@ -19,6 +19,15 @@ export function inspectionInput(value) {
   return { inputKind: 'text', text };
 }
 
+function hostOf(value) {
+  if (!value) return '';
+  try {
+    return new URL(value).hostname;
+  } catch {
+    return '';
+  }
+}
+
 export function mountSourceInspector(root, { h, apiRequest, fillLive }) {
   const el = id => root.querySelector('#inspect-' + id);
   const form = el('form'), input = el('input'), submit = el('submit');
@@ -55,26 +64,44 @@ export function mountSourceInspector(root, { h, apiRequest, fillLive }) {
     const filters = h('div', { class: 'preview-chips', role: 'group', 'aria-label': '按来源类型筛选' });
     const rows = h('div', { class: 'inspection-rows' });
     const buttons = new Map();
+
     function show(kind) {
       for (const [key, button] of buttons) button.setAttribute('aria-pressed', String(key === kind));
       const visible = data.entries.filter(entry => !kind || entry.kind === kind);
       rows.replaceChildren(...visible.map(entry => {
-        const host = entry.url ? new URL(entry.url).hostname : '';
+        const details = [entry.id, hostOf(entry.url), entry.reason].filter(Boolean).join(' · ');
         const info = h('div', { class: 'inspection-info' },
           h('strong', {}, entry.name),
-          h('p', { class: 'field-hint' }, [host, entry.reason].filter(Boolean).join(' · ')));
+          h('p', { class: 'field-hint' }, details));
+        const flags = [];
+        if (entry.mature === true) {
+          flags.push(h('span', { class: 'badge is-off' }, '成人标记'));
+        }
+        if (typeof entry.enabled === 'boolean') {
+          flags.push(h('span', { class: 'badge ' + (entry.enabled ? 'is-on' : 'is-off') },
+            entry.enabled ? '仓库已启用' : '仓库已停用'));
+        }
+        if (flags.length) info.append(h('div', { class: 'preview-chips' }, ...flags));
+
         const row = h('div', { class: 'inspection-row' },
-          h('span', { class: 'chip' }, LABELS[entry.kind]), info);
+          h('span', { class: 'chip' }, LABELS[entry.kind] || LABELS.unsupported), info);
         const action = (title, click) => row.append(h('button', {
           class: 'btn btn-soft btn-sm', type: 'button', on: { click },
         }, title));
         if (entry.kind === 'subscription') {
           action('分析此仓', () => inspect(entry.url, true));
+        } else if (entry.kind === 'hpp') {
+          // A list item opens one read-only plugin declaration. A single-plugin
+          // result points back to itself, so it never gets a loop button.
+          const alreadyVisited = trail.some(page => page.value === entry.url || page.data.rawUrl === entry.url);
+          if (!data.singlePlugin && entry.url && !alreadyVisited) {
+            action('查看插件', () => inspect(entry.url, true));
+          }
         } else if (entry.kind === 'live') {
           action('填入直播表单', () => {
             const raw = data.format === 'm3u' || data.format === 'txt';
             // Save a remote playlist's original address, not its final redirect.
-            const url = raw ? inspectionInput(value).remoteUrl || '' : entry.url;
+            const url = raw ? data.rawUrl || inspectionInput(value).remoteUrl || '' : entry.url;
             message(fillLive({ name: entry.name, url, text: url ? '' : value }));
           });
         }
@@ -82,6 +109,7 @@ export function mountSourceInspector(root, { h, apiRequest, fillLive }) {
       }));
       rows.scrollTop = 0;
     }
+
     for (const [kind, label] of Object.entries({ '': '全部', ...LABELS })) {
       const count = data.entries.filter(entry => !kind || entry.kind === kind).length;
       if (!count) continue;
@@ -91,18 +119,21 @@ export function mountSourceInspector(root, { h, apiRequest, fillLive }) {
       filters.append(button);
     }
     show('');
+    const hasLive = data.entries.some(entry => entry.kind === 'live');
+    const note = '只读预览：不执行插件脚本，不安装或保存。仅检查格式，未测试播放'
+      + (hasLive ? '；直播源填入后仍需预览并确认保存。' : '。');
     result.replaceChildren(
       h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, data.name),
         h('span', { class: 'badge badge-muted' }, FORMATS[data.format])),
-      filters, ...data.warnings.map(w => h('p', { class: 'field-hint' }, w)), rows,
-      h('p', { class: 'field-hint' }, '仅检查格式，未测试播放。直播源填入后仍需预览和确认保存。'));
+      filters, ...data.warnings.map(warning => h('p', { class: 'field-hint' }, warning)), rows,
+      h('p', { class: 'field-hint' }, note));
     result.hidden = false;
   }
 
   async function inspect(value, child) {
     if (!child) clear();
     if (trail.length >= 8) return message('已展开 8 层，请返回上一级或重新提交。');
-    if (trail.some(page => page.value === value)) return message('此订阅已在上级目录中，请选择其他条目。');
+    if (trail.some(page => page.value === value || page.data.rawUrl === value)) return message('此订阅已在上级目录中，请选择其他条目。');
     const current = ++revision;
     busy(true);
     message();

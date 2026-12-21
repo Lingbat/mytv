@@ -1,3 +1,4 @@
+import { readHppMeta } from "./hpp-meta";
 import { HttpError } from "./http";
 import { MAX_PLAYLIST_BYTES, parsePlaylist } from "./playlist";
 import { validateSourceUrl } from "./safe-fetch";
@@ -8,7 +9,12 @@ type Kind = "cms" | "live" | "subscription" | "hpp" | "unsupported";
 export interface SourceInspection {
   format: "cms" | "multi" | "tvbox" | "hpp" | "m3u" | "txt";
   name: string;
-  entries: Array<{ kind: Kind; name: string; url: string; reason: string }>;
+  entries: Array<{
+    kind: Kind; name: string; url: string; reason: string;
+    id?: string; enabled?: boolean; mature?: boolean;
+  }>;
+  singlePlugin?: boolean;
+  rawUrl?: string;
   warnings: string[];
 }
 
@@ -50,6 +56,25 @@ function httpsUrl(value: string, base?: URL): URL {
   return url;
 }
 
+/** Resolve public GitHub file pages only. Never forward page queries or fragments. */
+export function inspectionUrl(target: URL): URL {
+  if (target.origin !== "https://github.com") return target;
+  const match = /^\/([\w.-]+)\/([\w.-]+)\/blob\/([^/]+\/.+)$/.exec(target.pathname);
+  if (!match) {
+    throw invalid("请打开 GitHub 中的具体文件，复制文件页面或 Raw 地址");
+  }
+  return httpsUrl(`https://raw.githubusercontent.com/${match[1]}/${match[2]}/${match[3]}`);
+}
+
+function flags(row: Row) {
+  const id = label(row.id, "");
+  return {
+    ...(id ? { id } : {}),
+    ...(typeof row.enabled === "boolean" ? { enabled: row.enabled } : {}),
+    ...(typeof row.mature === "boolean" ? { mature: row.mature } : {}),
+  };
+}
+
 function isXml(url: URL): boolean {
   return /(?:\.xml|\/at\/xml)\/?$/i.test(url.pathname)
     || url.searchParams.get("at")?.toLowerCase() === "xml";
@@ -82,6 +107,7 @@ function inspectEntry(section: Section, item: unknown, base?: URL, declaredCms =
   let target: URL;
   try {
     target = httpsUrl(address, base);
+    if (section === "plugins") target = inspectionUrl(target);
   } catch (error) {
     if (error instanceof HttpError) return unavailable(error.message);
     throw error;
@@ -92,7 +118,7 @@ function inspectEntry(section: Section, item: unknown, base?: URL, declaredCms =
     case "storeHouse":
       return { kind: "subscription", name, url, reason: "子订阅，需单独分析" };
     case "plugins":
-      return { kind: "hpp", name, url, reason: hppStatus };
+      return { kind: "hpp", name, url, reason: hppStatus, ...flags(row) };
     case "lives":
       return { kind: "live", name, url, reason: "直播列表候选，需预览频道" };
     case "sites":
@@ -105,11 +131,27 @@ function inspectEntry(section: Section, item: unknown, base?: URL, declaredCms =
 }
 
 function inspectJson(text: string, base?: URL): SourceInspection {
-  let data: Row;
+  let parsed: unknown;
   try {
-    data = record(JSON.parse(text));
+    parsed = JSON.parse(text);
   } catch {
     throw invalid("订阅 JSON 格式错误，请检查内容");
+  }
+  let data = record(parsed);
+  if (Array.isArray(parsed)) {
+    if (parsed.length > MAX_ENTRIES) throw invalid("订阅条目超过 500 条，请拆分后再试");
+    if (!parsed.some(item => {
+      const { id, file } = record(item);
+      return typeof id === "string" && !!id.trim() && typeof file === "string" && /\.js$/i.test(file);
+    })) throw invalid("没有识别到支持的订阅结构");
+    data = {
+      name: "HGhub 插件索引",
+      plugins: parsed.map(item => {
+        const row = record(item);
+        const file = typeof row.file === "string" && /\.js$/i.test(row.file) ? row.file : "";
+        return { ...flags(row), name: row.name, version: row.version, url: file };
+      }),
+    };
   }
   const sections = SECTIONS.filter(key => Array.isArray(data[key]));
   if (!sections.length) {
@@ -164,6 +206,21 @@ export function inspectSource(text: string, baseUrl?: string): SourceInspection 
     return { format: "cms", name, entries: [{ kind: "cms", name, url: target.href, reason: CMS_REASON }], warnings: [] };
   }
 
+  if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(input)) {
+    throw invalid("获取到的是 HTML 网页，请提供文件原文或 GitHub 文件地址");
+  }
+  const meta = /export|import|module\s*\.|definePlugin/.test(input) ? readHppMeta(input) : null;
+  if (meta) {
+    const name = label(meta.name, "HGhub 插件");
+    return {
+      format: "hpp", singlePlugin: true, name, warnings: [],
+      entries: [{ kind: "hpp", name, url: base?.href ?? "", ...flags(meta),
+        reason: `插件版本 ${label(meta.version, "未知")}，仅读取声明，未执行插件` }],
+    };
+  }
+  if ((base && /\.[cm]?js$/i.test(base.pathname)) || /^(?:export|import)\s/.test(input)) {
+    throw invalid("未识别到 HGhub 插件的静态 meta 声明，请检查文件或提供插件清单");
+  }
   // Describe the entire playlist once; media URLs stay out of the preview.
   if (/^#EXT-X-(?:TARGETDURATION|STREAM-INF|MEDIA-SEQUENCE|I-FRAME-STREAM-INF):/im.test(input)) {
     throw invalid("这是单条 HLS 流，请在 M3U 或 TXT 频道表中引用它的地址");

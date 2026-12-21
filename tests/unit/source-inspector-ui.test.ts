@@ -7,6 +7,117 @@ const { inspectionInput, mountSourceInspector } = await import(
   pathToFileURL(resolve("public/assets/source-inspector.js")).href
 );
 
+class FakeNode extends EventTarget {
+  tagName: string;
+  children: Array<FakeNode | string> = [];
+  attributes = new Map<string, string>();
+  className = "";
+  dataset: Record<string, string> = {};
+  hidden = false;
+  disabled = false;
+  inert = false;
+  scrollTop = 0;
+  value = "";
+  private text = "";
+
+  constructor(tag: string) {
+    super();
+    this.tagName = tag.toUpperCase();
+  }
+
+  setAttribute(name: string, value: unknown) {
+    this.attributes.set(name, String(value));
+  }
+
+  append(...items: unknown[]) {
+    for (const item of items) {
+      if (item === null || item === undefined || item === false) continue;
+      if (Array.isArray(item)) this.append(...item);
+      else this.children.push(typeof item === "object" ? item as FakeNode : String(item));
+    }
+  }
+
+  replaceChildren(...items: unknown[]) {
+    this.children = [];
+    this.text = "";
+    this.append(...items);
+  }
+
+  get textContent(): string {
+    if (this.children.length) {
+      return this.children.map(child => typeof child === "string" ? child : child.textContent).join("");
+    }
+    return this.text;
+  }
+
+  set textContent(value: string) {
+    this.children = [];
+    this.text = String(value);
+  }
+}
+
+function fakeH(tag: string, attrs?: Record<string, unknown> | null, ...children: unknown[]) {
+  const node = new FakeNode(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") node.className = String(value);
+    else if (key === "text") node.textContent = String(value);
+    else if (key === "dataset") node.dataset = value as Record<string, string>;
+    else if (key === "on") {
+      for (const [event, handler] of Object.entries(value as Record<string, EventListener>)) {
+        node.addEventListener(event, handler);
+      }
+    } else if (value === true) node.setAttribute(key, "");
+    else node.setAttribute(key, String(value));
+  }
+  node.append(...children);
+  return node;
+}
+
+function findAll(root: FakeNode, predicate: (node: FakeNode) => boolean): FakeNode[] {
+  const matches: FakeNode[] = [];
+  const walk = (node: FakeNode) => {
+    if (predicate(node)) matches.push(node);
+    for (const child of node.children) if (typeof child !== "string") walk(child);
+  };
+  walk(root);
+  return matches;
+}
+
+function createInspector(apiRequest: ReturnType<typeof vi.fn>, fillLive = vi.fn(() => "")) {
+  const fields: Record<string, FakeNode> = {
+    form: new FakeNode("form"),
+    input: new FakeNode("textarea"),
+    submit: new FakeNode("button"),
+    back: new FakeNode("button"),
+    error: new FakeNode("p"),
+    result: new FakeNode("div"),
+    panel: new FakeNode("section"),
+  };
+  fields.result.hidden = true;
+  fields.error.hidden = true;
+  fields.back.hidden = true;
+  const root = {
+    isConnected: true,
+    querySelector: (selector: string) => fields[selector.slice("#inspect-".length)] || null,
+  };
+  mountSourceInspector(root, { h: fakeH, apiRequest, fillLive });
+  return {
+    root,
+    form: fields.form,
+    input: fields.input,
+    submit: fields.submit,
+    back: fields.back,
+    error: fields.error,
+    result: fields.result,
+    panel: fields.panel,
+  };
+}
+
+async function settle() {
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
 describe("admin source inspector", () => {
   it("distinguishes a single remote address from pasted text and enforces limits", () => {
     const text = "新闻,#genre#\n早报,https://tv.example/news.m3u8";
@@ -23,7 +134,12 @@ describe("admin source inspector", () => {
     expect(apiRequest).not.toHaveBeenCalled();
     const html = readFileSync("public/index.html", "utf8");
     expect(html).toMatch(/id="inspect-panel" hidden/);
+    expect(html).toContain("GitHub blob / raw");
+    expect(html).toContain("plugins/_index.json");
+    expect(html).toContain("单个 HGhub JS");
+    expect(html).toContain("不安装或保存插件");
     expect(readFileSync("public/assets/app.js", "utf8")).toContain("import('./source-inspector.js')");
+    expect(readFileSync("public/assets/source-inspector.js", "utf8")).not.toMatch(/innerHTML|insertAdjacentHTML/);
   });
 
   it("ignores a late response after the administrator edits the input", async () => {
@@ -48,5 +164,115 @@ describe("admin source inspector", () => {
     await pending.catch(() => undefined);
     expect(error.hidden).toBe(true);
     expect(result.hidden).toBe(true);
+  });
+
+  it("shows HGhub flags as text and opens a listed plugin only for read-only inspection", async () => {
+    const indexPath = "https://raw.githubusercontent.com/example/hghub/main/plugins/_index.json";
+    const pluginUrl = "https://raw.githubusercontent.com/example/hghub/main/plugins/porna91.js";
+    const hostileName = '<img src=x onerror="alert(1)">';
+    const apiRequest = vi.fn()
+      .mockResolvedValueOnce({
+        format: "hpp",
+        name: "示例插件索引",
+        entries: [
+          {
+            kind: "hpp", id: "porna91", name: hostileName, url: pluginUrl,
+            reason: "插件版本 1.0.2，仅识别 HPP 插件声明，未执行插件",
+            mature: true, enabled: false,
+          },
+          { kind: "hpp", id: "missing", name: "无地址条目", url: "", reason: "缺少直接地址" },
+        ],
+        warnings: ["已忽略 1 个重复地址"],
+      })
+      .mockResolvedValueOnce({
+        format: "hpp",
+        name: "91Porna",
+        entries: [{
+          kind: "hpp", id: "porna91", name: "91Porna", url: "",
+          reason: "插件版本 1.0.2，仅识别 HPP 插件声明，未执行插件",
+          mature: true, enabled: false,
+        }],
+        warnings: [],
+      });
+    const ui = createInspector(apiRequest);
+    ui.input.value = indexPath;
+    ui.form.dispatchEvent(new Event("submit"));
+    await settle();
+
+    expect(apiRequest).toHaveBeenNthCalledWith(1, "/api/admin/sources/inspect", {
+      method: "POST", body: { inputKind: "url", remoteUrl: indexPath },
+    });
+    expect(ui.result.textContent).toContain("成人标记");
+    expect(ui.result.textContent).toContain("仓库已停用");
+    expect(ui.result.textContent).toContain("插件版本 1.0.2");
+    expect(ui.result.textContent).toContain("只读预览：不执行插件脚本，不安装或保存");
+    expect(findAll(ui.result, node => node.tagName === "STRONG").map(node => node.textContent))
+      .toContain(hostileName);
+    expect(findAll(ui.result, node => node.tagName === "IMG" || node.tagName === "SCRIPT")).toEqual([]);
+
+    const pluginButtons = findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === "查看插件");
+    expect(pluginButtons).toHaveLength(1);
+    pluginButtons[0].dispatchEvent(new Event("click"));
+    await settle();
+
+    expect(apiRequest).toHaveBeenNthCalledWith(2, "/api/admin/sources/inspect", {
+      method: "POST", body: { inputKind: "url", remoteUrl: pluginUrl },
+    });
+    expect(ui.input.value).toBe(pluginUrl);
+    expect(ui.result.textContent).toContain("91Porna");
+    expect(findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === "查看插件")).toHaveLength(0);
+    expect(ui.back.hidden).toBe(false);
+
+    ui.back.dispatchEvent(new Event("click"));
+    expect(ui.input.value).toBe(indexPath);
+    expect(ui.result.textContent).toContain("示例插件索引");
+  });
+
+  it("fills a live form with the converted Raw URL instead of a GitHub blob page", async () => {
+    const blobUrl = "https://github.com/example/hghub/blob/main/live/list.m3u";
+    const rawUrl = "https://raw.githubusercontent.com/example/hghub/main/live/list.m3u";
+    const fillLive = vi.fn(() => "");
+    const apiRequest = vi.fn().mockResolvedValue({
+      format: "m3u", rawUrl, name: "M3U 直播列表", warnings: ["已将 GitHub 文件页面转换为 Raw 原文地址"],
+      entries: [{ kind: "live", name: "M3U 直播列表", url: rawUrl, reason: "2 个频道，2 条线路，尚未验证播放" }],
+    });
+    const ui = createInspector(apiRequest, fillLive);
+    ui.input.value = blobUrl;
+    ui.form.dispatchEvent(new Event("submit"));
+    await settle();
+
+    const fillButton = findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === "填入直播表单")[0];
+    expect(fillButton).toBeTruthy();
+    fillButton.dispatchEvent(new Event("click"));
+    expect(fillLive).toHaveBeenCalledWith({ name: "M3U 直播列表", url: rawUrl, text: "" });
+  });
+
+  it("does not add a self-loop button when a single GitHub plugin resolves to its raw URL", async () => {
+    const blobUrl = "https://github.com/example/hghub/blob/main/plugins/porna91.js";
+    const rawUrl = "https://raw.githubusercontent.com/example/hghub/main/plugins/porna91.js";
+    const apiRequest = vi.fn().mockResolvedValue({
+      format: "hpp",
+      singlePlugin: true,
+      name: "91Porna",
+      entries: [{
+        kind: "hpp", id: "porna91", name: "91Porna", url: rawUrl,
+        reason: "插件版本 1.0.2，仅识别 HPP 插件声明，未执行插件",
+        mature: true, enabled: false,
+      }],
+      warnings: [],
+    });
+    const ui = createInspector(apiRequest);
+    ui.input.value = blobUrl;
+    ui.form.dispatchEvent(new Event("submit"));
+    await settle();
+
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(ui.result.textContent).toContain("91Porna");
+    expect(findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === "查看插件")).toHaveLength(0);
+    expect(ui.back.hidden).toBe(true);
   });
 });

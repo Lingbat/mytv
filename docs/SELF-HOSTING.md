@@ -1,6 +1,6 @@
 # MyTV 自部署与初始化指南
 
-这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 0.7.0** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
+这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 0.7.1** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
 
 - 上游仓库：<https://github.com/Lingbat/mytv>。请 **Fork** 到自己的 GitHub 账号再部署；不要直接向上游仓库提交密钥或数据库配置。
 - 你需要有自己的 GitHub 与 Cloudflare 账号，以及一台装有 Node.js 24、npm 和 Git 的电脑（只做 Git 集成部署时，本地终端主要用于 D1 迁移）。
