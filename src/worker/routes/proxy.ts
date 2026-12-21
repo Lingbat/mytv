@@ -145,12 +145,17 @@ export async function proxyRoutes(
   if(vod && !vodHost(target))throw upstreamUnavailable();
   const headers = buildUpstreamHeaders(resource.headers, rangeHeader);
   let upstream: Response;
+  const sourceKey = payload.sv.startsWith("vod:") ? payload.sv.slice(4).split("-")[0] : "live";
   try {
     upstream = await requestMedia(target, method, headers, vod ? vodHost : undefined);
-  } catch {
+  } catch (error) {
+    // Safe diagnostics only: source key, hostname and error class. No token,
+    // upstream URL, response body or user data.
+    console.error("vod_media_fetch_failure", sourceKey, target.hostname, error instanceof Error ? error.name : "unknown");
     throw upstreamUnavailable();
   }
   if (!upstream.ok) {
+    console.error("vod_media_http_failure", sourceKey, target.hostname, upstream.status);
     try {
       await upstream.body?.cancel();
     } catch {
