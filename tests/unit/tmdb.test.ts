@@ -759,6 +759,12 @@ describe("TMDB 路由契约（/api/vod/meta 与 /api/vod/image）", () => {
         if (sql.includes("vod_disabled")) {
           return { all: async () => ({ results: disabled.map((provider) => ({ provider })) }) };
         }
+        if (sql.includes("FROM vod_sources")) {
+          return {
+            all: async () => ({ results: [] }),
+            bind: () => ({ first: async () => null }),
+          };
+        }
         throw new Error("unexpected SQL in test: " + sql);
       },
     };

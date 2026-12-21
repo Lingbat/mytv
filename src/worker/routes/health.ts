@@ -2,7 +2,7 @@ import type {Env} from '../env';
 import {requireAdmin,requireAuth,requireCsrf} from '../lib/session';
 import {json,readJson,requireMethod,HttpError} from '../lib/http';
 import {disabledSources} from '../lib/provider-settings';
-import {providers,sources} from './vod';
+import {availableDynamic,providers,sources} from './vod';
 
 export async function healthRoutes(request:Request,env:Env,path:string){
   const invalid=()=>new HttpError(400,'bad_request','线路信息无效');
@@ -36,8 +36,12 @@ export async function healthRoutes(request:Request,env:Env,path:string){
     if(!await env.DB.prepare('SELECT id FROM source_channels WHERE id=? AND line_count+20>?').bind(ref,idx).first())throw invalid();
   }else if(body.kind==='vod'){
     const src=sources.find(k=>k===ref||providers[k].label===ref);
-    if(!src)throw invalid();
-    ref=providers[src].label;
+    if(src) ref=providers[src].label;
+    else {
+      const custom = (await availableDynamic(env)).find(row=>row.id===ref || row.name===ref);
+      if(!custom) throw invalid();
+      ref=custom.name;
+    }
   }else throw invalid();
   await env.DB.prepare(`INSERT INTO line_stats VALUES(?,?,?,1,?,?,?)
     ON CONFLICT(kind,ref,idx) DO UPDATE SET attempts=attempts+1,wins=wins+excluded.wins,total_ms=total_ms+excluded.total_ms,seen=excluded.seen`)

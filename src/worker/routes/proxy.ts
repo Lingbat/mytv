@@ -1,4 +1,5 @@
-import {vodHost,tsOffset} from "./vod";
+import { assertSafeUrl } from "../lib/safe-fetch";
+import {mediaPolicy,tsOffset} from "./vod";
 import {childPath, proxyGrant} from "../lib/resource-path";
 import { eligible, requestMedia } from "../lib/ip-media";
 import type { Env } from "../env";
@@ -142,12 +143,15 @@ export async function proxyRoutes(
     : request.headers.get("range");
   const vod = payload.sv.startsWith("vod:");
   const target = new URL(resource.url);
-  if(vod && !vodHost(target))throw upstreamUnavailable();
+
   const headers = buildUpstreamHeaders(resource.headers, rangeHeader);
   let upstream: Response;
   const sourceKey = payload.sv.startsWith("vod:") ? payload.sv.slice(4).split("-")[0] : "live";
   try {
-    upstream = await requestMedia(target, method, headers, vod ? vodHost : undefined);
+    const allowed = vod ? await mediaPolicy(sourceKey, env) : undefined;
+    if (allowed && !allowed(target)) throw upstreamUnavailable();
+    if (vod && /^[xyz]/.test(sourceKey)) await assertSafeUrl(target.href, true);
+    upstream = await requestMedia(target, method, headers, allowed);
   } catch (error) {
     // Safe diagnostics only: source key, hostname and error class. No token,
     // upstream URL, response body or user data.

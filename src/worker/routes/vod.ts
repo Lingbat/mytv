@@ -5,24 +5,40 @@ import { readTextLimited } from "../lib/upstream";
 
 import { disabledSources } from "../lib/provider-settings";
 
-// Subgenre entries are ordered by the UI labels: movie 动作/喜剧/剧情/科幻/爱情/悬疑,
-// tv 国产/港剧/韩剧/欧美/台剧/日剧, variety 大陆/港台/日韩/欧美,
-// anime 国产/日本/欧美/动画电影, doc 纪录片. 0 means that label is unavailable
-// (the API treats t=0 as all categories, as the legacy bd/hn entries already did).
-// Any IDs after those label positions are extra provider categories not exposed
-// by the current subgenre buttons.
-export const providers = {
-  iq: { base:"https://iqiyizyapi.com/api.php/provide/vod/", label:"爱奇资源", media:"ly166.com", genres:[[10,11,15,13,12,21],[26,27,28,29,30,31],[34,35,36,37],[1,2,3,5],[24]] },
-  ik: { base:"https://ikunzyapi.com/api.php/provide/vod/", label:"iKun", media:"bfikuncdn.com", genres:[[6,7,11,9,8,17],[23,24,25,26,27,28],[31,32,33,34],[35,37,36,22],[20]] },
-  md: { base:"https://www.moduzy.com/api.php/provide/vod/", label:"魔都资源", media:"modujx17.com", genres:[[10,11,15,13,12,21],[26,27,28,29,30,31],[34,35,36,37],[1,2,3,5],[24]] },
-  bd: { base:"https://api.apibdzy.com/api.php/provide/vod/", label:"百度资源", media:"bdzybf22.com", genres:[[6,7,11,9,8,0],[13,17,15,14,18,16],[25,27,26,28],[29,30,31,39],[20]] },
-  hn: { base:"https://www.hongniuzy2.com/api.php/provide/vod/", label:"红牛资源", media:"bfvvs.com", genres:[[5,6,10,8,7,0],[12,13,18,15,16,14],[39,41,40,42],[36,37,38,20],[19]] },
-  lz: { base:"https://lzzyapi.com/api.php/provide/vod/", label:"量子资源", media:"", genres:[[6,7,11,9,8,0,10,12],[13,14,15,16,21,22,23,24],[25,26,27,28],[29,30,31,49,32,33,52],[20]] },
-};
-export type Source = keyof typeof providers;
+import { providers, sources, type Source } from "../lib/vod-builtins";
+import { getDynamic, listDynamic, type DynamicSource } from "../lib/vod-registry";
+import { assertSafeUrl } from "../lib/safe-fetch";
+export { providers, sources, type Source };
+
+type Catalogue = Source | DynamicSource;
 type Row = Record<string,unknown>;
-export const sources:Source[] = ["iq","md","bd","hn","ik","lz"];
-function mediaMatch(src:Source,hostname:string){
+
+export async function availableDynamic(env: Env) {
+  return (await listDynamic(env)).filter(row => row.enabled && row.rating === "general");
+}
+
+// Resolve permissions per request, including already issued media grants.
+async function resolveCatalogue(key: string, env: Env): Promise<Catalogue> {
+  if (sources.includes(key as Source)) {
+    if ((await disabledSources(env)).includes(key)) throw unavailable();
+    return key as Source;
+  }
+  if (/^[xyz][a-z]$/.test(key)) {
+    const source = await getDynamic(env, key);
+    if (source?.enabled && source.rating === "general") return source;
+  }
+  throw new HttpError(400, "bad_vod", "影片编号无效或来源不可用");
+}
+
+export async function mediaPolicy(key: string, env: Env) {
+  const source = await resolveCatalogue(key, env);
+  if (typeof source === "string") return vodHost;
+  return (u: URL) => u.protocol === "https:" && !u.username && !u.password &&
+    !u.port && u.hostname === source.mediaHost;
+}
+
+function mediaMatch(src:Catalogue,hostname:string){
+  if(typeof src!=="string")return src.mediaHost===hostname;
   if(src==="md")return /^(play|bf)\.modujx1[0-7]\.com$/.test(hostname);
   if(src==="hn")return hostname==="hn.bfvvs.com";
   if(src==="bd")return /^(?:ts)?b[23]\.bdzybf22\.com$/.test(hostname);
@@ -46,18 +62,18 @@ export function titleKey(v:{name:string,year:string,type:string,id:string}){
 }
 const clean = (v:unknown,n=80)=>String(v??"").replace(/<[^>]*>|&nbsp;|[\u0000-\u001f]/g," ").trim().slice(0,n);
 const unavailable=()=>new HttpError(502,"vod_unavailable","片源暂时无法访问，请重试或切换来源");
-export function episodes(src:Source, raw:unknown) {
+export function episodes(src:Catalogue, raw:unknown) {
   for(const group of String(raw??"").split("$$$")){
     const items=[];
     for (const entry of group.split("#").slice(0,1000)) {
-      const split=entry.indexOf("$");
-      if(split<0)continue;
+      const split=entry.startsWith("https://") ? -1 : entry.indexOf("$");
+      if(split<0 && typeof src==="string")continue;
       try{
-        const u=new URL(entry.slice(split+1).trim());
+        const u=new URL(entry.slice(split+1).trim().replace(/&amp;/gi, "&"));
         if(u.protocol!=="https:" || u.username || u.password ||
           !mediaMatch(src,u.hostname) ||
           (u.port && !(src==="iq" && u.port==="65")) || !/\.m3u8$/i.test(u.pathname))continue;
-        items.push({label:clean(entry.slice(0,split),36)||"正片",url:u.href});
+        items.push({label:split<0 ? "正片" : clean(entry.slice(0,split),36)||"正片",url:u.href});
       }catch{continue}
     }
     if(items.length)return items;
@@ -111,12 +127,14 @@ export function metadata(r:Row,type:string,episodeCount:number){
     episodesCount:episodeCount,desc:known(r.vod_content||r.vod_blurb,750)
   };
 }
-function normalize(src:Source,r:Row){
+function normalize(src:Catalogue,r:Row){
   const name=clean(r.vod_name), type=clean(r.type_name,20);
   if(!name || !/^\d{1,10}$/.test(String(r.vod_id)) || /伦理|理论|成人|里番|福利|情色|写真|解说|擦边|三级|两性|预告/.test(type))return null;
   const items=episodes(src,r.vod_play_url);
   if(!items.length)return null;
-  return {id:src+"-"+r.vod_id,name,type,source:providers[src].label,...metadata(r,type,items.length),items};
+  const key = typeof src === "string" ? src : src.id;
+  const source = typeof src === "string" ? providers[src].label : src.name;
+  return {id:key+"-"+r.vod_id,name,type,source,...metadata(r,type,items.length),items};
 }
 export type Film=NonNullable<ReturnType<typeof normalize>>;
 function summary(v:Film){
@@ -165,15 +183,17 @@ function discover(cards:Card[],p:URLSearchParams){
   };
   return !sort?filtered:filtered.sort((a,b)=>metric(b)-metric(a));
 }
-async function load(src:Source,params:Record<string,string>){
-  const u=new URL(providers[src].base);
+async function load(src:Catalogue,params:Record<string,string>){
+  const key = typeof src === "string" ? src : src.id;
+  const u=new URL(typeof src === "string" ? providers[src].base : src.url);
   u.search=new URLSearchParams({ac:"detail",...params}).toString();
-  const start=Date.now(),h=stats[src];
+  const start=Date.now(),h=stats[key] ??= {success:0,failed:0,latency:0,retryAt:0,streak:0};
   const kind=params.ids?"detail":"search";
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),params.ids?6500:4200);
   try{
+    if (typeof src !== "string") await assertSafeUrl(u.href, true);
     const res=await fetch(u,{redirect:"manual",signal:controller.signal});
-    if(!res.ok){console.error("vod_source_http_failure",src,kind,res.status);throw unavailable();}
+    if(!res.ok){console.error("vod_source_http_failure",key,kind,res.status);throw unavailable();}
     const data=JSON.parse(await readTextLimited(res,3*1024*1024));
     if(!Array.isArray(data.list))throw unavailable();
     const rows:Row[]=data.list.slice(0,40);
@@ -187,7 +207,7 @@ async function load(src:Source,params:Record<string,string>){
     if(++h.streak>=3)h.retryAt=Date.now()+60000;
     // Safe diagnostics: source key, request kind, elapsed and error class only.
     // Never include URLs, response bodies, credentials or user data.
-    console.error("vod_source_load_failure",src,kind,Date.now()-start,e instanceof Error?e.name:"unknown");
+    console.error("vod_source_load_failure",key,kind,Date.now()-start,e instanceof Error?e.name:"unknown");
     throw e;
   }finally{clearTimeout(timer)}
 }
@@ -195,22 +215,22 @@ async function load(src:Source,params:Record<string,string>){
 const details=new Map<string,{expires:number,item:Film}>();
 export async function one(id:string,env:Env){
   const match=/^([a-z]{2})-(\d{1,10})$/.exec(id);
-  if(!match||!sources.includes(match[1] as Source))throw new HttpError(400,"bad_vod","影片编号无效");
-  if((await disabledSources(env)).includes(match[1]))throw unavailable();
-  const cached=details.get(id);
+  if(!match)throw new HttpError(400,"bad_vod","影片编号无效");
+  const source = await resolveCatalogue(match[1], env);
+  const cached=typeof source === "string" ? details.get(id) : undefined;
   if(cached&&cached.expires>Date.now())return cached.item;
-  const result=await load(match[1] as Source,{ids:match[2]}).catch(()=>{throw unavailable()});
+  const result=await load(source,{ids:match[2]}).catch(()=>{throw unavailable()});
   const item=result.list.find(x=>x.id===id);
   if(!item)throw unavailable();
-  if(item.items.reduce((size,e)=>size+e.url.length,0)<120000){
+  if(typeof source === "string" && item.items.reduce((size,e)=>size+e.url.length,0)<120000){
     if(details.size>=24)details.delete(details.keys().next().value!);
     details.set(id,{item,expires:Date.now()+60000});
   }
   return item;
 }
-async function related(v:Film){
+async function related(v:Film,env:Env){
   if(!v.typeId)return [];
-  const src=v.id.split("-")[0] as Source;
+  const src=await resolveCatalogue(v.id.split("-")[0],env);
   const result=await load(src,{t:String(v.typeId),pg:"1"}).catch(()=>null);
   if(!result)return [];
   const affinity=(other:Film)=>
@@ -232,7 +252,7 @@ export async function vodRoutes(request:Request,env:Env,path:string){
   await requireAuth(request,env);
   const p=new URL(request.url).searchParams,id=p.get("id");
   const seed=p.get("relatedTo");
-  if(seed)return json({list:await related(await one(seed,env)),more:false});
+  if(seed)return json({list:await related(await one(seed,env),env),more:false});
   if(id){
     const film=await one(id,env);
     const {items,...detail}=film;
@@ -244,10 +264,26 @@ export async function vodRoutes(request:Request,env:Env,path:string){
     throw new HttpError(400,"bad_category","分类或页码无效");
   const disabled=await disabledSources(env);
   const active=sources.filter(src=>!disabled.includes(src)&&(q||providers[src].genres[cat][sub])).sort((a,b)=>rank(a)-rank(b));
+  const dynamic = q ? await availableDynamic(env) : [];
   const healthy=active.filter(src=>stats[src].retryAt<=Date.now());
-  const jobs=(healthy.length?healthy:active).map(src=>load(src,q?{wd:q,pg:String(page)}:{t:String(providers[src].genres[cat][sub]),pg:String(page)}));
-  const results=await Promise.allSettled(jobs);
-  const good=results.flatMap(r=>r.status==="fulfilled"?[r.value]:[]);
+  const jobs = (healthy.length ? healthy : active).map(src => () =>
+    load(src, q ? {wd:q, pg:String(page)} : {t:String(providers[src].genres[cat][sub]), pg:String(page)}));
+  const healthyDynamic = dynamic.filter(source => (stats[source.id]?.retryAt ?? 0) <= Date.now());
+  for (const source of (healthyDynamic.length ? healthyDynamic : dynamic)) {
+    jobs.push(() => load(source, {wd:q, pg:String(page)}));
+  }
+  // Start each upstream timeout only once a slot is available. Preserve ranking
+  // even when the upstream responses arrive in a different order.
+  let cursor = 0;
+  const results: Array<Awaited<ReturnType<typeof load>> | null> = [];
+  async function drain() {
+    while (cursor < jobs.length) {
+      const index = cursor++;
+      results[index] = await jobs[index]().catch(() => null);
+    }
+  }
+  await Promise.all(Array.from({length: Math.min(6, jobs.length)}, drain));
+  const good = results.filter(result => result !== null);
   if(!good.length)throw unavailable();
   const seen=new Map<string,ReturnType<typeof summary>>();
   // Interleave results so the first shelf represents multiple catalogues.
@@ -258,7 +294,7 @@ export async function vodRoutes(request:Request,env:Env,path:string){
     if(!other)seen.set(k,summary(v));
     else if(!other.options.some(x=>x.id===v.id))merge(other,v);
   }
-  return json({list:discover([...seen.values()],p),more:page<200&&good.some(g=>g.pages>page),partial:good.length<active.length});
+  return json({list:discover([...seen.values()],p),more:page<200&&good.some(g=>g.pages>page),partial:good.length<active.length+dynamic.length});
 }
 
 export function vodHost(url:URL){

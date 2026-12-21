@@ -573,3 +573,42 @@ export async function safeFetchText(
 
 /** Convenience alias. */
 export const safeFetch = safeFetchText;
+
+/** Read just the prefix of one media segment, even if an origin ignores Range. */
+export async function safeFetchSample(input: string): Promise<Uint8Array> {
+  const target = await assertSafeUrl(input, true);
+  if (target.port) throw unsafeUrl();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(target.href, {
+      headers: { Range: "bytes=0-4095", "accept-encoding": "identity" },
+      redirect: "manual", signal: controller.signal,
+    });
+    if (![200, 206].includes(response.status) || !response.body) {
+      await response.body?.cancel();
+      throw new HttpError(502, "sample_failed", "无法读取首分片，HTTP " + response.status);
+    }
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(4096);
+    let offset = 0;
+    try {
+      while (offset < bytes.length) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunk = value.subarray(0, bytes.length - offset);
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
+    return bytes.subarray(0, offset);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    if (controller.signal.aborted) throw timeoutError();
+    throw new HttpError(502, "sample_failed", "首分片读取失败");
+  } finally {
+    clearTimeout(timer);
+  }
+}

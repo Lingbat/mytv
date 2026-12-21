@@ -1,6 +1,6 @@
 # MyTV 自部署与初始化指南
 
-这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 0.7.1** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
+这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 0.8.0** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
 
 - 上游仓库：<https://github.com/Lingbat/mytv>。请 **Fork** 到自己的 GitHub 账号再部署；不要直接向上游仓库提交密钥或数据库配置。
 - 你需要有自己的 GitHub 与 Cloudflare 账号，以及一台装有 Node.js 24、npm 和 Git 的电脑（只做 Git 集成部署时，本地终端主要用于 D1 迁移）。
@@ -20,7 +20,7 @@
 
 部署顺序很重要，推荐按下面的顺序执行：
 
-> 创建 D1 → 修改 `wrangler.jsonc` 为自己的资源 → 创建 Pages 项目并连接 GitHub → 设置 secrets/环境变量、确认 D1 绑定 → 应用迁移 `0001`–`0007` → 重新部署 → 访问 `/setup` 创建管理员 → 登录 `/admin` →「AI 与 TMDB」页签配置凭据。
+> 创建 D1 → 修改 `wrangler.jsonc` 为自己的资源 → 创建 Pages 项目并连接 GitHub → 设置 secrets/环境变量、确认 D1 绑定 → 应用迁移 `0001`–`0008` → 重新部署 → 访问 `/setup` 创建管理员 → 登录 `/admin` →「AI 与 TMDB」页签配置凭据。
 
 ---
 
@@ -196,7 +196,7 @@ npx wrangler pages secret put CONFIG_SECRET --project-name <your-pages-project>
 
 ---
 
-## 6. 应用 D1 迁移（`0001`–`0007`）
+## 6. 应用 D1 迁移（`0001`–`0008`）
 
 在你的本地仓库根目录（且 `wrangler.jsonc` 已指向自己的 D1）执行：
 
@@ -207,8 +207,8 @@ npm run db:migrate:remote
 npx wrangler d1 migrations list DB --remote
 ```
 
-- `npm run db:migrate:remote` 等价于 `wrangler d1 migrations apply DB --remote`，会按顺序应用 `migrations/0001_init.sql` 到 `migrations/0007_integrations.sql`。
-- 最后一条 `migrations list` 应显示没有待应用的迁移。也可以查看迁移输出确认 `0007_integrations.sql` 已应用。
+- `npm run db:migrate:remote` 等价于 `wrangler d1 migrations apply DB --remote`，会按顺序应用 `migrations/0001_init.sql` 到 `migrations/0008_vod_sources.sql`。
+- 最后一条 `migrations list` 应显示没有待应用的迁移。也可以查看迁移输出确认 `0008_vod_sources.sql` 已应用。
 - 迁移需要访问远程 D1，必须在能读取你 `wrangler.jsonc` 的本地仓库中运行，且 Wrangler 登录的是同一个 Cloudflare 账号。
 - `npm run db:migrate:local` 只作用于本地模拟 D1，不会改动线上数据库；不要把本地迁移当成远程迁移。
 
@@ -223,6 +223,7 @@ npx wrangler d1 migrations list DB --remote
 | `0005_ai.sql` | AI 助手每日配额与 token 统计 |
 | `0006_preferences.sql` | 全局直播线路/点播片源播放偏好 |
 | `0007_integrations.sql` | `ai_providers` 表；TMDB 密文与当前 AI 供应商指针写入 `settings` |
+| `0008_vod_sources.sql` | `vod_sources` 动态点播源注册表；默认停用与非普通不可启用约束 |
 
 > **全新空库**直接应用全部迁移即可。如果 D1 里已经有表或迁移历史不一致，**不要重跑 `0001_init.sql`**，先看[迁移历史不一致](#迁移历史不一致d1-已有表却提示未迁移)。升级已有站点前也请先备份。
 
@@ -335,7 +336,7 @@ AI 回答只有在**管理员配置了可用的当前供应商**，或旧版 Dee
 - [ ] Cloudflare Pages 的 Production 已配置 `SIGNING_SECRET`、`ENCRYPTION_SECRET`、`CONFIG_SECRET`、`SETUP_CODE`（初始化完成后 `SETUP_CODE` 可移除），且 `CONFIG_SECRET` 至少 24 个字符、与 `ENCRYPTION_SECRET` 不同。
 - [ ] `NODE_VERSION=24` 已设置，Git 构建命令为 `npm run build:pages`，输出目录为 `dist/pages`。
 - [ ] Pages 项目存在名为 `DB` 的 D1 绑定，并指向你自己的 D1。
-- [ ] 已在远程 D1 上应用 `0001`–`0007` 全部迁移（特别是 `0007_integrations.sql`）。
+- [ ] 已在远程 D1 上应用 `0001`–`0008` 全部迁移（特别是 `0008_vod_sources.sql`）。
 - [ ] 修改 secret/绑定后已重新部署；管理员可进入 `/admin` 并看到「AI 与 TMDB」页签。
 - [ ] 已在「AI 与 TMDB」保存 TMDB 凭据（v4 Read Access Token 或 v3 API Key，至少一个）；打开有片源的影片详情能看到 TMDB 资料。
 - [ ] 已添加至少一个 AI 供应商并设为当前；AI 助手能回答 MyTV 相关问题。

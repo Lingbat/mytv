@@ -1,3 +1,5 @@
+import { vodAdminRoutes } from "./routes/vod-admin";
+import { vodDiagnostics } from "./routes/vod-diagnostics";
 import {epgRoutes} from "./routes/epg";
 import {remoteRoutes} from "./routes/remote";
 import {syncRoutes} from "./routes/sync";
@@ -30,6 +32,8 @@ const API_ROUTES: RouteHandler[] = [
   syncRoutes, healthRoutes,
   adminUsersRoutes,
   adminIntegrationsRoutes,
+  vodDiagnostics,
+  vodAdminRoutes,
   sourcesRoutes,
   liveRoutes,
   vodRoutes,
