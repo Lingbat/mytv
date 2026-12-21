@@ -1,4 +1,4 @@
-# MyTV 2.5
+# MyTV 2.6
 
 > **第一次自行部署？** 从 GitHub 自行部署与初始化 → [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
 
@@ -19,7 +19,16 @@
 
 **已有站点请先读[升级与回滚](#升级与回滚)。** 本包包含项目源码和数据库结构。生产账号、观看记录、收藏、Cloudflare 密钥及 D1 数据备份均未随包分发。仅下载或解压不会改变线上服务。
 
-## 2.5 更新
+## 2.6 更新
+
+- **A/B 的 D1 分开**：B 新建独立 D1 `mytv-cloudflare-beta`，A 保留 `mytv-cloudflare-live`。B 从 A 的持久数据快照初始化（账号/权限、AI/TMDB 加密配置、视频源、设置、收藏/历史等），清空日用计数、AI 日用量、播放租约等临时状态。之后两站的账号、历史、额度、并发和 AI 用量独立；B 仍可用原账号密码登录，AI/TMDB 配置无需重新填写。
+- **每日额度**：A 每日全局/单用户额度为 **55,000**，B 为 **44,000**（UTC 日界）。Cloudflare Workers Free 是同一 Cloudflare 账号合计 100,000 次/日的 Workers/Pages Functions 请求额度，**不是每站各 10 万**；两站额度之外还有 API、图片代理等 Function 请求，使用时应留余量，需要更多需升级 Workers Paid 或拆分 Cloudflare 账号。
+- **静态资源不进 Functions**：新增 `public/_routes.json`，只有 `/api/*` 与 `/p/*` 进入 `_worker.js`；HTML/JS/CSS/SW/图标等由 Pages 免费直接提供，不占 10 万次 Function 请求；SPA 路由继续由 Pages 的 index.html 回退。应用内代理计数仍只统计 `/p/*`。
+- **同一仓库两套 Pages**：A 使用根目录 `wrangler.jsonc`（GitHub Actions 直接部署）；B 使用 `wrangler.beta.jsonc`，Cloudflare Pages Git build command 为 `npm run build:pages:beta`（预先切换 beta 配置再构建）。B 已绑定自己的 D1；自部署者应改成自己的资源。2.6 没有新增 D1 迁移，PWA 版本 2.6.0。
+- 计划与验收见 [2.6 迭代计划](docs/2.6-plan.md)、[2.6 发布说明](docs/2.6-release-notes.md)。
+- **2.5 时 A/B 曾共用 D1；2.6 已按上面的方式分开。** `docs/2.5-release-notes.md` 记录的是当时的历史状态。
+
+## 2.5 历史更新
 
 - **管理员后台新增「AI 与 TMDB」页签**：可配置多个 OpenAI Chat Completions 兼容的 AI 供应商（名称、Base URL、模型、API Key），支持新增、编辑、删除和设为当前使用；也可保存 TMDB v4 Read Access Token 或 v3 API Key（两者都填写时 v4 优先）。新部署推荐在这里配置，不再依赖 Worker 环境变量。
 - **集成凭据加密存储**：管理员保存的 AI API Key 与 TMDB 凭据使用 AES-GCM 加密后存入 D1（AI 供应商在 `ai_providers` 表，TMDB 密文与当前 AI 供应商指针在 `settings` 表）。加密密钥来自环境变量 `CONFIG_SECRET`：至少 24 个字符的随机值，必须与 `ENCRYPTION_SECRET` 不同，只放在 `.dev.vars` 或 Cloudflare Pages secrets 中。缺失或过短时，相关管理员写接口返回 503。仓库不包含任何实际 API 凭据。
@@ -182,7 +191,7 @@ npm run deploy
 
 ## 升级与回滚
 
-**原站已经运行 2.5，保存此包无需再次部署。** 延用原 D1 和密钥才能保留现有账号与数据。升级前保留上一个 Pages 部署版本，并先备份数据库。将导出文件保存在项目和静态目录之外，不要提交或分享 D1 备份。
+**原站已经运行 2.6，保存此包无需再次部署。** 延用原 D1 和密钥才能保留现有账号与数据。升级前保留上一个 Pages 部署版本，并先备份数据库。将导出文件保存在项目和静态目录之外，不要提交或分享 D1 备份。
 
 ```sh
 npx wrangler whoami

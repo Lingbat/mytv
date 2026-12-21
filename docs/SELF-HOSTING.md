@@ -1,6 +1,6 @@
 # MyTV 自部署与初始化指南
 
-这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 2.5** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
+这份指南面向第一次接触 MyTV 的朋友：从一个 GitHub 仓库开始，把 **MyTV 2.6** 部署到 **你自己的 Cloudflare 账号**，并完成管理员、TMDB、AI 助手和视频源的初始化。
 
 - 上游仓库：<https://github.com/Lingbat/mytv>。请 **Fork** 到自己的 GitHub 账号再部署；不要直接向上游仓库提交密钥或数据库配置。
 - 你需要有自己的 GitHub 与 Cloudflare 账号，以及一台装有 Node.js 24、npm 和 Git 的电脑（只做 Git 集成部署时，本地终端主要用于 D1 迁移）。
@@ -225,6 +225,16 @@ npx wrangler d1 migrations list DB --remote
 | `0007_integrations.sql` | `ai_providers` 表；TMDB 密文与当前 AI 供应商指针写入 `settings` |
 
 > **全新空库**直接应用全部迁移即可。如果 D1 里已经有表或迁移历史不一致，**不要重跑 `0001_init.sql`**，先看[迁移历史不一致](#迁移历史不一致d1-已有表却提示未迁移)。升级已有站点前也请先备份。
+
+### 静态资源与 `_routes.json`
+
+仓库自带 `public/_routes.json`，构建后位于 `dist/pages/_routes.json`：只有 `/api/*` 和 `/p/*` 会进入 `_worker.js`，其余静态文件（HTML、JS、CSS、Service Worker、图标等）由 Cloudflare Pages 直接提供，不触发 Functions，也不占 Workers Free 的每日请求额度。客户端路由（`/live`、`/vod`、`/admin` 等）继续由 Pages 的 SPA `index.html` 回退处理。不要随意把 `/assets/*` 或页面路由加进 include，否则它们又会消耗 Function 请求。`/api/*` 中包含登录、同步、AI 和 TMDB 图片代理，仍会消耗额度；应用内“今日代理请求”只统计 `/p/*`。
+
+Cloudflare Workers Free 的 100,000 次/日是**整个 Cloudflare 账号合计**的 Workers + Pages Functions 请求（UTC 零点重置），不是每个站点各 10 万；静态资源（不计入 Functions 的请求）免费且不限量。若要多站点合计超过 10 万，需要升级 Workers Paid 或拆分账号。仓库里的 A/B 两站当前各分配 55,000 与 44,000 的应用内 `/p/*` 日预算，仅作为示例，自部署请按需要调整。
+
+### 进阶：同一仓库部署两套 Pages（A/B）
+
+上游仓库的 A（mytv-live）使用根目录 `wrangler.jsonc` 和 D1 `mytv-cloudflare-live`，通过 GitHub Actions 直接部署；B（mytv-beta）使用 `wrangler.beta.jsonc` 和独立 D1 `mytv-cloudflare-beta`，Cloudflare Pages Git 项目的构建命令设为 `npm run build:pages:beta`（`scripts/prepare-beta-build.mjs` 会先切换到 beta 配置）。给 B 重新部署时会保持 B 的 D1，不会被根配置改回 A 的库。**这两份 D1/项目配置是上游站点的示例，自部署者请换成自己的资源和密钥，并只保留/修改你需要的配置。** 两站之间的历史、账号或配置互不自动同步；若都使用管理员后台的加密凭据，记得为共享同一 D1 的部署使用相同 `CONFIG_SECRET`，独立 D1 可各自生成（若复制了 A 的密文，在更换前应先在 B 重新保存凭据）。
 
 ---
 
