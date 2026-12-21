@@ -174,3 +174,78 @@ describe("动态点播源接入", () => {
     await expect(mediaPolicy("xa", env)).rejects.toMatchObject({ status: 400 });
   });
 });
+
+describe("独立片源浏览", () => {
+  beforeEach(() => {
+    const insert = db.prepare("INSERT INTO vod_sources VALUES (?, ?, ?, ?, ?, ?, 1, 1)");
+    insert.run("xa", "单源", "https://cms.example/provide/vod/", "cdn.example", "general", 1);
+    insert.run("xb", "已关闭", "https://other.example/provide/vod/", "other.example", "general", 0);
+    insert.run("xc", "隐藏", "https://hidden.example/provide/vod/", "hidden.example", "adult", 0);
+    db.exec("DELETE FROM vod_disabled WHERE provider='iq'");
+  });
+
+  const read = async (query: string) => (await vodRoutes(request("/api/vod?" + query), env, "/api/vod"))!.json();
+  it("仅向登录用户列出可用来源及能力，不通过目录泄露地址", async () => {
+    const path = "/api/vod/sources";
+    await expect(vodRoutes(new Request("https://mytv.test" + path), env, path)).rejects.toMatchObject({status:401});
+    const result = await (await vodRoutes(request(path), env, path))!.json();
+    expect(result).toMatchObject({sources:[
+      {id:"iq",builtin:true},{id:"xa",name:"单源",builtin:false,capabilities:{search:true}},
+    ]});
+    expect(JSON.stringify(result)).not.toContain("example");
+  });
+  it("在请求上游前拒绝停用源、受限源、跨源详情和非法参数",async()=>{
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    for(const query of ["source=xb","source=xc&q=x","source=zz","source=iq&source=xa",
+      "source=iq&id=xa-4","source=iq&relatedTo=xa-3","source=xa&category=0","category=2",
+      "source=xa&page=201","source=xa&q=test&category=2"]) {
+      await expect(read(query)).rejects.toMatchObject({status:400});
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+  it("只请求指定来源，使用原生分类，拒绝隐藏分类并保留翻页和搜索",async()=>{
+    const calls:URL[]=[];
+    vi.stubGlobal("fetch",async (input:RequestInfo|URL)=>{
+      const u=new URL(String(input));
+      if(u.hostname==="cloudflare-dns.com")return Response.json({Answer:[]});
+      calls.push(u);
+      if(u.searchParams.get("ac")==="list")return Response.json({class:[
+        {type_id:101,type_name:"特别放映"},{type_id:102,type_name:"成人"},{type_id:103,type_pid:102,type_name:"其他"},
+      ]});
+      return Response.json({pagecount:3,list:[101,103].map(id=>({
+        type_id:id,type_name:"其他",vod_name:"演示",vod_id:id,vod_play_url:"正片$https://cdn.example/demo.m3u8"
+      }))});
+    });
+    await expect(read("source=xa&category=103")).rejects.toMatchObject({status:400});
+    expect(calls).toHaveLength(1);
+    expect(await read("source=xa&category=101&page=2")).toMatchObject({
+      list:[{id:"xa-101"}],more:true,categories:[{id:"101",name:"特别放映"}]});
+    expect(calls.at(-1)?.searchParams.get("t")).toBe("101");
+    expect(calls.at(-1)?.searchParams.get("pg")).toBe("2");
+    expect(await read("source=xa&q=demo&page=3")).toMatchObject({list:[{id:"xa-101"}],more:false});
+    expect(calls.at(-1)?.searchParams.get("wd")).toBe("demo");
+    expect(calls.every(u=>u.hostname==="cms.example")).toBe(true);
+  });
+  it("无原生分类的接口仍能单源搜索",async()=>{
+    vi.stubGlobal("fetch",async()=>Response.json({list:[{
+      type_name:"影片",vod_name:"单源",vod_id:3,vod_play_url:"正片$https://cdn.example/demo.m3u8"
+    }]}));
+    expect(await read("source=xa")).toMatchObject({list:[],categories:[]});
+    expect(await read("source=xa&q=test")).toMatchObject({list:[{id:"xa-3"}]});
+  });
+});
+
+it("单源列表故障时保留可切换的分类", async () => {
+  db.exec("DELETE FROM vod_disabled WHERE provider='iq'");
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if(url.hostname==="cloudflare-dns.com") return Response.json({Answer:[]});
+    if(url.searchParams.get("ac")==="list") return Response.json({class:[{type_id:22,type_name:"纪录片"}]});
+    return new Response(null,{status:503});
+  });
+  const response = await vodRoutes(request("/api/vod?source=iq"),env,"/api/vod");
+  expect(await response!.json()).toMatchObject({
+    listingUnavailable:true,partial:true,categories:[{id:"22",name:"纪录片"}],list:[]
+  });
+});

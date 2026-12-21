@@ -9,7 +9,7 @@ let accountSync=null;
 import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
 import {initAi, syncAiAuth} from './ai.js';
-import {loadSourceMemory, preferredLiveLine, rememberSource} from './source-memory.js';
+import {loadSourceMemory, preferredLiveLine, rememberSource, resetSourceMemory} from './source-memory.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -236,6 +236,7 @@ let bootToken = 0;
 let logoutInFlight = false;
 
 function clearAuth() {
+  resetSourceMemory();
   remoteControl?.dispose(); remoteControl=null; startReminders(null);
   accountSync?.close(); accountSync=null;
   authState = { user: null, csrfToken: null, expiresAt: null };
@@ -248,6 +249,7 @@ async function applyAuthPayload(data) {
     throw new ApiError(0, 'invalid_response', '服务端返回了无法识别的登录信息，请稍后重试。');
   }
   accountSync?.close();
+  if (authState.user?.id !== data.user.id) resetSourceMemory();
   authState = {
     user: data.user,
     csrfToken: data.csrfToken,

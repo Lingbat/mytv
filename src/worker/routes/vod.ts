@@ -1,3 +1,4 @@
+import { readCategories, isExcludedType } from "../lib/vod-categories";
 import type { Env } from "../env";
 import { HttpError, json, requireMethod } from "../lib/http";
 import { requireAuth } from "../lib/session";
@@ -129,7 +130,7 @@ export function metadata(r:Row,type:string,episodeCount:number){
 }
 function normalize(src:Catalogue,r:Row){
   const name=clean(r.vod_name), type=clean(r.type_name,20);
-  if(!name || !/^\d{1,10}$/.test(String(r.vod_id)) || /伦理|理论|成人|里番|福利|情色|写真|解说|擦边|三级|两性|预告/.test(type))return null;
+  if(!name || !/^\d{1,10}$/.test(String(r.vod_id)) || isExcludedType(r.type_name))return null;
   const items=episodes(src,r.vod_play_url);
   if(!items.length)return null;
   const key = typeof src === "string" ? src : src.id;
@@ -246,12 +247,67 @@ export async function vodRow(channelId:string,env:Env){
   return {id,version_id:channelId,active_version_id:channelId,channel_index:0,
     source_type:"vod",source_enabled:1,lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"hls"})))};
 }
+// The client receives stable IDs and capabilities only. API addresses and
+// media policy stay on the server, and every lookup resolves permissions anew.
+async function sourceDirectory(env: Env) {
+  const [disabled, custom] = await Promise.all([disabledSources(env), availableDynamic(env)]);
+  const capabilities = { search: true, categories: "discover", filters: "page" };
+  const entries = [
+    ...sources.filter(id => !disabled.includes(id)).map(id => ({id, name: providers[id].label, builtin: true})),
+    ...custom.map(({id, name}) => ({id, name, builtin: false})),
+  ];
+  return json({sources: entries.map(row => ({...row, adapter: "maccms", capabilities}))});
+}
+
+async function browseSource(source: Catalogue, params: URLSearchParams) {
+  const category = params.get("category") || "";
+  const keyword = (params.get("q") || "").trim().slice(0, 50);
+  const page = Number(params.get("page") ?? 1);
+  const badCategory = () => new HttpError(400, "bad_category", "该片源的分类或页码无效");
+  if (!Number.isInteger(page) || page < 1 || page > 200 ||
+      (category && (keyword || !/^[1-9]\d{0,15}$/.test(category)))) throw badCategory();
+
+  const base = typeof source === "string" ? providers[source].base : source.url;
+  // Search remains available when a catalogue only implements ac=detail.
+  const categories = await readCategories(base).catch(() => {
+    if (keyword) return [];
+    throw unavailable();
+  });
+  const allowed = new Set(categories.map(row => row.id));
+  if (category && !allowed.has(category)) throw badCategory();
+  if (!keyword && !categories.length) return json({categories, list: [], more: false, partial: false});
+  const query: Record<string, string> = { pg: String(page) };
+  if (keyword) query.wd = keyword;
+  else if (category) query.t = category;
+  const result = await load(source, query).catch(() => null);
+  if (!result) {
+    if (keyword) throw unavailable();
+    // Keep other categories usable if only the selected listing fails.
+    return json({categories, list: [], more: false, partial: true, listingUnavailable: true});
+  }
+  const cards = result.list
+    .filter(film => (keyword && (!categories.length || film.typeId === null)) || allowed.has(String(film.typeId)))
+    .map(summary);
+  return json({categories, list: discover(cards, params), more: page < 200 && page < result.pages, partial: false});
+}
+
 export async function vodRoutes(request:Request,env:Env,path:string){
-  if(path!=="/api/vod")return null;
+  if(path!=="/api/vod" && path!=="/api/vod/sources")return null;
   requireMethod(request,["GET"]);
   await requireAuth(request,env);
+  if(path==="/api/vod/sources") return sourceDirectory(env);
   const p=new URL(request.url).searchParams,id=p.get("id");
   const seed=p.get("relatedTo");
+  if (p.has("source")) {
+    const key = p.get("source") || "";
+    if (!/^[a-z]{2}$/.test(key) || p.getAll("source").length !== 1 ||
+        [id, seed].some(value => value !== null && !value.startsWith(key + "-"))) {
+      throw new HttpError(400, "bad_vod", "片源与影片编号不一致");
+    }
+    if (!id && !seed) return browseSource(await resolveCatalogue(key, env), p);
+  } else if (p.has("category")) {
+    throw new HttpError(400, "bad_category", "请先选择片源");
+  }
   if(seed)return json({list:await related(await one(seed,env),env),more:false});
   if(id){
     const film=await one(id,env);

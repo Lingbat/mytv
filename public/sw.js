@@ -11,7 +11,7 @@
  * 页面通过 postMessage({type:'SKIP_WAITING'}) 触发激活，避免自动刷新打断播放。
  * ========================================================================== */
 
-const PWA_VERSION = '0.8.0';
+const PWA_VERSION = '0.8.1';
 const CACHE_PREFIX = 'mytv-shell-';
 const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r2';
 
@@ -41,6 +41,7 @@ const SHELL_ASSETS = [
   '/assets/sync.js',
   '/assets/health.js',
   '/assets/vod.js',
+  '/assets/vod-picker.js',
   '/assets/source-memory.js',
   '/assets/prefetch.js',
   '/assets/people.js',

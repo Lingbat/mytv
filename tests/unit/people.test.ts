@@ -302,7 +302,7 @@ describe('people module · static safety contract', () => {
 describe('vod.js · actor search wiring', () => {
   it('imports createPeopleView and constructs the controller after the VOD skeleton is mounted', () => {
     expect(vodSource).toContain("import {createPeopleView} from './people.js';");
-    const appendAt = vodSource.indexOf("root.append(box('vhead',h('h1',{},'点播'),form),recent,nav,body);");
+    const appendAt = vodSource.indexOf("root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,body);");
     const createAt = vodSource.indexOf('const peopleView=createPeopleView({');
     const paintAt = vodSource.indexOf('function paintTmdb(');
     expect(appendAt).toBeGreaterThan(-1);
@@ -313,7 +313,8 @@ describe('vod.js · actor search wiring', () => {
     expect(createBlock).toContain('api,');
     expect(createBlock).toContain('getSearchInput:()=>search');
     expect(createBlock).toContain("goSearch:()=>go('搜索')");
-    expect(createBlock).toContain('onOpen:()=>{recent.hidden=true;search.blur()}');
+    expect(createBlock).toContain('onOpen:()=>{recent.hidden=true;picker.element.hidden=true;search.blur()}');
+    expect(createBlock).toContain('onClose:()=>{picker.element.hidden=false}');
   });
 
   it('enhances the TMDB cast with the non-shadowed controller and still tears everything down', () => {

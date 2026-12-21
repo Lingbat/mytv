@@ -1,3 +1,4 @@
+import {createVodPicker,createCategoryPicker} from './vod-picker.js';
 import {enhancePlayer} from './player.js';
 import {recordHealth} from './health.js';
 import {loadSourceMemory, preferredVodSource, rememberSource} from './source-memory.js';
@@ -229,6 +230,14 @@ export function mountVod(root,h,api,uid,sync){
   const button=(label,fn,cls='')=>h('button',{type:'button',class:cls,on:{click:fn}},label);
   const note=text=>h('p',{class:'vnote',role:'status'},text);
   const search=h('input',{type:'search',placeholder:'搜索片名、剧名',maxlength:50,'aria-label':'搜索片名'});
+  let scope='',category='';
+  const picker=createVodPicker(h,api,next=>{
+    scope=next;category='';memory.clear();
+    go(search.value.trim()?'搜索':'推荐');
+  });
+  function resetScope(){
+    scope='';category='';picker.reset();memory.clear();
+  }
   const form=h('form',{class:'vsearch',on:{submit:e=>{e.preventDefault();go(search.value.trim()?'搜索':'推荐')}}},search,h('button',{type:'submit'},'搜索'));
   const nav=box('vtabs'),body=box('vbody'),recent=box('vrecent');
   function showRecent(){
@@ -243,7 +252,7 @@ export function mountVod(root,h,api,uid,sync){
   search.onfocus=showRecent;
   root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
-  root.append(box('vhead',h('h1',{},'点播'),form),recent,nav,body);
+  root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,body);
   // 演员检索是独立面板：只接管 .vhead/.vtabs/.vbody 的显隐，不调用 render()，
   // 所以关闭后原来的推荐/搜索/详情（含播放与预取）仍保持原样。
   const peopleView=createPeopleView({
@@ -251,7 +260,8 @@ export function mountVod(root,h,api,uid,sync){
     api,
     getSearchInput:()=>search,
     goSearch:()=>go('搜索'),
-    onOpen:()=>{recent.hidden=true;search.blur()},
+    onOpen:()=>{recent.hidden=true;picker.element.hidden=true;search.blur()},
+    onClose:()=>{picker.element.hidden=false},
   });
   // Drop any completed or in-flight prefetch. The prefetch uses the playing
   // lease, so it must never release that lease here (proxy keeps existing
@@ -281,6 +291,7 @@ export function mountVod(root,h,api,uid,sync){
     if(lease){api('/api/play/stop',{method:'POST',body:{leaseId:lease}}).catch(()=>{});lease=null}
   }
   function go(tab,index=0,pg=1,nextFilter={}){
+    if(scope && tab==='推荐')tab='片源首页';
     filter=nextFilter;
     active=tab;sub=index;page=pg;batch=false;chosen.clear();recent.hidden=true;
     if(tab!=='搜索')search.value='';
@@ -426,11 +437,17 @@ export function mountVod(root,h,api,uid,sync){
     if(list.some(v=>!checked.has(v.id)))info.append(button('继续检查',()=>{info.remove();checkUpdates(list,id)}));
   }
   async function load(cat,idx=0,pg=1,q=''){
+    if(scope){
+      const params=new URLSearchParams({source:scope,page:pg});
+      if(q)params.set('q',q);
+      else if(category)params.set('category',category);
+      return api('/api/vod?'+params);
+    }
     const url='/api/vod?'+new URLSearchParams({cat,sub:idx,page:pg,q});
     const found=memory.get(url);
     if(found && found.until>Date.now())return found.data;
     const data=await api(url);
-    if(data.list.length&&!data.partial){
+    if(!scope&&!q&&data.list.length&&!data.partial){
       if(memory.size>=32)memory.delete(memory.keys().next().value);
       memory.set(url,{until:Date.now()+180000,data});
     }
@@ -566,6 +583,31 @@ export function mountVod(root,h,api,uid,sync){
 
   function render(){
     stop();inDetail=false;const id=++seq;
+    if(scope){
+      nav.replaceChildren(button('片源首页',()=>{category='';go('片源首页')},active==='片源首页'?'selected':''),
+        button('返回全部片源',()=>{resetScope();go('推荐')}));
+      const slot=box('vsection',note('正在加载所选片源…'));
+      body.replaceChildren(slot);
+      load(0,0,page,query).then(data=>{
+        if(seq!==id)return;
+        if(query)slot.before(h('h2',{},'“'+query+'” 的站内搜索结果'));
+        else {
+          slot.before(createCategoryPicker(h,data.categories,category,value=>{
+            category=value;go('片源首页');
+          }));
+          if(!data.categories?.length){slot.remove();return}
+          if(data.listingUnavailable){
+            slot.replaceChildren(note('本页加载失败，可以切换分类或重试。'),button('重试',render));
+            return;
+          }
+        }
+        resultList(slot,data);
+      }).catch(()=>{
+        if(seq!==id)return;
+        slot.replaceChildren(note('当前片源暂时不可用，请重试、搜索片名或切换片源。'),button('重新加载',render));
+      });
+      return;
+    }
     nav.replaceChildren(...tabs.map(t=>button(t,()=>go(t),t===active?'selected':'')));
     body.replaceChildren();
     if(active==='追剧'){followCenter(id);return}
@@ -587,7 +629,8 @@ export function mountVod(root,h,api,uid,sync){
       resultList(list,data);
     }).catch(()=>list.replaceChildren(button('加载失败，点击重试',render)));
   }
-  const fetchDetail=id=>api('/api/vod?id='+encodeURIComponent(id));
+  const scopeParam=()=>scope?'&source='+encodeURIComponent(scope):'';
+  const fetchDetail=id=>api('/api/vod?id='+encodeURIComponent(id)+scopeParam());
   // TMDB is an optional supplement: only official TMDB image paths and a
   // YouTube trailer URL are ever used as links. Everything is added to a
   // separate section, leaving the provider's own metadata untouched.
@@ -698,7 +741,8 @@ export function mountVod(root,h,api,uid,sync){
     const back=button('‹ 返回'+active,()=>{render();requestAnimationFrame(()=>window.scrollTo(0,offset))},'vback');
     const prev=history().find(x=>same(item,x));
     let fav=favorites().find(x=>same(item,x));
-    let options=merge(fav?.options||[],prev?.options||[],item.options);
+    const storedOptions=merge(item.options,fav?.options||[],prev?.options||[]);
+    let options=scope ? storedOptions.filter(o=>o.id.startsWith(scope+'-')) : storedOptions;
     const pref=sync.list(L);
     const memoryKey=titleKey(item);
     const remembered=preferredVodSource(memoryKey);
@@ -719,6 +763,13 @@ export function mountVod(root,h,api,uid,sync){
     const choices=box('vsubs',options.map(o=>button(o.source,()=>detail({...item,options},false,offset,position?.()||null,new Set(),o.id),o.id===source?'selected':'')));
     body.replaceChildren(back,choices,note('正在获取选集…'));
     async function alternate(position){
+      if(id!==seq)return;
+      if(scope){
+        body.replaceChildren(back,note('当前片源无法播放，已保留你的片源选择。'),
+          button('重新加载',()=>detail(item,resume,offset)),
+          button('在全部片源搜索',()=>{resetScope();search.value=item.name;go('搜索')}));
+        return;
+      }
       let next=options.find(o=>!tried.has(o.id));
       if(!next&&!tried.has('search')){
         tried.add('search');
@@ -753,9 +804,9 @@ export function mountVod(root,h,api,uid,sync){
       const target=wanted&&wanted!==v.source?options.find(o=>o.source===wanted&&!tried.has(o.id)):null;
       if(target)return detail({...item,options},resume,offset,fallback,tried,target.id);
     }
-    const data={...summary(v,options),count:v.episodes.length};
+    const data={...summary(v,scope?storedOptions:options),count:v.episodes.length};
     fav=favorites().find(x=>same(item,x));
-    if(fav&&(fav.fresh||fav.playId!==v.id||fav.count!==data.count||fav.options.length!==options.length)){
+    if(fav&&(fav.fresh||fav.playId!==v.id||fav.count!==data.count||fav.options.length!==data.options.length)){
       sync.put(F,{...fav,...data,id:fav.id,fresh:false});
     }
     const star=button('',()=>pick([data],()=>{paintStar();paintFollow()}),'vstar');
@@ -841,7 +892,7 @@ export function mountVod(root,h,api,uid,sync){
       const target=Number(video.dataset.episode??Math.max(0,idx))+step;
       if(target>=0&&target<v.episodes.length)play(target,0);
     };
-    if(!fallback&&!resume)api('/api/vod?relatedTo='+encodeURIComponent(v.id)).then(r=>{
+    if(!fallback&&!resume)api('/api/vod?relatedTo='+encodeURIComponent(v.id)+scopeParam()).then(r=>{
       if(id!==seq||!r.list?.length)return;
       const related=r.list.filter(x=>valid(x)&&!same(data,x)).slice(0,6);
       if(related.length)body.append(box('vsection',box('vtitle',h('h2',{},'相关推荐')),box('vgrid',related.map(x=>card(x)))));
@@ -995,6 +1046,7 @@ export function mountVod(root,h,api,uid,sync){
       return;
     }
     if(command.action!=='vod'||!text(command.id)||!/^[a-z0-9_]+-\d{1,10}$/i.test(command.id))return;
+    if(scope&&!command.id.startsWith(scope+'-'))return;
     if(dialog){dialog.close();dialog.remove();dialog=null}
     stop();const id=++seq;inDetail=true;
     body.replaceChildren(note('正在接收影片…'));
@@ -1013,5 +1065,5 @@ export function mountVod(root,h,api,uid,sync){
   window.addEventListener('mytv:save',onHide);
   window.addEventListener('pagehide',onHide);
   render();
-  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);unsubscribe();closed=true;seq++;stop();void sync.flush();window.removeEventListener('pagehide',onHide);peopleView.destroy()};
+  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);unsubscribe();picker.destroy();closed=true;seq++;stop();void sync.flush();window.removeEventListener('pagehide',onHide);peopleView.destroy()};
 }
