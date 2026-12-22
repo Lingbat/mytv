@@ -18,13 +18,14 @@
 export const meta = {
   id: "open-films",
   name: "Blender 开放电影",
-  version: "1.0.0",
+  version: "1.0.1",
   protocol: 1,
   mature: false,
   kind: "source",
   description: "Blender Foundation 开放许可短片目录；媒体直链来自官方 video.blender.org，保留 CC BY 3.0 来源与署名说明。",
   homepage: "https://video.blender.org/",
   linkDomains: ["video.blender.org"],
+  features: ["catalog.home", "catalog.emptyQuery", "catalog.pagination"],
 };
 
 export default function openFilms(hg) {

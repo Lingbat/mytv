@@ -278,6 +278,18 @@ afterEach(() => {
 });
 
 describe("POST /api/hpp/:installationId/play", () => {
+  it("区分解析不可用与主机拒绝，均不签发媒体授权", async () => {
+    const id = await installAndEnable("media-dns-offline");
+    const mock = stubFetch(undefined, () => new Response(null, { status: 503 }));
+    const unavailable = await play(id, { url: "https://cdn.example/media.mp4?token=PRIVATE" });
+    expect(unavailable.status).toBe(502);
+    const payload = await jsonOf(unavailable);
+    expect(payload.error.code).toBe("hpp_dns_unavailable");
+    expect(JSON.stringify(payload)).not.toMatch(/cdn\.example|PRIVATE|leaseId/);
+    expect((await play(id, { url: "https://other.example/media.mp4" })).status).toBe(403);
+    expect(upstreamCalls(mock)).toHaveLength(0);
+  });
+
   it("校验登录/CSRF、精确媒体主机、格式与 header 白名单，不泄露上游 URL", async () => {
     const id = await installAndEnable("play-validation");
     const emptyHostId = await installAndEnable("play-empty-host", { mediaHost: "" });

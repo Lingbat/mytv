@@ -273,6 +273,54 @@ describe("独立片源选择器", () => {
     expect(onChange).not.toHaveBeenCalled();
     expect(optionValues(select)).toEqual([""]);
   });
+
+  it("restoreSelection 静默恢复普通片源、插件占位与全部片源，不触发 onChange", async () => {
+    const api = vi.fn(async () => ({
+      sources: [
+        { id: "iq", name: "爱奇资源", builtin: true },
+        { id: "custom", name: "自建源", builtin: false },
+      ],
+    }));
+    const onChange = vi.fn();
+    const picker = createVodPicker(fakeH, api, onChange);
+    const select = firstByTag(picker.element, "SELECT");
+    await settle();
+
+    expect(picker.restoreSelection("custom")).toBe(true);
+    expect(select.value).toBe("custom");
+    expect(onChange).not.toHaveBeenCalled();
+
+    expect(picker.restoreSelection("missing")).toBe(false);
+    expect(select.value).toBe("custom");
+
+    expect(picker.restoreSelection("hpp:demo")).toBe(true);
+    expect(select.value).toBe("hpp:demo");
+    expect(onChange).not.toHaveBeenCalled();
+
+    expect(picker.restoreSelection("")).toBe(true);
+    expect(select.value).toBe("");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("片源尚未加载时先记住合法选中项，加载完成后再恢复", async () => {
+    const pending = deferred<{ sources: Array<{ id: string; name: string; builtin: boolean }> }>();
+    const picker = createVodPicker(fakeH, vi.fn(() => pending.promise), vi.fn());
+    const select = firstByTag(picker.element, "SELECT");
+
+    expect(picker.restoreSelection("iq")).toBe(true);
+    pending.resolve({ sources: [{ id: "iq", name: "爱奇资源", builtin: true }] });
+    await settle();
+
+    expect(select.value).toBe("iq");
+    picker.destroy();
+  });
+
+  it("restoreSelection 在 destroy 后不生效", async () => {
+    const picker = createVodPicker(fakeH, vi.fn(async () => ({ sources: [] })), vi.fn());
+    await settle();
+    picker.destroy();
+    expect(picker.restoreSelection("hpp:demo")).toBe(false);
+  });
 });
 
 describe("原生分组分类选择器", () => {

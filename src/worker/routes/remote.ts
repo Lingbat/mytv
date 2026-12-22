@@ -48,7 +48,7 @@ export async function remoteRoutes(request:Request,env:Env,path:string){
   }
   if(b.action==='send'){
     const cmd=b.command;
-    if(!cmd||!['play','pause','prev','next','volumeUp','volumeDown','forward','back','channel','vod'].includes(cmd))throw invalid();
+    if(!cmd||!['play','pause','prev','next','volumeUp','volumeDown','forward','back','navigateBack','channel','vod'].includes(cmd))throw invalid();
     const id=(cmd==='channel'||cmd==='vod')?b.id:null;
     if((cmd==='channel'||cmd==='vod')&&(typeof id!=='string'||!(/^[\w.:-]{1,160}$/).test(id)))throw invalid();
     const [,r]=await db.batch([

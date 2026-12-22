@@ -624,6 +624,19 @@
 }
 
 .vod-source-picker .vod-picker-field { position:relative }
+.vod-source-picker .vod-source-info-current,.source-option .source-info-trigger {
+  display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+  width:36px; height:36px; padding:0; border:1px solid transparent; border-radius:999px;
+  background:none; color:#88a6bf; font:inherit; font-size:15px; line-height:1; cursor:pointer;
+  transition:color .16s,background .16s,border-color .16s;
+}
+.vod-source-picker .vod-source-info-current:hover,.vod-source-picker .vod-source-info-current:focus-visible,
+.source-option .source-info-trigger:hover,.source-option .source-info-trigger:focus-visible {
+  color:#d8f7f1; background:#203244; border-color:#40576b;
+}
+.vod-source-picker .vod-source-info-current:focus-visible,.source-option .source-info-trigger:focus-visible {
+  outline:2px solid var(--accent); outline-offset:2px;
+}
 .source-menu {
   position:absolute; top:calc(100% + 6px); left:0; z-index:30;
   width:min(320px,85vw); max-height:55vh; overflow:auto;
@@ -631,13 +644,281 @@
   background:#101c29; box-shadow:0 12px 36px #0008;
 }
 .source-menu strong { display:block; color:#88a6bf; font-size:12px; padding:12px 10px 4px }
-.source-option { display:grid; grid-template-columns:1fr 42px; border-radius:8px }
-.source-option button { text-align:left; padding:10px; background:none; color:inherit; border:0; overflow-wrap:anywhere }
+.source-option { display:grid; grid-template-columns:minmax(0,1fr) 42px; align-items:center; border-radius:8px }
+.source-option > button:first-child {
+  min-width:0; text-align:left; padding:10px; background:none; color:inherit; border:0;
+  overflow-wrap:anywhere; cursor:pointer;
+}
+.source-option > .source-info-trigger { justify-self:center; width:32px; height:32px; font-size:14px }
 .source-option:is(:hover,:focus-within) { background:#203244 }
 .source-option button[aria-pressed=true] { color:#63e7d4 }
-.source-info { display:none; grid-column:1/-1; padding:0 10px 10px; color:#acc1d4; font-size:12px; overflow-wrap:anywhere }
-.source-option:is(:hover,:focus-within) .source-info { display:block }
+.source-option > button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; border-radius:8px }
+.source-info-popover {
+  position:fixed; z-index:60; top:12px; left:12px;
+  width:min(320px,calc(100vw - 24px)); max-width:calc(100vw - 24px);
+  max-height:calc(100vh - 24px); overflow:auto;
+  margin:0; padding:12px 13px; border:1px solid #40576b; border-radius:12px;
+  background:#0d1824; color:#d6e4ef; box-shadow:0 16px 44px #000a;
+  font-size:12px; line-height:1.5; text-align:left; white-space:normal;
+  overflow-wrap:anywhere; pointer-events:none;
+}
+.source-info-title { display:block; color:#f1f7fb; font-size:13px; font-weight:700; overflow-wrap:anywhere }
+.source-info-summary { margin:3px 0 0; color:#9db6ca; font-size:11px; overflow-wrap:anywhere }
+.source-info-list {
+  display:grid; gap:4px; margin:9px 0 0; padding:9px 0 0;
+  border-top:1px solid rgba(136,166,191,.22);
+}
+.source-info-row { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:8px; min-width:0 }
+.source-info-row dt { color:#88a6bf; font-weight:600 }
+.source-info-row dd { margin:0; color:#d6e4ef; min-width:0; overflow-wrap:anywhere }
 .vod-source-picker [hidden],.hpp-vod-entry[hidden],.cinema .vbody[hidden] { display:none!important }
 .vod-source-picker button.vod-picker-select { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-.source-option button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; border-radius:8px }
 .hpp-vod-player[hidden] { display:none!important }
+
+/* 0.9.1.1: compact plugin disclosures, poster cards and playback controls. */
+.hpp-runtime-disclosure {
+  margin: 14px 0 0;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(15, 25, 38, 0.42);
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.hpp-runtime-disclosure summary,
+.hpp-probe-disclosure summary {
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.hpp-runtime-disclosure .hpp-runtime-note {
+  margin: 8px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+
+.hpp-probe-disclosure {
+  min-width: min(300px, 100%);
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.hpp-probe-disclosure .hpp-meta-grid {
+  margin-top: 10px;
+}
+
+.hpp-results {
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  align-items: stretch;
+}
+
+.hpp-result-item {
+  align-items: flex-start;
+  height: 100%;
+  padding: 11px;
+}
+
+.hpp-poster {
+  position: relative;
+  flex: 0 0 78px;
+  width: 78px;
+  aspect-ratio: 2 / 3;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  padding: 6px;
+  border-radius: 10px;
+  background: linear-gradient(145deg, rgba(45, 70, 92, 0.9), rgba(12, 21, 32, 0.96));
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.hpp-poster img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.hpp-result-text {
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hpp-result-credit {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.hpp-detail-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.hpp-detail-hero {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 13px;
+  align-items: start;
+  min-width: 0;
+}
+
+.hpp-detail-hero .hpp-poster {
+  width: 104px;
+  flex-basis: 104px;
+}
+
+.hpp-detail-meta {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hpp-detail-head h4 {
+  margin-bottom: 2px;
+}
+
+.hpp-credit-box {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.hpp-credit-box strong {
+  color: var(--accent);
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+}
+
+.hpp-credit-box p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.hpp-play-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hpp-stream-list button.is-selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.hpp-vod-player-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.hpp-player-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hpp-player-btn {
+  max-width: 220px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.78rem;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.hpp-player-btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.hpp-player-btn.is-selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.hpp-player-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hpp-player-retry {
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.hpp-vod-player-status {
+  margin: 0;
+}
+
+.hpp-vod-player .field-hint {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  .hpp-result-item {
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .hpp-result-item > .btn {
+    flex: 0 0 auto;
+  }
+}
+
+@media (max-width: 520px) {
+  .hpp-detail-hero {
+    grid-template-columns: 78px minmax(0, 1fr);
+  }
+
+  .hpp-detail-hero .hpp-poster {
+    width: 78px;
+    flex-basis: 78px;
+  }
+
+  .hpp-results {
+    grid-template-columns: 1fr;
+  }
+}

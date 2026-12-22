@@ -13,11 +13,39 @@ const SOURCE_GROUPS = [
   { builtin: true, label: '内置片源' },
   { builtin: false, label: '自定义片源' },
 ];
+let pickerSequence = 0;
 
 function cleanLabel(value, fallback) {
   if (typeof value !== 'string') return fallback;
   const label = value.trim();
   return label || fallback;
+}
+
+function cleanText(value, limit = 160) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return String(value).trim().slice(0, limit);
+}
+
+function normalizeCapabilities(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const result = {};
+  for (const key of ['search', 'categories', 'filters']) {
+    const raw = value[key];
+    if (typeof raw === 'boolean') result[key] = raw;
+    else if (typeof raw === 'string' && raw.trim()) result[key] = raw.trim().slice(0, 80);
+  }
+  return Object.keys(result).length ? result : null;
+}
+
+function nodeContains(parent, node) {
+  if (!parent || !node) return false;
+  if (typeof parent.contains === 'function') return parent.contains(node);
+  let current = node;
+  while (current) {
+    if (current === parent) return true;
+    current = current.parentNode || null;
+  }
+  return false;
 }
 
 function normalizeSources(payload) {
@@ -34,6 +62,8 @@ function normalizeSources(payload) {
       id: raw.id,
       name: cleanLabel(raw.name, raw.id),
       builtin: raw.builtin === true,
+      adapter: cleanText(raw.adapter, 60),
+      capabilities: normalizeCapabilities(raw.capabilities),
     });
   }
   return rows;
@@ -62,15 +92,17 @@ function normalizeCategories(categories) {
  * @param {(tag: string, attrs?: Record<string, unknown> | null, ...children: unknown[]) => any} h
  * @param {(path: string, options?: Record<string, unknown>) => Promise<any>} api
  * @param {(id: string) => void} [onChange]
- * @returns {{element: any, reset: () => void, destroy: () => void}}
+ * @returns {{element: any, reset: () => void, destroy: () => void, setPlugins: (list: any, retryLoad?: () => void) => void}}
  */
 export function createVodPicker(h, api, onChange) {
   let destroyed = false;
   let loading = false;
   let loadSequence = 0;
   let selected = ALL_SOURCES;
+  let pendingSelection = '', rowsResolved = false;
   let rows = [];
   let known = new Set();
+  const popoverId = 'vod-source-info-' + (++pickerSequence);
 
   const status = h('span', {
     class: 'vod-picker-status',
@@ -101,66 +133,398 @@ export function createVodPicker(h, api, onChange) {
     retry);
 
   // Keep the native picker as a fallback for standalone consumers.
-  let plugins = [], trigger, menu, reload;
+  let plugins = [], trigger, menu, reload, currentInfoButton, popover;
+  let currentEntry = null, chooseButtons = [], infoButtons = [];
+  let activeInfo = null, pinnedInfoKey = '';
+  let outsideDocument = null, resizeView = null;
+
+  function focusNode(node) {
+    if (node && typeof node.focus === 'function') node.focus();
+  }
+
+  function normalizePlugins(list) {
+    const result = [];
+    const seen = new Set();
+    if (!Array.isArray(list)) return result;
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rawId = raw.id === null || raw.id === undefined ? '' : String(raw.id);
+      if (!rawId.trim() || seen.has(rawId)) continue;
+      seen.add(rawId);
+      result.push({
+        id: 'hpp:' + rawId,
+        name: cleanLabel(raw.name, rawId),
+        pluginId: cleanText(raw.pluginId, 120),
+        version: cleanText(raw.version, 80),
+        apiHost: cleanText(raw.apiHost, 253),
+        mediaHost: cleanText(raw.mediaHost, 253),
+      });
+    }
+    return result;
+  }
+
+  function buildEntries() {
+    const list = [{ key: 'all', id: ALL_SOURCES, name: '全部片源', kind: 'all' }];
+    for (const group of SOURCE_GROUPS) {
+      for (const row of rows.filter(item => item.builtin === group.builtin)) {
+        list.push({
+          key: 'source:' + row.id,
+          id: row.id,
+          name: row.name,
+          kind: 'source',
+          groupLabel: group.label,
+          row,
+        });
+      }
+    }
+    for (const plugin of plugins) {
+      list.push({
+        key: plugin.id,
+        id: plugin.id,
+        name: plugin.name,
+        kind: 'plugin',
+        plugin,
+      });
+    }
+    return list;
+  }
+
+  function entryMetadata(entry) {
+    const details = [];
+    if (entry.kind === 'all') {
+      return { summary: '聚合普通片源，不调用插件', details };
+    }
+    if (entry.kind === 'source') {
+      if (entry.row.adapter) details.push(['适配器', entry.row.adapter]);
+      if (entry.row.capabilities) {
+        const parts = Object.entries(entry.row.capabilities)
+          .map(([key, value]) => key + '=' + String(value));
+        if (parts.length) details.push(['能力', parts.join(' · ')]);
+      }
+      return { summary: entry.groupLabel + ' · ' + entry.row.id, details };
+    }
+    if (entry.plugin.pluginId) details.push(['插件 ID', entry.plugin.pluginId]);
+    if (entry.plugin.version) details.push(['版本', entry.plugin.version]);
+    if (entry.plugin.apiHost) details.push(['API 主机', entry.plugin.apiHost]);
+    if (entry.plugin.mediaHost) details.push(['媒体主机', entry.plugin.mediaHost]);
+    return { summary: 'HPP 1 · 普通 · 已启用', details };
+  }
+
+  function renderInfo(entry) {
+    const { summary, details } = entryMetadata(entry);
+    const content = [h('strong', { class: 'source-info-title' }, entry.name)];
+    if (summary) content.push(h('p', { class: 'source-info-summary' }, summary));
+    if (details.length) {
+      content.push(h('dl', { class: 'source-info-list' },
+        ...details.map(([label, value]) => h('div', { class: 'source-info-row' },
+          h('dt', {}, label),
+          h('dd', {}, value)))));
+    }
+    popover.replaceChildren(...content);
+  }
+
+  function syncInfoButtons() {
+    if (!popover) return;
+    const openKey = !popover.hidden && activeInfo ? activeInfo.key : '';
+    for (const button of [currentInfoButton, ...infoButtons]) {
+      if (!button) continue;
+      button.setAttribute('aria-expanded', String(Boolean(openKey) && button.dataset.infoKey === openKey));
+    }
+  }
+
+  function positionInfo() {
+    if (!popover || popover.hidden || !activeInfo || !activeInfo.anchor) return;
+    const anchor = activeInfo.anchor;
+    if (typeof anchor.getBoundingClientRect !== 'function') return;
+    const doc = element.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const view = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+    const vw = Number(view && view.innerWidth) || Number(doc && doc.documentElement && doc.documentElement.clientWidth) || 0;
+    const vh = Number(view && view.innerHeight) || Number(doc && doc.documentElement && doc.documentElement.clientHeight) || 0;
+    if (!vw || !vh) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const menuRect = menu && !menu.hidden && typeof menu.getBoundingClientRect === 'function'
+      ? menu.getBoundingClientRect()
+      : null;
+    const box = typeof popover.getBoundingClientRect === 'function'
+      ? popover.getBoundingClientRect()
+      : { width: 0, height: 0 };
+    const margin = 12;
+    const gap = 10;
+    const popWidth = Math.min(box.width || 320, Math.max(0, vw - margin * 2));
+    const popHeight = box.height || 0;
+    const sideLeft = (menuRect ? menuRect.right : anchorRect.right) + gap;
+    const sideRight = (menuRect ? menuRect.left : anchorRect.left) - popWidth - gap;
+    const fitsRight = sideLeft + popWidth <= vw - margin;
+    const fitsLeft = sideRight >= margin;
+    let left = margin;
+    let top = margin;
+
+    if (vw >= 600 && (fitsRight || fitsLeft)) {
+      left = fitsRight ? sideLeft : sideRight;
+      top = menuRect ? Math.max(menuRect.top, anchorRect.top) : anchorRect.top;
+    } else if (menuRect) {
+      left = anchorRect.right - popWidth;
+      left = Math.min(Math.max(margin, left), Math.max(margin, vw - popWidth - margin));
+      top = menuRect.bottom + 8;
+      if (popHeight && top + popHeight > vh - margin) top = menuRect.top - popHeight - 8;
+      if (top < margin) top = Math.max(margin, vh - popHeight - margin);
+    } else {
+      left = anchorRect.right + gap;
+      if (left + popWidth > vw - margin) left = anchorRect.left - popWidth - gap;
+      if (left < margin) left = Math.min(Math.max(margin, anchorRect.left), Math.max(margin, vw - popWidth - margin));
+      top = anchorRect.bottom + 8;
+      if (popHeight && top + popHeight > vh - margin) top = anchorRect.top - popHeight - 8;
+      if (top < margin) top = margin;
+    }
+
+    left = Math.min(Math.max(margin, left), Math.max(margin, vw - popWidth - margin));
+    if (popHeight) top = Math.min(Math.max(margin, top), Math.max(margin, vh - popHeight - margin));
+    if (popover.style) {
+      popover.style.left = Math.round(left) + 'px';
+      popover.style.top = Math.round(top) + 'px';
+    }
+  }
+
+  function showInfo(entry, anchor) {
+    if (destroyed || !popover || !entry) return;
+    activeInfo = { key: entry.key, anchor };
+    renderInfo(entry);
+    popover.hidden = false;
+    syncInfoButtons();
+    positionInfo();
+  }
+
+  function closeInfo() {
+    if (!popover) return;
+    pinnedInfoKey = '';
+    activeInfo = null;
+    popover.hidden = true;
+    syncInfoButtons();
+  }
+
+  function previewInfo(entry, anchor) {
+    if (destroyed || !entry || pinnedInfoKey) return;
+    showInfo(entry, anchor);
+  }
+
+  function hidePreviewInfo(entry) {
+    if (pinnedInfoKey) return;
+    if (!activeInfo || (entry && activeInfo.key !== entry.key)) return;
+    closeInfo();
+  }
+
+  function toggleInfoPin(entry, anchor) {
+    if (destroyed || !entry) return;
+    if (pinnedInfoKey === entry.key && activeInfo && activeInfo.key === entry.key) {
+      closeInfo();
+      return;
+    }
+    pinnedInfoKey = entry.key;
+    showInfo(entry, anchor);
+  }
+
+  function closeMenu() {
+    if (!menu || !trigger) return;
+    menu.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggle(open) {
+    if (!menu || !trigger) return;
+    if (!open) {
+      closeInfo();
+      closeMenu();
+      return;
+    }
+    if (activeInfo) closeInfo();
+    menu.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+  }
+
+  function handleOutsidePointer(event) {
+    if (destroyed || nodeContains(element, event && event.target)) return;
+    closeInfo();
+    closeMenu();
+  }
+
+  function selectEntry(entry) {
+    if (destroyed || !entry) return;
+    toggle(false);
+    focusNode(trigger);
+    if (selected === entry.id && entry.kind !== 'plugin') return;
+    pendingSelection = '';
+    selected = entry.id;
+    select.value = entry.id;
+    draw();
+    if (typeof onChange === 'function') onChange(entry.id);
+  }
+
   function enhance() {
     const field = select.parentNode;
     if (!field || trigger) return;
     select.hidden = true;
-    trigger = h('button',{type:'button',class:'vod-picker-select','aria-expanded':'false',
-      on:{click:()=>toggle(menu.hidden)}});
-    menu = h('div',{class:'source-menu',hidden:true});
-    field.replaceWith(h('div',{class:'vod-picker-field'},'片源',trigger,menu));
-    element.addEventListener('keydown',event=>{
-      if(event.key==='Escape'){toggle(false);trigger.focus();return;}
-      const step = {ArrowDown:1,ArrowUp:-1}[event.key];
-      if(!step)return;
+    trigger = h('button', {
+      type: 'button',
+      class: 'vod-picker-select',
+      'aria-expanded': 'false',
+      on: { click: () => toggle(menu.hidden) },
+    });
+    menu = h('div', { class: 'source-menu', hidden: true });
+    currentInfoButton = h('button', {
+      type: 'button',
+      class: 'vod-source-info-trigger vod-source-info-current',
+      'aria-label': '当前片源信息',
+      'aria-controls': popoverId,
+      'aria-expanded': 'false',
+      on: {
+        click: () => { if (currentEntry) toggleInfoPin(currentEntry, currentInfoButton); },
+        mouseenter: () => { if (currentEntry) previewInfo(currentEntry, currentInfoButton); },
+        mouseleave: () => { if (currentEntry) hidePreviewInfo(currentEntry); },
+        focusin: () => { if (currentEntry) previewInfo(currentEntry, currentInfoButton); },
+        focusout: event => {
+          if (!nodeContains(currentInfoButton, event && event.relatedTarget)) {
+            hidePreviewInfo(currentEntry);
+          }
+        },
+      },
+    }, 'ⓘ');
+    popover = h('div', {
+      class: 'source-info source-info-popover',
+      id: popoverId,
+      role: 'tooltip',
+      hidden: true,
+    });
+    field.replaceWith(h('div', { class: 'vod-picker-field' },
+      h('span', { class: 'vod-picker-label' }, '片源'),
+      trigger,
+      currentInfoButton,
+      menu,
+      popover));
+
+    element.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        const menuOpen = menu && !menu.hidden;
+        if (activeInfo || menuOpen) {
+          event.preventDefault();
+          closeInfo();
+          if (menuOpen) {
+            closeMenu();
+            focusNode(trigger);
+          }
+        }
+        return;
+      }
+      const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      if (!step) return;
       event.preventDefault();
       toggle(true);
-      const buttons=[...menu.querySelectorAll('.source-option button:first-child')];
-      const index=buttons.indexOf(event.target);
-      buttons[index<0?(step>0?0:buttons.length-1):(index+step+buttons.length)%buttons.length]?.focus();
+      const buttons = chooseButtons;
+      if (!buttons.length) return;
+      const index = buttons.indexOf(event.target);
+      const nextIndex = index < 0
+        ? (step > 0 ? 0 : buttons.length - 1)
+        : (index + step + buttons.length) % buttons.length;
+      focusNode(buttons[nextIndex]);
     });
-    element.addEventListener('focusout',event=>{
-      if(!element.contains(event.relatedTarget)) toggle(false);
+    element.addEventListener('focusout', event => {
+      if (nodeContains(element, event && event.relatedTarget)) return;
+      hidePreviewInfo();
+      closeMenu();
     });
+
+    const doc = element.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (doc && typeof doc.addEventListener === 'function') {
+      doc.addEventListener('pointerdown', handleOutsidePointer, true);
+      outsideDocument = doc;
+    }
+    const view = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+    if (view && typeof view.addEventListener === 'function') {
+      view.addEventListener('resize', positionInfo);
+      view.addEventListener('scroll', positionInfo, true);
+      resizeView = view;
+    }
     draw();
   }
-  function toggle(open){
-    menu.hidden=!open;
-    trigger.setAttribute('aria-expanded',String(open));
-  }
-  function draw(){
-    if(!trigger)return;
-    const entries=[];
-    function add(id,name,info){
-      if(selected===id) trigger.textContent=name+' ▾';
-      const choose=h('button',{type:'button','aria-pressed':String(id===selected),on:{click:()=>{
-        toggle(false);trigger.focus();
-        if(selected===id && !id.startsWith('hpp:'))return;
-        selected=id;
-        select.value=id;
-        draw();
-        onChange(id);
-      }}},name);
-      const hint=h('span',{class:'source-info'},info);
-      const more=h('button',{type:'button','aria-label':name+' 的信息',on:{click:()=>more.focus()}},'ⓘ');
-      entries.push(h('div',{class:'source-option'},choose,more,hint));
+
+  function draw() {
+    if (!trigger) return;
+    closeInfo();
+    const entries = buildEntries();
+    const byId = new Map(entries.map(entry => [entry.id, entry]));
+    currentEntry = byId.get(selected) || null;
+    trigger.textContent = (currentEntry ? currentEntry.name : cleanLabel(selected, '全部片源')) + ' ▾';
+
+    if (currentEntry) {
+      currentInfoButton.hidden = false;
+      currentInfoButton.disabled = false;
+      currentInfoButton.dataset.infoKey = currentEntry.key;
+      currentInfoButton.setAttribute('aria-label', '当前片源 ' + currentEntry.name + ' 的信息');
+    } else {
+      currentInfoButton.hidden = true;
+      currentInfoButton.disabled = true;
+      currentInfoButton.dataset.infoKey = '';
+      currentInfoButton.setAttribute('aria-label', '当前片源信息');
     }
-    add('','全部片源','聚合普通片源，不调用插件');
-    for(const group of SOURCE_GROUPS){
-      const list=rows.filter(r=>r.builtin===group.builtin);
-      if(list.length) entries.push(h('strong',{},group.label));
-      for(const r of list)add(r.id,r.name,group.label+' · '+r.id);
+
+    chooseButtons = [];
+    infoButtons = [];
+    const nodes = [];
+    function optionFor(entry) {
+      let infoButton;
+      const chooseButton = h('button', {
+        type: 'button',
+        'aria-pressed': String(selected === entry.id),
+        on: { click: () => selectEntry(entry) },
+      }, entry.name);
+      infoButton = h('button', {
+        type: 'button',
+        class: 'source-info-trigger',
+        'aria-label': entry.name + ' 的信息',
+        'aria-controls': popoverId,
+        'aria-expanded': 'false',
+        dataset: { infoKey: entry.key },
+        on: {
+          click: event => {
+            if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+            toggleInfoPin(entry, infoButton);
+          },
+        },
+      }, 'ⓘ');
+      chooseButtons.push(chooseButton);
+      infoButtons.push(infoButton);
+      let option;
+      option = h('div', {
+        class: 'source-option',
+        on: {
+          mouseenter: () => previewInfo(entry, infoButton),
+          mouseleave: () => hidePreviewInfo(entry),
+          focusin: () => previewInfo(entry, infoButton),
+          focusout: event => {
+            if (!nodeContains(option, event && event.relatedTarget)) hidePreviewInfo(entry);
+          },
+        },
+      }, chooseButton, infoButton);
+      return option;
     }
-    if(plugins.length) entries.push(h('strong',{},'HPP 插件'));
-    for(const p of plugins)add('hpp:'+p.id,p.name,'HPP 1 · 普通 · 已启用 · '+p.pluginId+' · v'+p.version);
-    if(reload) entries.push(h('button',{type:'button',class:'vod-picker-retry',on:{click:reload}},'插件列表加载失败，重试'));
-    menu.replaceChildren(...entries);
+
+    nodes.push(optionFor(entries[0]));
+    for (const group of SOURCE_GROUPS) {
+      const list = entries.filter(entry => entry.kind === 'source' && entry.row.builtin === group.builtin);
+      if (list.length) nodes.push(h('strong', {}, group.label));
+      for (const entry of list) nodes.push(optionFor(entry));
+    }
+    const pluginEntries = entries.filter(entry => entry.kind === 'plugin');
+    if (pluginEntries.length) nodes.push(h('strong', {}, 'HPP 插件'));
+    for (const entry of pluginEntries) nodes.push(optionFor(entry));
+    if (reload) nodes.push(h('button', { type: 'button', class: 'vod-picker-retry', on: { click: reload } }, '插件列表加载失败，重试'));
+    menu.replaceChildren(...nodes);
+    syncInfoButtons();
   }
-  function setPlugins(list,retryLoad){
-    if(destroyed)return;
-    reload=retryLoad;
-    plugins=list;
+
+  function setPlugins(list, retryLoad) {
+    if (destroyed) return;
+    reload = typeof retryLoad === 'function' ? retryLoad : null;
+    plugins = normalizePlugins(list);
     enhance();
     draw();
   }
@@ -220,6 +584,9 @@ export function createVodPicker(h, api, onChange) {
       const nextRows = normalizeSources(payload);
       rows = nextRows;
       known = new Set(rows.map(row => row.id));
+      rowsResolved = true;
+      if (known.has(pendingSelection)) selected = pendingSelection;
+      pendingSelection = '';
 
       renderOptions();
       element.dataset.state = 'ready';
@@ -237,7 +604,24 @@ export function createVodPicker(h, api, onChange) {
     }
   }
 
+  function restoreSelection(value) {
+    if (destroyed) return false;
+    const id = typeof value === 'string' ? value : '';
+    if (id === 'hpp:') return false;
+    if (id && !id.startsWith('hpp:') && !known.has(id)) {
+      if (rowsResolved) return false;
+      pendingSelection = id;
+      return true;
+    }
+    pendingSelection = '';
+    selected = id;
+    select.value = id;
+    draw();
+    return true;
+  }
+
   function reset() {
+    pendingSelection = '';
     if (destroyed) return;
     selected = ALL_SOURCES;
     renderOptions();
@@ -248,6 +632,22 @@ export function createVodPicker(h, api, onChange) {
     destroyed = true;
     loading = false;
     loadSequence++;
+    if (outsideDocument) {
+      outsideDocument.removeEventListener('pointerdown', handleOutsidePointer, true);
+      outsideDocument = null;
+    }
+    if (resizeView) {
+      resizeView.removeEventListener('resize', positionInfo);
+      resizeView.removeEventListener('scroll', positionInfo, true);
+      resizeView = null;
+    }
+    closeInfo();
+    if (menu) menu.hidden = true;
+    if (trigger) {
+      trigger.disabled = true;
+      trigger.setAttribute('aria-expanded', 'false');
+    }
+    if (currentInfoButton) currentInfoButton.disabled = true;
     select.disabled = true;
     select.setAttribute('aria-busy', 'false');
     retry.disabled = true;
@@ -257,7 +657,7 @@ export function createVodPicker(h, api, onChange) {
   }
 
   void load();
-  return { element, reset, destroy, setPlugins };
+  return { element, reset, destroy, setPlugins, restoreSelection };
 }
 
 /**

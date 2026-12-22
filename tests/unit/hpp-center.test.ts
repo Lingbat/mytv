@@ -62,6 +62,10 @@ class FakeNode extends EventTarget {
     this.scrolled = true;
   }
 
+  remove() {
+    this.attributes.set("data-removed", "true");
+  }
+
   contains(target: unknown): boolean {
     if (target === this) return true;
     for (const child of this.children) {
@@ -593,13 +597,6 @@ describe("HPP 用户插件中心", () => {
       { mediaId: "m3", episodeId: "e3", playlistId: "line-b" },
       { signal: expect.any(AbortSignal) },
     );
-    expect(onPlay).not.toHaveBeenCalled();
-    const streamButtons = byAction(root, "stream");
-    expect(streamButtons).toHaveLength(1);
-    expect(streamButtons[0].textContent).toContain("1080P");
-
-    streamButtons[0].dispatchEvent(new Event("click"));
-    await settle(8);
     expect(onPlay).toHaveBeenCalledTimes(1);
     const [stream, context] = onPlay.mock.calls[0];
     expect(stream).toMatchObject({ format: "hls", label: "1080P", height: 1080 });
@@ -613,6 +610,12 @@ describe("HPP 用户插件中心", () => {
       episodeIndex: 0,
     });
     expect(context.plugin).toMatchObject({ id: "on", name: "启用插件" });
+    const streamButtons = byAction(root, "stream");
+    expect(streamButtons).toHaveLength(1);
+    expect(streamButtons[0].textContent).toContain("1080P");
+    streamButtons[0].dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(onPlay).toHaveBeenCalledTimes(2);
     const safeText = byRole(root, "safe-details").textContent;
     expect(safeText).toContain("HLS");
     expect(safeText).not.toContain("media.example");
@@ -705,11 +708,11 @@ describe("HPP 用户插件中心", () => {
       episodeId: "ep-1",
       playlistId: "main",
     }, { signal: expect.any(AbortSignal) });
-    expect(onPlay).not.toHaveBeenCalled();
-    oneByAction(root, "stream").dispatchEvent(new Event("click"));
-    await settle(8);
     expect(onPlay).toHaveBeenCalledTimes(1);
     expect(onPlay.mock.calls[0][0]).toMatchObject({ format: "hls", label: "1080P" });
+    oneByAction(root, "stream").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(onPlay).toHaveBeenCalledTimes(2);
     cleanup();
     expect(stateless.dispose).toHaveBeenCalled();
   });
@@ -936,5 +939,722 @@ window.__hppExecuted = true;
     expect(appSource).toContain("mountHppAdmin");
     expect(swSource).toContain("'/assets/hpp-center.js'");
     expect(swSource).toContain("'/assets/hpp-center.css'");
+  });
+
+  it("目录型插件自动加载首页与海报署名，空查询恢复全部片单；仅搜索插件给出输入引导", async () => {
+    const blenderItems = [
+      {
+        id: "bbb",
+        title: "大雄兔 / Big Buck Bunny",
+        type: "short",
+        cover: "https://video.blender.org/lazy-static/thumbnails/bbb.jpg",
+        year: 2008,
+        tags: ["Blender", "CC BY 3.0"],
+        author: { id: "bf", name: "Blender Foundation", description: "CC BY 3.0；保留完整片尾署名。" },
+      },
+      {
+        id: "sintel",
+        title: "辛特尔 / Sintel",
+        type: "short",
+        cover: "https://video.blender.org/lazy-static/thumbnails/sintel.jpg",
+        year: 2010,
+        tags: ["Blender", "CC BY 3.0"],
+        author: { id: "bf", name: "Blender Foundation", description: "CC BY 3.0；保留完整片尾署名。" },
+      },
+      {
+        id: "tos",
+        title: "钢铁之泪 / Tears of Steel",
+        type: "short",
+        cover: "https://video.blender.org/lazy-static/thumbnails/tos.jpg",
+        year: 2012,
+        tags: ["Blender", "CC BY 3.0"],
+        author: { id: "bf", name: "Blender Foundation", description: "CC BY 3.0；保留完整片尾署名。" },
+      },
+      {
+        id: "cosmos",
+        title: "宇宙洗衣店 / Cosmos Laundromat",
+        type: "short",
+        cover: "https://video.blender.org/lazy-static/thumbnails/cosmos.jpg",
+        year: 2015,
+        tags: ["Blender", "CC BY 3.0"],
+        author: { id: "bf", name: "Blender Foundation", description: "CC BY 3.0；保留完整片尾署名。" },
+      },
+    ];
+    const catalogClient = makeClient({
+      probe: vi.fn(async () => ({
+        meta: {
+          id: "open-films",
+          name: "Blender 开放电影",
+          version: "1.0.1",
+          protocol: 1,
+          features: ["catalog.home", "catalog.emptyQuery", "catalog.pagination"],
+        },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async (_code: string, params: any) => ({
+        items: params.query ? blenderItems.filter((item) => item.title.includes(params.query)) : blenderItems,
+        next: null,
+        total: params.query ? blenderItems.filter((item) => item.title.includes(params.query)).length : blenderItems.length,
+      })),
+    });
+    const code = "export const meta = { id: 'open-films', name: 'Blender', version: '1.0.1' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "films", pluginId: "open-films", name: "Blender 开放电影", version: "1.0.1", apiHost: "", mediaHost: "video.blender.org" })] };
+      if (path === "/api/hpp/films") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, { h: fakeH, apiRequest, createClient: async () => catalogClient });
+    await settle();
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+
+    expect(catalogClient.search).toHaveBeenCalledWith(
+      code,
+      { query: "", limit: 20 },
+      { signal: expect.any(AbortSignal) },
+    );
+    const results = byRole(root, "results");
+    expect(results.textContent).toContain("大雄兔");
+    expect(results.textContent).toContain("辛特尔");
+    expect(results.textContent).toContain("钢铁之泪");
+    expect(results.textContent).toContain("宇宙洗衣店");
+    expect(results.textContent).toContain("CC BY 3.0");
+    expect(results.textContent).toContain("Blender Foundation");
+    const posters = findAll(root, (node) => node.tagName === "IMG");
+    expect(posters).toHaveLength(4);
+    expect(posters.every((node) => (node.getAttribute("src") || "").startsWith("https://video.blender.org/"))).toBe(true);
+
+    const searchInput = byField(root, "search");
+    searchInput.value = "Bunny";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    expect(catalogClient.search).toHaveBeenLastCalledWith(
+      code,
+      { query: "Bunny", limit: 20 },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(byRole(root, "results").textContent).toContain("大雄兔");
+    expect(byRole(root, "results").textContent).not.toContain("辛特尔");
+
+    searchInput.value = "";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    expect(catalogClient.search).toHaveBeenLastCalledWith(
+      code,
+      { query: "", limit: 20 },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(byRole(root, "results").textContent).toContain("辛特尔");
+    expect(byRole(root, "results").textContent).toContain("钢铁之泪");
+    cleanup();
+
+    const searchOnly = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "search-only", name: "仅搜索插件", version: "1.0.0", protocol: 1 },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [{ id: "one", title: "影片" }], next: null })),
+    });
+    const root2 = createRoot();
+    const cleanup2 = mountHppCatalog(root2, { h: fakeH, apiRequest, createClient: async () => searchOnly });
+    await settle();
+    oneByAction(root2, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(searchOnly.search).not.toHaveBeenCalled();
+    expect(byRole(root2, "workspace-status").textContent).toContain("仅声明关键词搜索");
+    const searchInput2 = byField(root2, "search");
+    searchInput2.value = "";
+    oneByAction(root2, "search").dispatchEvent(new Event("click"));
+    await settle();
+    expect(searchOnly.search).not.toHaveBeenCalled();
+    expect(byRole(root2, "search-status").textContent).toContain("请输入搜索关键词");
+    searchInput2.value = "星球";
+    oneByAction(root2, "search").dispatchEvent(new Event("click"));
+    await settle();
+    expect(searchOnly.search).toHaveBeenCalledTimes(1);
+    expect(byRole(root2, "results").textContent).toContain("影片");
+    cleanup2();
+  });
+
+  it("多集默认线路点集即播，支持切线、清晰度切换与失败重试，并停止旧播放", async () => {
+    let failNextPlay = false;
+    const onPlay = vi.fn(async (_stream: any, _context: any) => {
+      if (failNextPlay) {
+        failNextPlay = false;
+        throw new Error("代理返回 403");
+      }
+    });
+    const resolvePlayback = vi.fn(async (_code: string, params: any) => {
+      if (params.playlistId === "line-b") {
+        return {
+          streams: [{ url: "https://media.example/b-720.mp4", format: "progressive", label: "720P", height: 720 }],
+        };
+      }
+      return {
+        streams: [
+          { url: "https://media.example/a-1080.m3u8?token=secret", format: "hls", label: "1080P", height: 1080 },
+          { url: "https://media.example/a-720.m3u8?token=secret", format: "hls", label: "720P", height: 720 },
+        ],
+      };
+    });
+    const client = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "series", name: "剧集插件", version: "1.0.0", protocol: 1 },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [{ id: "m1", title: "连续剧" }], next: null })),
+      getDetail: vi.fn(async () => ({
+        id: "m1",
+        title: "连续剧详情",
+        playlists: [
+          {
+            id: "line-a",
+            label: "默认线路",
+            episodes: [
+              { id: "a1", index: 1, title: "第 1 集" },
+              { id: "a2", index: 2, title: "第 2 集" },
+            ],
+          },
+          {
+            id: "line-b",
+            label: "备用线路",
+            episodes: [
+              { id: "b1", index: 1, title: "第 1 集" },
+              { id: "b2", index: 2, title: "第 2 集" },
+            ],
+          },
+        ],
+      })),
+      resolvePlayback,
+    });
+    const code = "export const meta = { id: 'series', name: '剧集插件', version: '1.0.0' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "series-install", name: "剧集插件" })] };
+      if (path === "/api/hpp/series-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const onSessionReset = vi.fn();
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, {
+      h: fakeH,
+      apiRequest,
+      onPlay,
+      onSessionReset,
+      createClient: async () => client,
+    });
+    await settle();
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+
+    const searchInput = byField(root, "search");
+    searchInput.value = "剧";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    oneByAction(root, "detail").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(byAction(root, "episode")).toHaveLength(2);
+    expect(byAction(root, "episode")[0].textContent).toBe("第 1 集");
+
+    byAction(root, "episode")[0].dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(resolvePlayback).toHaveBeenLastCalledWith(
+      code,
+      { mediaId: "m1", episodeId: "a1", playlistId: "line-a" },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(onPlay).toHaveBeenCalledTimes(1);
+    expect(onPlay.mock.calls[0][0]).toMatchObject({ label: "1080P", height: 1080 });
+    const firstContext = onPlay.mock.calls[0][1];
+    expect(firstContext.streams).toHaveLength(2);
+    expect(firstContext.lines).toHaveLength(2);
+    expect(firstContext.streamIndex).toBe(0);
+    const firstStreamButtons = byAction(root, "stream");
+    expect(firstStreamButtons).toHaveLength(2);
+    expect(firstStreamButtons[0].className).toContain("is-selected");
+
+    await firstContext.onSelectStream(1);
+    await settle(8);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+    expect(onPlay.mock.calls[1][0]).toMatchObject({ label: "720P", height: 720 });
+    expect(byAction(root, "stream")[1].className).toContain("is-selected");
+
+    await firstContext.onSelectLine(1);
+    await settle(12);
+    expect(resolvePlayback).toHaveBeenLastCalledWith(
+      code,
+      { mediaId: "m1", episodeId: "b1", playlistId: "line-b" },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(onPlay).toHaveBeenCalledTimes(3);
+    expect(onPlay.mock.calls[2][1]).toMatchObject({ lineIndex: 1, lineName: "备用线路", episodeIndex: 0 });
+
+    failNextPlay = true;
+    oneByAction(root, "retry").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(resolvePlayback).toHaveBeenCalledTimes(3);
+    expect(byRole(root, "play-error").textContent).toContain("代理返回 403");
+    expect(byRole(root, "play-error").textContent).not.toContain("media.example");
+
+    oneByAction(root, "retry").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(resolvePlayback).toHaveBeenCalledTimes(4);
+    expect(onPlay).toHaveBeenCalledTimes(5);
+    expect(byRole(root, "play-error").textContent).toBe("");
+    expect(onSessionReset.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(root.textContent).not.toContain("media.example");
+    expect(root.textContent).not.toContain("token=secret");
+    cleanup();
+    expect(client.dispose).toHaveBeenCalled();
+  });
+
+  it("导航桥接：安全快照与恢复会重新解析授权，恢复期间不触发步骤钩子", async () => {
+    const code = "export const meta = { id: 'bridge', name: '桥接插件', version: '1.0.0' };";
+    const probe = vi.fn(async () => ({
+      meta: {
+        id: "bridge",
+        name: "桥接插件",
+        version: "1.0.0",
+        protocol: 1,
+        features: ["catalog.home", "catalog.emptyQuery", "catalog.pagination"],
+      },
+      capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+    }));
+    const detail = {
+      id: "m1",
+      title: "影片详情",
+      description: "桥接恢复用简介",
+      playlists: [{ id: "main", label: "正片", episodes: [{ id: "e1", index: 1, title: "第 1 集" }] }],
+    };
+    const client1 = makeClient({
+      probe,
+      search: vi.fn(async () => ({ items: [{ id: "m1", title: "桥接影片" }], next: null })),
+      getDetail: vi.fn(async () => detail),
+      resolvePlayback: vi.fn(async () => ({
+        streams: [{
+          url: "https://media.example/private.m3u8?token=secret-token",
+          format: "hls",
+          label: "1080P",
+          height: 1080,
+          headers: { Authorization: "Bearer should-not-leak" },
+        }],
+      })),
+    });
+    const onPlay1 = vi.fn(async () => undefined);
+    const apiRequest1 = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "bridge-install", name: "桥接插件" })] };
+      if (path === "/api/hpp/bridge-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const bridge1: any = {
+      active: true,
+      setPlugins: vi.fn(),
+      beforeStep: vi.fn(),
+      afterStep: vi.fn(),
+    };
+    const root1 = createRoot();
+    const cleanup1 = mountHppCatalog(root1, {
+      h: fakeH,
+      apiRequest: apiRequest1,
+      onPlay: onPlay1,
+      createClient: async () => client1,
+      catalog: bridge1,
+    });
+    await settle(8);
+    expect(bridge1.setPlugins).toHaveBeenCalled();
+
+    await bridge1.choose("bridge-install");
+    await settle(8);
+    expect(client1.search).toHaveBeenCalledWith(
+      code,
+      { query: "", limit: 20 },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(bridge1.beforeStep).toHaveBeenCalledTimes(1);
+    expect(bridge1.afterStep).toHaveBeenCalledTimes(1);
+
+    await bridge1.search("Bunny");
+    await settle(4);
+    expect(bridge1.beforeStep).toHaveBeenCalledTimes(2);
+    expect(bridge1.afterStep).toHaveBeenCalledTimes(2);
+    oneByAction(root1, "detail").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(bridge1.beforeStep).toHaveBeenCalledTimes(3);
+    expect(bridge1.afterStep).toHaveBeenCalledTimes(3);
+    oneByAction(root1, "episode").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(onPlay1).toHaveBeenCalledTimes(1);
+    expect(bridge1.beforeStep).toHaveBeenCalledTimes(4);
+    expect(bridge1.afterStep).toHaveBeenCalledTimes(4);
+
+    const snapshot = bridge1.capturePlugin();
+    expect(snapshot).toEqual({
+      v: 1,
+      kind: "hpp",
+      pluginId: "bridge-install",
+      searched: true,
+      query: "Bunny",
+      page: 1,
+      detailId: "m1",
+      lineIndex: 0,
+      episodeIndex: 0,
+      view: "playback",
+      streamIndex: 0,
+    });
+    const serialized = JSON.stringify(snapshot);
+    expect(serialized).not.toContain("https://");
+    expect(serialized).not.toContain("secret-token");
+    expect(serialized).not.toContain("Authorization");
+    expect(serialized).not.toContain("headers");
+    expect(serialized).not.toContain("lease");
+    cleanup1();
+
+    const client2 = makeClient({
+      probe,
+      search: vi.fn(async () => ({ items: [{ id: "m1", title: "桥接影片" }], next: null })),
+      getDetail: vi.fn(async () => detail),
+      resolvePlayback: vi.fn(async () => ({
+        streams: [{
+          url: "https://media2.example/fresh.m3u8?token=fresh-token",
+          format: "hls",
+          label: "1080P",
+          height: 1080,
+        }],
+      })),
+    });
+    const onPlay2 = vi.fn(async (_stream: any, _context: any) => undefined);
+    const apiRequest2 = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "bridge-install", name: "桥接插件" })] };
+      if (path === "/api/hpp/bridge-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const bridge2: any = {
+      active: true,
+      setPlugins: vi.fn(),
+      beforeStep: vi.fn(),
+      afterStep: vi.fn(),
+    };
+    const root2 = createRoot();
+    const cleanup2 = mountHppCatalog(root2, {
+      h: fakeH,
+      apiRequest: apiRequest2,
+      onPlay: onPlay2,
+      createClient: async () => client2,
+      catalog: bridge2,
+    });
+    await settle(8);
+    const restored = await bridge2.restorePlugin(snapshot);
+    await settle(12);
+    expect(restored).toBe(true);
+    expect(bridge2.beforeStep).not.toHaveBeenCalled();
+    expect(bridge2.afterStep).not.toHaveBeenCalled();
+    expect(client2.search).toHaveBeenCalledWith(
+      code,
+      { query: "Bunny", limit: 20 },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(client2.getDetail).toHaveBeenCalledWith(code, { id: "m1" }, { signal: expect.any(AbortSignal) });
+    expect(client2.resolvePlayback).toHaveBeenCalledWith(
+      code,
+      { mediaId: "m1", episodeId: "e1", playlistId: "main" },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(onPlay2).toHaveBeenCalledTimes(1);
+    expect(onPlay2.mock.calls[0][0].url).toContain("media2.example/fresh.m3u8");
+    expect(onPlay2.mock.calls[0][0].url).not.toContain("media.example/private");
+    expect(byRole(root2, "detail").textContent).toContain("影片详情");
+    expect(root2.textContent).not.toContain("media2.example");
+    expect(root2.textContent).not.toContain("fresh-token");
+    const restoredSnapshot = bridge2.capturePlugin();
+    expect(JSON.stringify(restoredSnapshot)).not.toContain("fresh-token");
+    expect(JSON.stringify(restoredSnapshot)).not.toContain("https://");
+
+    await bridge2.search("Other");
+    await settle(4);
+    expect(bridge2.beforeStep).toHaveBeenCalledTimes(1);
+    expect(bridge2.afterStep).toHaveBeenCalledTimes(1);
+    cleanup2();
+  });
+
+  it("导航桥接恢复搜索分页时会重放游标，且不把游标或请求写入快照", async () => {
+    const code = "export const meta = { id: 'paged', name: '分页插件', version: '1.0.0' };";
+    const probe = vi.fn(async () => ({
+      meta: {
+        id: "paged",
+        name: "分页插件",
+        version: "1.0.0",
+        protocol: 1,
+        features: ["catalog.home", "catalog.emptyQuery", "catalog.pagination"],
+      },
+      capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+    }));
+    const search = vi.fn(async (_code: string, params: any) => {
+      if (params.query === "") return { items: [{ id: "home", title: "首页影片" }], next: null };
+      if (params.cursor === "c2") return { items: [{ id: "m3", title: "影片三" }], next: null };
+      return {
+        items: [{ id: "m1", title: "影片一" }, { id: "m2", title: "影片二" }],
+        next: "c2",
+      };
+    });
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "paged-install", name: "分页插件" })] };
+      if (path === "/api/hpp/paged-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const bridge1: any = { active: true, setPlugins: vi.fn(), beforeStep: vi.fn(), afterStep: vi.fn() };
+    const root1 = createRoot();
+    const cleanup1 = mountHppCatalog(root1, {
+      h: fakeH,
+      apiRequest,
+      createClient: async () => makeClient({ probe, search, getDetail: vi.fn(), resolvePlayback: vi.fn() }),
+      catalog: bridge1,
+    });
+    await settle(8);
+    await bridge1.choose("paged-install");
+    await settle(4);
+    await bridge1.search("剧");
+    await settle(4);
+    expect(byRole(root1, "results").textContent).toContain("影片一");
+    oneByAction(root1, "next-page").dispatchEvent(new Event("click"));
+    await settle(4);
+    expect(byRole(root1, "results").textContent).toContain("影片三");
+    expect(byRole(root1, "page-status").textContent).toBe("第 2 页");
+    const snapshot = bridge1.capturePlugin();
+    expect(snapshot).toEqual({
+      v: 1,
+      kind: "hpp",
+      pluginId: "paged-install",
+      searched: true,
+      query: "剧",
+      page: 2,
+      view: "list",
+    });
+    expect(JSON.stringify(snapshot)).not.toContain("c2");
+    cleanup1();
+
+    const search2 = vi.fn(search.getMockImplementation());
+    const bridge2: any = { active: true, setPlugins: vi.fn(), beforeStep: vi.fn(), afterStep: vi.fn() };
+    const root2 = createRoot();
+    const cleanup2 = mountHppCatalog(root2, {
+      h: fakeH,
+      apiRequest,
+      createClient: async () => makeClient({ probe, search: search2, getDetail: vi.fn(), resolvePlayback: vi.fn() }),
+      catalog: bridge2,
+    });
+    await settle(8);
+    expect(await bridge2.restorePlugin(snapshot)).toBe(true);
+    await settle(4);
+    expect(bridge2.beforeStep).not.toHaveBeenCalled();
+    expect(bridge2.afterStep).not.toHaveBeenCalled();
+    expect(search2).toHaveBeenNthCalledWith(
+      1,
+      code,
+      { query: "剧", limit: 20 },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(search2).toHaveBeenNthCalledWith(
+      2,
+      code,
+      { query: "剧", limit: 20, cursor: "c2" },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(byRole(root2, "page-status").textContent).toBe("第 2 页");
+    expect(byRole(root2, "results").textContent).toContain("影片三");
+    expect(bridge2.capturePlugin()).toMatchObject({ page: 2, query: "剧", view: "list" });
+    cleanup2();
+  });
+
+  it("海报仅允许安装声明的精确媒体主机或 API 主机，拒绝其他 HTTPS 主机、子域、凭据和端口", async () => {
+    const images = [
+      { id: "media-ok", title: "媒体主机海报", cover: "https://media.example/poster-a.jpg" },
+      { id: "api-ok", title: "API 主机海报", cover: "https://api.example/poster-b.png" },
+      { id: "evil", title: "恶意主机海报", cover: "https://evil.example/poster.jpg" },
+      { id: "sub", title: "子域海报", cover: "https://img.media.example/poster.jpg" },
+      { id: "port", title: "非标准端口海报", cover: "https://media.example:8443/poster.jpg" },
+      { id: "creds", title: "带凭据海报", cover: "https://user:pass@media.example/poster.jpg" },
+      { id: "suffix", title: "后缀伪造海报", cover: "https://media.example.evil.test/poster.jpg" },
+      { id: "insecure", title: "HTTP 海报", cover: "http://media.example/poster.jpg" },
+    ];
+    const client = makeClient({
+      probe: vi.fn(async () => ({
+        meta: {
+          id: "host.plugin",
+          name: "主机校验插件",
+          version: "1.0.0",
+          protocol: 1,
+          features: ["catalog.home", "catalog.emptyQuery"],
+        },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: images, next: null })),
+      getDetail: vi.fn(async () => ({
+        id: "evil",
+        title: "恶意详情海报",
+        cover: "https://evil.example/detail.jpg",
+        playlists: [{ id: "main", label: "正片", episodes: [{ id: "e1", index: 1, title: "第 1 集" }] }],
+      })),
+    });
+    const code = "export const meta = { id: 'host.plugin', name: '主机校验插件', version: '1.0.0' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") {
+        return {
+          plugins: [catalogPlugin({
+            id: "host-install",
+            pluginId: "host.plugin",
+            name: "主机校验插件",
+            mediaHost: "media.example",
+            apiHost: "api.example",
+          })],
+        };
+      }
+      if (path === "/api/hpp/host-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, { h: fakeH, apiRequest, createClient: async () => client });
+    await settle(8);
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+
+    expect(byRole(root, "results").textContent).toContain("媒体主机海报");
+    expect(byRole(root, "results").textContent).toContain("恶意主机海报");
+    const posters = findAll(root, (node) => node.tagName === "IMG");
+    expect(posters).toHaveLength(2);
+    expect(posters.map((node) => node.getAttribute("src"))).toEqual([
+      "https://media.example/poster-a.jpg",
+      "https://api.example/poster-b.png",
+    ]);
+
+    const evilDetailButton = findAll(root, (node) =>
+      node.tagName === "BUTTON" && node.getAttribute("data-hpp-action") === "detail"
+      && (node.getAttribute("aria-label") || "").includes("恶意主机海报"))[0];
+    expect(evilDetailButton).toBeTruthy();
+    evilDetailButton!.dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(byRole(root, "detail").textContent).toContain("恶意详情海报");
+    const detailImages = findAll(byRole(root, "detail"), (node) => node.tagName === "IMG");
+    expect(detailImages).toEqual([]);
+    const allSources = findAll(root, (node) => node.tagName === "IMG")
+      .map((node) => node.getAttribute("src") || "");
+    expect(allSources.every((src) => src.startsWith("https://media.example/") || src.startsWith("https://api.example/"))).toBe(true);
+    cleanup();
+
+    const emptyHostClient = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "empty.host", name: "无主机插件", version: "1.0.0", protocol: 1, features: ["catalog.home"] },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [{ id: "x", title: "无声明主机海报", cover: "https://media.example/x.jpg" }], next: null })),
+    });
+    const emptyHostApi = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") {
+        return {
+          plugins: [catalogPlugin({
+            id: "empty-host-install",
+            pluginId: "empty.host",
+            name: "无主机插件",
+            mediaHost: "",
+            apiHost: "",
+          })],
+        };
+      }
+      if (path === "/api/hpp/empty-host-install") return { code: "export const meta = { id: 'empty.host', name: '无主机插件', version: '1.0.0' };" };
+      throw new Error("unexpected " + path);
+    });
+    const root2 = createRoot();
+    const cleanup2 = mountHppCatalog(root2, { h: fakeH, apiRequest: emptyHostApi, createClient: async () => emptyHostClient });
+    await settle(8);
+    oneByAction(root2, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(findAll(root2, (node) => node.tagName === "IMG")).toEqual([]);
+    cleanup2();
+  });
+
+  it("兼容旧版未声明 features 的 open-films，但必须精确匹配 ID 与官方媒体主机", async () => {
+    const legacyItem = {
+      id: "bbb",
+      title: "大雄兔 / Big Buck Bunny",
+      type: "short",
+      cover: "https://video.blender.org/lazy-static/thumbnails/bbb.jpg",
+      tags: ["Blender", "CC BY 3.0"],
+      author: { id: "bf", name: "Blender Foundation", description: "CC BY 3.0；保留署名。" },
+    };
+    const legacyClient = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "open-films", name: "Blender 开放电影", version: "1.0.0", protocol: 1 },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [legacyItem], next: null })),
+    });
+    const legacyCode = "export const meta = { id: 'open-films', name: 'Blender 开放电影', version: '1.0.0' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") {
+        return {
+          plugins: [catalogPlugin({
+            id: "legacy-open-films",
+            pluginId: "open-films",
+            name: "Blender 开放电影",
+            version: "1.0.0",
+            apiHost: "",
+            mediaHost: "video.blender.org",
+          })],
+        };
+      }
+      if (path === "/api/hpp/legacy-open-films") return { code: legacyCode };
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, { h: fakeH, apiRequest, createClient: async () => legacyClient });
+    await settle(8);
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(legacyClient.search).toHaveBeenCalledWith(
+      legacyCode,
+      { query: "", limit: 20 },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(byRole(root, "results").textContent).toContain("大雄兔");
+    const images = findAll(root, (node) => node.tagName === "IMG");
+    expect(images).toHaveLength(1);
+    expect(images[0].getAttribute("src")).toBe("https://video.blender.org/lazy-static/thumbnails/bbb.jpg");
+    cleanup();
+
+    const mismatchClient = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "open-films", name: "Blender 开放电影", version: "1.0.0", protocol: 1 },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [legacyItem], next: null })),
+    });
+    const mismatchApi = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") {
+        return {
+          plugins: [catalogPlugin({
+            id: "mismatch-open-films",
+            pluginId: "open-films",
+            name: "Blender 开放电影",
+            version: "1.0.0",
+            apiHost: "",
+            mediaHost: "cdn.example",
+          })],
+        };
+      }
+      if (path === "/api/hpp/mismatch-open-films") return { code: legacyCode };
+      throw new Error("unexpected " + path);
+    });
+    const root2 = createRoot();
+    const cleanup2 = mountHppCatalog(root2, { h: fakeH, apiRequest: mismatchApi, createClient: async () => mismatchClient });
+    await settle(8);
+    oneByAction(root2, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(mismatchClient.search).not.toHaveBeenCalled();
+    expect(byRole(root2, "workspace-status").textContent).toContain("仅声明关键词搜索");
+    const searchInput = byField(root2, "search");
+    searchInput.value = "Bunny";
+    oneByAction(root2, "search").dispatchEvent(new Event("click"));
+    await settle();
+    expect(mismatchClient.search).toHaveBeenCalledTimes(1);
+    expect(findAll(root2, (node) => node.tagName === "IMG")).toEqual([]);
+    cleanup2();
   });
 });

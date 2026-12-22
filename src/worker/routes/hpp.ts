@@ -16,7 +16,6 @@ import {
   MAX_HPP_RESPONSE_BYTES,
   consumeHppRequestBudget,
   getEnabledHppPlugin,
-  hppMediaPolicy,
   hppNotFound,
   installHppPlugin,
   listEnabledHppPlugins,
@@ -790,16 +789,15 @@ async function handleUserPlay(
   }
   assertDailyBudget(usage, settings);
 
-  // 每次签发播放前重新读取 D1，并执行精确媒体主机 + fail-closed DoH 校验。
-  // 返回的 bool 检查器稍后还会在代理的每次 top/child/segment/key/HEAD 请求中复核。
-  const policy = await hppMediaPolicy(env, id);
-  let allowed = false;
-  try {
-    allowed = await policy(parsed.target);
-  } catch {
-    allowed = false;
+  // Distinguish a temporary DNS outage from a policy denial. Never grant
+  // a lease without a positive public answer and a fresh installation check.
+  const resolution = await checkHppHostResolution(parsed.target.hostname, { signal: request.signal });
+  if (resolution === "unavailable") {
+    throw new HttpError(502, "hpp_dns_unavailable", "媒体主机解析暂时不可用，请稍后重试");
   }
-  if (!allowed) {
+  const current = await getEnabledHppPlugin(env, id);
+  if (!current) throw hppNotFound();
+  if (resolution !== "allowed" || !current.mediaHost || !hppUrlMatchesHost(parsed.target, current.mediaHost)) {
     throw new HttpError(403, "hpp_host_not_allowed", "媒体地址不在插件允许的公网媒体主机范围内");
   }
 

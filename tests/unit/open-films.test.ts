@@ -65,13 +65,13 @@ describe("open-films HPP 1 plugin", () => {
     expect(readHppMeta(source)).toMatchObject({
       id: "open-films",
       name: "Blender 开放电影",
-      version: "1.0.0",
+      version: "1.0.1",
       mature: false,
     });
     expect(readHppRuntimeMeta(source)).toEqual({
       id: "open-films",
       name: "Blender 开放电影",
-      version: "1.0.0",
+      version: "1.0.1",
       protocol: 1,
       mature: false,
     });
@@ -85,7 +85,7 @@ describe("open-films HPP 1 plugin", () => {
       meta: {
         id: "open-films",
         name: "Blender 开放电影",
-        version: "1.0.0",
+        version: "1.0.1",
         protocol: 1,
         mature: false,
       },
@@ -102,12 +102,13 @@ describe("open-films HPP 1 plugin", () => {
     expect(probe.meta).toMatchObject({
       id: "open-films",
       name: "Blender 开放电影",
-      version: "1.0.0",
+      version: "1.0.1",
       protocol: 1,
       mature: false,
       kind: "source",
       homepage: "https://video.blender.org/",
       linkDomains: [OFFICIAL_MEDIA_HOST],
+      features: ["catalog.home", "catalog.emptyQuery", "catalog.pagination"],
     });
     expect(probe.capabilities).toEqual({
       search: { search: true },

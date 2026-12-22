@@ -29,6 +29,8 @@ export function createRemote(h,api,navigate,toast){
   }
   function dispatch(e){
     if(disposed||mode!=='host'||location.pathname==='/admin')return;
+    if(document.documentElement?.getAttribute?.('data-mytv-remote-gate')==='blocked' ||
+       document.querySelector?.('[data-mytv-remote-gate="blocked"]'))return;
     const emit=()=>window.dispatchEvent(new CustomEvent('mytv:remote',{detail:e}));
     if(e.action==='channel'&&location.pathname!=='/live'){
       const generation=epoch;
@@ -38,7 +40,7 @@ export function createRemote(h,api,navigate,toast){
       navigate('/live');return;
     }
     if(e.action==='vod'&&location.pathname!=='/vod')navigate('/vod');
-    if(['vod','channel','prev','next'].includes(e.action))return emit();
+    if(['vod','channel','prev','next','navigateBack'].includes(e.action))return emit();
     const v=controllableVideo();
     if(!v)return;
     switch(e.action){
@@ -108,7 +110,7 @@ export function createRemote(h,api,navigate,toast){
         dialog.append(note('连接最长 2 小时。浏览器如限制自动播放，请在电脑上先点击一次播放。'));
       }else{
         const grid=h('div',{class:'rc-grid'});
-        for(const [name,cmd] of [['上一台/集','prev'],['播放','play'],['下一台/集','next'],['−15 秒','back'],['暂停','pause'],['+15 秒','forward'],['音量 −','volumeDown'],['音量 +','volumeUp']])
+        for(const [name,cmd] of [['上一台/集','prev'],['播放','play'],['下一台/集','next'],['−15 秒','back'],['暂停','pause'],['+15 秒','forward'],['音量 −','volumeDown'],['音量 +','volumeUp'],['返回上一步','navigateBack']])
           grid.append(btn(name,()=>send(cmd)));
         const input=h('input',{type:'search',placeholder:'输入片名或频道','aria-label':'遥控搜索'});
         const results=h('div',{class:'rc-results'});

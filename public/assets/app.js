@@ -10,6 +10,7 @@ import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
 import {initAi, syncAiAuth} from './ai.js';
 import {loadSourceMemory, preferredLiveLine, rememberSource, resetSourceMemory} from './source-memory.js';
+import {createStepHistory} from './navigation.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -94,6 +95,98 @@ function normalizePath(pathname) {
   let p = pathname || '/';
   if (p.length > 1) p = p.replace(/\/+$/, '');
   return p || '/';
+}
+
+function currentStepHref() {
+  return location.pathname + location.search + location.hash;
+}
+
+function captureAppStep() {
+  const route = normalizePath(location.pathname);
+  const href = currentStepHref();
+  if (route === '/vod' && renderedRoute === route && vodNavigation) {
+    return {v:1, route, href, vod:vodNavigation.capture()};
+  }
+  if (route === '/live' && renderedRoute === '/live' && liveNavigation) {
+    let live = null;
+    try { live = liveNavigation.capture(); } catch { live = null; }
+    return {v: 1, route, href, live};
+  }
+  return {v: 1, route, href};
+}
+
+function backAppOverlay() {
+  if(vodNavigation?.backOverlay())return true;
+  const fullscreen = document.fullscreenElement || document.webkitFullscreenElement;
+  if (fullscreen) {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (typeof exit === 'function') {
+      try {
+        const result = exit.call(document);
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch { /* ignore fullscreen exit failures */ }
+      return true;
+    }
+  }
+  const dialogs = document.querySelectorAll('dialog[open]');
+  if (dialogs.length) {
+    const top = dialogs[dialogs.length - 1];
+    try {
+      if (typeof top.close === 'function') top.close();
+      else top.removeAttribute('open');
+    } catch { /* ignore dialog close failures */ }
+    return true;
+  }
+  return false;
+}
+
+async function restoreAppStep(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  if (setupRequired === null) return;
+  const route = normalizePath(typeof snapshot.route === 'string' ? snapshot.route : '');
+  if (!route || normalizePath(location.pathname) !== route) return;
+  const seq = ++navigationRestoreSeq;
+  if (route === '/vod') {
+    if(renderedRoute !== route) renderRoute({fromHistory:true});
+    const target=vodNavigation;
+    if(!target || !snapshot.vod)return;
+    if(snapshot.vod.catalogActive)await target.ready;
+    if(target===vodNavigation && seq===navigationRestoreSeq)await target.restore(snapshot.vod);
+    return;
+  }
+  if (route === '/live') {
+    if (!authState.user || !authState.csrfToken) {
+      renderRoute({fromHistory: true});
+      return;
+    }
+    if (renderedRoute === '/live' && liveNavigation) {
+      try { await liveNavigation.restore(snapshot.live || null); } catch { /* keep page usable */ }
+      return;
+    }
+    if (seq !== navigationRestoreSeq) return;
+    renderRoute({fromHistory: true, liveSnapshot: snapshot.live || null});
+    return;
+  }
+  if (renderedRoute !== route) renderRoute({fromHistory: true});
+}
+
+function ensureStepHistory() {
+  if (!stepHistory) {
+    stepHistory = createStepHistory({
+      capture: captureAppStep,
+      restore: restoreAppStep,
+      backOverlay: backAppOverlay,
+    });
+  }
+  return stepHistory;
+}
+
+function resetStepHistory() {
+  if (stepHistory) stepHistory.reset();
+}
+
+function recordCurrentStep() {
+  if (stepHistory) stepHistory.replace();
 }
 
 function clampNumber(value, min, max, fallback) {
@@ -235,6 +328,10 @@ let viewCleanup = null;
 let bootToken = 0;
 let logoutInFlight = false;
 let hppCenterModulePromise = null;
+let stepHistory = null;
+let liveNavigation = null;
+let renderedRoute = null, vodNavigation = null;
+let navigationRestoreSeq = 0;
 
 function loadHppCenterModule() {
   if (!hppCenterModulePromise) {
@@ -248,6 +345,7 @@ function loadHppCenterModule() {
 
 function clearAuth() {
   resetSourceMemory();
+  if (stepHistory) stepHistory.reset();
   remoteControl?.dispose(); remoteControl=null; startReminders(null);
   accountSync?.close(); accountSync=null;
   authState = { user: null, csrfToken: null, expiresAt: null };
@@ -417,6 +515,7 @@ function handleUnauthorized() {
   clearAuth();
   if (setupRequired) return;
   history.replaceState(null, '', '/login');
+  resetStepHistory();
   renderRoute();
 }
 
@@ -486,47 +585,70 @@ async function boot() {
   }
 
   if (token !== bootToken) return;
+  ensureStepHistory();
   renderRoute();
+  recordCurrentStep();
 }
 
 function navigate(path, options = {}) {
   const target = typeof path === 'string' && path.startsWith('/') ? path : '/live';
-  const current = location.pathname + location.search + location.hash;
+  const current = currentStepHref();
   if (current === target) {
+    if (options.replace && stepHistory) stepHistory.replace();
     renderRoute();
     return;
   }
-  if (options.replace) history.replaceState(null, '', target);
-  else history.pushState(null, '', target);
+  const steps = ensureStepHistory();
+  if (options.replace) {
+    history.replaceState(null, '', target);
+    steps.reset();
+    if (!options.preserveScroll) window.scrollTo(0, 0);
+    renderRoute();
+    steps.replace();
+    return;
+  }
+  // Checkpoint the origin before the operation, then record the new state after it.
+  steps.replace();
+  history.pushState(null, '', target);
   if (!options.preserveScroll) window.scrollTo(0, 0);
   renderRoute();
+  steps.push();
 }
 
-function renderRoute() {
+function renderRoute(options = {}) {
   if(authState.user && !accountSync)return;
   cleanupView();
+  renderedRoute = null;
   if (setupRequired === null) return; // boot 仍在进行，完成后会再次调用
 
   let path = normalizePath(location.pathname);
-  if (path !== location.pathname) history.replaceState(null, '', path);
+  if (path !== location.pathname) {
+    history.replaceState(null, '', path);
+    resetStepHistory();
+  }
 
   if (setupRequired) {
-    if (path !== '/setup') history.replaceState(null, '', '/setup');
+    if (path !== '/setup') { history.replaceState(null, '', '/setup'); resetStepHistory(); }
+    renderedRoute = '/setup';
     renderSetupPage();
     return;
   }
 
   if (!authState.user || !authState.csrfToken) {
-    if (path !== '/login') history.replaceState(null, '', '/login');
+    if (path !== '/login') { history.replaceState(null, '', '/login'); resetStepHistory(); }
+    renderedRoute = '/login';
     renderLoginPage();
     return;
   }
 
   if (path === '/login' || path === '/setup') {
     history.replaceState(null, '', '/live');
+    resetStepHistory();
+    renderedRoute = '/live';
     renderLivePage();
     return;
   }
+  renderedRoute = path;
   if (path === '/admin') {
     if (authState.user.role === 'admin') renderAdminPage();
     else renderForbiddenPage();
@@ -536,7 +658,8 @@ function renderRoute() {
     document.title = '点播 · MyTV';
     const main = h('main', {class:'cinema',id:'main-content'});
     appRoot.replaceChildren(renderTopbar('vod'), main);
-    const catalog = {};
+    const catalog = {steps:ensureStepHistory()};
+    vodNavigation=catalog;
     const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync,catalog);
     const hppRoot = h('section', {class:'hpp-center hpp-vod-entry',id:'hpp-vod-panel'});
     const hppPlayerRoot = h('section', {class:'hpp-vod-player',id:'hpp-vod-player',hidden:true});
@@ -559,11 +682,11 @@ function renderRoute() {
     hideHpp();
     let hppCatalogCleanup = null;
     let hppDisposed = false;
-    const onHppPageHide = (event) => {
-      if (!event.persisted) hppPlayer.destroy({keepalive:true});
+    const onHppPageHide = () => {
+      hppPlayer.destroy({keepalive:true});
     };
     window.addEventListener('pagehide', onHppPageHide);
-    void loadHppCenterModule().then(({mountHppCatalog}) => {
+    catalog.ready=loadHppCenterModule().then(({mountHppCatalog}) => {
       if (hppDisposed || !hppRoot.isConnected) return;
       hppCatalogCleanup = mountHppCatalog(hppRoot, {
         catalog,
@@ -578,6 +701,7 @@ function renderRoute() {
       }
     });
     viewCleanup = () => {
+      vodNavigation=null;
       privateObserver.disconnect();
       hppDisposed = true;
       window.removeEventListener('pagehide', onHppPageHide);
@@ -589,8 +713,10 @@ function renderRoute() {
   }
   if (path !== '/live') {
     history.replaceState(null, '', '/live');
+    resetStepHistory();
   }
-  renderLivePage();
+  renderedRoute = '/live';
+  renderLivePage(options.liveSnapshot || null);
 }
 
 /* ------------------------------- 顶栏 / 退出 ------------------------------- */
@@ -647,6 +773,7 @@ function finishLogout() {
   cleanupView();
   clearAuth();
   if (location.pathname !== '/login') history.replaceState(null, '', '/login');
+  resetStepHistory();
   renderRoute();
 }
 
@@ -956,6 +1083,16 @@ function createHppVodPlayer(root, h) {
   let leaseId = null;
   let pluginId = '';
 
+  function cleanLabel(value, max = 100) {
+    if (value === null || value === undefined) return '';
+    return String(value).replace(/\s+/g, ' ').trim().slice(0, max);
+  }
+
+  function playbackErrorMessage(error) {
+    const raw = error && typeof error === 'object' && 'message' in error ? error.message : error;
+    return cleanLabel(raw, 160) || '播放处理失败';
+  }
+
   function stopLease(id, keepalive = false) {
     if (!id) return;
     if (keepalive) {
@@ -982,17 +1119,27 @@ function createHppVodPlayer(root, h) {
     root.hidden = true;
   }
 
-  function startPlayback(safePath, kind, stream, context, token) {
-    const pluginName = context && context.plugin && context.plugin.name
-      ? String(context.plugin.name).slice(0, 80)
+  function startPlayback(safePath, kind, stream, context, token, status, retryButton) {
+    const info = isObjectLike(context) ? context : {};
+    const pluginName = isObjectLike(info.plugin) && info.plugin.name
+      ? cleanLabel(info.plugin.name, 80)
       : 'HPP 插件';
     const streamName = isObjectLike(stream) && (stream.label || stream.name || stream.quality)
-      ? String(stream.label || stream.name || stream.quality).slice(0, 100)
+      ? cleanLabel(stream.label || stream.name || stream.quality, 100)
       : '';
+    const titleParts = [];
+    for (const value of [
+      pluginName,
+      cleanLabel(info.title, 80),
+      cleanLabel(info.lineName, 60),
+      cleanLabel(info.episodeName, 80),
+      streamName,
+    ]) {
+      if (value && !titleParts.includes(value)) titleParts.push(value);
+    }
     const title = h('div', { class: 'hpp-vod-player-head' },
       h('strong', {}, 'HPP 受控播放'),
-      h('span', { class: 'field-hint' }, pluginName + (streamName ? ' · ' + streamName : '')));
-    const status = h('p', { class: 'field-hint hpp-vod-player-status' }, '正在连接同源受控播放…');
+      h('span', { class: 'field-hint' }, titleParts.join(' · ')));
     const element = h('video', {
       controls: true,
       playsinline: true,
@@ -1000,8 +1147,6 @@ function createHppVodPlayer(root, h) {
       'aria-label': 'HPP 受控播放器',
     });
     video = element;
-    root.replaceChildren(title, status, element);
-    root.hidden = false;
 
     const tryPlay = () => {
       try {
@@ -1009,6 +1154,127 @@ function createHppVodPlayer(root, h) {
         if (result && typeof result.catch === 'function') result.catch(() => {});
       } catch { /* browser gesture policy */ }
     };
+
+    const markPlaybackError = (message) => {
+      if (token !== generation) return;
+      status.textContent = message;
+      if (retryButton) retryButton.disabled = false;
+    };
+
+    if (typeof element.addEventListener === 'function') {
+      element.addEventListener('error', () => {
+        markPlaybackError('视频加载失败，可点击重试或切换线路、清晰度。');
+      });
+      element.addEventListener('playing', () => {
+        if (token === generation) status.textContent = '正在播放（同源受控代理）';
+      });
+    }
+
+    const controls = h('div', { class: 'hpp-vod-player-controls' });
+    const lines = Array.isArray(info.lines) ? info.lines.filter(isObjectLike).slice(0, 20) : [];
+    if (lines.length > 1 && typeof info.onSelectLine === 'function') {
+      const group = h('div', { class: 'hpp-player-group', role: 'group', 'aria-label': '线路' },
+        h('span', { class: 'field-hint' }, '线路'));
+      for (const line of lines) {
+        const index = Number(line.index);
+        if (!Number.isInteger(index) || index < 0) continue;
+        const selected = index === Number(info.lineIndex);
+        const button = h('button', {
+          type: 'button',
+          class: 'hpp-player-btn' + (selected ? ' is-selected' : ''),
+          'data-hpp-player-action': 'line',
+          'data-hpp-player-index': String(index),
+          'aria-pressed': String(selected),
+        }, cleanLabel(line.name, 40) || '线路 ' + (index + 1));
+        button.addEventListener('click', () => {
+          if (index === Number(info.lineIndex)) return;
+          try {
+            const pending = info.onSelectLine(index);
+            if (pending && typeof pending.catch === 'function') {
+              pending.catch(() => markPlaybackError('切换线路失败，请重试。'));
+            }
+          } catch {
+            markPlaybackError('切换线路失败，请重试。');
+          }
+        });
+        group.append(button);
+      }
+      if (group.children && group.children.length > 1) controls.append(group);
+    }
+
+    const choices = Array.isArray(info.streams) ? info.streams.filter(isObjectLike).slice(0, 20) : [];
+    if (choices.length > 1 && typeof info.onSelectStream === 'function') {
+      const group = h('div', { class: 'hpp-player-group', role: 'group', 'aria-label': '清晰度' },
+        h('span', { class: 'field-hint' }, '清晰度'));
+      for (const choice of choices) {
+        const index = Number(choice.index);
+        if (!Number.isInteger(index) || index < 0) continue;
+        const selected = index === Number(info.streamIndex);
+        const label = cleanLabel(choice.label, 40)
+          || (Number(choice.height) > 0 ? cleanLabel(choice.height, 8) + 'p' : '媒体流 ' + (index + 1));
+        const button = h('button', {
+          type: 'button',
+          class: 'hpp-player-btn' + (selected ? ' is-selected' : ''),
+          'data-hpp-player-action': 'quality',
+          'data-hpp-player-index': String(index),
+          'aria-pressed': String(selected),
+        }, label);
+        button.addEventListener('click', () => {
+          if (index === Number(info.streamIndex)) return;
+          try {
+            const pending = info.onSelectStream(index);
+            if (pending && typeof pending.catch === 'function') {
+              pending.catch(() => markPlaybackError('切换清晰度失败，请重试。'));
+            }
+          } catch {
+            markPlaybackError('切换清晰度失败，请重试。');
+          }
+        });
+        group.append(button);
+      }
+      if (group.children && group.children.length > 1) controls.append(group);
+    }
+
+    if (typeof info.onRetry === 'function') {
+      if (!retryButton) {
+        retryButton = h('button', {
+          type: 'button',
+          class: 'hpp-player-btn hpp-player-retry',
+          'data-hpp-player-action': 'retry',
+        }, '重试');
+      }
+      let retrying = false;
+      retryButton.addEventListener('click', async () => {
+        if (retrying || token !== generation) return;
+        retrying = true;
+        retryButton.disabled = true;
+        status.textContent = '正在重新解析播放地址…';
+        try {
+          const result = await info.onRetry();
+          if (token !== generation) return;
+          if (result === false) {
+            retrying = false;
+            retryButton.disabled = false;
+            status.textContent = '重试失败，可切换线路或清晰度。';
+            return;
+          }
+          retrying = false;
+          retryButton.disabled = false;
+          status.textContent = '已重新解析，正在准备播放…';
+        } catch (error) {
+          if (token !== generation) return;
+          retrying = false;
+          retryButton.disabled = false;
+          status.textContent = '重试失败：' + playbackErrorMessage(error);
+        }
+      });
+      controls.append(retryButton);
+    }
+
+    const nodes = [title, status, element];
+    if (controls.children && controls.children.length) nodes.push(controls);
+    root.replaceChildren(...nodes);
+    root.hidden = false;
 
     if (kind === 'hls') {
       const HlsCtor = window.Hls;
@@ -1026,7 +1292,7 @@ function createHppVodPlayer(root, h) {
         if (errorEvent) {
           instance.on(errorEvent, (_event, data) => {
             if (!data || !data.fatal || token !== generation || hls !== instance) return;
-            status.textContent = 'HLS 播放失败，请重新选择媒体流。';
+            markPlaybackError('HLS 播放失败，可点击重试或切换清晰度。');
             try { instance.destroy(); } catch { /* ignore */ }
             if (hls === instance) hls = null;
             const oldLease = leaseId;
@@ -1114,7 +1380,16 @@ function createHppVodPlayer(root, h) {
       if (!safePath || !grantedLease) throw new Error('播放服务返回了无效的同源播放地址。');
       leaseId = grantedLease;
       const kind = grant.kind === 'hls' || grant.kind === 'progressive' ? grant.kind : format;
-      startPlayback(safePath, kind, stream, context, token);
+      const status = h('p', { class: 'field-hint hpp-vod-player-status' }, '正在连接同源受控播放…');
+      let retryButton = null;
+      if (isObjectLike(context) && typeof context.onRetry === 'function') {
+        retryButton = h('button', {
+          type: 'button',
+          class: 'hpp-player-btn hpp-player-retry',
+          'data-hpp-player-action': 'retry',
+        }, '重试');
+      }
+      startPlayback(safePath, kind, stream, context, token, status, retryButton);
     } catch (error) {
       if (token !== generation || controller.signal.aborted || (error && error.name === 'AbortError')) return;
       clearMedia();
@@ -1965,7 +2240,7 @@ function makeStatePanel(spec) {
   return h('div', attrs, ...children);
 }
 
-function renderLivePage() {
+function renderLivePage(initialSnapshot = null) {
   document.title = '直播 · ' + APP_NAME;
   const root = fromTemplate('tpl-live');
   const topbarSlot = root.querySelector('[data-topbar-slot]');
@@ -2056,6 +2331,7 @@ function renderLivePage() {
   // a slow or failed request must never delay the live page or playback.
   void loadSourceMemory(apiRequest);
   let restoredChannel = null;
+  let restoreSeq = 0;
   let sourceSeq = 0;
   let catalogSeq = 0;
   let catalogLoaded = false;
@@ -2091,8 +2367,11 @@ function renderLivePage() {
     onActiveChannel: (id) => updateActiveChannel(id),
   });
 
+  const liveController = {capture: captureLiveState, restore: restoreLiveState};
+  liveNavigation = liveController;
   viewCleanup = () => {
     disposed = true;
+    if (liveNavigation === liveController) liveNavigation = null;
     unsubscribe();
     clearTimeout(digitTimeout);
     playerCleanup?.();
@@ -2192,6 +2471,11 @@ function renderLivePage() {
     activateChannel(channels[index]);
   }
   window.addEventListener('keydown', e => {
+    if ((e.key === 'BrowserBack' || e.key === 'GoBack') && !e.defaultPrevented &&
+        !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (stepHistory && stepHistory.back()) e.preventDefault();
+      return;
+    }
     if (!catalogLoaded || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey ||
         document.querySelector('dialog[open]') || e.target?.isContentEditable ||
         /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return;
@@ -2230,6 +2514,202 @@ function renderLivePage() {
   }
   function closeAllViews() {
     for (const id of secondary.keys()) closeView(id);
+  }
+  function resetLiveRuntime() {
+    clearTimeout(digitTimeout);
+    numberInput.value = '';
+    scrubbing = false;
+    dvrBox.hidden = true;
+    epgCleanup?.();
+    epgCleanup = null;
+    epg.replaceChildren();
+    closeAllViews();
+    previousChannel = null;
+    lastButton.disabled = true;
+  }
+
+  function serializeLiveGroup(group = selectedGroup) {
+    if (group === null) return {kind: 'all'};
+    if (group === FAVORITES_FILTER) return {kind: 'favorites'};
+    if (group === historyFilter) return {kind: 'history'};
+    if (typeof group === 'string' && group.startsWith(customPrefix)) {
+      return {kind: 'custom', id: group.slice(customPrefix.length)};
+    }
+    return {kind: 'group', name: typeof group === 'string' ? group : ''};
+  }
+
+  function readLiveGroup(value) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'string') {
+      if (value === FAVORITES_FILTER) return FAVORITES_FILTER;
+      if (value.startsWith(customPrefix)) return value;
+      return value || null;
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) return null;
+    if (value.kind === 'all') return null;
+    if (value.kind === 'favorites') return FAVORITES_FILTER;
+    if (value.kind === 'history') return historyFilter;
+    if (value.kind === 'custom' && typeof value.id === 'string' && value.id) {
+      return customPrefix + value.id;
+    }
+    if (value.kind === 'group' && typeof value.name === 'string' && value.name) return value.name;
+    return null;
+  }
+
+  function normalizeLiveGroup() {
+    if (selectedGroup === null || selectedGroup === FAVORITES_FILTER || selectedGroup === historyFilter) return;
+    if (typeof selectedGroup === 'string' && selectedGroup.startsWith(customPrefix)) {
+      const id = selectedGroup.slice(customPrefix.length);
+      if (!customGroups.some(group => group.id === id)) selectedGroup = null;
+      return;
+    }
+    if (!groups.some(group => String(group.name) === selectedGroup)) selectedGroup = null;
+  }
+
+  function captureLiveFocus() {
+    const active = document.activeElement;
+    if (!active || typeof active.closest !== 'function' || !root.contains(active)) return null;
+    if (active === els.search) return {type: 'search'};
+    if (active === els.sourceSelect) return {type: 'source'};
+    const channel = active.closest('.channel-item');
+    if (channel && els.channelList.contains(channel)) {
+      return {
+        type: 'channel',
+        id: channel.dataset.channelId || '',
+        action: active.dataset?.action === 'favorite' ? 'favorite' : 'play',
+      };
+    }
+    const group = active.closest('button[data-group-kind]');
+    if (group && els.groupNav.contains(group)) {
+      return {type: 'group', kind: group.dataset.groupKind || '', name: group.dataset.groupName || ''};
+    }
+    if (active === els.channelList) return {type: 'channel-list'};
+    if (active.id) return {type: 'id', id: active.id};
+    return null;
+  }
+
+  function readLiveFocus(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (value.type === 'search' || value.type === 'source' || value.type === 'channel-list') return {type: value.type};
+    if (value.type === 'channel') {
+      return {
+        type: 'channel',
+        id: typeof value.id === 'string' ? value.id : '',
+        action: value.action === 'favorite' ? 'favorite' : 'play',
+      };
+    }
+    if (value.type === 'group') {
+      return {
+        type: 'group',
+        kind: typeof value.kind === 'string' ? value.kind : '',
+        name: typeof value.name === 'string' ? value.name : '',
+      };
+    }
+    if (value.type === 'id' && typeof value.id === 'string' && value.id) {
+      return {type: 'id', id: value.id.slice(0, 120)};
+    }
+    return null;
+  }
+
+  function resolveLiveFocus(value) {
+    if (!value) return null;
+    if (value.type === 'search') return els.search;
+    if (value.type === 'source') return els.sourceSelect;
+    if (value.type === 'channel-list') return els.channelList;
+    if (value.type === 'channel') {
+      const items = els.channelList.querySelectorAll('.channel-item');
+      for (const item of items) {
+        if (item.dataset.channelId !== value.id) continue;
+        if (value.action === 'favorite') return item.querySelector('[data-action="favorite"]');
+        return item.querySelector('.channel-main');
+      }
+      return null;
+    }
+    if (value.type === 'group') {
+      const buttons = els.groupNav.querySelectorAll('button[data-group-kind]');
+      for (const button of buttons) {
+        if ((button.dataset.groupKind || '') !== value.kind) continue;
+        if (value.kind === 'group' || value.kind === 'custom') {
+          if ((button.dataset.groupName || '') !== value.name) continue;
+        }
+        return button;
+      }
+      return null;
+    }
+    if (value.type === 'id') return byId(value.id, root);
+    return null;
+  }
+
+  function readLiveSnapshot(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const stringOrNull = input => typeof input === 'string' && input ? input.slice(0, 240) : null;
+    const nonNegative = input => clampNumber(input, 0, 10000000, 0);
+    return {
+      version: 1,
+      sourceId: stringOrNull(value.sourceId),
+      group: readLiveGroup(value.group),
+      query: typeof value.query === 'string' ? value.query.slice(0, 200) : '',
+      channelListScrollTop: Math.round(nonNegative(value.channelListScrollTop)),
+      pageScrollX: Math.round(nonNegative(value.pageScrollX)),
+      pageScrollY: Math.round(nonNegative(value.pageScrollY)),
+      focus: readLiveFocus(value.focus),
+      activeChannelId: stringOrNull(value.activeChannelId),
+      activeChannelKey: stringOrNull(value.activeChannelKey),
+      restoredChannelKey: stringOrNull(value.restoredChannelKey),
+      previousChannelKey: stringOrNull(value.previousChannelKey),
+    };
+  }
+
+  function captureLiveState() {
+    const active = playback.getChannel();
+    return {
+      version: 1,
+      sourceId: selectedSourceId,
+      group: serializeLiveGroup(),
+      query: searchRaw,
+      channelListScrollTop: Math.max(0, Math.round(Number(els.channelList.scrollTop) || 0)),
+      pageScrollX: Math.max(0, Math.round(Number(window.scrollX) || 0)),
+      pageScrollY: Math.max(0, Math.round(Number(window.scrollY) || 0)),
+      focus: captureLiveFocus(),
+      activeChannelId: active && typeof active.id === 'string' ? active.id : null,
+      activeChannelKey: active ? channelKeyOf(active) : null,
+      restoredChannelKey: restoredChannel ? channelKeyOf(restoredChannel) : null,
+      previousChannelKey: previousChannel ? channelKeyOf(previousChannel) : null,
+    };
+  }
+
+  function findSnapshotChannel(id, key) {
+    if (id) {
+      const byIdMatch = channelById.get(id);
+      if (byIdMatch && (!key || channelKeyOf(byIdMatch) === key)) return byIdMatch;
+    }
+    if (key) return channels.find(channel => channelKeyOf(channel) === key) || null;
+    return null;
+  }
+
+  function restoreLiveViewport(state) {
+    if (!state) return;
+    const scrollTop = clampNumber(state.channelListScrollTop, 0, 10000000, 0);
+    const pageX = clampNumber(state.pageScrollX, 0, 10000000, 0);
+    const pageY = clampNumber(state.pageScrollY, 0, 10000000, 0);
+    const applyFocus = () => {
+      const target = resolveLiveFocus(state.focus);
+      if (!target || typeof target.focus !== 'function') return;
+      try { target.focus({preventScroll: true}); } catch { /* ignore focus failures */ }
+    };
+    els.channelList.scrollTop = scrollTop;
+    if (typeof window.scrollTo === 'function') {
+      try { window.scrollTo(pageX, pageY); } catch { /* ignore scroll failures */ }
+    }
+    applyFocus();
+    if (typeof window.requestAnimationFrame === 'function') {
+      const token = restoreSeq;
+      window.requestAnimationFrame(() => {
+        if (disposed || token !== restoreSeq) return;
+        els.channelList.scrollTop = scrollTop;
+        applyFocus();
+      });
+    }
   }
   function addScreen(ch) {
     if (!catalogLoaded || secondary.size >= 3 || secondary.has(ch.id) || playback.getActiveChannelId() === ch.id) return;
@@ -2431,6 +2911,13 @@ function renderLivePage() {
   // 页面被真正卸载/离开时尽力释放租约（keepalive + 当前 CSRF）。
   window.addEventListener('pagehide', (event) => {
     if (!event.persisted) {closeAllViews(); playback.dispose();}
+  }, { signal });
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted || disposed) return;
+    const active = playback.getChannel();
+    if (!active) return;
+    playback.reset();
+    activateChannel(active, {fromHistory: true});
   }, { signal });
 
   /* ----------------------------- 列表 / 分组渲染 ----------------------------- */
@@ -2791,12 +3278,14 @@ function renderLivePage() {
     }
   }
 
-  function activateChannel(ch) {
+  function activateChannel(ch, options = {}) {
     if (!ch || !catalogLoaded) return;
+    const fromHistory = options && options.fromHistory === true;
+    if (!fromHistory && stepHistory) stepHistory.replace();
     clearTimeout(digitTimeout);
     numberInput.value = '';
     const current = playback.getChannel() || restoredChannel;
-    if (current && current !== ch) previousChannel = current;
+    if (!fromHistory && current && current !== ch) previousChannel = current;
     lastButton.disabled = !previousChannel;
     restoredChannel = null;
     scrubbing = false;
@@ -2807,10 +3296,12 @@ function renderLivePage() {
     epg.replaceChildren();
     epgCleanup = mountEpg(epg,ch,apiRequest,sync);
     try {
-      if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 900px)').matches) {
+      if (!fromHistory && typeof window.matchMedia === 'function' &&
+          window.matchMedia('(max-width: 900px)').matches) {
         els.playerPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     } catch { /* ignore */ }
+    if (!fromHistory && stepHistory) stepHistory.push();
   }
 
   els.groupNav.addEventListener('click', (event) => {
@@ -2820,10 +3311,16 @@ function renderLivePage() {
     const next = kind === 'all' ? null : kind === 'favorites' ? FAVORITES_FILTER :
       kind === 'history' ? historyFilter : (button.dataset.groupName || '');
     if (next === selectedGroup) return;
+    if (stepHistory) stepHistory.replace();
     selectedGroup = next;
     renderGroupNav();
     renderChannelList();
     els.channelList.scrollTop = 0;
+    const focusTarget = resolveLiveFocus({type: 'group', kind, name: button.dataset.groupName || ''});
+    if (focusTarget) {
+      try { focusTarget.focus({preventScroll: true}); } catch { /* ignore focus failures */ }
+    }
+    if (stepHistory) stepHistory.push();
   });
 
   els.channelList.addEventListener('click', (event) => {
@@ -2845,34 +3342,36 @@ function renderLivePage() {
     scheduleChannelRender();
   });
   els.search.addEventListener('search', () => {
-    // 某些浏览器在原生“清除”时会触发 search 事件。
+    // 某些浏览器在原生“清除”时会触发 search 事件。只更新当前步骤，不逐步入栈。
     syncSearchState();
     scheduleChannelRender();
+    recordCurrentStep();
+  });
+  els.search.addEventListener('change', () => {
+    syncSearchState();
+    recordCurrentStep();
   });
   els.searchClear.addEventListener('click', () => {
     els.search.value = '';
     syncSearchState();
     els.search.focus();
     renderChannelList();
+    recordCurrentStep();
   });
 
   els.sourceSelect.addEventListener('change', () => {
     const next = els.sourceSelect.value;
     if (!next || next === selectedSourceId) return;
+    if (stepHistory) stepHistory.replace();
     selectedSourceId = next;
     sync.put('livePrefs', {id:'selection', lastSourceId:next, lastChannelKey:null});
     lastChannelKey = null;
     playback.reset();
-    previousChannel = null;
-    lastButton.disabled = true;
-    dvrBox.hidden = true;
-    epgCleanup?.();
-    epgCleanup = null;
-    epg.replaceChildren();
-    closeAllViews();
+    resetLiveRuntime();
     restoredChannel = null;
     selectedGroup = null;
     void loadCatalog(next);
+    if (stepHistory) stepHistory.push();
   });
 
   /* ----------------------------- 数据加载 ----------------------------- */
@@ -2891,7 +3390,75 @@ function renderLivePage() {
     }));
   }
 
-  async function loadLiveSources() {
+  function applyLoadedSnapshot(state) {
+    selectedGroup = state.group;
+    normalizeLiveGroup();
+    els.search.value = state.query;
+    syncSearchState();
+    const active = findSnapshotChannel(state.activeChannelId, state.activeChannelKey);
+    const restored = active ? null : findSnapshotChannel(null, state.restoredChannelKey);
+    const previous = findSnapshotChannel(null, state.previousChannelKey);
+    const current = playback.getChannel();
+    const keepPlayback = Boolean(active && current && current.id === active.id &&
+      channelKeyOf(current) === channelKeyOf(active));
+
+    if (!keepPlayback) {
+      resetLiveRuntime();
+      playback.reset();
+    } else {
+      closeAllViews();
+    }
+    renderGroupNav();
+    renderChannelList();
+    previousChannel = previous;
+    lastButton.disabled = !previousChannel;
+    restoredChannel = restored;
+    if (active) {
+      if (keepPlayback) updateActiveChannel(active.id);
+      else activateChannel(active, {fromHistory: true});
+    } else if (restored) {
+      playback.showRestored(restored);
+    } else {
+      playback.showIdle();
+    }
+    restoreLiveViewport(state);
+  }
+
+  async function restoreLiveState(raw) {
+    if (disposed) return;
+    const state = readLiveSnapshot(raw);
+    if (!state) return;
+    const seq = ++restoreSeq;
+    const sourceAvailable = Boolean(state.sourceId && sources.some(source => source.id === state.sourceId));
+    if (!sourceAvailable) {
+      await loadLiveSources(state, seq);
+      return;
+    }
+    if (state.sourceId !== selectedSourceId) {
+      playback.reset();
+      resetLiveRuntime();
+      selectedSourceId = state.sourceId;
+      els.sourceSelect.value = state.sourceId;
+      selectedGroup = state.group;
+      els.search.value = state.query;
+      syncSearchState();
+      restoredChannel = null;
+      await loadCatalog(state.sourceId, {snapshot: state, restoreSeq: seq});
+      return;
+    }
+    if (!catalogLoaded) {
+      selectedGroup = state.group;
+      els.search.value = state.query;
+      syncSearchState();
+      restoredChannel = null;
+      await loadCatalog(state.sourceId, {snapshot: state, restoreSeq: seq});
+      return;
+    }
+    applyLoadedSnapshot(state);
+    if (!disposed && seq === restoreSeq && stepHistory) stepHistory.replace();
+  }
+
+  async function loadLiveSources(targetSnapshot = null, restoreToken = undefined) {
     const seq = ++sourceSeq;
     catalogSeq += 1;
     catalogLoaded = false;
@@ -2913,11 +3480,13 @@ function renderLivePage() {
       data = await apiRequest('/api/live/sources');
     } catch (err) {
       if (seq !== sourceSeq || disposed) return;
+      if (restoreToken !== undefined && restoreToken !== restoreSeq) return;
       if (err instanceof ApiError && err.status === 401) return;
       showSourceLoadError(err);
       return;
     }
     if (seq !== sourceSeq || disposed) return;
+    if (restoreToken !== undefined && restoreToken !== restoreSeq) return;
 
     sources = Array.isArray(data && data.sources)
       ? data.sources.filter((s) => s && typeof s.id === 'string' && s.id)
@@ -2942,11 +3511,13 @@ function renderLivePage() {
     const defaultSourceId = typeof data.defaultSourceId === 'string' ? data.defaultSourceId : null;
     const ids = new Set(sources.map((s) => s.id));
     let chosen = null;
-    if (prefs.lastSourceId && ids.has(prefs.lastSourceId)) chosen = prefs.lastSourceId;
+    if (targetSnapshot && targetSnapshot.sourceId && ids.has(targetSnapshot.sourceId)) {
+      chosen = targetSnapshot.sourceId;
+    }
+    if (!chosen && prefs.lastSourceId && ids.has(prefs.lastSourceId)) chosen = prefs.lastSourceId;
     if (!chosen && defaultSourceId && ids.has(defaultSourceId)) chosen = defaultSourceId;
     if (!chosen) chosen = sources[0].id;
     selectedSourceId = chosen;
-
 
     const options = [];
     for (const src of sources) {
@@ -2957,10 +3528,25 @@ function renderLivePage() {
     els.sourceSelect.replaceChildren(...options);
     els.sourceSelect.value = chosen;
     els.sourceSelect.disabled = false;
-    await loadCatalog(chosen, { resetGroup: true });
+
+    const snapshot = targetSnapshot && targetSnapshot.sourceId === chosen ? targetSnapshot : null;
+    if (snapshot) {
+      selectedGroup = snapshot.group;
+      els.search.value = snapshot.query;
+      syncSearchState();
+    } else if (targetSnapshot) {
+      selectedGroup = null;
+      els.search.value = targetSnapshot.query;
+      syncSearchState();
+    }
+    await loadCatalog(chosen, {
+      resetGroup: !snapshot,
+      snapshot,
+      restoreSeq: restoreToken,
+    });
   }
 
-  function applyCatalog(data, sourceId) {
+  function applyCatalog(data, sourceId, snapshot = null, restoreToken = undefined) {
     const info = data && data.source && typeof data.source === 'object' ? data.source : {};
     channels = Array.isArray(data && data.channels)
       ? data.channels.filter((c) => c && typeof c.id === 'string' && c.id)
@@ -2992,23 +3578,23 @@ function renderLivePage() {
     els.sourceMeta.textContent = (sourceName || '当前直播源') + ' · ' + formatNumber(channels.length) +
       ' 个频道 · ' + formatNumber(groups.length) + ' 个分组';
 
-    if (selectedGroup !== null && selectedGroup !== FAVORITES_FILTER &&
-        !groups.some((g) => String(g.name) === selectedGroup)) {
-      selectedGroup = null;
-    }
-    restoredChannel = lastChannelKey
-      ? (channels.find((ch) => channelKeyOf(ch) === lastChannelKey) || null)
-      : null;
-
     catalogLoaded = true;
-    renderGroupNav();
-    renderChannelList();
-
-    if (!playback.hasChannel()) {
-      if (restoredChannel) playback.showRestored(restoredChannel);
-      else playback.showIdle();
+    if (snapshot) {
+      applyLoadedSnapshot(snapshot);
+    } else {
+      normalizeLiveGroup();
+      restoredChannel = lastChannelKey
+        ? (channels.find((ch) => channelKeyOf(ch) === lastChannelKey) || null)
+        : null;
+      renderGroupNav();
+      renderChannelList();
+      if (!playback.hasChannel()) {
+        if (restoredChannel) playback.showRestored(restoredChannel);
+        else playback.showIdle();
+      }
     }
     window.dispatchEvent(new Event("mytv:live-ready"));
+    if (restoreToken === undefined || restoreToken === restoreSeq) recordCurrentStep();
   }
 
   async function loadCatalog(sourceId, options = {}) {
@@ -3019,7 +3605,7 @@ function renderLivePage() {
     channelById = new Map();
     channelsByGroup = new Map();
     restoredChannel = null;
-    if (options.resetGroup) selectedGroup = null;
+    if (options.resetGroup && !options.snapshot) selectedGroup = null;
     els.resultCount.textContent = '正在加载频道…';
     els.sourceMeta.textContent = '正在加载频道目录…';
     els.groupNav.replaceChildren(h('p', { class: 'group-state' }, '正在载入分组…'));
@@ -3030,6 +3616,7 @@ function renderLivePage() {
       data = await apiRequest('/api/live/catalog?sourceId=' + encodeURIComponent(sourceId));
     } catch (err) {
       if (seq !== catalogSeq || disposed) return;
+      if (options.restoreSeq !== undefined && options.restoreSeq !== restoreSeq) return;
       if (err instanceof ApiError && err.status === 401) return;
       els.sourceMeta.textContent = '频道目录加载失败';
       els.resultCount.textContent = '加载失败';
@@ -3039,17 +3626,22 @@ function renderLivePage() {
         title: '无法加载频道目录',
         detail: (err && err.message) || '请稍后重试。',
         retry: () => {
-          if (selectedSourceId === sourceId) void loadCatalog(sourceId);
+          if (selectedSourceId !== sourceId) return;
+          if (options.snapshot) void restoreLiveState(options.snapshot);
+          else void loadCatalog(sourceId);
         },
       }));
       return;
     }
     if (seq !== catalogSeq || disposed) return;
-    applyCatalog(data, sourceId);
+    if (options.restoreSeq !== undefined && options.restoreSeq !== restoreSeq) return;
+    applyCatalog(data, sourceId, options.snapshot || null, options.restoreSeq);
   }
 
+  const initialLiveSnapshot = readLiveSnapshot(initialSnapshot);
   syncTransportUi();
-  void loadLiveSources();
+  const initialRestoreToken = initialLiveSnapshot ? ++restoreSeq : undefined;
+  void loadLiveSources(initialLiveSnapshot, initialRestoreToken);
 }
 
 /* ------------------------------- 管理后台外壳 ------------------------------- */
@@ -3114,7 +3706,10 @@ function renderAdminPage() {
     else if (tab === 'settings') renderSettingsTab(panel);
     else if (tab === 'integrations') renderIntegrationsTab(panel, { selectTab });
     else if (tab === 'audit') renderAuditTab(panel);
-    try { history.replaceState(null, '', adminTabPath(tab)); } catch { /* ignore */ }
+    try {
+      history.replaceState(null, '', adminTabPath(tab));
+      if (stepHistory) stepHistory.replace();
+    } catch { /* ignore */ }
   }
 
   for (const button of tabs) {
@@ -5555,8 +6150,9 @@ document.addEventListener('click', (event) => {
   navigate(href);
 });
 
-window.addEventListener('popstate', () => {
-  if (setupRequired !== null) renderRoute();
+window.addEventListener('popstate', (event) => {
+  if (stepHistory && stepHistory.handlePopState(event)) return;
+  if (setupRequired !== null) renderRoute({fromHistory: true});
 });
 
 void boot();

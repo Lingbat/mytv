@@ -34,7 +34,15 @@ function fakeElement(tag: string, attrs: Record<string, unknown> = {}) {
     pause() { this.paused = true; },
     remove() { this.removed = true; },
     play() { this.played += 1; return Promise.resolve(); },
-    addEventListener() {},
+    _listeners: {} as Record<string, Array<(event: any) => void>>,
+    addEventListener(type: string, handler: (event: any) => void) {
+      (this._listeners[type] ||= []).push(handler);
+    },
+    dispatch(type: string) {
+      for (const handler of this._listeners[type] || []) {
+        handler({ type, target: this, currentTarget: this, preventDefault() {} });
+      }
+    },
     canPlayType() { return ""; },
   };
   return node;
@@ -51,6 +59,17 @@ function nodeText(node: any): string {
   if (typeof node === "string") return node;
   if (typeof node.textContent === "string") return node.textContent;
   return (node.children || []).map(nodeText).join("");
+}
+
+function nodesByPlayerAction(node: any, action: string): any[] {
+  const found: any[] = [];
+  const walk = (item: any) => {
+    if (!item || typeof item === "string") return;
+    if (item["data-hpp-player-action"] === action) found.push(item);
+    for (const child of item.children || []) walk(child);
+  };
+  walk(node);
+  return found;
 }
 
 describe("HPP app.js 接线与同源播放契约", () => {
@@ -287,6 +306,87 @@ describe("HPP app.js 接线与同源播放契约", () => {
     }, { plugin: { id: installId, name: "演示插件" } });
     keepPlayer.destroy({ keepalive: true });
     expect(sendStopKeepalive).toHaveBeenCalledWith("lease-keep");
+  });
+
+  it("HPP 播放器提供线路、清晰度与重试控件，回调不把上游地址写入 DOM", async () => {
+    const block = between(
+      appSource,
+      "const HPP_MEDIA_HEADER_ALLOWLIST = new Set([",
+      "function createPlaybackController(options) {",
+    );
+    const apiRequest = vi.fn(async () => ({
+      url: "/p/safe-control-token",
+      leaseId: "lease-controls",
+      kind: "progressive",
+    }));
+    const context: any = {
+      window: { location: { origin: "https://mytv.test" } },
+      URL,
+      AbortController,
+      apiRequest,
+      sendStopKeepalive: vi.fn(),
+    };
+    runInNewContext(`${block}\nthis.__createHppVodPlayer = createHppVodPlayer;`, context, {
+      filename: "app-hpp-player-controls.js",
+    });
+    const root = fakeElement("section");
+    root.hidden = true;
+    const player = context.__createHppVodPlayer(root, fakeH);
+    const onSelectStream = vi.fn(async () => true);
+    const onSelectLine = vi.fn(async () => true);
+    const onRetry = vi.fn(async () => false);
+    await player.play({
+      format: "progressive",
+      label: "1080P",
+      url: "https://cdn.example/private.mp4?token=SECRET_UPSTREAM",
+    }, {
+      plugin: { id: "3f1c2a9e-8b7d-4e6f-9a1b-2c3d4e5f6a7b", name: "演示插件" },
+      title: "影片详情",
+      lineName: "线路乙",
+      lineIndex: 1,
+      episodeName: "第 1 集",
+      lines: [
+        { index: 0, name: "线路甲" },
+        { index: 1, name: "线路乙" },
+      ],
+      streams: [
+        { index: 0, label: "1080P", height: 1080 },
+        { index: 1, label: "720P", height: 720 },
+      ],
+      streamIndex: 0,
+      onSelectStream,
+      onSelectLine,
+      onRetry,
+    });
+
+    const lineButtons = nodesByPlayerAction(root, "line");
+    expect(lineButtons).toHaveLength(2);
+    expect(lineButtons[1]["aria-pressed"]).toBe("true");
+    lineButtons[0].dispatch("click");
+    expect(onSelectLine).toHaveBeenCalledWith(0);
+
+    const qualityButtons = nodesByPlayerAction(root, "quality");
+    expect(qualityButtons).toHaveLength(2);
+    expect(qualityButtons[0]["aria-pressed"]).toBe("true");
+    qualityButtons[1].dispatch("click");
+    expect(onSelectStream).toHaveBeenCalledWith(1);
+
+    const retryButton = nodesByPlayerAction(root, "retry")[0];
+    expect(retryButton).toBeTruthy();
+    retryButton.dispatch("click");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(nodeText(root)).toContain("重试失败");
+    expect(retryButton.disabled).toBe(false);
+
+    onRetry.mockResolvedValueOnce(true);
+    retryButton.dispatch("click");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(onRetry).toHaveBeenCalledTimes(2);
+    expect(nodeText(root)).toContain("已重新解析");
+    expect(nodeText(root)).not.toContain("cdn.example");
+    expect(nodeText(root)).not.toContain("SECRET_UPSTREAM");
+    player.destroy();
   });
 
   it("app.js 在 /vod 与管理视频源页动态挂载，且不把上游 URL 写入 DOM", () => {

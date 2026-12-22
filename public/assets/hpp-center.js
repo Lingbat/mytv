@@ -1229,6 +1229,9 @@ export function mountHppAdmin(root, options = {}) {
 
 /* ------------------------------- user catalog ------------------------------- */
 
+const MAX_HPP_RESTORE_PAGE = 40;
+const MAX_HPP_RESTORE_DETAIL_DEPTH = 20;
+
 function isPluginEnabled(plugin) {
   return isObject(plugin) && plugin.enabled !== false && plugin.enabled !== 0;
 }
@@ -1257,6 +1260,152 @@ async function defaultCreateClient(config) {
   return runtime.createHppClient(config);
 }
 
+function normalizeDeclaredAssetHost(value) {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim().toLowerCase();
+  if (!raw || raw.length > 253 || raw.includes('://')
+      || /[\u0000-\u0020\u007f-\u009f/@?#\\*,\[\]%]/.test(raw)) return '';
+  let host = raw;
+  if (host.endsWith(':443') && !host.slice(0, -4).includes(':')) host = host.slice(0, -4);
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host || host.includes(':') || host.includes('[') || host.endsWith('.')) return '';
+  return host;
+}
+
+function allowedHppAssetHosts(plugin) {
+  const hosts = new Set();
+  if (!isObject(plugin)) return hosts;
+  for (const value of [plugin.mediaHost, plugin.apiHost]) {
+    const host = normalizeDeclaredAssetHost(value);
+    if (host) hosts.add(host);
+  }
+  return hosts;
+}
+
+function safeHppImageUrl(value, allowedHosts) {
+  if (typeof value !== 'string') return '';
+  if (!allowedHosts || typeof allowedHosts.has !== 'function' || allowedHosts.size === 0) return '';
+  const raw = value.trim();
+  if (!raw || raw.length > 2048) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' || parsed.port || parsed.username || parsed.password) return '';
+    const host = parsed.hostname.toLowerCase();
+    if (!allowedHosts.has(host)) return '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+function isLegacyTrustedOpenFilms(plugin, probe) {
+  const meta = isObject(probe) && isObject(probe.meta) ? probe.meta : {};
+  const declaredFeatures = Array.isArray(meta.features) ? meta.features : [];
+  return isObject(plugin)
+    && plugin.pluginId === 'open-films'
+    && normalizeDeclaredAssetHost(plugin.mediaHost) === 'video.blender.org'
+    && meta.id === 'open-films'
+    && meta.version === '1.0.0'
+    && declaredFeatures.length === 0;
+}
+
+function featureSetFromMeta(meta) {
+  const values = meta && Array.isArray(meta.features) ? meta.features : [];
+  const out = new Set();
+  for (const value of values.slice(0, 50)) {
+    if (typeof value !== 'string') continue;
+    const normalized = value.trim().toLowerCase().replace(/:/g, '.');
+    if (normalized) out.add(normalized);
+  }
+  return out;
+}
+
+function catalogCapabilitiesFromProbe(probe, plugin) {
+  const result = isObject(probe) ? probe : {};
+  const meta = isObject(result.meta) ? result.meta : {};
+  const caps = isObject(result.capabilities) ? result.capabilities : {};
+  const legacyOpenFilms = isLegacyTrustedOpenFilms(plugin, probe);
+  const searchGroup = isObject(caps.search) ? caps.search : {};
+  const mediaGroup = isObject(caps.media) ? caps.media : {};
+  const catalogGroup = isObject(caps.catalog) ? caps.catalog : {};
+  const homeGroup = isObject(caps.home) ? caps.home : {};
+  const features = featureSetFromMeta(meta);
+  const has = (...names) => names.some((name) => features.has(name));
+  const search = typeof searchGroup.search === 'boolean' ? searchGroup.search : true;
+  const getDetail = typeof mediaGroup.getDetail === 'boolean' ? mediaGroup.getDetail : true;
+  const resolvePlayback = typeof mediaGroup.resolvePlayback === 'boolean' ? mediaGroup.resolvePlayback : true;
+  // HPP 1 exposes only search/search-detail/playback. A plugin opts into an
+  // automatic landing page or an empty query explicitly through meta.features
+  // (or an explicit runtime capability extension when a host provides one).
+  const declaredHome = catalogGroup.home === true || homeGroup.home === true || caps.home === true;
+  const declaredEmpty = catalogGroup.emptyQuery === true || catalogGroup.empty === true
+    || searchGroup.emptyQuery === true || searchGroup.empty === true;
+  const home = search && (legacyOpenFilms || has('catalog.home', 'catalog.browse', 'home', 'browse', 'catalog') || declaredHome);
+  const emptyQuery = search && (legacyOpenFilms || home || declaredEmpty || has(
+    'catalog.emptyquery', 'catalog.empty-query', 'search.emptyquery', 'search.empty-query',
+    'emptyquery', 'empty-query', 'empty_query',
+  ));
+  const pagination = search && (legacyOpenFilms || has('catalog.pagination', 'search.pagination', 'pagination')
+    || catalogGroup.pagination === true || searchGroup.pagination === true);
+  const categories = search && (has('catalog.categories', 'catalog.category', 'categories')
+    || catalogGroup.categories === true);
+  return {
+    search,
+    getDetail,
+    resolvePlayback,
+    home,
+    emptyQuery,
+    pagination,
+    categories,
+    features: Array.from(features),
+  };
+}
+
+function appendCreditPart(parts, value, max = 300) {
+  const text = textValue(value, max);
+  if (!text) return;
+  if (parts.some((item) => item === text || item.includes(text) || text.includes(item))) return;
+  parts.push(text);
+}
+
+function normalizeCredit(source) {
+  if (typeof source === 'string') return textValue(source, 420);
+  if (!isObject(source)) return '';
+  const parts = [];
+  if (source.license !== undefined) appendCreditPart(parts, '许可：' + textValue(source.license, 80), 120);
+  if (source.attribution !== undefined) appendCreditPart(parts, source.attribution, 360);
+  if (isObject(source.author)) {
+    if (source.author.name !== undefined) appendCreditPart(parts, source.author.name, 120);
+    if (source.author.description !== undefined) appendCreditPart(parts, source.author.description, 420);
+  } else if (typeof source.author === 'string') {
+    appendCreditPart(parts, source.author, 200);
+  }
+  return textValue(parts.join(' · '), 520);
+}
+
+function normalizeTagList(value, limit = 6) {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === 'string' ? value.split(/[,，·]/) : [];
+  const out = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const tag = textValue(entry, 30);
+    if (tag && !out.includes(tag)) out.push(tag);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function normalizeDescription(raw) {
+  const source = typeof raw === 'string' ? raw.replace(/\r\n?/g, '\n') : '';
+  const paragraphs = source.split(/\n\s*\n/).map((part) => textValue(part, 700)).filter(Boolean).slice(0, 10);
+  return {
+    description: paragraphs.length ? paragraphs.join(' ') : '',
+    paragraphs,
+  };
+}
+
 function inferHppStreamFormat(url) {
   let pathname = '';
   try {
@@ -1280,7 +1429,7 @@ function supportedHppStreamFormat(stream) {
   return inferHppStreamFormat(streamUrl(stream));
 }
 
-function normalizePagedResult(raw, requestedPage) {
+function normalizePagedResult(raw, requestedPage, assetHosts) {
   let itemsRaw = null;
   let meta = isObject(raw) ? raw : {};
   if (Array.isArray(raw)) itemsRaw = raw;
@@ -1302,18 +1451,22 @@ function normalizePagedResult(raw, requestedPage) {
   const items = itemsRaw.filter((item) => typeof item === 'string' || isObject(item)).map((item) => {
     if (typeof item === 'string') {
       const name = textValue(item, 160) || '未命名结果';
-      return { id: '', name, note: '', raw: item };
+      return { id: '', name, note: '', cover: '', tags: [], credit: '', raw: item };
     }
     const idValue = item.id ?? item.playId ?? item.vodId ?? item.videoId;
     const id = idValue === null || idValue === undefined ? '' : String(idValue).slice(0, 240);
     const name = textValue(item.name ?? item.title ?? item.videoName, 160) || '未命名结果';
-    const tags = Array.isArray(item.tags)
-      ? item.tags.filter((tag) => typeof tag === 'string' && tag.trim()).slice(0, 3).join(' · ')
-      : '';
-    const facts = [item.year, item.type, item.area, item.category, tags]
+    const tags = normalizeTagList(item.tags, 5);
+    const tagLine = tags.slice(0, 3).join(' · ');
+    const facts = [item.year, item.type, item.area, item.category, tagLine]
       .map((part) => textValue(part, 40)).filter(Boolean);
-    const note = facts.length ? facts.join(' · ') : textValue(item.note ?? item.remarks ?? item.desc ?? '', 160);
-    return { id, name, note, raw: item };
+    const note = facts.length
+      ? facts.join(' · ')
+      : textValue(item.note ?? item.remarks ?? item.desc ?? '', 160);
+    const cover = safeHppImageUrl(item.cover ?? item.poster ?? item.pic ?? item.image ?? item.thumb, assetHosts);
+    const credit = normalizeCredit(item);
+    const description = textValue(item.description ?? item.desc ?? '', 260);
+    return { id, name, note, cover, tags, credit, description, raw: item };
   });
 
   const pageRaw = meta.page ?? meta.currentPage ?? meta.current ?? requestedPage;
@@ -1331,12 +1484,13 @@ function normalizePagedResult(raw, requestedPage) {
       ? meta.hasNext
       : typeof meta.more === 'boolean' ? meta.more : null;
   const totalPages = Number(meta.totalPages ?? meta.pages ?? meta.pageCount);
-  const total = Number(meta.total);
+  const totalRaw = Number(meta.total);
+  const total = Number.isFinite(totalRaw) && totalRaw >= 0 ? Math.floor(totalRaw) : null;
   const pageSize = Number(meta.pageSize ?? meta.limit ?? meta.perPage);
   let hasMore = explicitMore === true || Boolean(nextCursor);
   if (explicitMore === null && !hasNextField && !nextCursor) {
     if (Number.isFinite(totalPages) && totalPages > 0) hasMore = page < totalPages;
-    else if (Number.isFinite(total) && total >= 0) {
+    else if (total !== null) {
       const size = Number.isFinite(pageSize) && pageSize > 0 ? pageSize : items.length;
       hasMore = size > 0 && page * size < total;
     } else if (meta.nextPage !== undefined && meta.nextPage !== null && meta.nextPage !== false) {
@@ -1344,7 +1498,7 @@ function normalizePagedResult(raw, requestedPage) {
       hasMore = Number.isFinite(next) ? next > page : true;
     }
   }
-  return { items, page, hasMore, nextCursor };
+  return { items, page, hasMore, nextCursor, total };
 }
 
 function normalizeStreamList(raw) {
@@ -1406,28 +1560,39 @@ function streamLabel(stream, index) {
   return '媒体流 ' + (index + 1);
 }
 
-function normalizeEpisode(entry, index) {
+function streamHeight(stream) {
+  if (!isObject(stream)) return 0;
+  const value = Number(stream.height ?? stream.resolution);
+  return Number.isFinite(value) && value > 0 && value <= 10000 ? Math.floor(value) : 0;
+}
+
+function normalizeEpisode(entry, index, assetHosts) {
   if (typeof entry === 'string') {
     const value = textValue(entry, 160);
     return {
       name: value || '第 ' + (index + 1) + ' 集',
       id: value,
       flag: value,
+      thumbnail: '',
+      durationSec: 0,
       url: /^https?:\/\//i.test(entry.trim()) ? entry.trim() : '',
       raw: entry,
     };
   }
   if (!isObject(entry)) {
-    return { name: '第 ' + (index + 1) + ' 集', id: '', flag: index, url: '', raw: entry };
+    return { name: '第 ' + (index + 1) + ' 集', id: '', flag: index, thumbnail: '', durationSec: 0, url: '', raw: entry };
   }
   const idValue = entry.id ?? entry.episodeId ?? entry.value ?? entry.flag;
   const id = idValue === null || idValue === undefined ? '' : String(idValue);
   const url = [entry.url, entry.playUrl, entry.src, entry.link]
     .find((value) => typeof value === 'string' && value.trim()) || '';
+  const duration = Number(entry.durationSec ?? entry.duration);
   return {
     name: textValue(entry.name ?? entry.title ?? entry.label ?? entry.episodeName, 160) || '第 ' + (index + 1) + ' 集',
     id,
     flag: entry.flag ?? entry.playFlag ?? entry.index ?? entry.value ?? id,
+    thumbnail: safeHppImageUrl(entry.thumbnail ?? entry.cover ?? entry.pic, assetHosts),
+    durationSec: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0,
     url,
     raw: entry,
   };
@@ -1448,22 +1613,33 @@ function normalizeLines(payload) {
   return [];
 }
 
-function normalizeDetail(raw, fallbackId) {
+function normalizeDetail(raw, fallbackId, assetHosts) {
   if (typeof raw === 'string') {
+    const desc = normalizeDescription(raw);
     return {
       id: fallbackId,
-      name: textValue(raw, 160) || '影片详情',
-      description: '',
+      name: textValue(raw, 180) || '影片详情',
+      description: desc.description,
+      paragraphs: desc.paragraphs,
+      cover: '',
+      note: '',
+      credit: '',
       lines: [],
       raw: { name: raw },
     };
   }
   if (!isObject(raw)) throw new Error('详情响应格式无效。');
-  const payload = isObject(raw.data) && !raw.name && !raw.title && !raw.lines ? raw.data : raw;
+  const payload = isObject(raw.data) && !raw.name && !raw.title && !raw.lines && !raw.playlists ? raw.data : raw;
   const idValue = payload.id ?? payload.playId ?? payload.vodId ?? fallbackId;
   const id = idValue === null || idValue === undefined ? '' : String(idValue);
   const name = textValue(payload.name ?? payload.title ?? payload.videoName, 180) || '影片详情';
-  const description = textValue(payload.description ?? payload.desc ?? payload.intro ?? payload.content ?? '', 600);
+  const desc = normalizeDescription(payload.description ?? payload.desc ?? payload.intro ?? payload.content ?? '');
+  const cover = safeHppImageUrl(payload.cover ?? payload.poster ?? payload.pic ?? payload.image, assetHosts);
+  const tags = normalizeTagList(payload.tags, 6);
+  const facts = [payload.year, payload.type, payload.area, payload.category, tags.slice(0, 3).join(' · ')]
+    .map((part) => textValue(part, 40)).filter(Boolean);
+  const note = facts.join(' · ');
+  const credit = normalizeCredit(payload);
   const lineEntries = normalizeLines(payload);
   const lines = lineEntries.map((line, lineIndex) => {
     if (!isObject(line)) return { name: '线路 ' + (lineIndex + 1), raw: line, episodes: [] };
@@ -1476,7 +1652,7 @@ function normalizeDetail(raw, fallbackId) {
     return {
       name: textValue(line.name ?? line.title ?? line.label ?? line.lineName, 120) || '线路 ' + (lineIndex + 1),
       raw: line,
-      episodes: rawEpisodes.map(normalizeEpisode),
+      episodes: rawEpisodes.map((entry, index) => normalizeEpisode(entry, index, assetHosts)),
     };
   });
 
@@ -1490,6 +1666,8 @@ function normalizeDetail(raw, fallbackId) {
           name: streamLabel(stream, index),
           id: '',
           flag: index,
+          thumbnail: '',
+          durationSec: 0,
           url: streamUrl(stream),
           raw: stream,
         })),
@@ -1497,7 +1675,41 @@ function normalizeDetail(raw, fallbackId) {
     }
   }
 
-  return { id, name, description, lines, raw: payload };
+  return {
+    id,
+    name,
+    description: desc.description,
+    paragraphs: desc.paragraphs,
+    cover,
+    note,
+    credit,
+    lines,
+    raw: payload,
+  };
+}
+
+function safeStateId(value) {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim();
+  if (!raw || raw.length > 240) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.includes('://') || raw.includes('?') || raw.includes('#') || raw.includes('=')) return '';
+  if (/[\u0000-\u001f\u007f\s]/.test(raw)) return '';
+  return raw;
+}
+
+function safeSearchStateText(value, max = 80) {
+  if (typeof value !== 'string') return '';
+  const clean = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  if (!clean) return '';
+  if (/\bhttps?:\/\//i.test(clean)) return '';
+  if (/\b(?:authorization|bearer|cookie|token|password|secret)\b\s*[:=]/i.test(clean)) return '';
+  return clean;
+}
+
+function clampedInt(value, min, max, fallback) {
+  const number = Number(value);
+  if (!Number.isInteger(number)) return fallback;
+  return Math.min(max, Math.max(min, number));
 }
 
 export function mountHppCatalog(root, options = {}) {
@@ -1509,14 +1721,29 @@ export function mountHppCatalog(root, options = {}) {
   const createClient = typeof options.createClient === 'function'
     ? options.createClient
     : defaultCreateClient;
+  const bridge = options.catalog && typeof options.catalog === 'object' ? options.catalog : null;
 
   let disposed = false;
   let catalogSeq = 0;
   let catalogBusy = false;
+  let catalogLoaded = false;
+  let catalogLoadPromise = null;
   let plugins = [];
   let selectedPlugin = null;
   let activeClient = null;
   let sessionCode = '';
+  let pluginProbe = null;
+  let pluginAssetHosts = new Set();
+  let pluginCapabilities = {
+    search: false,
+    getDetail: false,
+    resolvePlayback: false,
+    home: false,
+    emptyQuery: false,
+    pagination: false,
+    categories: false,
+    features: [],
+  };
   let selectionSeq = 0;
   let selectionBusy = false;
   let searchSeq = 0;
@@ -1531,7 +1758,13 @@ export function mountHppCatalog(root, options = {}) {
   let playContext = null;
   let onPlayBusy = false;
   let chooseSeq = 0;
+  let currentStreamIndex = -1;
+  let currentPlayError = '';
+  let playbackRequested = false;
   let sessionController = null;
+  let stepDepth = 0;
+  let restoreDepth = 0;
+  let restoreSeq = 0;
   const onSessionReset = typeof options.onSessionReset === 'function' ? options.onSessionReset : null;
 
   const alive = () => !disposed && root.isConnected !== false;
@@ -1544,6 +1777,39 @@ export function mountHppCatalog(root, options = {}) {
   function notifySessionReset() {
     if (!onSessionReset) return;
     try { onSessionReset(); } catch { /* cleanup must not block plugin switching */ }
+  }
+
+  function beginStep() {
+    if (restoreDepth > 0) return false;
+    if (stepDepth === 0 && bridge && typeof bridge.beforeStep === 'function') {
+      try { bridge.beforeStep(); } catch { /* navigation hooks must not break the plugin */ }
+    }
+    stepDepth += 1;
+    return true;
+  }
+
+  function endStep(active) {
+    if (!active) return;
+    stepDepth = Math.max(0, stepDepth - 1);
+    if (stepDepth === 0 && bridge && typeof bridge.afterStep === 'function') {
+      try { bridge.afterStep(); } catch { /* navigation hooks must not break the plugin */ }
+    }
+  }
+
+  function runStep(task) {
+    const active = beginStep();
+    let result;
+    try {
+      result = task();
+    } catch (error) {
+      endStep(active);
+      throw error;
+    }
+    if (result && typeof result.then === 'function') {
+      return result.finally(() => endStep(active));
+    }
+    endStep(active);
+    return result;
   }
 
   const catalogError = h('p', { class: 'form-error hpp-error', role: 'alert', 'data-hpp-role': 'catalog-error' });
@@ -1611,11 +1877,19 @@ export function mountHppCatalog(root, options = {}) {
   const playStatus = h('p', { class: 'field-hint hpp-play-status', 'data-hpp-role': 'play-status' });
   const playError = h('p', { class: 'form-error hpp-error', role: 'alert', 'data-hpp-role': 'play-error' });
   setHidden(playError, true);
+  const retryBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-ghost btn-sm',
+    'data-hpp-action': 'retry',
+  }, '重试');
+  retryBtn.disabled = true;
+  retryBtn.hidden = true;
   const streamList = h('div', { class: 'hpp-stream-list', 'data-hpp-role': 'stream-list' });
   const safeDetails = h('div', { class: 'hpp-safe-details', 'data-hpp-role': 'safe-details', 'aria-live': 'polite' });
   setHidden(safeDetails, true);
   const playBox = h('section', { class: 'hpp-play', 'data-hpp-role': 'play' },
-    playStatus, playError, streamList, safeDetails);
+    h('div', { class: 'hpp-play-head' }, playStatus, retryBtn),
+    playError, streamList, safeDetails);
   setHidden(playBox, true);
 
   const workspace = h('section', { class: 'hpp-workspace', 'data-hpp-role': 'workspace' },
@@ -1628,6 +1902,12 @@ export function mountHppCatalog(root, options = {}) {
     playBox);
   setHidden(workspace, true);
 
+  const runtimeNote = h('details', { class: 'hpp-runtime-disclosure' },
+    h('summary', {}, '运行与安全说明'),
+    h('p', { class: 'hpp-runtime-note' },
+      '插件需在浏览器隔离 Worker 中运行；运行时不可用或插件失败时不会回退到宿主页面执行。只有明确选择分集或媒体流才会请求播放解析与代理播放。'));
+  runtimeNote.open = false;
+
   const details = h('details', {
     class: 'hpp-catalog-shell',
     'data-testid': 'hpp-catalog',
@@ -1637,33 +1917,62 @@ export function mountHppCatalog(root, options = {}) {
     h('span', { class: 'hpp-catalog-title' }, 'HPP 插件中心'),
     h('span', { class: 'hpp-catalog-summary-hint' }, '浏览器隔离运行时 · 展开后手动选择插件')),
   h('div', { class: 'hpp-catalog-body' },
-    h('p', { class: 'hpp-runtime-note' },
-      '插件需在浏览器隔离 Worker 中运行；运行时不可用或插件失败时不会回退到宿主页面执行。只有点击明确按钮才会解析或提交播放。'),
+    runtimeNote,
     h('div', { class: 'hpp-catalog-toolbar' }, catalogStatus, refreshBtn),
     catalogError, pluginList, workspace));
   details.open = false;
 
-  if(options.catalog){
-    const bridge=options.catalog;
-    let ready, generation=0;
-    bridge.choose=id=>{
-      generation++;
+  let bridgeReady = Promise.resolve(false);
+  let bridgeGeneration = 0;
+  if (bridge) {
+    bridge.choose = (id) => {
+      bridgeGeneration += 1;
+      restoreSeq += 1;
+      const pluginId = typeof id === 'string' ? id : '';
+      bridgeReady = Promise.resolve(false);
+      if (!pluginId) {
+        clearSession();
+        return bridgeReady;
+      }
+      const plugin = plugins.find((entry) => entry.id === pluginId);
+      if (!plugin) {
+        clearSession();
+        return bridgeReady;
+      }
+      if (!bridge.refreshStep) {
+        bridgeReady = runStep(() => { clearSession(); return selectPlugin(plugin); });
+        return bridgeReady;
+      }
       clearSession();
-      const plugin=plugins.find(p=>p.id===id);
-      ready=plugin?selectPlugin(plugin):null;
+      const generation = bridgeGeneration;
+      bridgeReady = selectPlugin(plugin).finally(() => {
+        if (!disposed && generation===bridgeGeneration && bridge.active) bridge.refreshStep?.();
+      });
+      return bridgeReady;
     };
-    bridge.search=async keyword=>{
-      const ticket=generation;
-      await ready;
-      if(disposed || ticket!==generation || !bridge.active)return;
-      searchInput.value=keyword;
-      submitSearch();
+    bridge.search = async (keyword) => {
+      const ticket = bridgeGeneration;
+      await bridgeReady;
+      if (disposed || ticket !== bridgeGeneration) return false;
+      if (bridge && bridge.active === false) return false;
+      searchInput.value = typeof keyword === 'string' ? keyword : '';
+      return runStep(() => submitSearch());
     };
-    searchForm.remove();
-    probeBox.remove();
-    selectedMetaLine.remove();
+    bridge.capturePlugin = () => capturePluginSnapshot();
+    bridge.restorePlugin = (snapshot) => {
+      bridgeGeneration += 1;
+      const promise = restorePluginSnapshot(snapshot);
+      bridgeReady = promise;
+      return promise;
+    };
+    if (typeof searchForm.remove === 'function') searchForm.remove();
+    else setHidden(searchForm, true);
+    if (typeof selectedMetaLine.remove === 'function') selectedMetaLine.remove();
+    else setHidden(selectedMetaLine, true);
     root.replaceChildren(workspace);
-  }else root.replaceChildren(details);
+  } else {
+    root.replaceChildren(details);
+  }
 
   function setCatalogError(message) {
     setMessageNode(catalogError, message);
@@ -1707,6 +2016,33 @@ export function mountHppCatalog(root, options = {}) {
     terminateAny(client);
   }
 
+  function updateSearchPlaceholder() {
+    if (typeof searchInput.setAttribute !== 'function') return;
+    if (pluginCapabilities.emptyQuery) searchInput.setAttribute('placeholder', '输入关键词搜索；留空显示全部');
+    else searchInput.setAttribute('placeholder', '输入关键词搜索影片');
+  }
+
+  function clearPlaybackState(stopPlayer = true) {
+    playSeq += 1;
+    chooseSeq += 1;
+    playBusy = false;
+    onPlayBusy = false;
+    streams = [];
+    playContext = null;
+    currentStreamIndex = -1;
+    currentPlayError = '';
+    playbackRequested = false;
+    retryBtn.disabled = true;
+    retryBtn.hidden = true;
+    setHidden(playBox, true);
+    streamList.replaceChildren();
+    safeDetails.replaceChildren();
+    safeDetails.hidden = true;
+    setMessageNode(playError, '');
+    setPlayStatus('');
+    if (stopPlayer) notifySessionReset();
+  }
+
   function clearSession() {
     selectionSeq += 1;
     searchSeq += 1;
@@ -1726,10 +2062,26 @@ export function mountHppCatalog(root, options = {}) {
     terminateClient();
     sessionCode = '';
     selectedPlugin = null;
+    pluginProbe = null;
+    pluginAssetHosts = new Set();
+    pluginCapabilities = {
+      search: false,
+      getDetail: false,
+      resolvePlayback: false,
+      home: false,
+      emptyQuery: false,
+      pagination: false,
+      categories: false,
+      features: [],
+    };
     searchState = null;
     detailState = null;
     streams = [];
     playContext = null;
+    currentStreamIndex = -1;
+    currentPlayError = '';
+    playbackRequested = false;
+    searchInput.value = '';
     searchInput.disabled = true;
     searchBtn.disabled = true;
     setHidden(searchForm, true);
@@ -1740,6 +2092,8 @@ export function mountHppCatalog(root, options = {}) {
     setHidden(pager, true);
     setHidden(detailBox, true);
     setHidden(playBox, true);
+    retryBtn.hidden = true;
+    retryBtn.disabled = true;
     setHidden(safeDetails, true);
     streamList.replaceChildren();
     detailBox.replaceChildren();
@@ -1777,7 +2131,11 @@ export function mountHppCatalog(root, options = {}) {
       if (selectionBusy && isSelected) button.disabled = true;
       button.addEventListener('click', () => {
         if (selectionBusy && selectedPlugin && selectedPlugin.id === plugin.id) return;
-        void selectPlugin(plugin);
+        if (bridge) {
+          void bridge.choose(plugin.id);
+          return;
+        }
+        void runStep(() => selectPlugin(plugin));
       });
       const meta = [];
       if (plugin.version) meta.push('版本 ' + plugin.version);
@@ -1791,18 +2149,29 @@ export function mountHppCatalog(root, options = {}) {
     pluginList.replaceChildren(...rows);
   }
 
-  function renderSavedMeta(meta, label = '插件元信息') {
+  function renderSavedMeta(meta, label = '插件信息、许可与来源') {
     if (!isObject(meta)) return null;
     const source = isObject(meta.meta) ? meta.meta : meta;
     const rows = [];
     for (const [key, title] of [
       ['name', '名称'], ['id', 'ID'], ['version', '版本'], ['protocol', '协议'],
       ['kind', '类型'], ['author', '作者'], ['description', '说明'],
+      ['homepage', '主页'], ['license', '许可'], ['attribution', '署名'],
     ]) {
       const value = source[key];
       if (value !== undefined && value !== null && value !== '') {
-        rows.push([title, textValue(value, key === 'description' ? 320 : 160)]);
+        rows.push([title, textValue(value, key === 'description' || key === 'attribution' ? 360 : 180)]);
       }
+    }
+    if (Array.isArray(source.features) && source.features.length) {
+      rows.push(['能力标记', source.features.filter((item) => typeof item === 'string').slice(0, 12).join(' · ')]);
+    }
+    if (isObject(meta.capabilities)) {
+      const caps = [];
+      if (isObject(meta.capabilities.search) && meta.capabilities.search.search) caps.push('搜索');
+      if (isObject(meta.capabilities.media) && meta.capabilities.media.getDetail) caps.push('详情');
+      if (isObject(meta.capabilities.media) && meta.capabilities.media.resolvePlayback) caps.push('播放解析');
+      if (caps.length) rows.push(['运行时能力', caps.join(' · ')]);
     }
     if (typeof source.mature === 'boolean') rows.push(['成人标记', source.mature ? '是' : '否']);
     if (!rows.length) return null;
@@ -1810,27 +2179,47 @@ export function mountHppCatalog(root, options = {}) {
     for (const [title, value] of rows) {
       list.append(h('div', { class: 'hpp-meta-row' }, h('dt', {}, title), h('dd', {}, value)));
     }
-    return h('div', { class: 'hpp-probe-content' }, h('h5', {}, label), list);
+    const disclosure = h('details', { class: 'hpp-probe-disclosure' },
+      h('summary', {}, label), list);
+    disclosure.open = false;
+    return disclosure;
   }
 
   function resetWorkspace(plugin) {
     notifySessionReset();
+    pluginAssetHosts = allowedHppAssetHosts(plugin);
     searchSeq += 1;
     detailSeq += 1;
     playSeq += 1;
+    chooseSeq += 1;
     searchBusy = false;
     detailBusy = false;
     playBusy = false;
     onPlayBusy = false;
-    chooseSeq += 1;
     searchState = null;
     detailState = null;
     streams = [];
     playContext = null;
+    currentStreamIndex = -1;
+    currentPlayError = '';
+    playbackRequested = false;
+    pluginProbe = null;
+    pluginCapabilities = {
+      search: false,
+      getDetail: false,
+      resolvePlayback: false,
+      home: false,
+      emptyQuery: false,
+      pagination: false,
+      categories: false,
+      features: [],
+    };
     selectedPlugin = plugin;
     selectedTitle.textContent = plugin.name;
     selectedMetaLine.textContent = [plugin.version ? '版本 ' + plugin.version : '', plugin.pluginId ? '插件 ID ' + plugin.pluginId : '']
       .filter(Boolean).join(' · ');
+    searchInput.value = '';
+    updateSearchPlaceholder();
     resultList.replaceChildren();
     pager.hidden = true;
     detailBox.replaceChildren();
@@ -1844,6 +2233,8 @@ export function mountHppCatalog(root, options = {}) {
     searchForm.hidden = true;
     searchInput.disabled = true;
     searchBtn.disabled = true;
+    retryBtn.hidden = true;
+    retryBtn.disabled = true;
     setWorkspaceError('');
     setWorkspaceStatus('正在读取插件代码并启动隔离客户端…');
     setMessageNode(searchError, '');
@@ -1855,54 +2246,79 @@ export function mountHppCatalog(root, options = {}) {
     setHidden(workspace, false);
   }
 
-  async function loadCatalog() {
-    if (catalogBusy) return;
+  function loadCatalog() {
+    if (catalogBusy) return catalogLoadPromise || Promise.resolve(false);
     const seq = ++catalogSeq;
     catalogBusy = true;
     setCatalogError('');
     renderPluginList();
-    try {
-      const data = await apiRequest('/api/hpp');
-      if (!alive() || seq !== catalogSeq) return;
-      if (!data || !Array.isArray(data.plugins)) throw new Error('HPP 插件列表响应格式无效。');
-      const unique = [];
-      const seen = new Set();
-      for (const entry of data.plugins) {
-        if (!isPluginEnabled(entry)) continue;
-        const plugin = normalizePlugin(entry);
-        if (!plugin.id || seen.has(plugin.id)) continue;
-        seen.add(plugin.id);
-        unique.push(plugin);
-      }
-      plugins = unique;
-      options.catalog?.setPlugins(plugins);
-      catalogStatus.textContent = plugins.length
-        ? '已加载 ' + plugins.length + ' 个已启用插件。'
-        : '当前没有已启用的 HPP 插件。';
-      if (selectedPlugin) {
-        const stillAvailable = plugins.find((plugin) => plugin.id === selectedPlugin.id);
-        if (!stillAvailable) clearSession();
-        else selectedPlugin = stillAvailable;
-      }
-      renderPluginList();
-    } catch (error) {
-      if (alive() && seq === catalogSeq) {
-        setCatalogError(errorMessage(error, '无法加载 HPP 插件列表，现有列表已保留。'));
-        options.catalog?.setPlugins(plugins, loadCatalog);
-        catalogStatus.textContent = plugins.length ? '刷新失败，仍显示上次取得的列表。' : '无法加载插件列表。';
+    catalogLoadPromise = (async () => {
+      try {
+        const data = await apiRequest('/api/hpp');
+        if (!alive() || seq !== catalogSeq) return false;
+        if (!data || !Array.isArray(data.plugins)) throw new Error('HPP 插件列表响应格式无效。');
+        const unique = [];
+        const seen = new Set();
+        for (const entry of data.plugins) {
+          if (!isPluginEnabled(entry)) continue;
+          const plugin = normalizePlugin(entry);
+          if (!plugin.id || seen.has(plugin.id)) continue;
+          seen.add(plugin.id);
+          unique.push(plugin);
+        }
+        plugins = unique;
+        catalogLoaded = true;
+        if (bridge && typeof bridge.setPlugins === 'function') bridge.setPlugins(plugins);
+        catalogStatus.textContent = plugins.length
+          ? '已加载 ' + plugins.length + ' 个已启用插件。'
+          : '当前没有已启用的 HPP 插件。';
+        if (selectedPlugin) {
+          const stillAvailable = plugins.find((plugin) => plugin.id === selectedPlugin.id);
+          if (!stillAvailable) clearSession();
+          else selectedPlugin = stillAvailable;
+        }
         renderPluginList();
+        return true;
+      } catch (error) {
+        if (alive() && seq === catalogSeq) {
+          setCatalogError(errorMessage(error, '无法加载 HPP 插件列表，现有列表已保留。'));
+          if (bridge && typeof bridge.setPlugins === 'function') bridge.setPlugins(plugins, loadCatalog);
+          catalogStatus.textContent = plugins.length ? '刷新失败，仍显示上次取得的列表。' : '无法加载插件列表。';
+          renderPluginList();
+        }
+        return false;
+      } finally {
+        if (seq === catalogSeq) {
+          catalogBusy = false;
+          catalogLoadPromise = null;
+          if (alive()) renderPluginList();
+        }
       }
-    } finally {
-      if (seq === catalogSeq) {
-        catalogBusy = false;
-        if (alive()) renderPluginList();
-      }
-    }
+    })();
+    return catalogLoadPromise;
   }
 
-  async function selectPlugin(plugin) {
-    if (!alive() || !plugin || !plugin.id) return;
-    if (selectionBusy && selectedPlugin && selectedPlugin.id === plugin.id) return;
+  async function ensureCatalogLoaded() {
+    if (catalogLoaded) return true;
+    return loadCatalog();
+  }
+
+  function fallbackCapabilities() {
+    return {
+      search: true,
+      getDetail: true,
+      resolvePlayback: true,
+      home: false,
+      emptyQuery: false,
+      pagination: false,
+      categories: false,
+      features: [],
+    };
+  }
+
+  async function selectPlugin(plugin, selectOptions = {}) {
+    if (!alive() || !plugin || !plugin.id) return false;
+    if (selectionBusy && selectedPlugin && selectedPlugin.id === plugin.id) return false;
     const seq = ++selectionSeq;
     if (sessionController) {
       try { sessionController.abort(); } catch { /* ignore */ }
@@ -1912,6 +2328,7 @@ export function mountHppCatalog(root, options = {}) {
     searchSeq += 1;
     detailSeq += 1;
     playSeq += 1;
+    chooseSeq += 1;
     selectionBusy = true;
     terminateClient();
     sessionCode = '';
@@ -1924,7 +2341,7 @@ export function mountHppCatalog(root, options = {}) {
         '/api/hpp/' + encodeURIComponent(plugin.id),
         { signal: controller.signal },
       );
-      if (!currentSelection(seq)) return;
+      if (!currentSelection(seq)) return false;
       const code = data && typeof data.code === 'string' ? data.code : '';
       if (!code.trim()) throw new Error('该插件没有可用的代码。');
       if (byteSize(code) > MAX_HPP_CODE_BYTES) throw new Error('插件代码超过 256 KiB 限制，无法启动。');
@@ -1939,48 +2356,72 @@ export function mountHppCatalog(root, options = {}) {
       });
       if (!currentSelection(seq)) {
         terminateAny(created);
-        return;
+        return false;
       }
       client = created;
       if (!client || typeof client !== 'object') throw new Error('HPP 隔离客户端创建失败。');
       activeClient = client;
       sessionCode = code;
 
+      let probe = null;
       if (typeof client.probe === 'function') {
         try {
-          const probe = await client.probe(code, { signal: controller.signal });
-          if (!currentSelection(seq)) return;
-          const content = renderSavedMeta(probe, '插件元信息');
+          probe = await client.probe(code, { signal: controller.signal });
+          if (!currentSelection(seq)) return false;
+          pluginProbe = probe;
+          pluginCapabilities = catalogCapabilitiesFromProbe(probe, plugin);
+          const content = renderSavedMeta(probe);
           probeBox.replaceChildren();
           if (content) probeBox.append(content);
           probeBox.hidden = !content;
         } catch (error) {
           if (currentSelection(seq)) {
-            setWorkspaceError('插件元信息读取失败：' + errorMessage(error, 'probe 失败') + '；仍可尝试搜索。');
+            pluginProbe = null;
+            pluginCapabilities = fallbackCapabilities();
+            setWorkspaceError('插件信息读取失败：' + errorMessage(error, 'probe 失败') + '；仍可尝试搜索。');
           }
         }
+      } else {
+        pluginCapabilities = fallbackCapabilities();
       }
-      if (!currentSelection(seq)) return;
+      if (!currentSelection(seq)) return false;
+      updateSearchPlaceholder();
       searchForm.hidden = false;
       searchInput.disabled = false;
       searchBtn.disabled = false;
-      setWorkspaceStatus('隔离客户端已就绪。请输入关键词并点击“搜索”。');
+
+      if (!selectOptions.skipHome && pluginCapabilities.home) {
+        setWorkspaceStatus('正在加载插件首页…');
+        await runSearch('', 1, '', { home: true, internal: true });
+        if (!currentSelection(seq)) return false;
+      } else if (pluginCapabilities.emptyQuery) {
+        setWorkspaceStatus('隔离客户端已就绪。可输入关键词，或留空搜索查看全部。');
+      } else {
+        setWorkspaceStatus('隔离客户端已就绪。该插件仅声明关键词搜索，请输入关键词后搜索。');
+      }
+      return true;
     } catch (error) {
       if (currentSelection(seq)) {
         if (client && activeClient === client) terminateClient(client);
         sessionCode = '';
         client = null;
+        pluginProbe = null;
+        pluginCapabilities = fallbackCapabilities();
         setWorkspaceError(errorMessage(error, '无法加载或初始化 HPP 插件；不会回退到宿主执行。'));
         setWorkspaceStatus('插件当前不可用。');
         searchForm.hidden = true;
         searchInput.disabled = true;
         searchBtn.disabled = true;
       }
+      return false;
     } finally {
       if (client && activeClient !== client) terminateAny(client);
       if (seq === selectionSeq) {
         selectionBusy = false;
-        if (alive()) renderPluginList();
+        if (alive()) {
+          renderPluginList();
+          updateSearchControls();
+        }
       }
     }
   }
@@ -1994,6 +2435,24 @@ export function mountHppCatalog(root, options = {}) {
     nextBtn.disabled = locked || !searchState || !searchState.hasMore || searchState.items.length === 0;
   }
 
+  function posterNode(cover, name) {
+    const box = h('div', { class: 'hpp-poster' },
+      h('span', { 'aria-hidden': 'true' }, textValue(name, 60) || '影片'));
+    if (cover) {
+      let image = null;
+      image = h('img', {
+        src: cover,
+        alt: '',
+        loading: 'lazy',
+        decoding: 'async',
+        referrerpolicy: 'no-referrer',
+        on: { error: () => { if (image) image.hidden = true; } },
+      });
+      box.append(image);
+    }
+    return box;
+  }
+
   function renderSearchState() {
     if (!searchState) {
       resultList.replaceChildren();
@@ -2002,7 +2461,8 @@ export function mountHppCatalog(root, options = {}) {
       return;
     }
     if (!searchState.items.length) {
-      resultList.replaceChildren(h('p', { class: 'field-hint' }, '未找到匹配结果。'));
+      resultList.replaceChildren(h('p', { class: 'field-hint' },
+        searchState.keyword ? '未找到匹配结果。' : '插件没有返回可浏览内容。'));
     } else {
       const rows = searchState.items.map((item) => {
         const detailBtn = h('button', {
@@ -2011,13 +2471,20 @@ export function mountHppCatalog(root, options = {}) {
           'data-hpp-action': 'detail',
           'aria-label': '查看详情：' + item.name,
         }, '查看详情');
-        detailBtn.disabled = !item.id || detailBusy || searchBusy;
-        detailBtn.addEventListener('click', () => { void openDetail(item); });
-        return h('article', { class: 'hpp-result-item' },
-          h('div', { class: 'hpp-result-text' },
-            h('strong', {}, item.name),
-            item.note ? h('span', { class: 'field-hint' }, item.note) : null),
-          detailBtn);
+        detailBtn.disabled = !item.id || !pluginCapabilities.getDetail || detailBusy || searchBusy;
+        detailBtn.addEventListener('click', () => {
+          void runStep(() => openDetail(item));
+        });
+        return h('article', {
+          class: 'hpp-result-item',
+          'data-hpp-result-id': item.id || '',
+        },
+        posterNode(item.cover, item.name),
+        h('div', { class: 'hpp-result-text' },
+          h('strong', {}, item.name),
+          item.note ? h('span', { class: 'field-hint' }, item.note) : null,
+          item.credit ? h('span', { class: 'hpp-result-credit' }, item.credit) : null),
+        detailBtn);
       });
       resultList.replaceChildren(...rows);
     }
@@ -2026,9 +2493,18 @@ export function mountHppCatalog(root, options = {}) {
     updateSearchControls();
   }
 
-  async function runSearch(keyword, page, cursor = '') {
-    if (!activeClient || selectionBusy || searchBusy) return;
-    if(options.catalog)notifySessionReset();
+  async function runSearch(keyword, page, cursor = '', searchOptions = {}) {
+    if (!activeClient || searchBusy || (selectionBusy && !searchOptions.internal)) return { ok: false };
+    const normalizedKeyword = typeof keyword === 'string' ? keyword.trim().slice(0, 80) : '';
+    if (!normalizedKeyword && !pluginCapabilities.emptyQuery) {
+      setMessageNode(searchError, '');
+      setSearchStatus('请输入搜索关键词。该插件仅声明关键词搜索，未提供空查询或首页能力。');
+      return { ok: false, reason: 'query_required' };
+    }
+    if (searchOptions.fromRestore && restoreDepth === 0) {
+      // no-op: restore handles its own hook suppression
+    }
+    const selection = selectionSeq;
     const seq = ++searchSeq;
     searchBusy = true;
     detailSeq += 1;
@@ -2040,45 +2516,67 @@ export function mountHppCatalog(root, options = {}) {
     detailState = null;
     streams = [];
     playContext = null;
+    currentStreamIndex = -1;
+    currentPlayError = '';
+    playbackRequested = false;
+    notifySessionReset();
     setHidden(detailBox, true);
     setHidden(playBox, true);
     setHidden(safeDetails, true);
+    retryBtn.hidden = true;
+    retryBtn.disabled = true;
     setDetailStatus('');
     setMessageNode(detailError, '');
     setMessageNode(playError, '');
+    setMessageNode(searchError, '');
     streamList.replaceChildren();
     safeDetails.replaceChildren();
     detailBox.replaceChildren();
-    setMessageNode(searchError, '');
-    setSearchStatus('正在搜索第 ' + page + ' 页…');
+    searchInput.value = normalizedKeyword;
+    const pageLabel = page > 1 ? '第 ' + page + ' 页' : '';
+    if (normalizedKeyword) setSearchStatus('正在搜索' + pageLabel + '…');
+    else setSearchStatus(searchOptions.home ? '正在加载插件首页…' : '正在恢复全部内容…');
     updateSearchControls();
     try {
-      if (typeof activeClient.search !== 'function') throw new Error('HPP 隔离运行时未提供搜索接口。');
-      const params = { query: keyword, limit: 20 };
+      if (!pluginCapabilities.search || typeof activeClient.search !== 'function') {
+        throw new Error('HPP 隔离运行时未提供搜索接口。');
+      }
+      const params = { query: normalizedKeyword, limit: 20 };
       if (cursor) params.cursor = cursor;
       const raw = await activeClient.search(sessionCode, params, { signal: currentSignal() });
-      if (!alive() || seq !== searchSeq || !activeClient) return;
-      const normalized = normalizePagedResult(raw, page);
-      const cursorByPage = searchState && searchState.keyword === keyword && searchState.cursorByPage
+      if (!alive() || seq !== searchSeq || selection !== selectionSeq || !activeClient) return { ok: false, stale: true };
+      const normalized = normalizePagedResult(raw, page, pluginAssetHosts);
+      const cursorByPage = searchState && searchState.keyword === normalizedKeyword && searchState.cursorByPage
         ? new Map(searchState.cursorByPage)
         : new Map([[1, '']]);
       cursorByPage.set(page, cursor || '');
       if (normalized.nextCursor) cursorByPage.set(normalized.page + 1, normalized.nextCursor);
       searchState = {
-        keyword,
+        keyword: normalizedKeyword,
         page: normalized.page,
         items: normalized.items,
         hasMore: normalized.hasMore,
         nextCursor: normalized.nextCursor,
         cursorByPage,
+        total: normalized.total,
       };
-      setSearchStatus('找到 ' + normalized.items.length + ' 条结果' + (normalized.hasMore ? '，还有下一页。' : '。'));
+      setSearchStatus(normalizedKeyword
+        ? '找到 ' + normalized.items.length + ' 条结果' + (normalized.hasMore ? '，还有下一页。' : '。')
+        : '共找到 ' + normalized.items.length + ' 条可浏览内容' + (normalized.hasMore ? '，还有下一页。' : '。'));
       renderSearchState();
+      return {
+        ok: true,
+        page: searchState.page,
+        hasMore: searchState.hasMore,
+        nextCursor: searchState.nextCursor,
+        count: searchState.items.length,
+      };
     } catch (error) {
       if (alive() && seq === searchSeq) {
         setMessageNode(searchError, errorMessage(error, '搜索失败，当前结果已保留。'));
         setSearchStatus(searchState ? '搜索失败，仍显示上次结果。' : '搜索失败。');
       }
+      return { ok: false, error };
     } finally {
       if (seq === searchSeq) {
         searchBusy = false;
@@ -2087,13 +2585,43 @@ export function mountHppCatalog(root, options = {}) {
     }
   }
 
+  async function restoreSearch(query, targetPage) {
+    let page = 1;
+    let cursor = '';
+    let lastCursor = '';
+    let renderedPage = 0;
+    while (page <= targetPage && page <= MAX_HPP_RESTORE_PAGE) {
+      const result = await runSearch(query, page, cursor, {
+        home: page === 1 && !query,
+        internal: true,
+        fromRestore: true,
+      });
+      if (!result || !result.ok) return false;
+      renderedPage = result.page || page;
+      if (page >= targetPage || renderedPage >= targetPage) return true;
+      if (!result.hasMore || !result.nextCursor || result.nextCursor === lastCursor) {
+        return renderedPage >= targetPage;
+      }
+      lastCursor = result.nextCursor;
+      cursor = result.nextCursor;
+      page += 1;
+    }
+    return false;
+  }
+
   async function openDetail(item) {
-    if (!activeClient || selectionBusy || searchBusy || detailBusy || !item || !item.id) return;
+    if (!activeClient || selectionBusy || searchBusy || detailBusy || !item || !item.id) return false;
+    if (!pluginCapabilities.getDetail) {
+      setMessageNode(detailError, '当前插件未声明详情能力。');
+      return false;
+    }
     const seq = ++detailSeq;
+    const selection = selectionSeq;
     playSeq += 1;
     chooseSeq += 1;
     playBusy = false;
     onPlayBusy = false;
+    playbackRequested = false;
     detailBusy = true;
     detailState = null;
     detailBox.replaceChildren();
@@ -2102,32 +2630,71 @@ export function mountHppCatalog(root, options = {}) {
     setDetailStatus('正在读取“' + item.name + '”的详情…');
     setHidden(playBox, true);
     streamList.replaceChildren();
+    safeDetails.replaceChildren();
     streams = [];
     playContext = null;
+    currentStreamIndex = -1;
+    currentPlayError = '';
+    retryBtn.hidden = true;
+    retryBtn.disabled = true;
     setMessageNode(playError, '');
     setPlayStatus('');
+    notifySessionReset();
     renderSearchState();
     try {
       if (typeof activeClient.getDetail !== 'function') throw new Error('HPP 隔离运行时未提供详情接口。');
       const raw = await activeClient.getDetail(sessionCode, { id: item.id }, { signal: currentSignal() });
-      if (!alive() || seq !== detailSeq || !activeClient) return;
-      const normalized = normalizeDetail(raw, item.id);
+      if (!alive() || seq !== detailSeq || selection !== selectionSeq || !activeClient) return false;
+      const normalized = normalizeDetail(raw, item.id, pluginAssetHosts);
       detailState = normalized;
       detailState.sourceItem = item;
       detailState.lineIndex = 0;
       detailState.episodeIndex = -1;
       renderDetail();
+      return true;
     } catch (error) {
       if (alive() && seq === detailSeq) {
         setMessageNode(detailError, errorMessage(error, '读取详情失败，当前搜索结果已保留。'));
         setDetailStatus('详情加载失败。');
       }
+      return false;
     } finally {
       if (seq === detailSeq) {
         detailBusy = false;
         if (alive()) { renderSearchState(); if (detailState) renderDetail(); }
       }
     }
+  }
+
+  function closeDetail() {
+    if (!detailState) return false;
+    detailSeq += 1;
+    playSeq += 1;
+    chooseSeq += 1;
+    detailBusy = false;
+    playBusy = false;
+    onPlayBusy = false;
+    detailState = null;
+    streams = [];
+    playContext = null;
+    currentStreamIndex = -1;
+    currentPlayError = '';
+    playbackRequested = false;
+    notifySessionReset();
+    setHidden(detailBox, true);
+    setHidden(playBox, true);
+    retryBtn.hidden = true;
+    retryBtn.disabled = true;
+    detailBox.replaceChildren();
+    streamList.replaceChildren();
+    safeDetails.replaceChildren();
+    safeDetails.hidden = true;
+    setDetailStatus('');
+    setMessageNode(detailError, '');
+    setMessageNode(playError, '');
+    setPlayStatus('');
+    renderSearchState();
+    return true;
   }
 
   function renderEpisodes() {
@@ -2146,17 +2713,42 @@ export function mountHppCatalog(root, options = {}) {
         'data-hpp-index': String(episodeIndex),
         'aria-pressed': String(detailState.episodeIndex === episodeIndex),
       }, episode.name);
-      button.disabled = detailBusy || playBusy;
-      button.addEventListener('click', () => { void resolveEpisode(episodeIndex); });
+      button.disabled = detailBusy || playBusy || onPlayBusy || searchBusy || selectionBusy;
+      button.addEventListener('click', () => {
+        void runStep(() => resolveEpisode(episodeIndex));
+      });
       episodeList.append(button);
     });
   }
 
   function renderDetail() {
     if (!detailState) return;
+    const paragraphs = Array.isArray(detailState.paragraphs) && detailState.paragraphs.length
+      ? detailState.paragraphs.map((part) => h('p', { class: 'field-hint hpp-detail-desc' }, part))
+      : (detailState.description ? [h('p', { class: 'field-hint hpp-detail-desc' }, detailState.description)] : []);
     const heading = h('div', { class: 'hpp-detail-head' },
       h('h4', {}, detailState.name),
-      detailState.description ? h('p', { class: 'field-hint hpp-detail-desc' }, detailState.description) : null);
+      detailState.note ? h('p', { class: 'field-hint' }, detailState.note) : null);
+    const meta = h('div', { class: 'hpp-detail-meta' }, heading, ...paragraphs);
+    const hero = h('div', { class: 'hpp-detail-hero' },
+      posterNode(detailState.cover, detailState.name),
+      meta);
+    const credit = detailState.credit
+      ? h('div', { class: 'hpp-credit-box' },
+        h('strong', {}, '来源、许可与署名'),
+        h('p', {}, detailState.credit))
+      : null;
+    const backBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      'data-hpp-action': 'detail-back',
+    }, '返回列表');
+    backBtn.disabled = detailBusy || searchBusy;
+    backBtn.addEventListener('click', () => {
+      if (!bridge?.back?.()) void runStep(() => closeDetail());
+    });
+    const toolbar = h('div', { class: 'hpp-detail-toolbar' }, backBtn);
+
     lineList.replaceChildren();
     if (!detailState.lines.length) {
       lineList.append(h('p', { class: 'field-hint' }, '详情未声明线路或分集。'));
@@ -2169,51 +2761,58 @@ export function mountHppCatalog(root, options = {}) {
           'data-hpp-index': String(lineIndex),
           'aria-pressed': String(detailState.lineIndex === lineIndex),
         }, '线路 ' + (lineIndex + 1) + ' · ' + line.name);
-        button.disabled = detailBusy || playBusy;
+        button.disabled = detailBusy || playBusy || onPlayBusy || searchBusy || selectionBusy;
         button.addEventListener('click', () => {
-          if (!detailState || playBusy) return;
-          detailState.lineIndex = lineIndex;
-          detailState.episodeIndex = -1;
-          playSeq += 1;
-          streams = [];
-          playContext = null;
-          setHidden(playBox, true);
-          streamList.replaceChildren();
-          safeDetails.replaceChildren();
-          safeDetails.hidden = true;
-          setMessageNode(playError, '');
-          setPlayStatus('');
-          renderDetail();
+          if (!detailState || playBusy || onPlayBusy) return;
+          const resume = playbackRequested || streams.length > 0;
+          void runStep(() => switchLine(lineIndex, { resume }));
         });
         lineList.append(button);
       });
     }
     renderEpisodes();
-    detailBox.replaceChildren(heading, lineSection, episodeSection);
+    detailBox.replaceChildren(toolbar, hero, credit || h('span', { hidden: true }), lineSection, episodeSection);
     setHidden(detailBox, false);
-    setDetailStatus('详情已加载。请明确选择线路与分集；不会自动播放。');
+    if (!detailState.lines.length) {
+      setDetailStatus('该插件未返回可播放的线路或分集。');
+    } else if (playbackRequested) {
+      setDetailStatus('正在播放。可在播放器或上方切换线路与清晰度。');
+    } else {
+      setDetailStatus('点击分集播放；默认线路与单集单流会直接开始，播放器支持切换线路、清晰度与重试。');
+    }
   }
 
-  function renderStreams(errorText = '') {
-    setMessageNode(playError, errorText);
+  function renderStreams(errorText = null) {
+    if (errorText !== null) currentPlayError = errorText;
+    setMessageNode(playError, currentPlayError);
+    retryBtn.hidden = !(detailState && detailState.episodeIndex >= 0);
+    retryBtn.disabled = !(detailState && detailState.episodeIndex >= 0)
+      || playBusy || onPlayBusy || searchBusy || detailBusy || selectionBusy;
     streamList.replaceChildren();
     if (!streams.length) {
-      setHidden(playBox, false);
-      playBox.hidden = false;
+      if (playBusy || currentPlayError) {
+        setHidden(playBox, false);
+        playBox.hidden = false;
+        if (!currentPlayError) streamList.append(h('p', { class: 'field-hint' }, '正在解析所选分集的媒体流…'));
+      }
       return;
     }
     setHidden(playBox, false);
     playBox.hidden = false;
+    const multiple = streams.length > 1;
     streams.forEach((stream, index) => {
       const label = streamLabel(stream, index);
       const button = h('button', {
         type: 'button',
-        class: 'btn btn-primary btn-sm',
+        class: 'btn btn-primary btn-sm' + (currentStreamIndex === index ? ' is-selected' : ''),
         'data-hpp-action': 'stream',
         'data-hpp-index': String(index),
-      }, '选择媒体流 · ' + label);
-      button.disabled = onPlayBusy;
-      button.addEventListener('click', () => { void chooseStream(stream, index); });
+        'aria-pressed': String(currentStreamIndex === index),
+      }, (multiple ? '清晰度 · ' : '媒体流 · ') + label);
+      button.disabled = onPlayBusy || playBusy || searchBusy || detailBusy || selectionBusy;
+      button.addEventListener('click', () => {
+        void runStep(() => chooseStream(stream, index));
+      });
       streamList.append(button);
     });
   }
@@ -2221,13 +2820,11 @@ export function mountHppCatalog(root, options = {}) {
   function showSafeDetails(stream, index, stateText) {
     safeDetails.replaceChildren();
     const formatValue = supportedHppStreamFormat(stream);
-    const heightValue = isObject(stream) && stream.height !== undefined && stream.height !== null
-      ? String(stream.height) + 'p'
-      : '';
+    const height = streamHeight(stream);
     const rows = [
       ['媒体流', streamLabel(stream, index)],
       ['格式', formatValue ? formatValue.toUpperCase() : ''],
-      ['清晰度', heightValue],
+      ['清晰度', height ? String(height) + 'p' : ''],
       ['插件', selectedPlugin ? selectedPlugin.name : '未知插件'],
       ['影片', detailState ? detailState.name : ''],
       ['线路', playContext && playContext.line ? textValue(playContext.line, 120) : ''],
@@ -2239,35 +2836,153 @@ export function mountHppCatalog(root, options = {}) {
       list.append(h('div', { class: 'hpp-meta-row' }, h('dt', {}, label), h('dd', {}, value)));
     }
     safeDetails.append(
-      h('h5', { class: 'hpp-subtitle' }, '媒体流详情（安全展示）'),
+      h('h5', { class: 'hpp-subtitle' }, '受控播放信息'),
       list,
-      h('p', { class: 'field-hint' }, '页面不会展示上游地址；只有明确选择媒体流后才由同源受控代理播放。'));
+      h('p', { class: 'field-hint' }, '页面不会展示上游地址；媒体通过同源受控代理加载。'));
     safeDetails.hidden = false;
   }
 
-  async function resolveEpisode(episodeIndex) {
-    if (!activeClient || !detailState || selectionBusy || searchBusy || detailBusy || playBusy) return;
+  function buildPlaybackContext(streamIndex) {
+    const lines = detailState ? detailState.lines.map((line, index) => ({
+      index,
+      name: line.name,
+      episodeCount: line.episodes.length,
+    })) : [];
+    const streamOptions = streams.map((stream, index) => ({
+      index,
+      label: streamLabel(stream, index),
+      format: supportedHppStreamFormat(stream),
+      height: streamHeight(stream),
+    }));
+    return {
+      plugin: selectedPlugin ? {
+        id: selectedPlugin.id,
+        pluginId: selectedPlugin.pluginId,
+        name: selectedPlugin.name,
+      } : null,
+      detail: detailState ? detailState.raw : null,
+      detailId: detailState ? detailState.id : '',
+      title: detailState ? detailState.name : '',
+      cover: detailState ? detailState.cover : '',
+      line: playContext ? playContext.lineRaw : null,
+      lineName: playContext ? playContext.line : '',
+      lineIndex: playContext ? playContext.lineIndex : -1,
+      episode: playContext ? playContext.episodeId : '',
+      episodeName: playContext ? playContext.episode : '',
+      episodeIndex: playContext ? playContext.episodeIndex : -1,
+      flag: playContext ? playContext.flag : null,
+      streams: streamOptions,
+      streamIndex,
+      lines,
+      onSelectStream: (nextIndex) => {
+        const index = Number(nextIndex);
+        if (!Number.isInteger(index) || index < 0 || index >= streams.length) return Promise.resolve(false);
+        const stream = streams[index];
+        return runStep(() => chooseStream(stream, index, { fromPlayer: true }));
+      },
+      onSelectLine: (nextLineIndex) => {
+        const index = Number(nextLineIndex);
+        if (!Number.isInteger(index) || index < 0) return Promise.resolve(false);
+        return runStep(() => switchLine(index, { resume: true }));
+      },
+      onRetry: () => runStep(() => retryPlayback()),
+    };
+  }
+
+  async function chooseStream(stream, index, chooseOptions = {}) {
+    if (onPlayBusy || playBusy || searchBusy || detailBusy || !streams[index]) return false;
+    const selected = streams[index];
+    const seq = ++chooseSeq;
+    const selection = selectionSeq;
+    const playToken = playSeq;
+    const detailToken = detailSeq;
+    const context = buildPlaybackContext(index);
+    currentStreamIndex = index;
+    currentPlayError = '';
+    setMessageNode(playError, '');
+    const stillCurrent = () => alive()
+      && seq === chooseSeq
+      && selection === selectionSeq
+      && playToken === playSeq
+      && detailToken === detailSeq;
+    if (typeof onPlay !== 'function') {
+      if (!stillCurrent()) return false;
+      showSafeDetails(selected, index, '未接入播放回调；仅展示安全详情');
+      setPlayStatus('已选择媒体流。当前页面未提供播放回调，不会自动播放。');
+      renderStreams();
+      return false;
+    }
+    onPlayBusy = true;
+    playbackRequested = true;
+    showSafeDetails(selected, index, '正在提交给播放器…');
+    setPlayStatus(chooseOptions.auto ? '正在开始播放…' : '正在切换媒体流…');
+    renderStreams();
+    renderDetail();
+    try {
+      await onPlay(selected, context);
+      if (stillCurrent()) {
+        showSafeDetails(selected, index, '已提交给播放器');
+        setPlayStatus(chooseOptions.auto ? '已开始播放。可切换线路、清晰度或重试。' : '已切换媒体流。');
+        return true;
+      }
+      return false;
+    } catch (error) {
+      if (stillCurrent()) {
+        currentPlayError = errorMessage(error, '播放处理失败，请重新选择媒体流或重试。');
+        showSafeDetails(selected, index, '播放失败，可重试或切换清晰度');
+        setMessageNode(playError, currentPlayError);
+        setPlayStatus('播放失败，可重试或切换清晰度。');
+      }
+      return false;
+    } finally {
+      if (seq === chooseSeq) {
+        onPlayBusy = false;
+        if (stillCurrent()) {
+          renderDetail();
+          renderStreams();
+        }
+      }
+    }
+  }
+
+  function pickRestoredStreamIndex(hint) {
+    const parsed = Number(hint);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed < streams.length) return parsed;
+    return streams.length ? 0 : -1;
+  }
+
+  async function resolveEpisode(episodeIndex, resolveOptions = {}) {
+    if (!activeClient || !detailState || selectionBusy || searchBusy || detailBusy || playBusy || onPlayBusy) return false;
     const lineIndex = detailState.lineIndex;
     const line = detailState.lines[lineIndex];
     const episode = line && line.episodes[episodeIndex];
-    if (!line || !episode) return;
+    if (!line || !episode) return false;
+    const selection = selectionSeq;
+    const detailToken = detailSeq;
     const seq = ++playSeq;
     chooseSeq += 1;
     onPlayBusy = false;
     playBusy = true;
+    playbackRequested = false;
+    currentPlayError = '';
     detailState.episodeIndex = episodeIndex;
     streams = [];
     playContext = null;
+    currentStreamIndex = -1;
+    retryBtn.hidden = false;
+    retryBtn.disabled = true;
     setMessageNode(playError, '');
     setPlayStatus('正在解析所选分集的媒体流…');
     setHidden(playBox, false);
     playBox.hidden = false;
-    streamList.replaceChildren();
+    streamList.replaceChildren(h('p', { class: 'field-hint' }, '正在解析所选分集的媒体流…'));
     safeDetails.replaceChildren();
     safeDetails.hidden = true;
+    notifySessionReset();
     renderDetail();
+    let resolved = false;
     try {
-      if (typeof activeClient.resolvePlayback !== 'function') {
+      if (!pluginCapabilities.resolvePlayback || typeof activeClient.resolvePlayback !== 'function') {
         throw new Error('HPP 隔离客户端不支持播放解析。');
       }
       const playback = {
@@ -2284,13 +2999,14 @@ export function mountHppCatalog(root, options = {}) {
       if (serverId !== undefined && serverId !== null && String(serverId).trim()) {
         playback.serverId = String(serverId);
       }
-      notifySessionReset();
       const raw = await activeClient.resolvePlayback(
         sessionCode,
         playback,
         { signal: currentSignal() },
       );
-      if (!alive() || seq !== playSeq || !activeClient) return;
+      if (!alive() || seq !== playSeq || selection !== selectionSeq || detailToken !== detailSeq || !activeClient) {
+        return false;
+      }
       const normalized = normalizeStreamList(raw);
       if (!normalized.length) throw new Error('插件没有返回可选择的媒体流。');
       streams = normalized;
@@ -2307,103 +3023,243 @@ export function mountHppCatalog(root, options = {}) {
         flag: episode.flag,
         detail: detailState.raw,
       };
-      setPlayStatus('已解析 ' + streams.length + ' 个媒体流。请点击明确的媒体流按钮；不会自动播放。');
-      renderStreams();
-    } catch (error) {
-      if (alive() && seq === playSeq) {
-        streams = [];
-        setPlayStatus('播放地址解析失败。');
-        renderStreams(errorMessage(error, '解析播放地址失败，已保留线路与分集。'));
+      resolved = true;
+      currentPlayError = '';
+      retryBtn.disabled = false;
+      const defaultLine = lineIndex === 0;
+      const singleEpisode = line.episodes.length === 1;
+      const singleStream = streams.length === 1;
+      const shouldAutoPlay = resolveOptions.forcePlay === true || defaultLine || (singleEpisode && singleStream);
+      const hintIndex = Number.isInteger(Number(resolveOptions.streamIndexHint))
+        ? pickRestoredStreamIndex(resolveOptions.streamIndexHint)
+        : 0;
+      const autoIndex = shouldAutoPlay ? hintIndex : -1;
+      if (autoIndex >= 0) {
+        setPlayStatus('已解析媒体流，正在准备播放…');
+      } else {
+        setPlayStatus('已解析 ' + streams.length + ' 个媒体流，请选择清晰度或媒体流。');
       }
+      // Release the resolve lock before an automatic one-click play so
+      // chooseStream can submit the selected stream to the player.
+      playBusy = false;
+      renderDetail();
+      renderStreams();
+      if (autoIndex >= 0) {
+        const targetStream = streams[autoIndex];
+        return await chooseStream(targetStream, autoIndex, { auto: true, retry: resolveOptions.retry === true });
+      }
+      return true;
+    } catch (error) {
+      if (alive() && seq === playSeq && selection === selectionSeq && detailToken === detailSeq) {
+        streams = [];
+        playContext = null;
+        currentPlayError = errorMessage(error, '解析播放地址失败，已保留线路与分集。');
+        setPlayStatus('播放地址解析失败，可重试。');
+      }
+      return false;
     } finally {
       if (seq === playSeq) {
         playBusy = false;
-        if (alive() && detailState) renderDetail();
+        if (alive() && selection === selectionSeq && detailToken === detailSeq && detailState) {
+          renderDetail();
+          renderStreams();
+        }
       }
     }
   }
 
-  async function chooseStream(stream, index) {
-    if (onPlayBusy || playBusy || searchBusy || detailBusy || !streams[index]) return;
-    const selected = streams[index];
-    const seq = ++chooseSeq;
-    const selection = selectionSeq;
-    const context = {
-      plugin: selectedPlugin ? Object.assign({}, selectedPlugin) : null,
-      detail: detailState ? detailState.raw : null,
-      detailId: detailState ? detailState.id : '',
-      title: detailState ? detailState.name : '',
-      line: playContext ? playContext.lineRaw : null,
-      lineName: playContext ? playContext.line : '',
-      lineIndex: playContext ? playContext.lineIndex : -1,
-      episode: playContext ? playContext.episodeId : '',
-      episodeName: playContext ? playContext.episode : '',
-      episodeIndex: playContext ? playContext.episodeIndex : -1,
-      flag: playContext ? playContext.flag : null,
-    };
+  async function switchLine(lineIndex, lineOptions = {}) {
+    if (!detailState || detailBusy || searchBusy || playBusy || onPlayBusy) return false;
+    const nextLine = detailState.lines[lineIndex];
+    if (!nextLine) return false;
+    const previousLine = detailState.lineIndex;
+    if (previousLine === lineIndex) return true;
+    const targetEpisode = detailState.episodeIndex;
+    const streamHint = Number.isInteger(Number(lineOptions.streamIndexHint))
+      ? Number(lineOptions.streamIndexHint)
+      : currentStreamIndex;
+    const shouldResume = lineOptions.resume === true || playbackRequested || streams.length > 0;
+    playSeq += 1;
+    chooseSeq += 1;
+    playBusy = false;
+    onPlayBusy = false;
+    playbackRequested = false;
+    streams = [];
+    playContext = null;
+    currentStreamIndex = -1;
+    currentPlayError = '';
+    detailState.lineIndex = lineIndex;
+    detailState.episodeIndex = -1;
+    setHidden(playBox, true);
+    retryBtn.hidden = true;
+    retryBtn.disabled = true;
+    streamList.replaceChildren();
+    safeDetails.replaceChildren();
+    safeDetails.hidden = true;
     setMessageNode(playError, '');
-    const stillCurrent = () => alive() && seq === chooseSeq && selection === selectionSeq;
-    if (typeof onPlay !== 'function') {
-      if (!stillCurrent()) return;
-      showSafeDetails(selected, index, '未接入播放回调；仅展示安全详情');
-      setPlayStatus('已选择媒体流。当前页面未提供 onPlay 回调，不会自动播放。');
-      return;
+    setPlayStatus('');
+    notifySessionReset();
+    const resumeEpisode = shouldResume && targetEpisode >= 0 && targetEpisode < nextLine.episodes.length
+      ? targetEpisode
+      : -1;
+    if (resumeEpisode >= 0) {
+      detailState.episodeIndex = resumeEpisode;
+      renderDetail();
+      return resolveEpisode(resumeEpisode, {
+        forcePlay: true,
+        streamIndexHint: streamHint,
+      });
     }
-    onPlayBusy = true;
-    showSafeDetails(selected, index, '正在提交给播放器…');
-    setPlayStatus('正在提交所选的媒体流…');
-    renderStreams();
-    try {
-      await onPlay(selected, context);
-      if (stillCurrent()) {
-        showSafeDetails(selected, index, '已提交给播放器');
-        setPlayStatus('已把所选媒体流提交给播放器。');
-      }
-    } catch (error) {
-      if (stillCurrent()) {
-        showSafeDetails(selected, index, '播放处理失败，未自动重试');
-        setMessageNode(playError, errorMessage(error, '播放处理失败，请重新选择媒体流。'));
-        setPlayStatus('播放处理失败。');
-      }
-    } finally {
-      if (seq === chooseSeq) {
-        onPlayBusy = false;
-        if (alive() && selection === selectionSeq) renderStreams();
-      }
+    renderDetail();
+    if (previousLine !== lineIndex) {
+      setDetailStatus('已切换线路。' + (nextLine.episodes.length ? '请选择分集播放。' : '该线路没有分集。'));
     }
+    return true;
+  }
+
+  async function retryPlayback() {
+    if (!detailState || detailState.episodeIndex < 0 || playBusy || onPlayBusy) return false;
+    const hint = currentStreamIndex;
+    return resolveEpisode(detailState.episodeIndex, {
+      forcePlay: true,
+      streamIndexHint: hint,
+      retry: true,
+    });
   }
 
   function submitSearch() {
-    if (!activeClient || selectionBusy || searchBusy) return;
+    if (!activeClient || selectionBusy || searchBusy) return Promise.resolve(false);
     const keyword = searchInput.value.trim();
-    if (!keyword) {
-      setMessageNode(searchError, '请输入搜索关键词。');
-      return;
+    if (!keyword && !pluginCapabilities.emptyQuery) {
+      setMessageNode(searchError, '');
+      setSearchStatus('请输入搜索关键词。该插件仅声明关键词搜索，未提供空查询或首页能力。');
+      return Promise.resolve(false);
     }
-    void runSearch(keyword, 1);
+    return runSearch(keyword, 1, '', { home: !keyword });
+  }
+
+  function capturePluginSnapshot() {
+    if (disposed || !alive() || !selectedPlugin) return null;
+    const pluginId = safeStateId(selectedPlugin.id);
+    if (!pluginId) return null;
+    const snapshot = {
+      v: 1,
+      kind: 'hpp',
+      pluginId,
+      searched: false,
+      query: '',
+      page: 1,
+      view: 'list',
+    };
+    if (searchState) {
+      snapshot.searched = true;
+      snapshot.query = safeSearchStateText(searchState.keyword, 80);
+      snapshot.page = clampedInt(searchState.page, 1, MAX_HPP_RESTORE_PAGE, 1);
+    }
+    const detailId = detailState ? safeStateId(detailState.id) : '';
+    if (detailState && detailId) {
+      const lineIndex = clampedInt(detailState.lineIndex, 0, Math.max(0, detailState.lines.length - 1), 0);
+      const episodes = detailState.lines[lineIndex] ? detailState.lines[lineIndex].episodes : [];
+      const episodeIndex = detailState.episodeIndex >= 0 && detailState.episodeIndex < episodes.length
+        ? detailState.episodeIndex
+        : -1;
+      snapshot.detailId = detailId;
+      snapshot.lineIndex = lineIndex;
+      snapshot.episodeIndex = episodeIndex;
+      if (playbackRequested && episodeIndex >= 0) {
+        snapshot.view = 'playback';
+        snapshot.streamIndex = clampedInt(currentStreamIndex, 0, MAX_HPP_RESTORE_DETAIL_DEPTH - 1, 0);
+      } else {
+        snapshot.view = 'detail';
+      }
+    }
+    return snapshot;
+  }
+
+  async function restorePluginSnapshot(snapshot) {
+    if (disposed || !isObject(snapshot)) return false;
+    if (snapshot.kind !== undefined && snapshot.kind !== 'hpp') return false;
+    const pluginId = safeStateId(snapshot.pluginId);
+    if (!pluginId) return false;
+    const seq = ++restoreSeq;
+    restoreDepth += 1;
+    try {
+      const loaded = await ensureCatalogLoaded();
+      if (!loaded || disposed || seq !== restoreSeq) return false;
+      const plugin = plugins.find((entry) => entry.id === pluginId);
+      if (!plugin) return false;
+      const selected = await selectPlugin(plugin, { skipHome: true });
+      if (!selected || disposed || seq !== restoreSeq) return false;
+
+      const query = safeSearchStateText(snapshot.query, 80);
+      const targetPage = clampedInt(snapshot.page, 1, MAX_HPP_RESTORE_PAGE, 1);
+      if (snapshot.searched === true) {
+        if (!query && !pluginCapabilities.emptyQuery) return false;
+        const listRestored = await restoreSearch(query, targetPage);
+        if (!listRestored || disposed || seq !== restoreSeq) return false;
+      }
+
+      const detailId = safeStateId(snapshot.detailId);
+      if (detailId) {
+        const opened = await openDetail({ id: detailId, name: '正在恢复详情' });
+        if (!opened || disposed || seq !== restoreSeq || !detailState) return false;
+        const lineIndex = clampedInt(snapshot.lineIndex, 0, Math.max(0, detailState.lines.length - 1), 0);
+        detailState.lineIndex = lineIndex;
+        const episodes = detailState.lines[lineIndex] ? detailState.lines[lineIndex].episodes : [];
+        const episodeRaw = Number(snapshot.episodeIndex);
+        const episodeIndex = Number.isInteger(episodeRaw) && episodeRaw >= 0 && episodeRaw < episodes.length
+          ? episodeRaw
+          : -1;
+        detailState.episodeIndex = episodeIndex;
+        renderDetail();
+        if (episodeIndex >= 0 && snapshot.view === 'playback') {
+          const streamHint = clampedInt(snapshot.streamIndex, 0, MAX_HPP_RESTORE_DETAIL_DEPTH - 1, 0);
+          const restoredPlayback = await resolveEpisode(episodeIndex, {
+            forcePlay: true,
+            streamIndexHint: streamHint,
+          });
+          if (!restoredPlayback || disposed || seq !== restoreSeq) return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      restoreDepth = Math.max(0, restoreDepth - 1);
+    }
   }
 
   searchForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    submitSearch();
+    void runStep(() => submitSearch());
   });
-  searchBtn.addEventListener('click', submitSearch);
+  searchBtn.addEventListener('click', () => {
+    void runStep(() => submitSearch());
+  });
 
   prevBtn.addEventListener('click', () => {
     if (!searchState || searchBusy || searchState.page <= 1) return;
     const page = searchState.page - 1;
     const cursor = searchState.cursorByPage?.get(page) || '';
-    void runSearch(searchState.keyword, page, cursor);
+    const keyword = searchState.keyword;
+    void runStep(() => runSearch(keyword, page, cursor));
   });
 
   nextBtn.addEventListener('click', () => {
     if (!searchState || searchBusy || !searchState.hasMore) return;
-    void runSearch(searchState.keyword, searchState.page + 1, searchState.nextCursor || '');
+    const keyword = searchState.keyword;
+    const page = searchState.page + 1;
+    const cursor = searchState.nextCursor || '';
+    void runStep(() => runSearch(keyword, page, cursor));
   });
 
   refreshBtn.addEventListener('click', () => {
     if (catalogBusy) return;
     void loadCatalog();
+  });
+
+  retryBtn.addEventListener('click', () => {
+    void runStep(() => retryPlayback());
   });
 
   details.addEventListener('toggle', () => {
@@ -2422,6 +3278,7 @@ export function mountHppCatalog(root, options = {}) {
     detailSeq += 1;
     playSeq += 1;
     chooseSeq += 1;
+    restoreSeq += 1;
     notifySessionReset();
     if (sessionController) {
       try { sessionController.abort(); } catch { /* ignore */ }

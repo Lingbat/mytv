@@ -28,6 +28,17 @@ class FakeNode extends EventTarget {
   volume = 1;
   muted = false;
   currentTime = 0;
+  duration = 100;
+  ended = false;
+  readyState = 0;
+  playbackRate = 1;
+  defaultPlaybackRate = 1;
+  videoWidth = 0;
+  videoHeight = 0;
+  style: Record<string, string> = {};
+  buffered = { length: 0, start: () => 0, end: () => 0 };
+  textTracks: unknown[] = [];
+  audioTracks: unknown[] = [];
   seekable: { length: number; start: (i: number) => number; end: (i: number) => number } = {
     length: 1, start: () => 0, end: () => 100,
   };
@@ -56,6 +67,10 @@ class FakeNode extends EventTarget {
 
   get className(): string {
     return this.attributes.get("class") || "";
+  }
+
+  get parentElement(): FakeNode | null {
+    return this.parentNode;
   }
 
   set className(value: string) {
@@ -338,12 +353,52 @@ class FakeWindow extends EventTarget {
   scrollY = 0;
   scrollTo = vi.fn();
   Hls: unknown = null;
+  history!: FakeHistory;
 
   constructor(doc: FakeDocument, storage: ReturnType<typeof createStorage>) {
     super();
     this.document = doc;
     this.localStorage = storage;
     doc.defaultView = this;
+  }
+}
+
+class FakeHistory {
+  state: unknown = null;
+  entries: Array<{ state: unknown }> = [{ state: null }];
+  index = 0;
+  private readonly win: FakeWindow;
+
+  constructor(win: FakeWindow) {
+    this.win = win;
+  }
+
+  pushState(state: unknown) {
+    this.entries = this.entries.slice(0, this.index + 1);
+    this.entries.push({ state });
+    this.index += 1;
+    this.state = state;
+  }
+
+  replaceState(state: unknown) {
+    this.entries[this.index].state = state;
+    this.state = state;
+  }
+
+  back() {
+    this.go(-1);
+  }
+
+  forward() {
+    this.go(1);
+  }
+
+  go(delta: number) {
+    const next = this.index + delta;
+    if (next < 0 || next >= this.entries.length) return;
+    this.index = next;
+    this.state = this.entries[next].state;
+    this.win.dispatchEvent(new Event("popstate"));
   }
 }
 
@@ -1574,3 +1629,501 @@ describe("VOD content and privacy", () => {
     for (const name of importedNames) expect(exportedNames.has(name)).toBe(true);
   });
 });
+
+function createVodHistoryHarness(api: ReturnType<typeof vi.fn>, options: {catalog?: Record<string, any>} = {}) {
+  const doc = new FakeDocument();
+  const storage = createStorage();
+  const win = new FakeWindow(doc, storage);
+  win.scrollTo = vi.fn((_x: number, y: number) => { win.scrollY = Number(y) || 0; });
+  const history = new FakeHistory(win);
+  win.history = history;
+  const sync = {
+    list: vi.fn(() => []),
+    put: vi.fn(),
+    remove: vi.fn(),
+    subscribe: vi.fn(() => () => {}),
+    flush: vi.fn(async () => {}),
+    importLegacy: vi.fn(),
+  };
+  vi.stubGlobal("window", win);
+  vi.stubGlobal("document", doc);
+  vi.stubGlobal("localStorage", storage);
+  const root = new FakeNode("main");
+  root.markConnected();
+  root.ownerDocument = doc;
+  const catalog = options.catalog || {};
+  const cleanup = mountVod(root, fakeH as any, api as any, "user-1", sync as any, catalog);
+  return {doc, storage, win, history, root, sync, catalog, cleanup};
+}
+
+function listCards() {
+  return [
+    {id: "iq-1", name: "第一部", year: "2024", type: "电影", genres: ["动作"], rating: 8.1, source: "iq", options: [{id: "iq-1", source: "爱奇资源"}]},
+    {id: "iq-2", name: "第二部", year: "2023", type: "电视剧", genres: ["剧情"], rating: 7.2, source: "iq", options: [{id: "iq-2", source: "爱奇资源"}]},
+    {id: "iq-3", name: "第三部", year: "2024", type: "电影", genres: ["剧情"], rating: 9.0, source: "iq", options: [{id: "iq-3", source: "爱奇资源"}]},
+  ];
+}
+
+function detailPayload(id: string) {
+  const all = [...listCards(), {id: "iq-4", name: "第四部", year: "2024", type: "电影", genres: ["科幻"], rating: 8.8, source: "iq", options: [{id: "iq-4", source: "爱奇资源"}]}];
+  const found = all.find(item => item.id === id) || all[0];
+  return {...found, desc: "用于导航测试的影片简介", episodes: ["第1集", "第2集"]};
+}
+
+function createVodNavigationApi() {
+  let grants = 0;
+  let requests: Array<{path: string; init?: Record<string, any>}> = [];
+  const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+    requests.push({path, init});
+    const url = new URL(path, "https://mytv.test");
+    if (url.pathname === "/api/preferences") return {live: {}, vod: {}};
+    if (url.pathname === "/api/privacy") return {pinSet: true, unlocked: false, idleMinutes: 15};
+    if (url.pathname === "/api/vod/sources") return {sources: [{id: "iq", name: "爱奇资源", builtin: true}]};
+    if (url.pathname === "/api/play/stop") return {ok: true};
+    if (url.pathname === "/api/play" && init?.method === "POST") {
+      grants += 1;
+      return {leaseId: `lease-${grants}`, url: `/p/media-${grants}`, lineIndex: Number(init.body?.lineIndex) || 0};
+    }
+    if (url.pathname === "/api/vod/meta") return {enabled: false};
+    if (url.pathname === "/api/vod") {
+      if (url.searchParams.has("relatedTo")) return {list: []};
+      const id = url.searchParams.get("id");
+      if (id) return detailPayload(id);
+      const page = Number(url.searchParams.get("page") || "1");
+      const cat = url.searchParams.get("cat");
+      const source = url.searchParams.get("source");
+      if (cat !== null || source) {
+        if (page === 2) {
+          return {list: [{id: "iq-4", name: "第四部", year: "2024", type: "电影", genres: ["科幻"], rating: 8.8, source: "iq", options: [{id: "iq-4", source: "爱奇资源"}]}], categories: [], more: false};
+        }
+        return {list: listCards(), categories: [], more: true};
+      }
+    }
+    throw new Error("unexpected request " + path);
+  });
+  return {api, requests, get grants() { return grants; }};
+}
+
+describe("VOD step navigation", () => {
+  it("普通筛选分页 → 详情 → 播放逐层往返，并恢复焦点、滚动与选集", async () => {
+    const navApi = createVodNavigationApi();
+    const harness = createVodHistoryHarness(navApi.api);
+    const {doc, win, history, root} = harness;
+    await flush(40);
+
+    const more = findButton(root, "更多 ›");
+    expect(more).toBeTruthy();
+    win.scrollY = 420;
+    doc.activeElement = more!;
+    more!.dispatchEvent(new Event("click"));
+    await flush(40);
+    expect(history.entries.length).toBeGreaterThanOrEqual(2);
+    expect(findClass(root, "vcard").map(node => node.textContent)).toHaveLength(3);
+
+    const typeSelect = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "全部类型")[0];
+    expect(typeSelect).toBeTruthy();
+    doc.activeElement = typeSelect;
+    typeSelect.value = "电影";
+    typeSelect.dispatchEvent(new Event("change"));
+    await flush(10);
+    expect(findClass(root, "vcard").some(node => node.textContent.includes("第二部"))).toBe(false);
+    expect(findClass(root, "vcard")).toHaveLength(2);
+
+    const next = findButton(root, "下一页 ›");
+    expect(next).toBeTruthy();
+    win.scrollY = 120;
+    doc.activeElement = next!;
+    next!.dispatchEvent(new Event("click"));
+    await flush(40);
+    expect(findClass(root, "vpager")[0].textContent).toContain("第 2 页");
+    expect(findClass(root, "vcard").some(node => node.textContent.includes("第四部"))).toBe(true);
+
+    const card = findClass(root, "vcard").find(node => node.textContent.includes("第四部"));
+    expect(card).toBeTruthy();
+    win.scrollY = 280;
+    doc.activeElement = card!;
+    card!.dispatchEvent(new Event("click"));
+    await flush(60);
+    expect(findClass(root, "vintro")).toHaveLength(1);
+    expect(findButton(root, "第1集")).toBeTruthy();
+    expect(findClass(root, "vstage")[0].hidden).toBe(true);
+
+    findClass(root, "vback")[0].dispatchEvent(new Event("click"));
+    await flush(60);
+    expect(win.history.index).toBe(3);
+    expect(findClass(root, "vpager")[0].textContent).toContain("第 2 页");
+    win.history.forward();
+    await flush(60);
+    expect(win.history.index).toBe(4);
+    expect(findClass(root, "vintro")).toHaveLength(1);
+
+    doc.activeElement = findButton(root, "第1集")!;
+    findButton(root, "第1集")!.dispatchEvent(new Event("click"));
+    await flush(30);
+    expect(navApi.grants).toBe(1);
+    expect(findClass(root, "vstage")[0].hidden).toBe(false);
+    expect(win.history.index).toBe(5);
+
+    win.history.back();
+    await flush(60);
+    expect(win.history.index).toBe(4);
+    expect(findClass(root, "vintro")).toHaveLength(1);
+    expect(findClass(root, "vstage")[0].hidden).toBe(true);
+    expect(navApi.grants).toBe(1);
+
+    win.history.back();
+    await flush(60);
+    expect(win.history.index).toBe(3);
+    expect(findClass(root, "vpager")[0].textContent).toContain("第 2 页");
+    expect(win.scrollTo).toHaveBeenCalledWith(0, 280);
+
+    win.history.back();
+    await flush(60);
+    expect(win.history.index).toBe(2);
+    const restoredType = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "全部类型")[0];
+    expect(findAll(restoredType, node => node.tagName === "OPTION" && node.selected).map(node => node.value)).toContain("电影");
+    expect(findClass(root, "vcard").some(node => node.textContent.includes("第二部"))).toBe(false);
+    expect(win.scrollTo).toHaveBeenCalledWith(0, 120);
+    expect(findButton(root, "下一页 ›")?.focused).toBe(true);
+
+    win.history.forward();
+    await flush(60);
+    expect(findClass(root, "vpager")[0].textContent).toContain("第 2 页");
+
+    win.history.forward();
+    await flush(60);
+    expect(findClass(root, "vintro")).toHaveLength(1);
+
+    win.history.forward();
+    await flush(60);
+    expect(findClass(root, "vstage")[0].hidden).toBe(false);
+    expect(navApi.grants).toBe(2);
+    const playCalls = navApi.requests.filter(call => call.path === "/api/play" && call.init?.method === "POST");
+    expect(playCalls).toHaveLength(2);
+    expect(playCalls[1].init?.body?.leaseId).not.toBe("lease-1");
+    expect(navApi.requests.some(call => call.path === "/api/play/stop" && call.init?.body?.leaseId === "lease-1")).toBe(true);
+    expect(findAll(root, node => node.dataset.vodEpisode === "0")[0].classList.contains("selected")).toBe(true);
+
+    const episode2 = findButton(root, "第2集")!;
+    episode2.dispatchEvent(new Event("click"));
+    await flush(30);
+    expect(win.history.index).toBe(5);
+    expect(history.entries).toHaveLength(6);
+    expect(findAll(root, node => node.dataset.vodEpisode === "1")[0].classList.contains("selected")).toBe(true);
+
+    win.history.back();
+    await flush(60);
+    expect(win.history.index).toBe(4);
+    win.history.forward();
+    await flush(60);
+    expect(win.history.index).toBe(5);
+    expect(findAll(root, node => node.dataset.vodEpisode === "1")[0].classList.contains("selected")).toBe(true);
+    expect(navApi.grants).toBe(4);
+
+    harness.cleanup();
+  });
+
+  it("来源 A → B 后退恢复 A 的分类、搜索、滚动与选择器；全部片源是独立入口", async () => {
+    const requests: string[] = [];
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      requests.push(path);
+      const url = new URL(path, "https://mytv.test");
+      if (url.pathname === "/api/preferences") return {live: {}, vod: {}};
+      if (url.pathname === "/api/privacy") return {pinSet: true, unlocked: false, idleMinutes: 15};
+      if (url.pathname === "/api/vod/sources") {
+        return {sources: [
+          {id: "iq", name: "爱奇资源", builtin: true},
+          {id: "yt", name: "优选资源", builtin: false},
+        ]};
+      }
+      if (url.pathname === "/api/play/stop") return {ok: true};
+      if (url.pathname === "/api/vod/meta") return {enabled: false};
+      if (url.pathname === "/api/vod") {
+        if (url.searchParams.has("relatedTo")) return {list: []};
+        const id = url.searchParams.get("id");
+        if (id) return detailPayload(id);
+        const source = url.searchParams.get("source");
+        if (source) {
+          return {
+            categories: [{id: "movie", name: "电影"}],
+            list: [{id: `${source}-1`, name: `${source} 影片`, year: "2024", type: "电影", source, options: [{id: `${source}-1`, source: source === "iq" ? "爱奇资源" : "优选资源"}]}],
+            more: false,
+          };
+        }
+        return {list: listCards(), categories: [], more: false};
+      }
+      throw new Error("unexpected request " + path);
+    });
+    const harness = createVodHistoryHarness(api);
+    const {win, history, root} = harness;
+    await flush(40);
+
+    const sourceSelect = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择点播片源")[0];
+    expect(sourceSelect).toBeTruthy();
+    sourceSelect.value = "iq";
+    sourceSelect.dispatchEvent(new Event("change"));
+    await flush(40);
+    expect(history.index).toBe(1);
+
+    const categorySelect = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择片源分类")[0];
+    categorySelect.value = "movie";
+    categorySelect.dispatchEvent(new Event("change"));
+    await flush(30);
+    expect(history.index).toBe(2);
+    const categoryAfterChange = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择片源分类")[0];
+    expect(findAll(categoryAfterChange, node => node.tagName === "OPTION" && node.selected).map(node => node.value)).toContain("movie");
+
+    sourceSelect.value = "yt";
+    sourceSelect.dispatchEvent(new Event("change"));
+    await flush(40);
+    expect(history.index).toBe(3);
+    expect(sourceSelect.value).toBe("yt");
+    expect(requests.some(path => path.startsWith("/api/vod?source=yt&"))).toBe(true);
+
+    win.history.back();
+    await flush(50);
+    expect(history.index).toBe(2);
+    expect(sourceSelect.value).toBe("iq");
+    const restoredCategory = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择片源分类")[0];
+    expect(findAll(restoredCategory, node => node.tagName === "OPTION" && node.selected).map(node => node.value)).toContain("movie");
+
+    win.history.forward();
+    await flush(50);
+    expect(history.index).toBe(3);
+    expect(sourceSelect.value).toBe("yt");
+    win.history.back();
+    await flush(50);
+
+    const search = findAll(root, node => node.tagName === "INPUT" && node.getAttribute("aria-label") === "搜索片名")[0];
+    const beforeTyping = history.index;
+    search.value = "尚未提交";
+    search.dispatchEvent(new Event("input"));
+    expect(history.index).toBe(beforeTyping);
+    search.value = "iq 影片";
+    search.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush(40);
+    expect(history.index).toBe(3);
+    expect(findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择片源分类")).toHaveLength(0);
+    win.scrollY = 210;
+
+    sourceSelect.value = "yt";
+    sourceSelect.dispatchEvent(new Event("change"));
+    await flush(40);
+    expect(history.index).toBe(4);
+    expect(sourceSelect.value).toBe("yt");
+    expect(requests.some(path => path.startsWith("/api/vod?source=yt&") && path.includes("q=iq+"))).toBe(true);
+
+    win.history.back();
+    await flush(50);
+    expect(history.index).toBe(3);
+    expect(sourceSelect.value).toBe("iq");
+    expect(search.value).toBe("iq 影片");
+    expect(requests.filter(path => path.startsWith("/api/vod?source=iq&")).at(-1)).toContain("q=iq+%E5%BD%B1%E7%89%87");
+    expect(win.scrollTo).toHaveBeenCalledWith(0, 210);
+
+    win.history.forward();
+    await flush(50);
+    expect(history.index).toBe(4);
+    expect(sourceSelect.value).toBe("yt");
+    win.history.back();
+    await flush(50);
+
+    search.value = "";
+    search.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush(40);
+    expect(history.index).toBe(4);
+    const categoryAfterRestore = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择片源分类")[0];
+    expect(findAll(categoryAfterRestore, node => node.tagName === "OPTION" && node.selected).map(node => node.value)).toContain("movie");
+
+    const allSources = findButton(root, "全部片源");
+    expect(allSources).toBeTruthy();
+    allSources!.dispatchEvent(new Event("click"));
+    await flush(50);
+    expect(history.index).toBe(5);
+    expect(sourceSelect.value).toBe("");
+    expect(findButton(root, "全部片源")).toBeUndefined();
+
+    win.history.back();
+    await flush(50);
+    expect(history.index).toBe(4);
+    expect(sourceSelect.value).toBe("iq");
+    harness.cleanup();
+  });
+
+  it("插件 A → B → 返回 A 逐层恢复，beforeStep/afterStep 记录内部步骤且快照不进入 history.state", async () => {
+    const pluginStates = new Map<string, Record<string, any>>();
+    let selectedPlugin = "";
+    const restoredSnapshots: any[] = [];
+    const catalog: Record<string, any> = {
+      choose: vi.fn((id: string) => {
+        selectedPlugin = id;
+        if (id && !pluginStates.has(id)) pluginStates.set(id, {pluginId: id, query: "", page: 1, detailId: "", episode: ""});
+      }),
+      update: vi.fn(),
+      capturePlugin: vi.fn(() => selectedPlugin ? {...(pluginStates.get(selectedPlugin) || {})} : null),
+      restorePlugin: vi.fn(async (snapshot: any) => {
+        restoredSnapshots.push(snapshot);
+        selectedPlugin = snapshot?.pluginId || "";
+        if (snapshot?.pluginId) pluginStates.set(snapshot.pluginId, {...snapshot});
+      }),
+    };
+    const api = vi.fn(async (path: string) => {
+      const url = new URL(path, "https://mytv.test");
+      if (url.pathname === "/api/preferences") return {live: {}, vod: {}};
+      if (url.pathname === "/api/privacy") return {pinSet: true, unlocked: false, idleMinutes: 15};
+      if (url.pathname === "/api/vod/sources") return {sources: []};
+      if (url.pathname === "/api/vod") return {list: listCards(), categories: [], more: false};
+      if (url.pathname === "/api/play/stop") return {ok: true};
+      throw new Error("unexpected request " + path);
+    });
+    const harness = createVodHistoryHarness(api, {catalog});
+    const {win, history, root} = harness;
+    await flush(40);
+    const nativeSource = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择点播片源")[0];
+    catalog.setPlugins([
+      {id: "alpha", name: "插件 A", pluginId: "alpha.source", version: "1.0"},
+      {id: "beta", name: "插件 B", pluginId: "beta.source", version: "1.0"},
+    ]);
+
+    const pluginAButton = findAll(root, node => node.tagName === "BUTTON" && node.textContent.trim() === "插件 A")[0];
+    expect(pluginAButton).toBeTruthy();
+    pluginAButton.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(history.index).toBe(1);
+    expect(catalog.choose).toHaveBeenLastCalledWith("alpha");
+    expect(catalog.active).toBe(true);
+
+    expect(catalog.beforeStep()).toBe(true);
+    pluginStates.set("alpha", {pluginId: "alpha", query: "科幻", page: 2, detailId: "", episode: ""});
+    expect(catalog.afterStep()).toBe(true);
+    expect(history.index).toBe(2);
+
+    expect(catalog.beforeStep()).toBe(true);
+    pluginStates.set("alpha", {pluginId: "alpha", query: "科幻", page: 2, detailId: "film-a", episode: ""});
+    expect(catalog.afterStep()).toBe(true);
+    expect(history.index).toBe(3);
+
+    const pluginBButton = findAll(root, node => node.tagName === "BUTTON" && node.textContent.trim() === "插件 B")[0];
+    expect(pluginBButton).toBeTruthy();
+    pluginBButton.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(history.index).toBe(4);
+    expect(catalog.choose).toHaveBeenLastCalledWith("beta");
+
+    expect(catalog.beforeStep()).toBe(true);
+    pluginStates.set("beta", {pluginId: "beta", query: "纪录片", page: 1, detailId: "film-b", episode: "e2"});
+    expect(catalog.afterStep()).toBe(true);
+    expect(history.index).toBe(5);
+
+    win.history.back();
+    await flush(20);
+    expect(history.index).toBe(4);
+    expect(restoredSnapshots.at(-1)).toEqual({pluginId: "beta", query: "", page: 1, detailId: "", episode: ""});
+
+    win.history.back();
+    await flush(20);
+    expect(history.index).toBe(3);
+    expect(restoredSnapshots.at(-1)).toEqual({pluginId: "alpha", query: "科幻", page: 2, detailId: "film-a", episode: ""});
+    expect(catalog.choose).toHaveBeenCalledTimes(2);
+    expect(catalog.restorePlugin).toHaveBeenCalledTimes(2);
+    expect(findAll(root, node => node.tagName === "BUTTON" && node.textContent === "插件 A ▾").length).toBeGreaterThan(0);
+    expect(nativeSource.value).toBe("hpp:alpha");
+    expect(findButton(root, "全部片源")).toBeTruthy();
+
+    for (const entry of history.entries.slice(1)) {
+      const serialized = JSON.stringify(entry.state);
+      expect(serialized).not.toContain("film-a");
+      expect(serialized).not.toContain("科幻");
+      expect(serialized).not.toContain("film-b");
+    }
+
+    win.history.forward();
+    await flush(20);
+    expect(restoredSnapshots.at(-1)).toEqual({pluginId: "beta", query: "", page: 1, detailId: "", episode: ""});
+    harness.cleanup();
+  });
+
+  it("弹层先由返回关闭；进入隐私或锁定后 reset，旧历史前进后退不能恢复隐私内容", async () => {
+    const privateApi = baseApi();
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      const url = new URL(path, "https://mytv.test");
+      if (url.pathname === "/api/preferences") return {live: {}, vod: {}};
+      if (url.pathname === "/api/vod/sources" && !url.searchParams.has("private")) return {sources: [{id: "iq", name: "爱奇资源", builtin: true}]};
+      if (url.pathname === "/api/vod/meta") return {enabled: false};
+      if (url.pathname === "/api/vod" && !url.searchParams.has("private")) {
+        if (url.searchParams.has("relatedTo")) return {list: []};
+        const id = url.searchParams.get("id");
+        if (id) return detailPayload(id);
+        return {list: listCards(), categories: [], more: false};
+      }
+      return privateApi(path, init);
+    });
+    const harness = createVodHistoryHarness(api);
+    const {doc, win, history, root} = harness;
+    await flush(50);
+
+    const card = findClass(root, "vcard").find(node => node.textContent.includes("第一部"));
+    expect(card).toBeTruthy();
+    card!.dispatchEvent(new Event("click"));
+    await flush(60);
+    expect(findButton(root, "第1集")).toBeTruthy();
+    findButton(root, "第1集")!.dispatchEvent(new Event("click"));
+    await flush(30);
+    expect(history.index).toBe(2);
+    expect(findClass(root, "vstage")[0].hidden).toBe(false);
+
+    const privacyEntry = findClass(root, "vprivacy-entry")[0];
+    expect(privacyEntry).toBeTruthy();
+    privacyEntry.dispatchEvent(new Event("click"));
+    await flush();
+    expect(findClass(root, "vprivacy-dialog")[0]?.open).toBe(true);
+
+    const beforeOverlayBack = history.index;
+    win.history.back();
+    await flush();
+    expect(history.index).toBe(beforeOverlayBack);
+    expect(findClass(root, "vprivacy-dialog")).toHaveLength(0);
+    expect(findClass(root, "vstage")[0].hidden).toBe(false);
+
+    privacyEntry.dispatchEvent(new Event("click"));
+    await flush();
+    const dialog = findClass(root, "vprivacy-dialog")[0];
+    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
+    pin.value = "123456";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush(60);
+    expect(findClass(root, "vprivate")[0].hidden).toBe(false);
+    expect(findClass(root, "vprivacy-dialog")).toHaveLength(0);
+
+    win.history.back();
+    await flush(30);
+    expect(findClass(root, "vprivate")[0].hidden).toBe(false);
+    expect(findClass(root, "vbody")[0].hidden).toBe(true);
+    win.history.forward();
+    await flush(30);
+    expect(findClass(root, "vprivate")[0].hidden).toBe(false);
+    expect(findClass(root, "vbody")[0].hidden).toBe(true);
+
+    findClass(root, "vprivacy-entry")[0].dispatchEvent(new Event("click"));
+    await flush(80);
+    expect(findClass(root, "vprivate")[0].hidden).toBe(true);
+    expect(findClass(root, "vbody")[0].hidden).toBe(false);
+    expect(findAll(root, node => node.textContent.includes("隐私影片"))).toHaveLength(0);
+
+    win.history.back();
+    await flush(30);
+    expect(findAll(root, node => node.textContent.includes("隐私影片"))).toHaveLength(0);
+    win.history.forward();
+    await flush(30);
+    expect(findAll(root, node => node.textContent.includes("隐私影片"))).toHaveLength(0);
+
+    for (const entry of history.entries) {
+      expect(Object.keys((entry.state as any) || {})).toEqual(entry.state ? ["__mytvStep"] : []);
+    }
+    const serialized = JSON.stringify(history.entries);
+    expect(serialized).not.toContain("123456");
+    expect(serialized).not.toContain("隐私影片");
+    expect(serialized).not.toContain("protected-top-token");
+    harness.cleanup();
+  });
+ });
