@@ -2,8 +2,9 @@
  * Browser-side HPP runtime core.
  *
  * Plugin source is evaluated only inside QuickJS. The host-side JavaScript in
- * this file never evaluates plugin code and exposes only a small, audited
- * `hg.http.fetch` bridge to the guest.
+ * this file never evaluates plugin code. The guest receives a small, audited
+ * host surface: `hg.http.fetch`, parse-only `hg.html` nodes, read-only
+ * `hg.endpoint`, no-op `hg.log`, and `hg.PluginError`.
  *
  * Unified `hg.http` contract (kept in sync with `public/assets/hpp-client.js`
  * and the backend `/api/hpp/:installationId/http` proxy):
@@ -996,6 +997,11 @@ function normalizeFetchHeaders(value: unknown, limits: HppRuntimeLimits): Record
   return out;
 }
 
+function requiredHttpOptionRecord(value: unknown, field: string): Record<string, unknown> {
+  if (!isRecord(value)) throw runtimeError("hpp_http_invalid_request", `http.fetch ${field} must be an object`);
+  return value;
+}
+
 function normalizeFetchRequest(
   raw: unknown,
   allowInsecureHttp: boolean,
@@ -1003,7 +1009,10 @@ function normalizeFetchRequest(
   remainingRunMs: number,
 ): HppHttpRequest {
   if (!isRecord(raw)) throw runtimeError("hpp_http_invalid_request", "http.fetch options must be a plain object");
-  const allowedKeys = new Set(["url", "method", "headers", "body", "responseType", "timeoutMs", "signal"]);
+  const allowedKeys = new Set([
+    "url", "method", "headers", "body", "responseType", "timeoutMs", "signal",
+    "cache", "retry", "maxBytes",
+  ]);
   for (const key of Object.keys(raw)) {
     if (!allowedKeys.has(key)) throw runtimeError("hpp_http_option_not_allowed", `http.fetch option is not allowed: ${key}`);
   }
@@ -1050,6 +1059,43 @@ function normalizeFetchRequest(
     throw runtimeError("hpp_http_invalid_request", "timeoutMs must be positive");
   }
   const timeoutMs = Math.min(Math.floor(requestedTimeout), limits.maxHttpTimeoutMs, Math.max(1, remainingRunMs));
+  // HGhub plugins commonly send cache/retry/maxBytes hints. MyTV has no
+  // cross-run response cache and keeps its own request/retry budget, so cache
+  // and retry are validated compatibility hints only. maxBytes may narrow the
+  // response limit but can never expand MyTV's hard byte ceiling.
+  if (raw.cache !== undefined) {
+    const cache = requiredHttpOptionRecord(raw.cache, "cache");
+    for (const key of Object.keys(cache)) {
+      if (key !== "ttlSec" && key !== "staleIfErrorSec") {
+        throw runtimeError("hpp_http_option_not_allowed", `http.fetch cache option is not allowed: ${key}`);
+      }
+    }
+    const ttl = cache.ttlSec;
+    if (ttl !== undefined && (typeof ttl !== "number" || !Number.isFinite(ttl) || ttl < 0 || ttl > 86_400)) {
+      throw runtimeError("hpp_http_invalid_request", "http.fetch cache.ttlSec is invalid");
+    }
+    const stale = cache.staleIfErrorSec;
+    if (stale !== undefined && (typeof stale !== "number" || !Number.isFinite(stale) || stale < 0 || stale > 604_800)) {
+      throw runtimeError("hpp_http_invalid_request", "http.fetch cache.staleIfErrorSec is invalid");
+    }
+  }
+  if (raw.retry !== undefined && (
+    typeof raw.retry !== "number" || !Number.isInteger(raw.retry) || raw.retry < 0 || raw.retry > 2
+  )) {
+    throw runtimeError("hpp_http_invalid_request", "http.fetch retry must be 0, 1, or 2");
+  }
+  let maxResponseBytes = limits.maxHttpResponseBytes;
+  if (raw.maxBytes !== undefined) {
+    if (
+      typeof raw.maxBytes !== "number"
+      || !Number.isSafeInteger(raw.maxBytes)
+      || raw.maxBytes < 1
+      || raw.maxBytes > 8 * 1024 * 1024
+    ) {
+      throw runtimeError("hpp_http_invalid_request", "http.fetch maxBytes is invalid");
+    }
+    maxResponseBytes = Math.min(raw.maxBytes, limits.maxHttpResponseBytes);
+  }
   return {
     url: url.href,
     method: method as HppHttpMethod,
@@ -1057,7 +1103,7 @@ function normalizeFetchRequest(
     body,
     responseType,
     timeoutMs,
-    maxResponseBytes: limits.maxHttpResponseBytes,
+    maxResponseBytes,
   };
 }
 
@@ -1147,7 +1193,7 @@ type NormalizedHttpResponse = {
 async function normalizeHttpResponse(
   raw: unknown,
   responseType: HppHttpRequest["responseType"],
-  limits: HppRuntimeLimits,
+  maxBytes: number,
 ): Promise<NormalizedHttpResponse> {
   let status: unknown;
   let statusText: unknown;
@@ -1161,13 +1207,13 @@ async function normalizeHttpResponse(
       try { await raw.body?.cancel(); } catch { /* best effort */ }
       throw runtimeError("hpp_http_status_not_allowed", "HTTP response status must be 200");
     }
-    bytes = await readBoundedResponseBytes(raw, limits.maxHttpResponseBytes);
+    bytes = await readBoundedResponseBytes(raw, maxBytes);
   } else {
     if (!isRecord(raw)) throw runtimeError("hpp_http_invalid_response", "HTTP callback must return a Response or response object");
     status = raw.status;
     statusText = raw.statusText;
     headers = raw.headers;
-    bytes = bytesFromBody(raw.body, limits.maxHttpResponseBytes);
+    bytes = bytesFromBody(raw.body, maxBytes);
   }
   if (typeof status !== "number" || !Number.isInteger(status)) {
     throw runtimeError("hpp_http_invalid_response", "HTTP status must be an integer");
@@ -1230,6 +1276,797 @@ function toAbortError(): Error {
 /* Guest-side guard. Evaluated before plugin code so it captures pristine     */
 /* intrinsics and never invokes plugin getters or toJSON methods.              */
 /* -------------------------------------------------------------------------- */
+
+/*
+ * Trusted guest-side host helpers, evaluated before plugin code and before any
+ * plugin-controlled prototype mutation. This prelude captures its intrinsics,
+ * implements PluginError, and provides a bounded parse-only HTML/CSS query
+ * subset. It performs no network or host I/O and never executes page scripts.
+ */
+const HOST_API_SOURCE = String.raw`(function () {
+  "use strict";
+  var BaseError = Error;
+  var create = Object.create;
+  var hasOwn = Object.prototype.hasOwnProperty;
+  var strIndexOf = String.prototype.indexOf;
+  var strSlice = String.prototype.slice;
+  var strToLowerCase = String.prototype.toLowerCase;
+  var strTrim = String.prototype.trim;
+  var strReplace = String.prototype.replace;
+  var strCharCodeAt = String.prototype.charCodeAt;
+  var arrayPush = Array.prototype.push;
+  var arrayPop = Array.prototype.pop;
+  var regexpExec = RegExp.prototype.exec;
+  var arrayJoin = Array.prototype.join;
+  var objectFreeze = Object.freeze;
+  var defineProperty = Object.defineProperty;
+  var StringCtor = String;
+  var NumberCtor = Number;
+  var BooleanCtor = Boolean;
+  var parseIntFn = Number.parseInt;
+  var isFiniteFn = Number.isFinite;
+  var fromCodePoint = String.fromCodePoint;
+  var MAX_HTML_CHARS = 2 * 1024 * 1024;
+  var MAX_HTML_DEPTH = 512;
+  var MAX_SELECTOR_CHARS = 1024;
+  var MAX_SELECTOR_PARTS = 32;
+  var MAX_SELECTOR_GROUPS = 128;
+
+  class PluginError extends BaseError {
+    constructor(code, message, extra) {
+      super(message === undefined ? StringCtor(code) : StringCtor(message));
+      this.name = "PluginError";
+      this.code = typeof code === "string" && code ? code : "INTERNAL";
+      if (extra && typeof extra === "object") {
+        if (extra.retryAfterSec !== undefined) this.retryAfterSec = extra.retryAfterSec;
+        if (extra.retryable !== undefined) this.retryable = BooleanCtor(extra.retryable);
+        if (extra.details !== undefined) this.details = extra.details;
+      }
+    }
+  }
+
+  function fail(message) {
+    throw new PluginError("INVALID_ARGUMENT", message);
+  }
+  function indexOf(text, needle, from) {
+    return strIndexOf.call(text, needle, from);
+  }
+  function slice(text, start, end) {
+    return strSlice.call(text, start, end);
+  }
+  function lower(text) {
+    return strToLowerCase.call(text);
+  }
+  function trim(text) {
+    return strTrim.call(text);
+  }
+  function charCode(text, index) {
+    return strCharCodeAt.call(text, index);
+  }
+  function push(array, value) {
+    return arrayPush.call(array, value);
+  }
+  function reTest(re, text) {
+    re.lastIndex = 0;
+    return regexpExec.call(re, text) !== null;
+  }
+  function isSpaceCode(code) {
+    return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+  }
+  function isTagStartCode(code) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+  function isTagCode(code) {
+    return isTagStartCode(code) || (code >= 48 && code <= 57) || code === 45 || code === 58 || code === 95;
+  }
+  function isCssNameCode(code) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57) || code === 45 || code === 95 || code >= 128;
+  }
+
+  var VOID_TAGS = create(null);
+  var voidTags = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+  for (var vi = 0; vi < voidTags.length; vi++) VOID_TAGS[voidTags[vi]] = true;
+
+  var RAW_TEXT_TAGS = create(null);
+  RAW_TEXT_TAGS.script = true;
+  RAW_TEXT_TAGS.style = true;
+  RAW_TEXT_TAGS.title = true;
+  RAW_TEXT_TAGS.textarea = true;
+
+  var HIDDEN_TEXT_TAGS = create(null);
+  HIDDEN_TEXT_TAGS.script = true;
+  HIDDEN_TEXT_TAGS.style = true;
+
+  var ENTITY_RE = /&(#x[0-9a-fA-F]{1,6}|#[0-9]{1,7}|amp|lt|gt|quot|apos|nbsp);/g;
+  var WHITESPACE_RE = /\s+/g;
+
+  function decodeEntities(text) {
+    if (indexOf(text, "&", 0) < 0) return text;
+    return strReplace.call(text, ENTITY_RE, function (whole, body) {
+      if (body === "amp") return "&";
+      if (body === "lt") return "<";
+      if (body === "gt") return ">";
+      if (body === "quot") return "\"";
+      if (body === "apos") return "'";
+      if (body === "nbsp") return "\u00a0";
+      var code;
+      if (slice(body, 0, 2) === "#x") code = parseIntFn(slice(body, 2), 16);
+      else code = parseIntFn(slice(body, 1), 10);
+      if (!isFiniteFn(code) || code <= 0 || code > 0x10ffff
+        || (code >= 0xd800 && code <= 0xdfff)) return "\ufffd";
+      return fromCodePoint(code);
+    });
+  }
+
+  function makeNode(tag, parent, attrs, text) {
+    return {
+      tag: tag,
+      attrs: attrs,
+      parent: parent || null,
+      children: [],
+      textValue: text === undefined ? null : text,
+      hiddenText: false
+    };
+  }
+  function appendChild(parent, child) {
+    push(parent.children, child);
+    child.parent = parent;
+  }
+  function appendText(parent, text, hidden) {
+    if (!text) return;
+    var node = makeNode("#text", parent, null, text);
+    node.hiddenText = Boolean(hidden);
+    appendChild(parent, node);
+  }
+  function closeOpen(stack, tag) {
+    var stop = create(null);
+    if (tag === "li") { stop.li = true; stop.ul = true; stop.ol = true; }
+    else if (tag === "p") {
+      stop.p = true; stop.div = true; stop.section = true; stop.article = true;
+      stop.li = true; stop.td = true; stop.th = true; stop.body = true; stop.html = true;
+    } else if (tag === "tr") { stop.tr = true; stop.tbody = true; stop.thead = true; stop.tfoot = true; stop.table = true; }
+    else if (tag === "td" || tag === "th") { stop.td = true; stop.th = true; stop.tr = true; }
+    else if (tag === "option") { stop.option = true; stop.select = true; stop.datalist = true; }
+    else return;
+    for (var i = stack.length - 1; i >= 1; i--) {
+      var current = stack[i].tag;
+      if (current === tag) { stack.length = i; return; }
+      if (stop[current]) return;
+    }
+  }
+  function findCloseTag(text, tag, from) {
+    var needle = "</" + tag;
+    var pos = from;
+    var length = text.length;
+    while (pos < length) {
+      var lt = indexOf(text, "<", pos);
+      if (lt < 0) return -1;
+      if (slice(text, lt, lt + needle.length).length === needle.length
+        && lower(slice(text, lt, lt + needle.length)) === needle) {
+        var after = lt + needle.length;
+        if (after >= length) return lt;
+        var code = charCode(text, after);
+        if (code === 62 || isSpaceCode(code) || code === 47) return lt;
+      }
+      pos = lt + 1;
+    }
+    return -1;
+  }
+
+  function parseHtml(html) {
+    if (typeof html !== "string") fail("hg.html.parse expects a string");
+    if (html.length > MAX_HTML_CHARS) fail("HTML input exceeds the size limit");
+    var root = makeNode("#document", null, create(null), null);
+    var stack = [root];
+    var pos = 0;
+    var length = html.length;
+
+    while (pos < length) {
+      var lt = indexOf(html, "<", pos);
+      if (lt < 0) {
+        appendText(stack[stack.length - 1], decodeEntities(slice(html, pos)), false);
+        break;
+      }
+      if (lt > pos) appendText(stack[stack.length - 1], decodeEntities(slice(html, pos, lt)), false);
+
+      if (slice(html, lt, lt + 4) === "<!--") {
+        var commentEnd = indexOf(html, "-->", lt + 4);
+        pos = commentEnd < 0 ? length : commentEnd + 3;
+        continue;
+      }
+      if (slice(html, lt, lt + 2) === "<!" || slice(html, lt, lt + 2) === "<?") {
+        var declarationEnd = indexOf(html, ">", lt + 2);
+        pos = declarationEnd < 0 ? length : declarationEnd + 1;
+        continue;
+      }
+      if (slice(html, lt, lt + 2) === "</") {
+        var closeStart = lt + 2;
+        var closeEnd = indexOf(html, ">", closeStart);
+        if (closeEnd < 0) {
+          appendText(stack[stack.length - 1], "<", false);
+          pos = lt + 1;
+          continue;
+        }
+        var closeRaw = trim(slice(html, closeStart, closeEnd));
+        var closeLimit = closeRaw.length;
+        for (var ci = 0; ci < closeRaw.length; ci++) {
+          if (isSpaceCode(charCode(closeRaw, ci))) { closeLimit = ci; break; }
+        }
+        var closeName = lower(slice(closeRaw, 0, closeLimit));
+        if (closeName) {
+          for (var sai = stack.length - 1; sai >= 1; sai--) {
+            if (stack[sai].tag === closeName) { stack.length = sai; break; }
+          }
+        }
+        pos = closeEnd + 1;
+        continue;
+      }
+
+      var nameStart = lt + 1;
+      if (nameStart >= length || !isTagStartCode(charCode(html, nameStart))) {
+        appendText(stack[stack.length - 1], "<", false);
+        pos = lt + 1;
+        continue;
+      }
+      var cursor = nameStart + 1;
+      while (cursor < length && isTagCode(charCode(html, cursor))) cursor++;
+      var tag = lower(slice(html, nameStart, cursor));
+      var attrs = create(null);
+      var selfClosing = false;
+
+      while (cursor < length) {
+        while (cursor < length && isSpaceCode(charCode(html, cursor))) cursor++;
+        if (cursor >= length) break;
+        var ch = slice(html, cursor, cursor + 1);
+        if (ch === ">") { cursor++; break; }
+        if (ch === "/" && slice(html, cursor, cursor + 2) === "/>") { selfClosing = true; cursor += 2; break; }
+        var attrStart = cursor;
+        while (cursor < length) {
+          var ac = charCode(html, cursor);
+          if (isSpaceCode(ac)) break;
+          var ach = slice(html, cursor, cursor + 1);
+          if (ach === "=" || ach === ">" || ach === "/") break;
+          cursor++;
+        }
+        if (cursor === attrStart) { cursor++; continue; }
+        var attrName = lower(slice(html, attrStart, cursor));
+        while (cursor < length && isSpaceCode(charCode(html, cursor))) cursor++;
+        var attrValue = "";
+        if (slice(html, cursor, cursor + 1) === "=") {
+          cursor++;
+          while (cursor < length && isSpaceCode(charCode(html, cursor))) cursor++;
+          var quote = slice(html, cursor, cursor + 1);
+          if (quote === "\"" || quote === "'") {
+            cursor++;
+            var valueStart = cursor;
+            while (cursor < length && slice(html, cursor, cursor + 1) !== quote) cursor++;
+            attrValue = slice(html, valueStart, cursor);
+            if (cursor < length) cursor++;
+          } else {
+            var unquotedStart = cursor;
+            while (cursor < length) {
+              var uc = charCode(html, cursor);
+              var uch = slice(html, cursor, cursor + 1);
+              if (isSpaceCode(uc) || uch === ">") break;
+              cursor++;
+            }
+            attrValue = slice(html, unquotedStart, cursor);
+          }
+        }
+        if (!hasOwn.call(attrs, attrName)) attrs[attrName] = decodeEntities(attrValue);
+      }
+
+      if (cursor <= lt) { cursor = lt + 1; }
+      if (reTest(/^(?:address|article|aside|blockquote|div|dl|fieldset|footer|form|h[1-6]|header|hr|main|nav|ol|pre|section|table|ul)$/, tag)) {
+        closeOpen(stack, "p");
+      }
+      closeOpen(stack, tag);
+      var element = makeNode(tag, stack[stack.length - 1], attrs, null);
+      appendChild(stack[stack.length - 1], element);
+      pos = cursor;
+      if (selfClosing || VOID_TAGS[tag]) continue;
+
+      if (RAW_TEXT_TAGS[tag]) {
+        var rawClose = findCloseTag(html, tag, pos);
+        if (rawClose < 0) {
+          if (!HIDDEN_TEXT_TAGS[tag]) appendText(element, decodeEntities(slice(html, pos)), false);
+          pos = length;
+          continue;
+        }
+        if (!HIDDEN_TEXT_TAGS[tag]) appendText(element, decodeEntities(slice(html, pos, rawClose)), false);
+        var rawEnd = indexOf(html, ">", rawClose + 2);
+        pos = rawEnd < 0 ? length : rawEnd + 1;
+        continue;
+      }
+      if (stack.length >= MAX_HTML_DEPTH + 1) fail("HTML nesting is too deep");
+      push(stack, element);
+    }
+    return new HtmlNode(root);
+  }
+
+  function readName(text, start) {
+    var i = start;
+    var value = "";
+    while (i < text.length) {
+      var ch = slice(text, i, i + 1);
+      if (ch === "\\" && i + 1 < text.length) {
+        value += slice(text, i + 1, i + 2);
+        i += 2;
+        continue;
+      }
+      if (!isCssNameCode(charCode(text, i))) break;
+      value += ch;
+      i++;
+    }
+    return { value: value, next: i };
+  }
+  function skipSpaces(text, i) {
+    while (i < text.length && isSpaceCode(charCode(text, i))) i++;
+    return i;
+  }
+  function readCssAttribute(text, start, compound) {
+    var i = skipSpaces(text, start);
+    var nameResult = readName(text, i);
+    if (!nameResult.value) fail("invalid attribute selector");
+    var name = lower(nameResult.value);
+    i = skipSpaces(text, nameResult.next);
+    var op = "";
+    var value = null;
+    var insensitive = false;
+    if (slice(text, i, i + 1) !== "]") {
+      var first = slice(text, i, i + 1);
+      if (indexOf("~|^$*", first, 0) >= 0 && slice(text, i + 1, i + 2) === "=") {
+        op = first + "=";
+        i += 2;
+      } else if (first === "=") {
+        op = "=";
+        i++;
+      } else {
+        fail("invalid attribute selector operator");
+      }
+      i = skipSpaces(text, i);
+      var quote = slice(text, i, i + 1);
+      value = "";
+      if (quote === "\"" || quote === "'") {
+        i++;
+        while (i < text.length && slice(text, i, i + 1) !== quote) {
+          var qc = slice(text, i, i + 1);
+          if (qc === "\\" && i + 1 < text.length) { value += slice(text, i + 1, i + 2); i += 2; continue; }
+          value += qc;
+          i++;
+        }
+        if (i >= text.length) fail("unterminated attribute selector");
+        i++;
+      } else {
+        while (i < text.length) {
+          var vc = charCode(text, i);
+          if (isSpaceCode(vc) || slice(text, i, i + 1) === "]") break;
+          if (slice(text, i, i + 1) === "\\" && i + 1 < text.length) {
+            value += slice(text, i + 1, i + 2);
+            i += 2;
+            continue;
+          }
+          value += slice(text, i, i + 1);
+          i++;
+        }
+      }
+      i = skipSpaces(text, i);
+      var modifier = lower(slice(text, i, i + 1));
+      if (modifier === "i" || modifier === "s") {
+        insensitive = modifier === "i";
+        i = skipSpaces(text, i + 1);
+      }
+    }
+    if (slice(text, i, i + 1) !== "]") fail("unterminated attribute selector");
+    push(compound.attrs, { name: name, op: op, value: value, insensitive: insensitive });
+    return i + 1;
+  }
+  function parsePseudo(text, start, compound) {
+    var nameResult = readName(text, start);
+    if (!nameResult.value) fail("invalid pseudo selector");
+    var name = lower(nameResult.value);
+    var i = nameResult.next;
+    if (name === "first-child" || name === "last-child" || name === "empty") {
+      push(compound.pseudos, { name: name });
+      return i;
+    }
+    if (slice(text, i, i + 1) !== "(") fail("unsupported pseudo selector: " + name);
+    var close = indexOf(text, ")", i + 1);
+    if (close < 0) fail("unterminated pseudo selector");
+    var arg = trim(slice(text, i + 1, close));
+    if (name === "nth-child") {
+      if (arg === "odd") {
+        push(compound.pseudos, { name: name, parity: 1, exact: 0 });
+      } else if (arg === "even") {
+        push(compound.pseudos, { name: name, parity: 0, exact: 0 });
+      } else if (reTest(/^[1-9][0-9]*$/, arg)) {
+        push(compound.pseudos, { name: name, parity: null, exact: NumberCtor(arg) });
+      } else {
+        fail("unsupported nth-child selector");
+      }
+      return close + 1;
+    }
+    if (name === "not") {
+      var nested = parseCompound(arg, 0);
+      if (nested.next !== arg.length) fail("unsupported :not() selector");
+      push(compound.pseudos, { name: "not", compound: nested.compound });
+      return close + 1;
+    }
+    fail("unsupported pseudo selector: " + name);
+  }
+  function parseCompound(text, start) {
+    var compound = { tag: null, id: null, classes: [], attrs: [], pseudos: [] };
+    var i = start;
+    var saw = false;
+    while (i < text.length) {
+      var ch = slice(text, i, i + 1);
+      if (isSpaceCode(charCode(text, i)) || ch === ">" || ch === "+" || ch === "~" || ch === ",") break;
+      if (ch === "*") {
+        if (compound.tag !== null) fail("invalid universal selector");
+        compound.tag = "*";
+        i++;
+        saw = true;
+        continue;
+      }
+      if (ch === ".") {
+        var cls = readName(text, i + 1);
+        if (!cls.value) fail("invalid class selector");
+        push(compound.classes, cls.value);
+        i = cls.next;
+        saw = true;
+        continue;
+      }
+      if (ch === "#") {
+        var id = readName(text, i + 1);
+        if (!id.value) fail("invalid id selector");
+        compound.id = id.value;
+        i = id.next;
+        saw = true;
+        continue;
+      }
+      if (ch === "[") {
+        i = readCssAttribute(text, i + 1, compound);
+        saw = true;
+        continue;
+      }
+      if (ch === ":") {
+        i = parsePseudo(text, i + 1, compound);
+        saw = true;
+        continue;
+      }
+      if (!saw && (isCssNameCode(charCode(text, i)) || ch === "\\")) {
+        var tag = readName(text, i);
+        if (!tag.value || compound.tag !== null) fail("invalid tag selector");
+        compound.tag = lower(tag.value);
+        i = tag.next;
+        saw = true;
+        continue;
+      }
+      fail("unsupported selector syntax near " + slice(text, i, i + 24));
+    }
+    if (!saw) fail("empty selector");
+    return { compound: compound, next: i };
+  }
+  function parseComplex(text) {
+    var parts = [];
+    var i = 0;
+    var combinator = " ";
+    while (i < text.length) {
+      i = skipSpaces(text, i);
+      if (i >= text.length) break;
+      if (parts.length) {
+        var ch = slice(text, i, i + 1);
+        if (ch === ">" || ch === "+" || ch === "~") {
+          combinator = ch;
+          i = skipSpaces(text, i + 1);
+          if (i >= text.length) fail("dangling selector combinator");
+        } else {
+          combinator = " ";
+        }
+      }
+      var compound = parseCompound(text, i);
+      i = compound.next;
+      push(parts, { compound: compound.compound, combinator: parts.length ? combinator : null });
+      if (parts.length > MAX_SELECTOR_PARTS) fail("selector is too complex");
+    }
+    if (!parts.length) fail("empty selector");
+    return parts;
+  }
+  function parseSelector(selector) {
+    if (typeof selector !== "string" || !selector) fail("selector must be a non-empty string");
+    if (selector.length > MAX_SELECTOR_CHARS) fail("selector is too long");
+    var groups = [];
+    var start = 0;
+    var bracket = 0;
+    var quote = "";
+    var i = 0;
+    while (i < selector.length) {
+      var ch = slice(selector, i, i + 1);
+      if (quote) {
+        if (ch === "\\") i++;
+        else if (ch === quote) quote = "";
+      } else if (ch === "\"" || ch === "'") {
+        quote = ch;
+      } else if (ch === "\\") {
+        i++;
+      } else if (ch === "[") {
+        bracket++;
+      } else if (ch === "]") {
+        if (bracket === 0) fail("unbalanced selector bracket");
+        bracket--;
+      } else if (ch === "," && bracket === 0) {
+        push(groups, parseComplex(trim(slice(selector, start, i))));
+        start = i + 1;
+        if (groups.length > MAX_SELECTOR_GROUPS) fail("too many selector groups");
+      }
+      i++;
+    }
+    if (bracket !== 0 || quote) fail("unbalanced selector");
+    push(groups, parseComplex(trim(slice(selector, start))));
+    if (groups.length > MAX_SELECTOR_GROUPS) fail("too many selector groups");
+    return groups;
+  }
+
+  function attrValue(node, name) {
+    if (!node.attrs || !hasOwn.call(node.attrs, name)) return null;
+    return node.attrs[name];
+  }
+  function elementChildren(node) {
+    var out = [];
+    for (var i = 0; i < node.children.length; i++) {
+      if (node.children[i].tag !== "#text") push(out, node.children[i]);
+    }
+    return out;
+  }
+  function previousElementSibling(node) {
+    if (!node.parent) return null;
+    var found = false;
+    for (var i = node.parent.children.length - 1; i >= 0; i--) {
+      var child = node.parent.children[i];
+      if (found && child.tag !== "#text") return child;
+      if (child === node) found = true;
+    }
+    return null;
+  }
+  function nextElementSibling(node) {
+    if (!node.parent) return null;
+    var found = false;
+    for (var i = 0; i < node.parent.children.length; i++) {
+      var child = node.parent.children[i];
+      if (found && child.tag !== "#text") return child;
+      if (child === node) found = true;
+    }
+    return null;
+  }
+  function hasClass(value, expected) {
+    if (value === null) return false;
+    var start = -1;
+    for (var i = 0; i <= value.length; i++) {
+      var sp = i === value.length || isSpaceCode(charCode(value, i));
+      if (!sp) { if (start < 0) start = i; continue; }
+      if (start >= 0) {
+        if (slice(value, start, i) === expected) return true;
+        start = -1;
+      }
+    }
+    return false;
+  }
+  function matchAttr(value, selector) {
+    if (value === null) return false;
+    var expected = selector.value === null ? "" : selector.value;
+    var actual = selector.insensitive ? lower(value) : value;
+    var want = selector.insensitive ? lower(expected) : expected;
+    if (!selector.op) return true;
+    if (selector.op === "=") return actual === want;
+    if (selector.op === "~=") return indexOf(" " + actual + " ", " " + want + " ", 0) >= 0;
+    if (selector.op === "|=") return actual === want || slice(actual, 0, want.length + 1) === want + "-";
+    if (selector.op === "^=") return want !== "" && slice(actual, 0, want.length) === want;
+    if (selector.op === "$=") return want !== "" && slice(actual, actual.length - want.length) === want;
+    if (selector.op === "*=") return want !== "" && indexOf(actual, want, 0) >= 0;
+    return false;
+  }
+  function matchesCompound(node, compound) {
+    if (node.tag === "#text" || node.tag === "#document") return false;
+    if (compound.tag && compound.tag !== "*" && node.tag !== compound.tag) return false;
+    if (compound.id !== null && attrValue(node, "id") !== compound.id) return false;
+    if (compound.classes.length) {
+      var cls = attrValue(node, "class");
+      for (var i = 0; i < compound.classes.length; i++) {
+        if (!hasClass(cls, compound.classes[i])) return false;
+      }
+    }
+    for (var ai = 0; ai < compound.attrs.length; ai++) {
+      var selector = compound.attrs[ai];
+      if (!matchAttr(attrValue(node, selector.name), selector)) return false;
+    }
+    for (var pi = 0; pi < compound.pseudos.length; pi++) {
+      var pseudo = compound.pseudos[pi];
+      if (pseudo.name === "first-child") {
+        if (previousElementSibling(node)) return false;
+      } else if (pseudo.name === "last-child") {
+        if (nextElementSibling(node)) return false;
+      } else if (pseudo.name === "empty") {
+        var children = elementChildren(node);
+        if (children.length) return false;
+        for (var ti = 0; ti < node.children.length; ti++) {
+          if (node.children[ti].tag === "#text" && trim(node.children[ti].textValue)) return false;
+        }
+      } else if (pseudo.name === "nth-child") {
+        var siblings = elementChildren(node.parent);
+        var position = 0;
+        for (var si = 0; si < siblings.length; si++) {
+          if (siblings[si] === node) { position = si + 1; break; }
+        }
+        if (!position) return false;
+        if (pseudo.parity === 1 && position % 2 !== 1) return false;
+        if (pseudo.parity === 0 && position % 2 !== 0) return false;
+        if (pseudo.parity === null && position !== pseudo.exact) return false;
+      } else if (pseudo.name === "not") {
+        if (matchesCompound(node, pseudo.compound)) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  function matchesComplex(node, parts, index) {
+    if (!matchesCompound(node, parts[index].compound)) return false;
+    if (index === 0) return true;
+    var combinator = parts[index].combinator;
+    if (combinator === ">") {
+      var parent = node.parent;
+      return parent !== null && parent.tag !== "#document" && matchesComplex(parent, parts, index - 1);
+    }
+    if (combinator === " ") {
+      var ancestor = node.parent;
+      while (ancestor !== null && ancestor.tag !== "#document") {
+        if (matchesComplex(ancestor, parts, index - 1)) return true;
+        ancestor = ancestor.parent;
+      }
+      return false;
+    }
+    if (combinator === "+") {
+      var prev = previousElementSibling(node);
+      return prev !== null && matchesComplex(prev, parts, index - 1);
+    }
+    if (combinator === "~") {
+      var sibling = previousElementSibling(node);
+      while (sibling !== null) {
+        if (matchesComplex(sibling, parts, index - 1)) return true;
+        sibling = previousElementSibling(sibling);
+      }
+      return false;
+    }
+    return false;
+  }
+  function query(root, selector, firstOnly) {
+    var groups = parseSelector(selector);
+    var results = [];
+    var stack = [];
+    for (var ci = root.children.length - 1; ci >= 0; ci--) push(stack, root.children[ci]);
+    while (stack.length) {
+      var node = arrayPop.call(stack);
+      if (node.tag !== "#text") {
+        var matched = false;
+        for (var gi = 0; gi < groups.length; gi++) {
+          if (matchesComplex(node, groups[gi], groups[gi].length - 1)) { matched = true; break; }
+        }
+        if (matched) {
+          push(results, node);
+          if (firstOnly) return results;
+        }
+      }
+      for (var chi = node.children.length - 1; chi >= 0; chi--) push(stack, node.children[chi]);
+    }
+    return results;
+  }
+  function collectText(node, directOnly, out) {
+    if (node.tag === "#text") {
+      if (!node.hiddenText) push(out, node.textValue || "");
+      return;
+    }
+    for (var i = 0; i < node.children.length; i++) {
+      var child = node.children[i];
+      if (child.tag === "#text") {
+        if (!child.hiddenText) push(out, child.textValue || "");
+      } else if (!directOnly) {
+        collectText(child, false, out);
+      }
+    }
+  }
+  function normalizedText(node, directOnly) {
+    var parts = [];
+    collectText(node, directOnly, parts);
+    var text = strReplace.call(arrayJoin.call(parts, ""), WHITESPACE_RE, " ");
+    return trim(text);
+  }
+  function escapeText(text) {
+    return strReplace.call(strReplace.call(strReplace.call(StringCtor(text), /&/g, "&amp;"), /</g, "&lt;"), />/g, "&gt;");
+  }
+  function escapeAttr(text) {
+    return strReplace.call(strReplace.call(strReplace.call(StringCtor(text), /&/g, "&amp;"), /\"/g, "&quot;"), /</g, "&lt;");
+  }
+  function serializeNode(node) {
+    if (node.tag === "#text") return node.hiddenText ? "" : escapeText(node.textValue || "");
+    if (node.tag === "#document") return serializeChildren(node);
+    var attrs = "";
+    if (node.attrs) {
+      for (var key in node.attrs) {
+        if (!hasOwn.call(node.attrs, key)) continue;
+        attrs += " " + key + "=\"" + escapeAttr(node.attrs[key]) + "\"";
+      }
+    }
+    if (VOID_TAGS[node.tag]) return "<" + node.tag + attrs + ">";
+    return "<" + node.tag + attrs + ">" + serializeChildren(node) + "</" + node.tag + ">";
+  }
+  function serializeChildren(node) {
+    var out = "";
+    for (var i = 0; i < node.children.length; i++) out += serializeNode(node.children[i]);
+    return out;
+  }
+
+  function HtmlNode(node) {
+    this._node = node;
+  }
+  defineProperty(HtmlNode.prototype, "tag", {
+    get: function () { return this._node.tag; },
+    enumerable: true
+  });
+  HtmlNode.prototype.select = function (selector) {
+    var nodes = query(this._node, selector, false);
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) push(out, new HtmlNode(nodes[i]));
+    return out;
+  };
+  HtmlNode.prototype.first = function (selector) {
+    var nodes = query(this._node, selector, true);
+    return nodes.length ? new HtmlNode(nodes[0]) : null;
+  };
+  HtmlNode.prototype.text = function () {
+    return normalizedText(this._node, false);
+  };
+  HtmlNode.prototype.ownText = function () {
+    return normalizedText(this._node, true);
+  };
+  HtmlNode.prototype.attr = function (name) {
+    if (typeof name !== "string") return null;
+    return attrValue(this._node, lower(name));
+  };
+  HtmlNode.prototype.attrs = function () {
+    var out = create(null);
+    if (!this._node.attrs) return out;
+    for (var key in this._node.attrs) {
+      if (hasOwn.call(this._node.attrs, key)) out[key] = this._node.attrs[key];
+    }
+    return out;
+  };
+  HtmlNode.prototype.parent = function () {
+    return this._node.parent === null ? null : new HtmlNode(this._node.parent);
+  };
+  HtmlNode.prototype.children = function () {
+    var nodes = elementChildren(this._node);
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) push(out, new HtmlNode(nodes[i]));
+    return out;
+  };
+  HtmlNode.prototype.html = function () {
+    return serializeChildren(this._node);
+  };
+  HtmlNode.prototype.outerHtml = function () {
+    return serializeNode(this._node);
+  };
+
+  function unsupportedEndpointUrl() {
+    throw new PluginError("UNSUPPORTED", "当前没有已选择的站点线路");
+  }
+  return {
+    PluginError: PluginError,
+    parseHtml: parseHtml,
+    endpoint: objectFreeze({ current: null, url: unsupportedEndpointUrl })
+  };
+})()
+`;
 
 const GUARD_SOURCE = String.raw`(function () {
   "use strict";
@@ -1431,6 +2268,7 @@ class HppExecution {
   private disposed = false;
   private guardHandle: QuickJSHandle | undefined;
   private inspectHandle: QuickJSHandle | undefined;
+  private hostApiHandle: QuickJSHandle | undefined;
 
   constructor(module: QuickJSWASMModule, limits: HppRuntimeLimits, http: HppHttpHandler | undefined) {
     this.limits = limits;
@@ -1599,25 +2437,29 @@ class HppExecution {
     }
   }
 
-  private readGuestError(handle: QuickJSHandle): { name: string; message: string } {
+  private readGuestError(handle: QuickJSHandle): { name: string; message: string; code: string } {
     let name = "Error";
     let message = "";
+    let code = "";
     try {
       const type = this.context.typeof(handle);
       if (type === "string") {
         message = this.context.getString(handle).slice(0, 1000);
-        return { name, message };
+        return { name, message, code };
       }
-      if (type !== "object") return { name, message: String(this.context.dump(handle)).slice(0, 1000) };
+      if (type !== "object") return { name, message: String(this.context.dump(handle)).slice(0, 1000), code };
       let nameHandle: QuickJSHandle | undefined;
       let messageHandle: QuickJSHandle | undefined;
+      let codeHandle: QuickJSHandle | undefined;
       try {
         nameHandle = this.context.getProp(handle, "name");
         messageHandle = this.context.getProp(handle, "message");
+        codeHandle = this.context.getProp(handle, "code");
         name = this.readGuestString(nameHandle, 120) || name;
         message = this.readGuestString(messageHandle, 1000);
+        code = this.readGuestString(codeHandle, 64);
       } finally {
-        for (const temp of [nameHandle, messageHandle]) {
+        for (const temp of [nameHandle, messageHandle, codeHandle]) {
           if (!temp || !temp.alive) continue;
           try { temp.dispose(); } catch { /* best effort */ }
         }
@@ -1625,7 +2467,7 @@ class HppExecution {
     } catch {
       // A hostile thrown Proxy can fail while being inspected; use the generic fallback.
     }
-    return { name, message };
+    return { name, message, code };
   }
 
   private guestError(handle: QuickJSHandle): HppRuntimeError {
@@ -1635,7 +2477,7 @@ class HppExecution {
       this.timedOut = true;
       return runtimeError("hpp_timeout", "HPP execution timed out");
     }
-    const { name, message } = this.readGuestError(handle);
+    const { name, message, code } = this.readGuestError(handle);
     if (this.timedOut) return runtimeError("hpp_timeout", "HPP execution timed out");
     if (message === "interrupted" || (name === "InternalError" && /interrupted/i.test(message))) {
       this.timedOut = true;
@@ -1649,6 +2491,10 @@ class HppExecution {
     }
     if (/could not load module|import\(\).*not supported|dynamic import/i.test(message)) {
       return runtimeError("hpp_invalid_module", "HPP modules cannot import external files");
+    }
+    if (name === "PluginError") {
+      const safeCode = /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : "INTERNAL";
+      return runtimeError("hpp_plugin_error", `${safeCode}: ${message || "plugin error"}`.slice(0, 500));
     }
     const httpMatch = /^HPP_HTTP:([a-z0-9_]+):([\s\S]*)$/.exec(message);
     if (httpMatch) return runtimeError(httpMatch[1], httpMatch[2].slice(0, 500));
@@ -1886,7 +2732,7 @@ class HppExecution {
           });
           const fetchPromise = Promise.resolve().then(() => this.httpHandler!(request, { signal: activeController.signal }));
           const rawResponse = await Promise.race([fetchPromise, timeoutPromise]);
-          const normalized = await normalizeHttpResponse(rawResponse, request.responseType, this.limits);
+          const normalized = await normalizeHttpResponse(rawResponse, request.responseType, request.maxResponseBytes);
           this.httpResponseBytes += normalized.byteLength;
           if (this.httpResponseBytes > this.limits.maxRunHttpResponseBytes) {
             throw runtimeError("hpp_response_budget_exceeded", "Cumulative HTTP response byte budget exceeded");
@@ -1914,11 +2760,28 @@ class HppExecution {
   private allowInsecureHttp = false;
 
   private buildHg(): QuickJSHandle {
+    if (!this.hostApiHandle) throw runtimeError("hpp_internal_error", "missing host API handle");
     const hg = this.track(this.context.newObject());
     const http = this.track(this.context.newObject());
     const fetch = this.track(this.context.newFunction("fetch", this.createBridgeFunction()));
     this.context.defineProp(http, "fetch", { value: fetch, enumerable: true, configurable: false });
+
+    const html = this.track(this.context.newObject());
+    const parseHtml = this.track(this.context.getProp(this.hostApiHandle, "parseHtml"));
+    this.context.defineProp(html, "parse", { value: parseHtml, enumerable: true, configurable: false });
+    const pluginError = this.track(this.context.getProp(this.hostApiHandle, "PluginError"));
+    const endpoint = this.track(this.context.getProp(this.hostApiHandle, "endpoint"));
+    const log = this.track(this.context.newObject());
+    const noop = this.track(this.context.newFunction("noop", () => this.context.undefined));
+    for (const level of ["debug", "info", "warn", "error"]) {
+      this.context.defineProp(log, level, { value: noop, enumerable: true, configurable: false });
+    }
+
     this.context.defineProp(hg, "http", { value: http, enumerable: true, configurable: false });
+    this.context.defineProp(hg, "html", { value: html, enumerable: true, configurable: false });
+    this.context.defineProp(hg, "endpoint", { value: endpoint, enumerable: true, configurable: false });
+    this.context.defineProp(hg, "log", { value: log, enumerable: true, configurable: false });
+    this.context.defineProp(hg, "PluginError", { value: pluginError, enumerable: true, configurable: false });
     return hg;
   }
 
@@ -1966,6 +2829,7 @@ class HppExecution {
     try {
       this.guardHandle = this.evalGuest(GUARD_SOURCE, "hpp-guard.js", "global");
       this.inspectHandle = this.evalGuest(INSPECT_PLUGIN_SOURCE, "hpp-plugin-inspect.js", "global");
+      this.hostApiHandle = this.evalGuest(HOST_API_SOURCE, "hpp-host-api.js", "global");
 
       const moduleNs = this.evalGuest(code, "hpp-plugin.js", "module");
       const moduleState = this.inspectPromise(moduleNs);
@@ -2136,9 +3000,10 @@ class HppExecution {
 /**
  * Controlled browser-side HPP entrypoint.
  *
- * `http` is a host callback (never guest code). The plugin receives only
- * `hg.http.fetch`, whose requests and responses are filtered before crossing
- * the bridge. `options` is optional and exists for tests/embedding limits.
+ * `http` is a host callback (never guest code). Plugin HTTP requests and
+ * responses are filtered before crossing the bridge, and HTML parsing stays
+ * inside the disposable QuickJS context without script execution or network
+ * loads. `options` is optional and exists for tests/embedding limits.
  */
 export async function runHpp(
   code: string,

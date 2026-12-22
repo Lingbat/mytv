@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import v8 from "node:v8";
 import vm from "node:vm";
+import { readHppRuntimeMeta } from "../../src/worker/lib/hpp-meta";
 import {
   HPP_HTTP_ALLOWED_REQUEST_HEADERS,
   HppRuntimeError,
@@ -140,6 +141,251 @@ export default function (hg) {
       servers: [{ id: "default", label: "默认" }],
       subtitles: [{ url: "https://cdn.example.test/sub.vtt", format: "vtt", language: "zh" }],
     });
+  });
+
+  it("admits and runs an ordinary static-constant arrow-factory sample through HTML, PluginError and HTTP hints", async () => {
+    const source = `export const meta = {
+  id: "anime1.source",
+  name: "Anime1",
+  version: "1.1.0",
+  protocol: 1,
+  kind: "source",
+  description: "reviewed static compatibility fixture",
+  mature: false,
+  linkDomains: ["api.example.test"],
+  timeouts: { read: 25, playback: 30 },
+};
+const BASE = "https://api.example.test";
+const POST_RE = /\\/item\\/(\\d+)/;
+const TABS = ["latest"];
+export default async hg => {
+  const origin = hg.endpoint && hg.endpoint.current ? hg.endpoint.current.url : BASE;
+  const fail = (code, message) => { throw new hg.PluginError(code, message); };
+  const fetchPage = async (path, ctx) => {
+    const res = await hg.http.fetch({
+      url: origin + path,
+      responseType: "text",
+      timeoutMs: 15000,
+      retry: 1,
+      maxBytes: 4096,
+      cache: { ttlSec: 120, staleIfErrorSec: 600 },
+      signal: ctx && ctx.signal,
+    });
+    if (!res.ok) fail("UPSTREAM_ERROR", "HTTP " + res.status);
+    hg.log.warn("fetched", path);
+    return hg.html.parse(String(res.data));
+  };
+  return {
+    search: {
+      async search(params, ctx) {
+        const doc = await fetchPage("/search?q=" + encodeURIComponent(params.query), ctx);
+        const items = [];
+        for (const article of doc.select("article")) {
+          const head = article.first("h2.entry-title") || article.first("h1.entry-title");
+          const link = article.select("a[href]").find(a => String(a.attr("href")).match(POST_RE));
+          const title = String(head && head.text()).trim();
+          const match = link && String(link.attr("href")).match(POST_RE);
+          if (title && match) items.push({ id: match[1], title, type: "series" });
+        }
+        return { items, next: null, total: TABS.length };
+      },
+    },
+    media: {
+      async getDetail(params, ctx) {
+        const doc = await fetchPage("/detail/" + params.id, ctx);
+        const title = doc.first("h1.title").text();
+        const episodes = doc.select("ul.episodes li a").map((node, i) => ({
+          id: String(node.attr("data-id")),
+          index: i + 1,
+          label: node.text(),
+        }));
+        if (!episodes.length) fail("CONTENT_LOCKED", "no episodes");
+        return { id: params.id, title, type: "series", playlists: [{ id: "main", label: "集數", episodes }] };
+      },
+      async resolvePlayback(params, ctx) {
+        const doc = await fetchPage("/play/" + params.episodeId, ctx);
+        const holder = doc.first("[data-apireq]");
+        if (!holder) fail("CONTENT_LOCKED", "no ticket");
+        const href = String(holder.attr("data-apireq"));
+        return { streams: [{ url: BASE + "/media/" + encodeURIComponent(href) + ".mp4", kind: "media", format: "progressive", label: "MP4" }] };
+      },
+    },
+  };
+};`;
+    expect(readHppRuntimeMeta(source)).toMatchObject({
+      id: "anime1.source",
+      version: "1.1.0",
+      mature: false,
+    });
+
+    const requests: HppHttpRequest[] = [];
+    const http: HppHttpHandler = async request => {
+      requests.push(request);
+      if (request.url.startsWith("https://api.example.test/search")) {
+        return {
+          status: 200,
+          headers: { "content-type": "text/html" },
+          body: `<html><body><script>globalThis.__hppScriptRan = true;</script><article><h2 class="entry-title">  测试 &amp; 动漫 </h2><a href="https://anime1.me/item/42">详情</a></article></body></html>`,
+        };
+      }
+      if (request.url === "https://api.example.test/detail/42") {
+        return {
+          status: 200,
+          body: `<h1 class="title">测试 &amp; 动漫</h1><ul class="episodes"><li><a data-id="ep-1" href="/play/ep-1">第 1 集</a></li><li><a data-id="ep-2" href="/play/ep-2">第 2 集</a></li></ul>`,
+        };
+      }
+      if (request.url === "https://api.example.test/play/ep-1") {
+        return { status: 200, body: `<div data-apireq="ticket%2F1"></div>` };
+      }
+      throw new Error("unexpected test URL: " + request.url);
+    };
+
+    await expect(runHpp(source, "probe")).resolves.toMatchObject({
+      meta: { id: "anime1.source", mature: false, kind: "source" },
+      capabilities: {
+        search: { search: true },
+        media: { getDetail: true, resolvePlayback: true },
+      },
+    });
+    await expect(runHpp(source, "search.search", { query: "测试" }, http)).resolves.toEqual({
+      items: [{ id: "42", title: "测试 & 动漫", type: "series" }],
+      next: null,
+      total: 1,
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      url: "https://api.example.test/search?q=%E6%B5%8B%E8%AF%95",
+      method: "GET",
+      responseType: "text",
+      timeoutMs: 5000,
+      maxResponseBytes: 4096,
+    });
+    expect(Object.keys(requests[0].headers)).toEqual([]);
+
+    await expect(runHpp(source, "media.getDetail", { id: "42" }, http)).resolves.toEqual({
+      id: "42",
+      title: "测试 & 动漫",
+      type: "series",
+      playlists: [{
+        id: "main",
+        label: "集數",
+        episodes: [
+          { id: "ep-1", index: 1, label: "第 1 集" },
+          { id: "ep-2", index: 2, label: "第 2 集" },
+        ],
+      }],
+    });
+    await expect(runHpp(source, "media.resolvePlayback", { mediaId: "42", episodeId: "ep-1" }, http)).resolves.toEqual({
+      streams: [{
+        kind: "media",
+        url: "https://api.example.test/media/ticket%252F1.mp4",
+        format: "progressive",
+        label: "MP4",
+      }],
+    });
+    expect(requests).toHaveLength(3);
+  });
+
+  it("provides bounded read-only HTML queries without executing scripts", async () => {
+    const source = `${META}
+export default hg => ({
+      search: {
+        async search() {
+          const html = '<div id="root" class="a b"><section class="item"><a href="/1" data-x="a&amp;b" title="T">One <span>Two</span></a></section><section class="item"><a href="/2">Three</a></section><p>Hello <br> World</p><script>globalThis.__hppScriptRan = true;</script></div>';
+          const doc = hg.html.parse(html);
+          const first = doc.first("a");
+          const block = hg.html.parse("<p>a<div>b</div>c</p><ul><li>1<li>2<li>3<li>4</ul>");
+          return {
+            items: [
+              { id: "block", title: [block.first("p").text(), block.select("p div").length, block.select("li:nth-child(2)").map(n=>n.text()).join(""), block.select("li:nth-child(odd)").length].join("|") },
+              { id: "selectors", title: [doc.select("#root .item > a").length, doc.select("a[data-x^=a]").length, doc.select(".item, p").length].join(",") },
+              { id: "text", title: [first.attr("data-x"), first.text(), first.parent().tag, first.parent().children().length, doc.first("p").ownText()].join("|") },
+              { id: "attrs", title: Object.keys(first.attrs()).sort().join(",") },
+              { id: "script", title: [doc.select("script").length, doc.first("script").text(), typeof globalThis.__hppScriptRan].join(",") },
+            ],
+            next: null,
+          };
+        },
+      },
+    });`;
+    await expect(runHpp(source, "search.search", { query: "x" })).resolves.toEqual({
+      items: [
+        { id: "block", title: "a|0|2|2" },
+        { id: "selectors", title: "2,1,3" },
+        { id: "text", title: "a&b|One Two|section|1|Hello World" },
+        { id: "attrs", title: "data-x,href,title" },
+        { id: "script", title: "1,,undefined" },
+      ],
+      next: null,
+    });
+
+    const invalidSelector = `${META}
+export default hg => ({
+      search: {
+        search() {
+          const doc = hg.html.parse("<a href=\\"/1\\">x</a>");
+          doc.select("a[");
+          return { items: [] };
+        },
+      },
+    });`;
+    await expect(runHpp(invalidSelector, "search.search", { query: "x" }))
+      .rejects.toMatchObject({ code: "hpp_plugin_error", message: expect.stringContaining("INVALID_ARGUMENT") });
+  });
+
+  it("maps PluginError codes, keeps endpoint reads read-only, and validates compatible HTTP hints", async () => {
+    const pluginError = `${META}
+export default hg => ({
+      search: { search() { throw new hg.PluginError("CONTENT_LOCKED", "暂不可播放"); } },
+    });`;
+    await expect(runHpp(pluginError, "search.search", { query: "x" }))
+      .rejects.toMatchObject({ code: "hpp_plugin_error", message: "CONTENT_LOCKED: 暂不可播放" });
+
+    const endpointRead = `${META}
+export default hg => ({
+      search: {
+        search() {
+          if (hg.endpoint.current !== null) throw new hg.PluginError("INTERNAL", "unexpected endpoint");
+          if (typeof hg.endpoint.url !== "function") throw new hg.PluginError("INTERNAL", "missing endpoint.url");
+          return { items: [{ id: "ok", title: "read-only" }] };
+        },
+      },
+    });`;
+    await expect(runHpp(endpointRead, "search.search", { query: "x" }))
+      .resolves.toMatchObject({ items: [{ id: "ok", title: "read-only" }] });
+
+    const endpointUnsupported = `${META}
+export default hg => ({
+      search: { search() { hg.endpoint.url("/x"); return { items: [] }; } },
+    });`;
+    await expect(runHpp(endpointUnsupported, "search.search", { query: "x" }))
+      .rejects.toMatchObject({ code: "hpp_plugin_error", message: expect.stringContaining("UNSUPPORTED") });
+
+    const narrowed = asyncSearchPlugin(`
+      await hg.http.fetch({ url: "https://api.example.test/small", responseType: "text", maxBytes: 64, retry: 2, cache: { ttlSec: 60 } });
+      return { items: [] };
+    `);
+    await expect(runHpp(narrowed, "search.search", { query: "x" }, async () => ({ status: 200, body: "x".repeat(65) })))
+      .rejects.toMatchObject({ code: "hpp_http_response_too_large" });
+
+    let calls = 0;
+    const acceptedHints = asyncSearchPlugin(`
+      await hg.http.fetch({ url: "https://api.example.test/ok", responseType: "text", retry: 2, cache: { ttlSec: 60, staleIfErrorSec: 120 } });
+      return { items: [] };
+    `);
+    await expect(runHpp(acceptedHints, "search.search", { query: "x" }, async () => {
+      calls += 1;
+      return { status: 200, body: "ok" };
+    })).resolves.toEqual({ items: [] });
+    expect(calls).toBe(1);
+
+    for (const hint of ['retry: 3', 'cache: "bad"', 'maxBytes: 0', 'maxBytes: 99999999']) {
+      const invalidHint = asyncSearchPlugin(
+        `await hg.http.fetch({ url: "https://api.example.test/hint", responseType: "text", ${hint} }); return { items: [] };`,
+      );
+      await expect(runHpp(invalidHint, "search.search", { query: "x" }, async () => ({ status: 200, body: "ok" })))
+        .rejects.toMatchObject({ code: expect.stringMatching(/^hpp_http_(?:invalid_request|option_not_allowed)$/) });
+    }
   });
 
   it("rejects invalid meta, module exports, factories, imports, and top-level await", async () => {

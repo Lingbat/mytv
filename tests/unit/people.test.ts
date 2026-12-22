@@ -302,7 +302,7 @@ describe('people module · static safety contract', () => {
 describe('vod.js · actor search wiring', () => {
   it('imports createPeopleView and constructs the controller after the VOD skeleton is mounted', () => {
     expect(vodSource).toContain("import {createPeopleView} from './people.js';");
-    const appendAt = vodSource.indexOf("root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,body);");
+    const appendAt = vodSource.indexOf("root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,privacyHost,body);");
     const createAt = vodSource.indexOf('const peopleView=createPeopleView({');
     const paintAt = vodSource.indexOf('function paintTmdb(');
     expect(appendAt).toBeGreaterThan(-1);

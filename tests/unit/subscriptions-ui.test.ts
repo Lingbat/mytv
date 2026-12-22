@@ -1002,3 +1002,149 @@ describe("saved subscription UI", () => {
     expect(routes).toContain("return json({ results });");
   });
 });
+
+describe("订阅快照中的 TVBox 能力与阻塞提示", () => {
+  it("展示 TVBox JS Spider / Type 4 能力，禁止勾选检测或填入，并保留只读边界", async () => {
+    const summary = makeSummary({ count: 3 });
+    const detail = makeDetail({
+      inspection: makeInspection({
+        entries: [
+          {
+            kind: "cms",
+            name: "可检测 CMS",
+            url: "https://cms.example/api.php/provide/vod/",
+            reason: "MacCMS JSON 候选，尚未验证搜索和播放",
+            capability: { runtime: "maccms", label: "MacCMS", supported: true, host: "mytv" },
+          },
+          {
+            kind: "unsupported",
+            name: "JS Spider 站",
+            url: "",
+            reason: "需要外部运行器：csp_ 是 Spider 入口标识，顶层 spider 指向 JavaScript 文件",
+            capability: {
+              runtime: "tvbox-js",
+              label: "TVBox JS Spider",
+              supported: false,
+              host: "external",
+              blocker: "当前 MyTV 宿主仅提供 HPP 1 隔离 Worker，未提供 TVBox JS Spider 的 rule、req、pdfh 等宿主接口。",
+            },
+          },
+          {
+            kind: "unsupported",
+            name: "Type 4 站",
+            url: "",
+            reason: "需要外部运行器：type: 4 声明为远程 Spider/站点类型",
+            capability: {
+              runtime: "tvbox-type4",
+              label: "TVBox Type 4",
+              supported: false,
+              host: "external",
+              blocker: "当前 MyTV 宿主未实现 TVBox Type 4 远程 Spider 协议。",
+            },
+          },
+        ],
+        warnings: [],
+      }),
+    });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_1": () => detail,
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+
+    const text = ui.card()!.textContent;
+    expect(text).toContain("TVBox JS Spider");
+    expect(text).toContain("TVBox Type 4");
+    expect(text).toContain("当前宿主不可运行");
+    expect(text).toContain("另有 2 个条目运行受阻");
+    expect(text).toContain("不执行外部代码");
+    expect(text).toContain("HPP 1 隔离 Worker");
+    expect(checkboxesIn(ui.card()!).map(box => box.getAttribute("data-entry-index"))).toEqual(["0"]);
+    expect(buttonByText(ui.card()!, "填入点播表单")).toBeTruthy();
+    expect(buttonByText(ui.card()!, "填入插件表单")).toBeUndefined();
+    expect(buttonByText(ui.card()!, "填入直播表单")).toBeUndefined();
+    const chips = findAll(ui.card()!, node => node.className.split(/\s+/).includes("chip"));
+    expect(chips.filter(node => node.textContent === "需要外部运行器")).toHaveLength(2);
+  });
+});
+
+describe("Type 4 MacCMS 与 JS rule 静态 CMS 手动检测", () => {
+  it("两类候选可手动选择检测，展开快照或点击填入不会自动执行检测", async () => {
+    const summary = makeSummary({ count: 3 });
+    let checkCalls = 0;
+    const detail = makeDetail({
+      inspection: makeInspection({
+        entries: [
+          {
+            kind: "cms",
+            name: "Type 4 MacCMS",
+            url: "https://cms.example/api.php/provide/vod/",
+            reason: "Type 4 声明的 MacCMS JSON 候选，已按现有接口规则校验，尚未验证搜索和播放",
+            capability: { runtime: "maccms", label: "MacCMS", supported: true, host: "mytv" },
+          },
+          {
+            kind: "cms",
+            name: "静态 CMS 候选 1",
+            url: "https://static.example/api.php/provide/vod/",
+            reason: "TVBox JS rule 静态声明的 MacCMS JSON 地址，未执行脚本；须手动确认后再检测",
+            capability: { runtime: "maccms", label: "MacCMS", supported: true, host: "mytv" },
+            manualConfirmation: true,
+          },
+          {
+            kind: "unsupported",
+            name: "JS Spider 站",
+            url: "",
+            reason: "需要外部运行器：csp_ 是 Spider 入口标识",
+            capability: {
+              runtime: "tvbox-js",
+              label: "TVBox JS Spider",
+              supported: false,
+              host: "external",
+              blocker: "当前 MyTV 的隔离代码宿主只支持 HPP 1 单文件插件。",
+            },
+          },
+        ],
+        warnings: [],
+      }),
+    });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_1": () => detail,
+      "POST /api/admin/subscriptions/sub_1/check": options => {
+        checkCalls += 1;
+        expect(options.body).toEqual({ indices: [1], keyword: "手动样本" });
+        return {
+          results: [{
+            name: "静态 CMS 候选 1",
+            status: "warning",
+            message: "手动确认后已检测；未执行脚本",
+          }],
+        };
+      },
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+    expect(checkCalls).toBe(0);
+    expect(ui.card()!.textContent).toContain("Type 4 声明的 MacCMS JSON 候选");
+    expect(ui.card()!.textContent).toContain("需手动确认检测");
+    expect(ui.card()!.textContent).toContain("TVBox JS rule 静态提取的 MacCMS 候选");
+    expect(checkboxesIn(ui.card()!).map(box => box.getAttribute("data-entry-index"))).toEqual(["0", "1"]);
+
+    const manualBox = checkboxesIn(ui.card()!).find(box => box.getAttribute("data-entry-index") === "1")!;
+    manualBox.checked = true;
+    manualBox.dispatchEvent(new Event("change"));
+    const keyword = findById(ui.card()!, "subscription-check-keyword")!;
+    keyword.value = "手动样本";
+    keyword.dispatchEvent(new Event("input"));
+    findById(ui.card()!, "subscription-check-submit")!.dispatchEvent(new Event("click"));
+    await settle();
+
+    expect(checkCalls).toBe(1);
+    expect(findById(ui.card()!, "subscription-check-results")!.textContent).toContain("手动确认后已检测");
+  });
+});

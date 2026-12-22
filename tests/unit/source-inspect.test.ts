@@ -5,6 +5,7 @@ import { normalizeCatalogUrl } from "../../src/worker/lib/vod-registry";
 
 const base = "https://repo.example/final/index.json?session=abc";
 const api = "https://cms.example/api.php/provide/vod/";
+const type4Api = "https://type4.example/api.php/provide/vod/";
 const inspect = (value: unknown, address?: string) => inspectSource(JSON.stringify(value), address);
 
 describe("static subscription inspection", () => {
@@ -17,7 +18,8 @@ describe("static subscription inspection", () => {
         { type: 1, api: api + "?at=xml" },
         { type: 3, api: "csp_Demo" },
         { type: 1, api: "https://cms.example/site.js" },
-        { type: 4, api },
+        { name: "type4-cms", type: 4, api: type4Api },
+        { name: "type4-blocked", type: 4, api: "https://cms.example/remote" },
         { type: 1, api: "https://cms.example/unknown" },
         { type: 1, api: "/provide/vod/at/json/" },
       ],
@@ -25,8 +27,8 @@ describe("static subscription inspection", () => {
     }, base);
     expect(result.format).toBe("tvbox");
     expect(result.entries.map(e => e.kind)).toEqual([
-      "cms", "unsupported", "cms", "unsupported", "unsupported", "unsupported",
-      "unsupported", "cms", "live", "unsupported",
+      "cms", "unsupported", "cms", "unsupported", "unsupported", "cms",
+      "unsupported", "unsupported", "cms", "live", "unsupported",
     ]);
     expect(result.entries[0]).toMatchObject({ name: "main", url: api });
     expect(result.entries[1].reason).toContain("XML");
@@ -35,9 +37,14 @@ describe("static subscription inspection", () => {
       reason: expect.stringContaining("XML"),
     });
     expect(result.entries[3].reason).toContain("Spider");
-    expect(result.entries[5].reason).toContain("type: 4");
-    expect(result.entries[5].reason).toContain("需要外部运行器");
-    expect(result.entries[8]).toMatchObject({ name: "电视", url: "https://repo.example/final/channels.m3u" });
+    expect(result.entries[5]).toMatchObject({
+      name: "type4-cms", kind: "cms", url: type4Api,
+      reason: expect.stringContaining("Type 4"),
+      capability: { runtime: "maccms", supported: true, host: "mytv" },
+    });
+    expect(result.entries[6].reason).toContain("type: 4");
+    expect(result.entries[6].reason).toContain("需要外部运行器");
+    expect(result.entries[9]).toMatchObject({ name: "电视", url: "https://repo.example/final/channels.m3u" });
     expect(result.warnings[0]).toContain("1 个重复");
   });
 
@@ -303,4 +310,173 @@ describe("HPP files and indexes", () => {
     expect(() => inspect(Array(501).fill(row))).toThrow(/500/);
     expect(() => inspect([{ file: "movie.mp4" }])).toThrow(/订阅结构/);
   });
+});
+
+describe("TVBox JS Spider 与 Type 4 能力判定", () => {
+  it("按顶层 spider 和站点声明标注能力，并隐藏依赖地址与私有后缀", () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("unexpected fetch");
+    });
+    try {
+      const result = inspect({
+        name: "自有 TVBox 能力样本",
+        spider: "https://private.example/spider.js;md5;private-hash",
+        sites: [
+          { name: "JS 引用站", type: 3, api: "csp_SelfSample", ext: "private-ext" },
+          { name: "Type 4 JS", type: 4, api: "https://private.example/site.js?token=private-token" },
+          { name: "Type 4 引用", type: "4", api: "csp_RemoteSample" },
+          { name: "Type 4 未知入口", type: 4, api: "https://cms.example/remote" },
+        ],
+      });
+      expect(result.format).toBe("tvbox");
+      expect(result.entries).toHaveLength(5);
+      expect(result.entries[0]).toMatchObject({
+        kind: "unsupported",
+        name: "Spider 运行器",
+        capability: { runtime: "tvbox-js", label: "TVBox JS Spider", supported: false, host: "external" },
+      });
+      expect(result.entries[0].capability?.blocker).toContain("HPP 1");
+      expect(result.entries[0].capability?.blocker).toContain("rule");
+      expect(result.entries[1].capability).toMatchObject({
+        runtime: "tvbox-js", label: "TVBox JS Spider", supported: false, host: "external",
+      });
+      expect(result.entries[1].reason).toContain("csp_");
+      expect(result.entries[1].reason).toContain("顶层 spider 指向 JavaScript");
+      expect(result.entries[2].capability).toMatchObject({
+        runtime: "tvbox-type4", label: "TVBox Type 4", supported: false, host: "external",
+      });
+      expect(result.entries[2].capability?.blocker).toContain("TVBox JS Spider");
+      expect(result.entries[2].reason).toContain("type: 4");
+      expect(result.entries[3].capability?.runtime).toBe("tvbox-type4");
+      expect(result.entries[4].capability?.runtime).toBe("tvbox-type4");
+      expect(result.entries.every(entry => entry.kind === "unsupported" && entry.url === "")).toBe(true);
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain("private.example");
+      expect(serialized).not.toContain("private-hash");
+      expect(serialized).not.toContain("private-token");
+      expect(serialized).not.toContain("private-ext");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("引用顶层 JAR 时，csp_ 站点按 JAR 能力阻塞", () => {
+    const result = inspect({
+      spider: "https://private.example/spider.jar;md5;private-hash",
+      sites: [
+        { name: "JAR 引用站", type: 3, api: "csp_SelfSample" },
+      ],
+    });
+    expect(result.entries[0].capability).toMatchObject({
+      runtime: "tvbox-jar", label: "TVBox JAR Spider", supported: false, host: "external",
+    });
+    expect(result.entries[1].capability).toMatchObject({ runtime: "tvbox-jar" });
+    expect(result.entries[1].reason).toContain("csp_");
+    expect(result.entries[1].reason).toContain(".jar");
+  });
+
+  it("Type 4 仅在显式通过 HTTPS MacCMS 校验时进入候选，否则保持 Type 4 阻塞", () => {
+    const xmlInput = api + "at/xml/?ac=list&token=private-token";
+    const result = inspect({
+      sites: [
+        { name: "Type4 JSON", type: 4, api: api + "?ac=detail&token=private-token" },
+        { name: "Type4 XML", type: "4", api: xmlInput },
+        { name: "Type4 HTTP", type: 4, api: "http://cms.example/api.php/provide/vod/" },
+        { name: "Type4 port", type: 4, api: "https://cms.example:8443/api.php/provide/vod/" },
+        { name: "Type4 private", type: 4, api: "https://127.0.0.1/api.php/provide/vod/" },
+        { name: "Type4 other", type: 4, api: "https://cms.example/vod/remote" },
+      ],
+    });
+    expect(result.entries.map(entry => entry.kind)).toEqual([
+      "cms", "cms", "unsupported", "unsupported", "unsupported", "unsupported",
+    ]);
+    expect(result.entries[0]).toMatchObject({
+      url: api,
+      reason: expect.stringMatching(/Type 4.*MacCMS JSON/),
+      capability: { runtime: "maccms", supported: true, host: "mytv" },
+    });
+    expect(result.entries[1]).toMatchObject({
+      url: api + "at/xml/",
+      reason: expect.stringMatching(/Type 4.*MacCMS XML/),
+      capability: { runtime: "maccms", supported: true, host: "mytv" },
+    });
+    for (const entry of result.entries.slice(2)) {
+      expect(entry.kind).toBe("unsupported");
+      expect(entry.url).toBe("");
+      expect(entry.capability).toMatchObject({ runtime: "tvbox-type4", supported: false, host: "external" });
+    }
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("private-token");
+    expect(serialized).not.toContain("127.0.0.1");
+  });
+
+  it("静态识别自有 TVBox JS rule 并提取静态 CMS 候选，不求值且须手动确认", () => {
+    const marker = "__MYTV_SELF_TVBOX_JS_EXECUTED__";
+    const store = globalThis as unknown as Record<string, unknown>;
+    delete store[marker];
+    const sample = [
+      "/* 自有样本，不使用外部仓库 */",
+      "globalThis.rule = {",
+      "  title: '自有 TVBox JS 样本',",
+      "  host: 'https://cms.example',",
+      "  url: '/api.php/provide/vod/?ac=detail&token=private-token',",
+      "  ext: {",
+      "    xmlApi: 'https://xml.example/api.php/provide/vod/at/xml/?token=private-token',",
+      "    notCms: 'https://other.example/index.php/vod/show/id/1.html',",
+      "    computed: `https://${'bad.example'}/api.php/provide/vod/`,",
+      "  },",
+      "  一级: 'body a&&Text&&href',",
+      "  二级: '*',",
+      "  搜索: '*',",
+      "};",
+      `globalThis.${marker} = true;`,
+      "throw new Error('must never execute');",
+    ].join("\n");
+    try {
+      const result = inspectSource(sample, "https://sample.invalid/spider.js");
+      expect(result.format).toBe("tvbox");
+      expect(result.name).toBe("TVBox JS Spider");
+      expect(result.entries).toHaveLength(3);
+      expect(result.entries[0]).toMatchObject({
+        kind: "unsupported",
+        name: "自有 TVBox JS 样本",
+        url: "",
+        capability: { runtime: "tvbox-js", label: "TVBox JS Spider", supported: false, host: "external" },
+      });
+      expect(result.entries[0].reason).toContain("rule");
+      expect(result.entries[0].reason).toContain("主页面");
+      expect(result.entries[1]).toMatchObject({
+        kind: "cms",
+        url: "https://cms.example/api.php/provide/vod/",
+        capability: { runtime: "maccms", supported: true, host: "mytv" },
+        manualConfirmation: true,
+      });
+      expect(result.entries[1].reason).toContain("手动确认");
+      expect(result.entries[2]).toMatchObject({
+        kind: "cms",
+        url: "https://xml.example/api.php/provide/vod/at/xml/",
+        manualConfirmation: true,
+      });
+      expect(result.entries[2].reason).toContain("MacCMS XML");
+      expect(result.warnings.join(" ")).toContain("2 个 MacCMS");
+      expect(result.warnings.join(" ")).toContain("手动确认");
+      expect(store[marker]).toBeUndefined();
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain("sample.invalid");
+      expect(serialized).not.toContain("must never execute");
+      expect(serialized).not.toContain("private-token");
+      expect(serialized).not.toContain("other.example");
+      expect(serialized).not.toContain("bad.example");
+    } finally {
+      delete store[marker];
+    }
+  });
+});
+
+it.each(["export default", "module.exports ="])("静态识别 %s 导出的 TVBox 对象", prefix => {
+  const result = inspectSource(prefix + " { title: '测试', host: 'https://cms.example', searchUrl: '/api.php/provide/vod/' }");
+  expect(result.format).toBe("tvbox");
+  expect(result.entries[0].capability).toMatchObject({ runtime: "tvbox-js", supported: false });
+  expect(result.entries[1]).toMatchObject({ kind: "cms", manualConfirmation: true });
 });

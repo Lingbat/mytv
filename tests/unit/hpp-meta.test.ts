@@ -234,6 +234,77 @@ describe("readHppRuntimeMeta strict module admission", () => {
     expect(readHppRuntimeMeta(semicolonless)).toMatchObject({ id: "demo", version: "0.0.0", mature: false });
   });
 
+  it("accepts ordinary static constants, regex constants, and block-body arrow factories", () => {
+    const source = `const SITE = "https://anime1.me";
+const API = 'https://v.anime1.me/api';
+const LIST_JSON = \`https://anime1.me/animelist.json\`;
+const POST_RE = /anime1\\.me\\/(\\d+)/i;
+const SEASONS = ['冬', '春', '夏', '秋'];
+export const meta = {
+  id: 'anime1.source',
+  name: 'Anime1',
+  version: '1.1.0',
+  protocol: 1,
+  kind: 'source',
+  description: '静态普通样本结构',
+  mature: false,
+  linkDomains: ['anime1.me', 'v.anime1.me'],
+  defaultHeaders: { 'User-Agent': 'fixture', 'Accept-Language': 'zh-TW' },
+  timeouts: { read: 25, playback: 30 },
+};
+const OPTIONS = { nested: [true, false, null, -2.5], pattern: /x+/gi };
+export default async hg => {
+  const inert = "meta.mature = true";
+  const re = /meta|eval/;
+  hg.log.warn("fixture", inert, re.source);
+  return {
+    search: { search() { return { items: [] }; } },
+    media: {
+      getDetail() { return { id: "1", title: "Demo", playlists: [{ id: "main", episodes: [] }] }; },
+      resolvePlayback() { return { streams: [] }; },
+    },
+  };
+};`;
+    expect(readHppRuntimeMeta(source)).toEqual({
+      id: "anime1.source",
+      name: "Anime1",
+      version: "1.1.0",
+      protocol: 1,
+      mature: false,
+    });
+  });
+
+  it.each([
+    ["function call initializer", 'const SITE = buildSite();'],
+    ["identifier initializer", 'const SITE = baseUrl;'],
+    ["binary expression initializer", 'const SITE = base + "/api";'],
+    ["function initializer", 'const helper = (value) => value;'],
+    ["mutable binding", 'let SITE = "https://example.test";'],
+    ["dynamic template", 'const SITE = `https://${host}/api`;'],
+    ["duplicate constant", 'const SITE = "a"; const SITE = "b";'],
+    ["meta alias", 'const leaked = meta;'],
+    ["invalid regex flags", 'const PATTERN = /x/gg;'],
+    ["unterminated regex", 'const PATTERN = /x;'],
+  ])("rejects non-static or ambiguous top-level constant: %s", (_label, declaration) => {
+    const moduleSource = `export const meta = {
+      id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false
+    };
+    ${declaration}
+    export default hg => { return { search: { search() { return { items: [] }; } } }; };`;
+    expect(() => readHppRuntimeMeta(moduleSource)).toThrow(HttpError);
+  });
+
+  it.each([
+    ["expression arrow", 'export default (hg) => hg;'],
+    ["async expression arrow", 'export default async hg => makePlugin(hg);'],
+  ])("rejects arrow factories without an audited block body: %s", (_label, factory) => {
+    const moduleSource = `export const meta = {
+      id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false
+    };
+    ${factory}`;
+    expect(() => readHppRuntimeMeta(moduleSource)).toThrow(HttpError);
+  });
+
   it.each([
     ["uppercase id", 'id: "Demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false'],
     ["leading hyphen id", 'id: "-demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false'],

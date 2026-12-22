@@ -100,6 +100,71 @@ export function createVodPicker(h, api, onChange) {
     status,
     retry);
 
+  // Keep the native picker as a fallback for standalone consumers.
+  let plugins = [], trigger, menu, reload;
+  function enhance() {
+    const field = select.parentNode;
+    if (!field || trigger) return;
+    select.hidden = true;
+    trigger = h('button',{type:'button',class:'vod-picker-select','aria-expanded':'false',
+      on:{click:()=>toggle(menu.hidden)}});
+    menu = h('div',{class:'source-menu',hidden:true});
+    field.replaceWith(h('div',{class:'vod-picker-field'},'片源',trigger,menu));
+    element.addEventListener('keydown',event=>{
+      if(event.key==='Escape'){toggle(false);trigger.focus();return;}
+      const step = {ArrowDown:1,ArrowUp:-1}[event.key];
+      if(!step)return;
+      event.preventDefault();
+      toggle(true);
+      const buttons=[...menu.querySelectorAll('.source-option button:first-child')];
+      const index=buttons.indexOf(event.target);
+      buttons[index<0?(step>0?0:buttons.length-1):(index+step+buttons.length)%buttons.length]?.focus();
+    });
+    element.addEventListener('focusout',event=>{
+      if(!element.contains(event.relatedTarget)) toggle(false);
+    });
+    draw();
+  }
+  function toggle(open){
+    menu.hidden=!open;
+    trigger.setAttribute('aria-expanded',String(open));
+  }
+  function draw(){
+    if(!trigger)return;
+    const entries=[];
+    function add(id,name,info){
+      if(selected===id) trigger.textContent=name+' ▾';
+      const choose=h('button',{type:'button','aria-pressed':String(id===selected),on:{click:()=>{
+        toggle(false);trigger.focus();
+        if(selected===id && !id.startsWith('hpp:'))return;
+        selected=id;
+        select.value=id;
+        draw();
+        onChange(id);
+      }}},name);
+      const hint=h('span',{class:'source-info'},info);
+      const more=h('button',{type:'button','aria-label':name+' 的信息',on:{click:()=>more.focus()}},'ⓘ');
+      entries.push(h('div',{class:'source-option'},choose,more,hint));
+    }
+    add('','全部片源','聚合普通片源，不调用插件');
+    for(const group of SOURCE_GROUPS){
+      const list=rows.filter(r=>r.builtin===group.builtin);
+      if(list.length) entries.push(h('strong',{},group.label));
+      for(const r of list)add(r.id,r.name,group.label+' · '+r.id);
+    }
+    if(plugins.length) entries.push(h('strong',{},'HPP 插件'));
+    for(const p of plugins)add('hpp:'+p.id,p.name,'HPP 1 · 普通 · 已启用 · '+p.pluginId+' · v'+p.version);
+    if(reload) entries.push(h('button',{type:'button',class:'vod-picker-retry',on:{click:reload}},'插件列表加载失败，重试'));
+    menu.replaceChildren(...entries);
+  }
+  function setPlugins(list,retryLoad){
+    if(destroyed)return;
+    reload=retryLoad;
+    plugins=list;
+    enhance();
+    draw();
+  }
+
   function showStatus(message = '', error = false) {
     status.textContent = message;
     status.hidden = !message;
@@ -114,7 +179,7 @@ export function createVodPicker(h, api, onChange) {
   }
 
   function renderOptions() {
-    if (selected && !known.has(selected)) selected = ALL_SOURCES;
+    if (selected && !selected.startsWith('hpp:') && !known.has(selected)) selected = ALL_SOURCES;
     const options = [
       h('option', { value: ALL_SOURCES, selected: selected === ALL_SOURCES }, '全部片源'),
     ];
@@ -129,6 +194,7 @@ export function createVodPicker(h, api, onChange) {
     }
     select.replaceChildren(...options);
     select.value = selected;
+    draw();
   }
 
   function handleSelection() {
@@ -154,7 +220,7 @@ export function createVodPicker(h, api, onChange) {
       const nextRows = normalizeSources(payload);
       rows = nextRows;
       known = new Set(rows.map(row => row.id));
-      if (selected && !known.has(selected)) selected = ALL_SOURCES;
+
       renderOptions();
       element.dataset.state = 'ready';
       setBusy(false);
@@ -191,7 +257,7 @@ export function createVodPicker(h, api, onChange) {
   }
 
   void load();
-  return { element, reset, destroy };
+  return { element, reset, destroy, setPlugins };
 }
 
 /**

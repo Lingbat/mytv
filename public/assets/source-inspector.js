@@ -59,6 +59,22 @@ function ratingLabel(value) {
   return RATINGS[ratingOf(value)];
 }
 
+function capabilityOf(entry) {
+  const value = entry && entry.capability;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.label !== 'string' || !value.label.trim() || typeof value.supported !== 'boolean') return null;
+  const capability = {
+    runtime: typeof value.runtime === 'string' ? value.runtime : 'unknown',
+    label: value.label.trim().slice(0, 80),
+    supported: value.supported,
+    host: typeof value.host === 'string' ? value.host : 'none',
+  };
+  if (typeof value.blocker === 'string' && value.blocker.trim()) {
+    capability.blocker = value.blocker.trim().slice(0, 500);
+  }
+  return capability;
+}
+
 /** Fill the dynamic VOD form without granting any host or enabling a source. */
 export function fillVodCandidate(root, candidate = {}) {
   const find = id => root && typeof root.querySelector === 'function' ? root.querySelector('#' + id) : null;
@@ -123,11 +139,26 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
       for (const [key, button] of buttons) button.setAttribute('aria-pressed', String(key === kind));
       const visible = data.entries.filter(entry => !kind || entry.kind === kind);
       rows.replaceChildren(...visible.map(entry => {
+        const capability = capabilityOf(entry);
         const details = [entry.id, hostOf(entry.url), entry.reason].filter(Boolean).join(' · ');
         const info = h('div', { class: 'inspection-info' },
           h('strong', {}, entry.name),
           h('p', { class: 'field-hint' }, details));
+        if (capability && capability.supported === false && capability.blocker
+          && !details.includes(capability.blocker)) {
+          info.append(h('p', { class: 'field-hint' }, '阻塞原因：' + capability.blocker));
+        }
         const flags = [];
+        if (capability) {
+          flags.push(h('span', { class: 'badge badge-muted' }, capability.label));
+          if (!capability.supported) {
+            flags.push(h('span', { class: 'badge is-off' },
+              capability.host === 'external' ? '当前宿主不可运行' : '当前不可用'));
+          }
+        }
+        if (entry.manualConfirmation === true) {
+          flags.push(h('span', { class: 'badge badge-muted' }, '需手动确认检测'));
+        }
         if (entry.mature === true) {
           flags.push(h('span', { class: 'badge is-off' }, '成人标记'));
         }
@@ -137,9 +168,10 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
         }
         if (flags.length) info.append(h('div', { class: 'preview-chips' }, ...flags));
 
-        const chipLabel = entry.kind === 'unsupported'
-          && typeof entry.reason === 'string'
-          && entry.reason.includes('需要外部运行器')
+        const externalBlocked = entry.kind === 'unsupported'
+          && ((typeof entry.reason === 'string' && entry.reason.includes('需要外部运行器'))
+            || (capability && capability.supported === false && capability.host === 'external'));
+        const chipLabel = externalBlocked
           ? '需要外部运行器'
           : (LABELS[entry.kind] || LABELS.unsupported);
         const row = h('div', { class: 'inspection-row' },
@@ -187,9 +219,18 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
     show('');
     const hasLive = data.entries.some(entry => entry.kind === 'live');
     const hasCms = data.entries.some(entry => entry.kind === 'cms');
+    const hasManualCandidates = data.entries.some(entry => entry.manualConfirmation === true);
+    const hasBlocked = data.entries.some(entry => {
+      const capability = capabilityOf(entry);
+      return (capability && capability.supported === false)
+        || (entry.kind === 'unsupported' && typeof entry.reason === 'string'
+          && entry.reason.includes('需要外部运行器'));
+    });
     const note = '只读预览：不执行插件脚本，不安装或保存。仅检查格式，未测试播放'
       + (hasLive ? '；直播源填入后仍需预览并确认保存。' : '。')
-      + (hasCms ? ' 点播候选可填入下方表单，仍须检测并手动确认媒体主机。' : '');
+      + (hasCms ? ' 点播候选可填入下方表单，仍须检测并手动确认媒体主机。' : '')
+      + (hasManualCandidates ? ' 静态提取的 CMS 地址仅作候选，须由管理员手动确认后检测。' : '')
+      + (hasBlocked ? ' 运行受阻条目仅展示能力与阻塞原因，主页面不会执行外部代码。' : '');
     result.replaceChildren(
       h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, data.name),
         h('span', { class: 'badge badge-muted' }, FORMATS[data.format])),

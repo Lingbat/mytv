@@ -536,22 +536,24 @@ function renderRoute() {
     document.title = '点播 · MyTV';
     const main = h('main', {class:'cinema',id:'main-content'});
     appRoot.replaceChildren(renderTopbar('vod'), main);
-    const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync);
+    const catalog = {};
+    const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync,catalog);
     const hppRoot = h('section', {class:'hpp-center hpp-vod-entry',id:'hpp-vod-panel'});
     const hppPlayerRoot = h('section', {class:'hpp-vod-player',id:'hpp-vod-player',hidden:true});
     const picker = main.querySelector('.vod-source-picker');
-    if (picker) picker.before(hppRoot, hppPlayerRoot);
+    if (picker) (main.querySelector('.vtabs') || picker).after(hppPlayerRoot, hppRoot);
     else main.append(hppRoot, hppPlayerRoot);
     const hppPlayer = createHppVodPlayer(hppPlayerRoot, h);
     const privateZone = main.querySelector('.vprivate');
     const hideHpp = () => {
-      hppRoot.hidden = Boolean(privateZone && !privateZone.hidden);
+      hppRoot.hidden = !catalog.active || Boolean(privateZone && !privateZone.hidden);
       if (hppRoot.hidden) {
         const panel = hppRoot.querySelector('details');
         if (panel) panel.open = false;
         hppPlayer.destroy();
       }
     };
+    catalog.update = hideHpp;
     const privateObserver = new MutationObserver(hideHpp);
     if (privateZone) privateObserver.observe(privateZone,{attributes:true,attributeFilter:['hidden']});
     hideHpp();
@@ -564,6 +566,7 @@ function renderRoute() {
     void loadHppCenterModule().then(({mountHppCatalog}) => {
       if (hppDisposed || !hppRoot.isConnected) return;
       hppCatalogCleanup = mountHppCatalog(hppRoot, {
+        catalog,
         h,
         apiRequest,
         onSessionReset: () => hppPlayer.destroy(),
@@ -571,8 +574,7 @@ function renderRoute() {
       });
     }).catch(() => {
       if (!hppDisposed && hppRoot.isConnected) {
-        hppRoot.replaceChildren(h('p', {class:'form-error',role:'alert'},
-          'HPP 插件中心暂时无法加载，请刷新页面后重试。'));
+        catalog.setPlugins([], () => location.reload());
       }
     });
     viewCleanup = () => {

@@ -84,7 +84,11 @@ function findAll(root: FakeNode, predicate: (node: FakeNode) => boolean): FakeNo
   return matches;
 }
 
-function createInspector(apiRequest: ReturnType<typeof vi.fn>, fillLive = vi.fn(() => "")) {
+function createInspector(
+  apiRequest: ReturnType<typeof vi.fn>,
+  fillLive = vi.fn(() => ""),
+  fillVod = vi.fn(() => ""),
+) {
   const fields: Record<string, FakeNode> = {
     form: new FakeNode("form"),
     input: new FakeNode("textarea"),
@@ -101,7 +105,7 @@ function createInspector(apiRequest: ReturnType<typeof vi.fn>, fillLive = vi.fn(
     isConnected: true,
     querySelector: (selector: string) => fields[selector.slice("#inspect-".length)] || null,
   };
-  mountSourceInspector(root, { h: fakeH, apiRequest, fillLive });
+  mountSourceInspector(root, { h: fakeH, apiRequest, fillLive, fillVod });
   return {
     root,
     form: fields.form,
@@ -111,6 +115,7 @@ function createInspector(apiRequest: ReturnType<typeof vi.fn>, fillLive = vi.fn(
     error: fields.error,
     result: fields.result,
     panel: fields.panel,
+    fillVod,
   };
 }
 
@@ -296,5 +301,113 @@ describe("admin source inspector", () => {
     expect(findAll(ui.result, node =>
       node.tagName === "BUTTON" && node.textContent === "查看插件")).toHaveLength(0);
     expect(ui.back.hidden).toBe(true);
+  });
+});
+
+describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
+  it("展示 TVBox JS / Type 4 能力标签与阻塞原因，不提供填入或执行入口", async () => {
+    const apiRequest = vi.fn().mockResolvedValue({
+      format: "tvbox",
+      name: "TVBox 能力样本",
+      entries: [
+        {
+          kind: "unsupported",
+          name: "JS 引用站",
+          url: "",
+          reason: "需要外部运行器：csp_ 是 Spider 入口标识，顶层 spider 指向 JavaScript 文件",
+          capability: {
+            runtime: "tvbox-js",
+            label: "TVBox JS Spider",
+            supported: false,
+            host: "external",
+            blocker: "当前 MyTV 的隔离代码宿主只支持 HPP 1 单文件插件，未提供 TVBox JS Spider 的 rule、req、pdfh 等宿主接口，不能直接运行该 Spider。",
+          },
+        },
+        {
+          kind: "unsupported",
+          name: "Type 4 站点",
+          url: "",
+          reason: "需要外部运行器：type: 4 声明为远程 Spider/站点类型",
+          capability: {
+            runtime: "tvbox-type4",
+            label: "TVBox Type 4",
+            supported: false,
+            host: "external",
+            blocker: "当前 MyTV 宿主未实现 TVBox Type 4 远程 Spider 协议，也没有 TVBox JS Spider 宿主接口，不能运行该入口。",
+          },
+        },
+      ],
+      warnings: ["单个 TVBox JS Spider 仅展示静态能力与阻塞原因，主页面不会执行外部代码"],
+    });
+    const ui = createInspector(apiRequest);
+    ui.input.value = JSON.stringify({ sites: [{ type: 4, api: "csp_SelfSample" }] });
+    ui.form.dispatchEvent(new Event("submit"));
+    await settle();
+
+    expect(ui.result.textContent).toContain("TVBox JS Spider");
+    expect(ui.result.textContent).toContain("TVBox Type 4");
+    expect(ui.result.textContent).toContain("当前宿主不可运行");
+    expect(ui.result.textContent).toContain("HPP 1 单文件插件");
+    expect(ui.result.textContent).toContain("主页面不会执行外部代码");
+    expect(findAll(ui.result, node => node.className.split(/\s+/).includes("chip"))
+      .map(node => node.textContent)).toContain("需要外部运行器");
+    expect(findAll(ui.result, node =>
+      node.tagName === "BUTTON"
+      && ["填入点播表单", "填入直播表单", "填入插件表单"].includes(node.textContent))).toEqual([]);
+    expect(findAll(ui.result, node => node.tagName === "SCRIPT" || node.tagName === "IMG")).toEqual([]);
+
+    const inspectorSource = readFileSync("public/assets/source-inspector.js", "utf8");
+    const subscriptionsSource = readFileSync("public/assets/subscriptions.js", "utf8");
+    for (const source of [inspectorSource, subscriptionsSource]) {
+      expect(source).not.toMatch(/\beval\s*\(|new\s+Function\s*\(|\bimport\s*\(/);
+    }
+  });
+
+  it("JS rule 提取的静态 CMS 候选只展示手动确认入口，不自动检测", async () => {
+    const cmsUrl = "https://cms.example/api.php/provide/vod/";
+    const apiRequest = vi.fn().mockResolvedValue({
+      format: "tvbox",
+      name: "TVBox JS Spider",
+      entries: [
+        {
+          kind: "unsupported",
+          name: "自有 JS Spider",
+          url: "",
+          reason: "需要外部运行器：已静态识别为 TVBox JS Spider 的 rule 声明",
+          capability: {
+            runtime: "tvbox-js",
+            label: "TVBox JS Spider",
+            supported: false,
+            host: "external",
+            blocker: "当前 MyTV 的隔离代码宿主只支持 HPP 1 单文件插件。",
+          },
+        },
+        {
+          kind: "cms",
+          name: "静态 CMS 候选 1",
+          url: cmsUrl,
+          reason: "TVBox JS rule 静态声明的 MacCMS JSON 地址，未执行脚本；须手动确认后再检测",
+          capability: { runtime: "maccms", label: "MacCMS", supported: true, host: "mytv" },
+          manualConfirmation: true,
+        },
+      ],
+      warnings: ["静态提取到 1 个 MacCMS 候选，须手动确认后检测；主页面不会执行外部代码"],
+    });
+    const ui = createInspector(apiRequest);
+    ui.input.value = "var rule = { host: 'https://cms.example', url: '/api.php/provide/vod/' };";
+    ui.form.dispatchEvent(new Event("submit"));
+    await settle();
+
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(ui.result.textContent).toContain("需手动确认检测");
+    expect(ui.result.textContent).toContain("静态提取的 CMS 地址仅作候选，须由管理员手动确认后检测");
+    expect(ui.result.textContent).toContain("须手动确认后再检测");
+    const fillButton = findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === "填入点播表单")[0];
+    expect(fillButton).toBeTruthy();
+    fillButton.dispatchEvent(new Event("click"));
+    await settle();
+    expect(ui.fillVod).toHaveBeenCalledWith({ name: "静态 CMS 候选 1", url: cmsUrl });
+    expect(apiRequest).toHaveBeenCalledTimes(1);
   });
 });

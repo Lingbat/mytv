@@ -547,9 +547,11 @@ function normalizedPrivateList(payload) {
  * The module never uses normal VOD history/favorites/search/sync/remote/health/TMDB/prefetch.
  */
 export function mountPrivateVod(options = {}) {
-  const {root, container, h, api, normalNodes = []} = options;
+  const {root, container, toggleContainer = null, h, api, normalNodes = []} = options;
   if (!root || typeof root.append !== 'function') throw new TypeError('mountPrivateVod 需要点播页容器');
   if (!container || typeof container.append !== 'function') throw new TypeError('mountPrivateVod 需要隐私入口容器');
+  const toggleHost = toggleContainer || container;
+  if (!toggleHost || typeof toggleHost.append !== 'function') throw new TypeError('mountPrivateVod 需要隐私开关容器');
   if (typeof h !== 'function') throw new TypeError('mountPrivateVod 需要 DOM 创建函数');
   if (typeof api !== 'function') throw new TypeError('mountPrivateVod 需要请求接口');
 
@@ -566,7 +568,9 @@ export function mountPrivateVod(options = {}) {
   let state = normalizePrivacyStatus(null);
   let stateLoaded = false;
   let statusError = '';
-  let detailsOpen = false;
+  let dialogEl = null;
+  let dialogFocusEl = null;
+  let pinInputEl = null;
   let expiryTimer = null;
   let statusEpoch = 0;
   let statusController = null;
@@ -593,6 +597,7 @@ export function mountPrivateVod(options = {}) {
   let searchInput = null;
   let messageEl = null;
   let contentEl = null;
+  let zoneTitleEl = null;
   let activeVideo = null;
   let activeStatusEl = null;
   let activeEnhancerDispose = null;
@@ -602,53 +607,84 @@ export function mountPrivateVod(options = {}) {
   let mediaListenerCleanups = [];
   const privateImages = new Set();
 
+  const entryButton = h('button', {
+    type: 'button',
+    class: 'vprivacy-entry',
+    role: 'switch',
+    'aria-checked': 'false',
+    'aria-label': '隐私模式',
+    'aria-controls': 'vprivacy-zone',
+    'aria-describedby': 'vprivacy-status',
+    'aria-busy': 'true',
+    title: '正在读取隐私状态…',
+    on: {click: () => togglePrivacy()},
+  },
+  h('span', {class: 'vprivacy-switch-icon', 'aria-hidden': 'true'},
+    h('span', {class: 'vprivacy-switch-shackle'})),
+  h('span', {class: 'vprivacy-entry-label'}, '隐私'),
+  h('span', {class: 'vprivacy-switch-track', 'aria-hidden': 'true'},
+    h('span', {class: 'vprivacy-switch-knob'})));
   const statusText = h('span', {
+    id: 'vprivacy-status',
     class: 'vprivacy-status',
     role: 'status',
     'aria-live': 'polite',
   }, '正在读取隐私状态…');
-  const entryButton = h('button', {
-    type: 'button',
-    class: 'vprivacy-entry',
-    'aria-expanded': 'false',
-    'aria-controls': 'privacy-details',
-    on: {click: () => toggleDetails()},
-  }, '内容与隐私');
-  const details = h('div', {
-    class: 'vprivacy-panel',
-    id: 'privacy-details',
-    hidden: true,
-  });
-  const bar = h('section', {
-    class: 'vprivacy',
-    'aria-label': '内容与隐私',
-  }, h('div', {class: 'vprivacy-summary'}, entryButton, statusText), details);
+  const bar = h('div', {class: 'vprivacy-switch'}, entryButton, statusText);
   const zone = h('section', {
+    id: 'vprivacy-zone',
     class: 'vprivate',
     'aria-label': '隐私专区',
     hidden: true,
   });
 
-  container.append(bar, zone);
+  if (toggleHost === container) {
+    container.append(bar, zone);
+  } else {
+    toggleHost.append(bar);
+    container.append(zone);
+  }
 
   function isAuthorized(now = Date.now()) {
     return isPrivacyStatusValid(state, now);
   }
 
   function updateStatusText() {
+    let message = '';
     if (!stateLoaded) {
-      statusText.textContent = statusError ? '隐私状态暂不可用' : '正在读取隐私状态…';
-      return;
+      message = statusError ? '隐私状态暂不可用' : '正在读取隐私状态…';
+    } else if (!state.pinSet) {
+      message = '未设置 PIN · 已锁定';
+    } else if (isAuthorized()) {
+      message = privateActive
+        ? '已设置 PIN · 隐私模式已开启 · 剩余 ' + formatPrivacyRemaining(state.expiresAt - Date.now())
+        : '已设置 PIN · 授权已解锁 · 点击进入隐私专区';
+    } else {
+      message = state.unlocked ? '已设置 PIN · 已锁定 · 授权已到期' : '已设置 PIN · 已锁定';
     }
-    if (!state.pinSet) {
-      statusText.textContent = '未设置 PIN · 已锁定';
-      return;
+    statusText.textContent = message;
+    updateEntryState();
+  }
+
+  function updateEntryTitle() {
+    if (!stateLoaded) {
+      entryButton.title = statusError ? '隐私状态暂不可用，点击重试' : '正在读取隐私状态…';
+    } else if (!state.pinSet) {
+      entryButton.title = '尚未设置隐私 PIN';
+    } else if (privateActive && isAuthorized()) {
+      entryButton.title = '关闭隐私模式并立即锁定 · 剩余 ' + formatPrivacyRemaining(state.expiresAt - Date.now());
+    } else if (isAuthorized()) {
+      entryButton.title = '进入隐私专区';
+    } else {
+      entryButton.title = '开启隐私模式';
     }
-    if (isAuthorized()) {
-      statusText.textContent = '已设置 PIN · 已解锁 · 剩余 ' + formatPrivacyRemaining(state.expiresAt - Date.now());
-      return;
-    }
-    statusText.textContent = state.unlocked ? '已设置 PIN · 已锁定 · 授权已到期' : '已设置 PIN · 已锁定';
+  }
+
+  function updateEntryState() {
+    entryButton.setAttribute('aria-checked', String(privateActive));
+    if (stateLoaded) entryButton.removeAttribute('aria-busy');
+    else entryButton.setAttribute('aria-busy', 'true');
+    updateEntryTitle();
   }
 
   function updateExpiryTimer() {
@@ -663,12 +699,8 @@ export function mountPrivateVod(options = {}) {
         lock({notify: false, broadcast: true, reason: 'idle'});
         return;
       }
-      updateStatusText();
+      updateEntryTitle();
     }, 1000);
-  }
-
-  function replaceDetails(...children) {
-    details.replaceChildren(...children);
   }
 
   function errorNode() {
@@ -697,58 +729,149 @@ export function mountPrivateVod(options = {}) {
     } catch { /* DOM attributes are a best-effort gate; the video marker still applies. */ }
   }
 
-  function renderBar() {
-    updateStatusText();
-    setRemoteGate();
-    if (privateActive) {
-      replaceDetails(
-        h('div', {class: 'vprivacy-copy'},
-          h('strong', {}, '隐私专区已开启'),
-          h('p', {class: 'field-hint'}, '仅浏览所选单一来源，不写入普通历史、收藏、搜索、记忆、推荐、预取、健康或同步。')),
-        h('div', {class: 'vprivacy-actions'},
-          h('button', {
-            type: 'button', class: 'btn btn-soft btn-sm',
-            on: {click: () => exitPrivate({lockSession: true, reason: 'leave'})},
-          }, '返回普通点播'),
-          h('button', {
-            type: 'button', class: 'btn btn-ghost btn-sm',
-            on: {click: () => lock({notify: true, broadcast: true, reason: 'manual'})},
-          }, '手动锁定')),
-      );
+  function focusDialogPrimary() {
+    if (!dialogEl || !dialogEl.open || !dialogFocusEl) return;
+    try { dialogFocusEl.focus?.({preventScroll: true}); } catch { /* ignore focus failures */ }
+  }
+
+  function closeDialog({restoreFocus = false, abortUnlock = true} = {}) {
+    if (abortUnlock && unlockController) {
+      try { unlockController.abort?.(); } catch { /* ignore abort failure */ }
+      unlockController = null;
+    }
+    if (pinInputEl) {
+      try { pinInputEl.value = ''; } catch { /* ignore detached input */ }
+    }
+    const current = dialogEl;
+    dialogEl = null;
+    dialogFocusEl = null;
+    pinInputEl = null;
+    if (current) {
+      try { if (current.open) current.close?.(); } catch { /* ignore close failure */ }
+      safeRemove(current);
+    }
+    if (restoreFocus && !destroyed) {
+      try { entryButton.focus?.({preventScroll: true}); } catch { /* ignore focus failures */ }
+    }
+  }
+
+  function focusableDialogNodes() {
+    if (!dialogEl || typeof dialogEl.querySelectorAll !== 'function') return [];
+    let nodes = [];
+    try { nodes = Array.from(dialogEl.querySelectorAll('button, input')); } catch { return []; }
+    return nodes.filter(node => !node.disabled && !node.hidden);
+  }
+
+  function handleDialogKeydown(event) {
+    if (!dialogEl || !event) return;
+    if (event.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      closeDialog({restoreFocus: true});
       return;
     }
-    if (isAuthorized()) {
-      replaceDetails(
-        h('div', {class: 'vprivacy-copy'},
-          h('strong', {}, '当前已解锁'),
-          h('p', {class: 'field-hint'}, '隐私专区与普通点播完全隔离；切到后台、离开或空闲到期会自动锁定。')),
-        h('div', {class: 'vprivacy-actions'},
-          h('button', {
-            type: 'button', class: 'btn btn-primary btn-sm',
-            on: {click: () => enterPrivate()},
-          }, '进入隐私专区'),
-          h('button', {
-            type: 'button', class: 'btn btn-ghost btn-sm',
-            on: {click: () => lock({notify: true, broadcast: true, reason: 'manual'})},
-          }, '手动锁定')),
-      );
-      return;
+    if (event.key !== 'Tab') return;
+    const nodes = focusableDialogNodes();
+    if (!nodes.length) return;
+    const active = doc && doc.activeElement;
+    const index = nodes.indexOf(active);
+    if (event.shiftKey) {
+      if (index <= 0) {
+        event.preventDefault?.();
+        nodes[nodes.length - 1].focus?.();
+      }
+    } else if (index < 0 || index === nodes.length - 1) {
+      event.preventDefault?.();
+      nodes[0].focus?.();
     }
+  }
+
+  function dialogCloseButton() {
+    return h('button', {
+      type: 'button',
+      class: 'vprivacy-dialog-close',
+      'aria-label': '关闭隐私解锁弹窗',
+      on: {click: () => closeDialog({restoreFocus: true})},
+    }, '×');
+  }
+
+  function renderDialogContent() {
+    if (!dialogEl) return;
+    dialogFocusEl = null;
+    pinInputEl = null;
+
     if (!stateLoaded) {
-      replaceDetails(
-        h('p', {class: 'field-hint'}, statusError
-          ? '暂时无法读取隐私状态：' + statusError
-          : '正在读取隐私状态…'),
-        h('button', {
-          type: 'button', class: 'btn btn-soft btn-sm',
-          on: {click: () => void refreshStatus()},
-        }, '重试'),
-      );
+      const retry = statusError
+        ? h('button', {
+            type: 'button', class: 'btn btn-soft btn-sm',
+            on: {click: () => void refreshStatus()},
+          }, '重试')
+        : null;
+      const cancel = h('button', {
+        type: 'button', class: 'btn btn-ghost btn-sm',
+        on: {click: () => closeDialog({restoreFocus: true})},
+      }, statusError ? '关闭' : '取消');
+      dialogEl.replaceChildren(
+        h('div', {class: 'vprivacy-dialog-form'},
+          h('div', {class: 'vprivacy-dialog-head'},
+            h('div', {},
+              h('h2', {id: 'vprivacy-dialog-title'}, '隐私专区'),
+              h('p', {id: 'vprivacy-dialog-hint', class: 'field-hint'},
+                statusError ? '暂时无法读取隐私状态：' + statusError : '正在读取隐私状态…')),
+            dialogCloseButton()),
+          h('div', {class: 'vprivacy-dialog-actions'}, retry, cancel)));
+      dialogFocusEl = retry || cancel;
+      if (dialogEl.open) focusDialogPrimary();
       return;
     }
+
     if (!state.pinSet) {
-      replaceDetails(h('p', {class: 'field-hint'},
-        '尚未设置隐私 PIN，请管理员在来源管理 → 点播源 → 内容与隐私中设置。'));
+      const close = h('button', {
+        type: 'button', class: 'btn btn-primary btn-sm',
+        on: {click: () => closeDialog({restoreFocus: true})},
+      }, '知道了');
+      dialogEl.replaceChildren(
+        h('div', {class: 'vprivacy-dialog-form'},
+          h('div', {class: 'vprivacy-dialog-head'},
+            h('div', {},
+              h('h2', {id: 'vprivacy-dialog-title'}, '尚未设置隐私 PIN'),
+              h('p', {id: 'vprivacy-dialog-hint', class: 'field-hint'},
+                '请管理员在来源管理 → 点播源 → 内容与隐私中设置六位 PIN。')),
+            dialogCloseButton()),
+          h('div', {class: 'vprivacy-dialog-actions'}, close)));
+      dialogFocusEl = close;
+      if (dialogEl.open) focusDialogPrimary();
+      return;
+    }
+
+    if (isAuthorized()) {
+      const cancel = h('button', {
+        type: 'button', class: 'btn btn-ghost btn-sm',
+        on: {click: () => closeDialog({restoreFocus: true})},
+      }, '取消');
+      const enter = h('button', {
+        type: 'button', class: 'btn btn-primary btn-sm',
+        on: {click: () => {
+          closeDialog({restoreFocus: false, abortUnlock: false});
+          renderBar();
+          enterPrivate();
+        }},
+      }, '进入隐私专区');
+      const lockNow = h('button', {
+        type: 'button', class: 'btn btn-soft btn-sm',
+        on: {click: () => lock({notify: true, broadcast: true, reason: 'manual'})},
+      }, '立即锁定');
+      dialogEl.replaceChildren(
+        h('div', {class: 'vprivacy-dialog-form'},
+          h('div', {class: 'vprivacy-dialog-head'},
+            h('div', {},
+              h('h2', {id: 'vprivacy-dialog-title'}, '隐私专区已解锁'),
+              h('p', {id: 'vprivacy-dialog-hint', class: 'field-hint'},
+                '隐私授权仍然有效，可以进入隔离专区；离开、切到后台或空闲到期会自动锁定。')),
+            dialogCloseButton()),
+          h('div', {class: 'vprivacy-dialog-actions'}, cancel, lockNow, enter)));
+      dialogFocusEl = enter;
+      if (dialogEl.open) focusDialogPrimary();
       return;
     }
 
@@ -757,46 +880,124 @@ export function mountPrivateVod(options = {}) {
       class: 'vprivacy-pin',
       inputmode: 'numeric',
       pattern: '[0-9]{6}',
+      minlength: 6,
       maxlength: 6,
       autocomplete: 'off',
+      spellcheck: 'false',
+      autocapitalize: 'off',
+      enterkeyhint: 'done',
       'aria-label': '六位内容与隐私 PIN',
+      'aria-describedby': 'vprivacy-dialog-hint vprivacy-dialog-error',
       placeholder: '输入六位 PIN',
+      on: {input: () => {
+        pinInput.removeAttribute('aria-invalid');
+        showPanelError(error, '');
+      }},
     });
+    pinInputEl = pinInput;
     const unlockButton = h('button', {
       type: 'submit', class: 'btn btn-primary btn-sm',
     }, '解锁');
+    const cancelButton = h('button', {
+      type: 'button', class: 'btn btn-ghost btn-sm',
+      on: {click: () => closeDialog({restoreFocus: true})},
+    }, '取消');
     const error = errorNode();
+    error.id = 'vprivacy-dialog-error';
     const form = h('form', {
-      class: 'vprivacy-unlock',
+      class: 'vprivacy-dialog-form',
       autocomplete: 'off',
+      novalidate: true,
       on: {
         submit: event => {
           event.preventDefault();
           void handleUnlock(pinInput, unlockButton, error);
         },
       },
-    }, pinInput, unlockButton, error);
-    replaceDetails(
-      h('p', {class: 'field-hint'}, '输入六位 PIN 后才会渲染隐私专区；PIN 仅用于本次请求，不会保存到浏览器存储。'),
-      form);
+    },
+    h('div', {class: 'vprivacy-dialog-head'},
+      h('div', {},
+        h('h2', {id: 'vprivacy-dialog-title'}, '开启隐私模式'),
+        h('p', {id: 'vprivacy-dialog-hint', class: 'field-hint'},
+          '输入六位 PIN 后才会渲染隐私专区；PIN 仅用于本次请求，不会保存到浏览器存储。')),
+      dialogCloseButton()),
+    h('label', {class: 'vprivacy-dialog-field'},
+      h('span', {}, '六位 PIN'),
+      pinInput),
+    error,
+    h('div', {class: 'vprivacy-dialog-actions'}, cancelButton, unlockButton));
+    dialogEl.replaceChildren(form);
+    dialogFocusEl = pinInput;
+    if (dialogEl.open) focusDialogPrimary();
   }
 
-  function toggleDetails() {
-    detailsOpen = !detailsOpen;
-    details.hidden = !detailsOpen;
-    entryButton.setAttribute('aria-expanded', String(detailsOpen));
-    if (detailsOpen) renderBar();
+  function openDialog() {
+    if (destroyed) return;
+    if (dialogEl) {
+      renderDialogContent();
+      focusDialogPrimary();
+      return;
+    }
+    const modal = h('dialog', {
+      class: 'modal vprivacy-dialog',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'vprivacy-dialog-title',
+      'aria-describedby': 'vprivacy-dialog-hint',
+      on: {
+        cancel: event => {
+          event.preventDefault?.();
+          closeDialog({restoreFocus: true});
+        },
+        keydown: handleDialogKeydown,
+      },
+    });
+    dialogEl = modal;
+    root.append(modal);
+    renderDialogContent();
+    try {
+      if (typeof modal.showModal === 'function') modal.showModal();
+      else modal.setAttribute('open', '');
+    } catch {
+      modal.setAttribute('open', '');
+    }
+    focusDialogPrimary();
+    if (!stateLoaded && !statusController) void refreshStatus();
+  }
+
+  function togglePrivacy() {
+    if (destroyed) return;
+    if (privateActive) {
+      closeDialog({restoreFocus: false});
+      lock({notify: true, broadcast: true, reason: 'manual'});
+      return;
+    }
+    if (isAuthorized()) {
+      closeDialog({restoreFocus: false, abortUnlock: false});
+      renderBar();
+      enterPrivate();
+      return;
+    }
+    openDialog();
+  }
+
+  function renderBar() {
+    updateStatusText();
+    setRemoteGate();
+    if (dialogEl) renderDialogContent();
   }
 
   async function handleUnlock(pinInput, unlockButton, error) {
     const pin = typeof pinInput.value === 'string' ? pinInput.value.trim() : '';
     showPanelError(error, '');
     if (!validatePrivacyPin(pin)) {
+      pinInput.setAttribute('aria-invalid', 'true');
       showPanelError(error, '请输入六位数字 PIN。');
       pinInput.value = '';
       try { pinInput.focus?.(); } catch { /* ignore */ }
       return;
     }
+    pinInput.removeAttribute('aria-invalid');
     pinInput.disabled = true;
     unlockButton.disabled = true;
     unlockButton.textContent = '解锁中…';
@@ -813,11 +1014,22 @@ export function mountPrivateVod(options = {}) {
       statusError = '';
       lastTouchAt = Date.now();
       updateExpiryTimer();
-      renderBar();
-      if (isAuthorized()) enterPrivate();
+      if (isAuthorized()) {
+        closeDialog({restoreFocus: false, abortUnlock: false});
+        renderBar();
+        enterPrivate();
+      } else {
+        pinInput.disabled = false;
+        unlockButton.disabled = false;
+        unlockButton.textContent = '解锁';
+        pinInput.setAttribute('aria-invalid', 'true');
+        showPanelError(error, '解锁状态无效，请重试。');
+        try { pinInput.focus?.(); } catch { /* ignore */ }
+      }
     } catch (err) {
       pinInput.value = '';
-      if (destroyed) return;
+      if (destroyed || controller.signal.aborted) return;
+      pinInput.setAttribute('aria-invalid', 'true');
       showPanelError(error, (err && (err.status === 401 || err.status === 403))
         ? 'PIN 不正确，或当前无法解锁。'
         : ((err && err.message) || '解锁失败，请稍后重试。'));
@@ -1043,6 +1255,7 @@ export function mountPrivateVod(options = {}) {
     searchInput = null;
     messageEl = null;
     contentEl = null;
+    zoneTitleEl = null;
   }
 
   function lock(opts = {}) {
@@ -1063,6 +1276,7 @@ export function mountPrivateVod(options = {}) {
       try { unlockController.abort?.(); } catch { /* ignore */ }
       unlockController = null;
     }
+    closeDialog({restoreFocus: false, abortUnlock: false});
     if (touchController) {
       try { touchController.abort?.(); } catch { /* ignore */ }
       touchController = null;
@@ -1236,10 +1450,11 @@ export function mountPrivateVod(options = {}) {
 
     messageEl = h('p', {class: 'vprivate-status', role: 'status', 'aria-live': 'polite'}, '正在加载隐私片源…');
     contentEl = h('div', {class: 'vprivate-content'});
+    zoneTitleEl = h('h2', {tabindex: '-1'}, '隐私专区');
     zone.replaceChildren(
       h('div', {class: 'vprivate-head'},
         h('div', {},
-          h('h2', {}, '隐私专区'),
+          zoneTitleEl,
           h('p', {class: 'field-hint'}, '仅浏览当前所选的单一来源。分类、搜索、详情与播放都不会合并其他来源。'))),
       h('div', {class: 'vprivate-source'},
         h('label', {class: 'vod-picker-field'},
@@ -1565,15 +1780,11 @@ export function mountPrivateVod(options = {}) {
     zone.replaceChildren();
     const gen = rotatePrivateContext();
     buildZoneSkeleton(gen);
-    if (!detailsOpen) {
-      detailsOpen = true;
-      details.hidden = false;
-      entryButton.setAttribute('aria-expanded', 'true');
-    }
     renderBar();
     setRemoteGate();
     try { onEnterPrivate?.(); } catch { /* ignore */ }
     void loadSources(gen);
+    try { zoneTitleEl?.focus?.({preventScroll: true}); } catch { /* ignore focus failures */ }
     return true;
   }
 
@@ -1585,6 +1796,7 @@ export function mountPrivateVod(options = {}) {
     generation += 1;
     privateController?.abort?.();
     privateController = null;
+    closeDialog({restoreFocus: false, abortUnlock: false});
     clearPrivateDom();
     releaseLease(false);
     rememberNormalVisibility(false);
@@ -1707,6 +1919,7 @@ export function mountPrivateVod(options = {}) {
     bar,
     zone,
     entry: entryButton,
+    get dialog() { return dialogEl; },
     refresh: refreshStatus,
     enter: enterPrivate,
     exit: exitPrivate,
@@ -1719,7 +1932,7 @@ export function mountPrivateVod(options = {}) {
   };
 }
 
-export function mountVod(root,h,api,uid,sync){
+export function mountVod(root,h,api,uid,sync,catalog={}){
   const memory=new Map(),timerState={};
   // Global playback preferences are optional; load in the background so a slow
   // or failed request never delays the VOD page or playback.
@@ -1760,14 +1973,31 @@ export function mountVod(root,h,api,uid,sync){
   const note=text=>h('p',{class:'vnote',role:'status'},text);
   const search=h('input',{type:'search',placeholder:'搜索片名、剧名',maxlength:50,'aria-label':'搜索片名'});
   let scope='',category='';
-  const picker=createVodPicker(h,api,next=>{
+  const picker=createVodPicker(h,api,changeSource);
+  catalog.setPlugins=picker.setPlugins;
+  let listingController=new AbortController();
+  function changeSource(next){
+    listingController.abort();
+    listingController=new AbortController();
+    if(catalog.active || next.startsWith('hpp:')){
+      stop();seq++;inDetail=false;recent.hidden=true;search.value='';
+      catalog.active=next.startsWith('hpp:');
+      body.hidden=catalog.active;
+      if(peopleView.elements?.entry)peopleView.elements.entry.hidden=catalog.active;
+      catalog.update?.();
+      catalog.choose?.(catalog.active?next.slice(4):'');
+      if(catalog.active){
+        nav.replaceChildren(button('返回全部片源',()=>{picker.reset();changeSource('')}),privateView.bar);
+        return;
+      }
+    }
     scope=next;category='';memory.clear();
     go(search.value.trim()?'搜索':'推荐');
-  });
+  }
   function resetScope(){
     scope='';category='';picker.reset();memory.clear();
   }
-  const form=h('form',{class:'vsearch',on:{submit:e=>{e.preventDefault();go(search.value.trim()?'搜索':'推荐')}}},search,h('button',{type:'submit'},'搜索'));
+  const form=h('form',{class:'vsearch',on:{submit:e=>{e.preventDefault();if(catalog.active){catalog.search(search.value);return}go(search.value.trim()?'搜索':'推荐')}}},search,h('button',{type:'submit'},'搜索'));
   const nav=box('vtabs'),body=box('vbody'),recent=box('vrecent');
   function showRecent(){
     const rows=searches();
@@ -1778,12 +2008,11 @@ export function mountVod(root,h,api,uid,sync){
       button('清空搜索',()=>{if(confirm('清空当前账号的搜索历史？')){rows.forEach(r=>sync.remove(Q,r.id));showRecent()}}));
   }
   recent.hidden=true;
-  search.onfocus=showRecent;
+  search.onfocus=()=>{if(!catalog.active)showRecent()};
   root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
-  root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,body);
-  const privacySlot=box('vprivacy-slot');
-  if(recent.parentNode&&typeof recent.parentNode.insertBefore==='function')recent.parentNode.insertBefore(privacySlot,recent);else root.append(privacySlot);
+  const privacyHost=box('vprivate-host');
+  root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,privacyHost,body);
   // 演员检索是独立面板：只接管 .vhead/.vtabs/.vbody 的显隐，不调用 render()，
   // 所以关闭后原来的推荐/搜索/详情（含播放与预取）仍保持原样。
   const peopleView=createPeopleView({
@@ -1796,18 +2025,32 @@ export function mountVod(root,h,api,uid,sync){
   });
   privateView=mountPrivateVod({
     root,
-    container:privacySlot,
+    container:privacyHost,
+    toggleContainer:nav,
     h,
     api,
-    normalNodes:[form,recent,picker.element,nav,body,peopleView.elements?.entry,peopleView.elements?.panel].filter(Boolean),
+    normalNodes:[form,recent,picker.element,body,peopleView.elements?.entry,peopleView.elements?.panel].filter(Boolean),
     onEnterPrivate:()=>{
+      if(catalog.active){
+        picker.reset();
+        scope=category=query=search.value='';
+        active='推荐';page=1;sub=0;
+        catalog.active=false;
+        catalog.choose('');
+        catalog.update();
+      }
       recent.hidden=true;
       peopleView.close({restoreFocus:false,restoreScroll:false});
       stop();
       inDetail=false;
       seq++;
+      paintNav();
     },
-    onLeavePrivate:()=>{if(!closed){inDetail=false;render()}},
+    onLeavePrivate:()=>{if(!closed){
+      body.hidden=false;
+      if(peopleView.elements?.entry)peopleView.elements.entry.hidden=false;
+      inDetail=false;render();
+    }},
     onLocked:()=>{stop()},
   });
   // Drop any completed or in-flight prefetch. The prefetch uses the playing
@@ -1988,12 +2231,12 @@ export function mountVod(root,h,api,uid,sync){
       const params=new URLSearchParams({source:scope,page:pg});
       if(q)params.set('q',q);
       else if(category)params.set('category',category);
-      return api('/api/vod?'+params);
+      return api('/api/vod?'+params,{signal:listingController.signal});
     }
     const url='/api/vod?'+new URLSearchParams({cat,sub:idx,page:pg,q});
     const found=memory.get(url);
     if(found && found.until>Date.now())return found.data;
-    const data=await api(url);
+    const data=await api(url,{signal:listingController.signal});
     if(!scope&&!q&&data.list.length&&!data.partial){
       if(memory.size>=32)memory.delete(memory.keys().next().value);
       memory.set(url,{until:Date.now()+180000,data});
@@ -2128,11 +2371,33 @@ export function mountVod(root,h,api,uid,sync){
     refresh();
   }
 
-  function render(){
-    stop();inDetail=false;const id=++seq;
+  function paintNav(){
+    if(privateView?.isActive()){
+      nav.classList.add('is-private');
+      nav.replaceChildren(privateView.bar);
+      return;
+    }
+    nav.classList.remove('is-private');
     if(scope){
-      nav.replaceChildren(button('片源首页',()=>{category='';go('片源首页')},active==='片源首页'?'selected':''),
-        button('返回全部片源',()=>{resetScope();go('推荐')}));
+      const items=[button('片源首页',()=>{category='';go('片源首页')},active==='片源首页'?'selected':''),
+        button('返回全部片源',()=>{resetScope();go('推荐')})];
+      if(privateView?.bar)items.push(privateView.bar);
+      nav.replaceChildren(...items);
+      return;
+    }
+    const items=[];
+    for(const t of tabs){
+      if(t==='收藏'&&privateView?.bar)items.push(privateView.bar);
+      items.push(button(t,()=>go(t),t===active?'selected':''));
+    }
+    nav.replaceChildren(...items);
+  }
+
+  function render(){
+    if(catalog.active)return;
+    stop();inDetail=false;const id=++seq;
+    paintNav();
+    if(scope){
       const slot=box('vsection',note('正在加载所选片源…'));
       body.replaceChildren(slot);
       load(0,0,page,query).then(data=>{
@@ -2155,7 +2420,6 @@ export function mountVod(root,h,api,uid,sync){
       });
       return;
     }
-    nav.replaceChildren(...tabs.map(t=>button(t,()=>go(t),t===active?'selected':'')));
     body.replaceChildren();
     if(active==='追剧'){followCenter(id);return}
     if(active==='收藏'){library();return}
@@ -2588,7 +2852,7 @@ export function mountVod(root,h,api,uid,sync){
   }
   async function remote(e){
     const command=e.detail;
-    if(!command||closed||privateView?.isActive())return;
+    if(!command||closed||catalog.active||privateView?.isActive())return;
     if(command.action==='next'||command.action==='prev'){
       changeEpisode?.(command.action==='next'?1:-1);
       return;
@@ -2614,5 +2878,5 @@ export function mountVod(root,h,api,uid,sync){
   window.addEventListener('mytv:save',onHide);
   window.addEventListener('pagehide',onHide);
   render();
-  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);window.removeEventListener('pagehide',onHide);unsubscribe();closed=true;privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush()};
+  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);window.removeEventListener('pagehide',onHide);unsubscribe();closed=true;listingController.abort();privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush()};
 }

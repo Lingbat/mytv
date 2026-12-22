@@ -178,3 +178,64 @@ describe("GitHub HPP preview", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+describe("TVBox JS Spider 静态能力路由", () => {
+  it("只读取管理员提交的单个自有样本文档，返回阻塞能力而不执行脚本", async () => {
+    const marker = "__ROUTE_TVBOX_SAMPLE_EXECUTED__";
+    const store = globalThis as unknown as Record<string, unknown>;
+    delete store[marker];
+    const sample = [
+      "var rule = {",
+      "  title: '路由自有样本',",
+      "  host: 'https://cms.example',",
+      "  url: '/api.php/provide/vod/?ac=list&token=private',",
+      "  一级: 'body a&&Text&&href',",
+      "};",
+      `globalThis.${marker} = true;`,
+    ].join("\n");
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(sample, { status: 200, headers: { "content-type": "text/javascript" } }),
+    );
+    try {
+      const response = await run({
+        inputKind: "url",
+        remoteUrl: "https://1.1.1.1/spider.js",
+      });
+      const data = await response?.json() as {
+        entries: Array<{
+          kind: string;
+          url: string;
+          manualConfirmation?: boolean;
+          capability: { runtime: string; supported: boolean; host: string; blocker: string };
+        }>;
+      };
+      expect(data).toMatchObject({
+        format: "tvbox",
+        name: "TVBox JS Spider",
+        warnings: [expect.stringContaining("手动确认")],
+      });
+      const serialized = JSON.stringify(data);
+      expect(serialized).not.toContain("private");
+      expect(serialized).not.toContain("sample.invalid");
+      expect(data.entries[0]).toMatchObject({
+        kind: "unsupported",
+        name: "路由自有样本",
+        url: "",
+        capability: { runtime: "tvbox-js", supported: false, host: "external" },
+      });
+      expect(data.entries[0].capability.blocker).toContain("HPP 1");
+      expect(data.entries[1]).toMatchObject({
+        kind: "cms",
+        url: "https://cms.example/api.php/provide/vod/",
+        manualConfirmation: true,
+        capability: { runtime: "maccms", supported: true, host: "mytv" },
+      });
+      expect(data.entries[1].manualConfirmation).toBe(true);
+      expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url)))
+        .toEqual(["https://1.1.1.1/spider.js"]);
+      expect(store[marker]).toBeUndefined();
+    } finally {
+      delete store[marker];
+    }
+  });
+});

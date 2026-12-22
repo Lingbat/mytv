@@ -8,6 +8,7 @@ import {
   inspectionUrl,
   inspectSource,
   isCmsEndpoint,
+  normalizeSourceCapability,
   type SourceInspection,
 } from "./source-inspect";
 import { checkVod, type VodCheckResult } from "./vod-check";
@@ -131,6 +132,15 @@ function asSummary(row: {
   };
 }
 
+function normalizeSnapshotEntry(entry: unknown): unknown {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  const raw = entry as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(raw, "capability")) return entry;
+  const { capability: rawCapability, ...rest } = raw;
+  const capability = normalizeSourceCapability(rawCapability);
+  return capability ? { ...rest, capability } : rest;
+}
+
 function parseSnapshot(raw: string): SourceInspection {
   try {
     const parsed = JSON.parse(raw) as Partial<SourceInspection> | null;
@@ -144,7 +154,10 @@ function parseSnapshot(raw: string): SourceInspection {
     ) {
       throw new Error("invalid snapshot");
     }
-    return parsed as SourceInspection;
+    return {
+      ...parsed,
+      entries: parsed.entries.map(normalizeSnapshotEntry),
+    } as SourceInspection;
   } catch {
     throw new HttpError(500, "subscription_corrupt", "订阅快照无法读取，请重新保存或回滚");
   }
@@ -794,7 +807,14 @@ export async function checkSelectedSubscriptionEntries(
     }
     const entry = detail.inspection.entries[index];
     if (entry.kind !== "cms" && entry.kind !== "hpp") {
-      throw new HttpError(400, "unsupported_check_entry", "仅支持检测 CMS 或 HPP 条目");
+      const label = entry.capability?.label;
+      throw new HttpError(
+        400,
+        "unsupported_check_entry",
+        label
+          ? `仅支持检测 CMS 或 HPP 条目；${label} 条目需要外部运行器，不会在检测接口执行`
+          : "仅支持检测 CMS 或 HPP 条目；外部运行器条目不会在检测接口执行",
+      );
     }
     return entry;
   });

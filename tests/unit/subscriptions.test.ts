@@ -793,3 +793,203 @@ describe("存储层直接校验", () => {
     expect(summary).toMatchObject({ name: "直接创建", version: 1, count: 1, remote: false });
   });
 });
+
+describe("TVBox JS Spider 与 Type 4 订阅能力", () => {
+  it("快照保留能力与阻塞信息，检测接口不执行外部运行器条目", async () => {
+    const text = JSON.stringify({
+      name: "TVBox 能力快照",
+      spider: "https://1.1.1.1/spider.js;md5;self-sample",
+      sites: [
+        { name: "JS 引用站", type: 3, api: "csp_SelfSample" },
+        { name: "Type 4 站", type: 4, api: "https://1.1.1.1/site.js" },
+      ],
+    });
+    const created = await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { name: "TVBox 能力样本", inputKind: "text", text },
+    });
+    expect(created.status).toBe(201);
+    const id = (await created.json() as { subscription: { id: string } }).subscription.id;
+
+    const detail = await call(`/api/admin/subscriptions/${id}`);
+    const data = await detail.json() as {
+      inspection: { entries: Array<{ capability?: { runtime: string; label: string; supported: boolean; host: string; blocker?: string } }> };
+    };
+    expect(data.inspection.entries[0].capability).toMatchObject({
+      runtime: "tvbox-js", label: "TVBox JS Spider", supported: false, host: "external",
+    });
+    expect(data.inspection.entries[1].capability).toMatchObject({
+      runtime: "tvbox-js", label: "TVBox JS Spider", supported: false, host: "external",
+    });
+    expect(data.inspection.entries[2].capability).toMatchObject({
+      runtime: "tvbox-type4", label: "TVBox Type 4", supported: false, host: "external",
+    });
+
+    const jsCheck = await call(`/api/admin/subscriptions/${id}/check`, {
+      method: "POST",
+      body: { indices: [1], keyword: "" },
+    });
+    expect(jsCheck.status).toBe(400);
+    expect(await jsCheck.json()).toMatchObject({
+      error: {
+        code: "unsupported_check_entry",
+        message: expect.stringMatching(/TVBox JS Spider.*不会在检测接口执行/),
+      },
+    });
+
+    const type4Check = await call(`/api/admin/subscriptions/${id}/check`, {
+      method: "POST",
+      body: { indices: [2], keyword: "" },
+    });
+    expect(type4Check.status).toBe(400);
+    expect(await type4Check.json()).toMatchObject({
+      error: {
+        code: "unsupported_check_entry",
+        message: expect.stringMatching(/TVBox Type 4.*不会在检测接口执行/),
+      },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("Type 4 MacCMS 与 JS rule 静态 CMS 手动检测", () => {
+  const okVodResult = {
+    steps: [
+      { name: "搜索", ok: true, message: "ok" },
+      { name: "详情", ok: true, message: "ok" },
+    ],
+    suggestedHost: "",
+  };
+
+  it("Type 4 明确符合现有 MacCMS HTTPS 校验时进入 CMS 候选并可检测", async () => {
+    const text = JSON.stringify({
+      sites: [
+        {
+          name: "Type 4 MacCMS",
+          type: 4,
+          api: "https://1.1.1.1/api.php/provide/vod/?ac=detail&token=private-token",
+        },
+        { name: "Type 4 JS", type: 4, api: "https://1.1.1.1/site.js" },
+      ],
+    });
+    const created = await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { name: "Type 4 可检测样本", inputKind: "text", text },
+    });
+    expect(created.status).toBe(201);
+    const id = (await created.json() as { subscription: { id: string } }).subscription.id;
+
+    const detailResponse = await call(`/api/admin/subscriptions/${id}`);
+    const detail = await detailResponse.json() as {
+      inspection: {
+        entries: Array<{
+          kind: string; url: string; reason: string;
+          capability?: { runtime: string; supported: boolean };
+        }>;
+      };
+    };
+    expect(detail.inspection.entries[0]).toMatchObject({
+      kind: "cms",
+      url: "https://1.1.1.1/api.php/provide/vod/",
+      reason: expect.stringMatching(/Type 4.*MacCMS JSON/),
+      capability: { runtime: "maccms", supported: true },
+    });
+    expect(detail.inspection.entries[1]).toMatchObject({
+      kind: "unsupported",
+      url: "",
+      capability: { runtime: "tvbox-type4", supported: false },
+    });
+    const stored = db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 1",
+    ).get(id) as { inspection_json: string };
+    expect(stored.inspection_json).not.toContain("private-token");
+
+    checkVodMock.mockResolvedValue(okVodResult);
+    const checked = await call(`/api/admin/subscriptions/${id}/check`, {
+      method: "POST",
+      body: { indices: [0], keyword: "手动样本" },
+    });
+    expect(checked.status).toBe(200);
+    expect(await checked.json()).toMatchObject({
+      results: [{ name: "Type 4 MacCMS", status: "ok" }],
+    });
+    expect(checkVodMock).toHaveBeenCalledTimes(1);
+    expect(checkVodMock).toHaveBeenCalledWith({
+      url: "https://1.1.1.1/api.php/provide/vod/",
+      mediaHost: "",
+      keyword: "手动样本",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("JS rule 静态 CMS 只生成手动确认候选，创建和读取不会自动检测或执行脚本", async () => {
+    const script = [
+      "var rule = {",
+      "  title: '自有静态 CMS 样本',",
+      "  host: 'https://1.1.1.1',",
+      "  url: '/api.php/provide/vod/?ac=list&token=private-token',",
+      "};",
+      "throw new Error('must never execute');",
+    ].join("\n");
+    const created = await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { name: "JS rule 静态样本", inputKind: "text", text: script },
+    });
+    expect(created.status).toBe(201);
+    const id = (await created.json() as { subscription: { id: string } }).subscription.id;
+
+    const detailResponse = await call(`/api/admin/subscriptions/${id}`);
+    const detail = await detailResponse.json() as {
+      inspection: {
+        entries: Array<{
+          kind: string; url: string; manualConfirmation?: boolean;
+          reason: string;
+        }>;
+      };
+    };
+    expect(detail.inspection.entries[0]).toMatchObject({
+      kind: "unsupported",
+      capability: { runtime: "tvbox-js", supported: false },
+    });
+    expect(detail.inspection.entries[1]).toMatchObject({
+      kind: "cms",
+      url: "https://1.1.1.1/api.php/provide/vod/",
+      manualConfirmation: true,
+      reason: expect.stringMatching(/静态声明.*手动确认/),
+    });
+    expect(checkVodMock).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    const stored = db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 1",
+    ).get(id) as { inspection_json: string };
+    expect(stored.inspection_json).not.toContain("private-token");
+    expect(stored.inspection_json).not.toContain("must never execute");
+
+    checkVodMock.mockResolvedValue(okVodResult);
+    const ignored = await call(`/api/admin/subscriptions/${id}/check`, {
+      method: "POST",
+      body: { indices: [0], keyword: "手动样本" },
+    });
+    expect(ignored.status).toBe(400);
+    expect(await ignored.json()).toMatchObject({
+      error: {
+        code: "unsupported_check_entry",
+        message: expect.stringMatching(/TVBox JS Spider.*不会在检测接口执行/),
+      },
+    });
+    expect(checkVodMock).not.toHaveBeenCalled();
+
+    const checked = await call(`/api/admin/subscriptions/${id}/check`, {
+      method: "POST",
+      body: { indices: [1], keyword: "手动样本" },
+    });
+    expect(checked.status).toBe(200);
+    expect(checkVodMock).toHaveBeenCalledTimes(1);
+    expect(checkVodMock).toHaveBeenCalledWith({
+      url: "https://1.1.1.1/api.php/provide/vod/",
+      mediaHost: "",
+      keyword: "手动样本",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

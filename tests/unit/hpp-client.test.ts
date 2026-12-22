@@ -586,7 +586,7 @@ describe("HPP built Worker end-to-end", () => {
     `);
     const result = await client.search(source, { query: "x" });
     expect(result).toEqual({
-      items: [{ id: "m1", title: "undefined|undefined|undefined|undefined|undefined|http", tags: ["1"] }],
+      items: [{ id: "m1", title: "undefined|undefined|undefined|undefined|undefined|PluginError+endpoint+html+http+log", tags: ["1"] }],
     });
     expect(calls).toHaveLength(1);
     expect(calls[0].path).toBe(PROXY_PATH);

@@ -622,3 +622,22 @@
   border-radius: 12px;
   background: #000;
 }
+
+.vod-source-picker .vod-picker-field { position:relative }
+.source-menu {
+  position:absolute; top:calc(100% + 6px); left:0; z-index:30;
+  width:min(320px,85vw); max-height:55vh; overflow:auto;
+  padding:8px; border:1px solid #40576b; border-radius:14px;
+  background:#101c29; box-shadow:0 12px 36px #0008;
+}
+.source-menu strong { display:block; color:#88a6bf; font-size:12px; padding:12px 10px 4px }
+.source-option { display:grid; grid-template-columns:1fr 42px; border-radius:8px }
+.source-option button { text-align:left; padding:10px; background:none; color:inherit; border:0; overflow-wrap:anywhere }
+.source-option:is(:hover,:focus-within) { background:#203244 }
+.source-option button[aria-pressed=true] { color:#63e7d4 }
+.source-info { display:none; grid-column:1/-1; padding:0 10px 10px; color:#acc1d4; font-size:12px; overflow-wrap:anywhere }
+.source-option:is(:hover,:focus-within) .source-info { display:block }
+.vod-source-picker [hidden],.hpp-vod-entry[hidden],.cinema .vbody[hidden] { display:none!important }
+.vod-source-picker button.vod-picker-select { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.source-option button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; border-radius:8px }
+.hpp-vod-player[hidden] { display:none!important }

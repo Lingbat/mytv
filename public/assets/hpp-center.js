@@ -1643,7 +1643,27 @@ export function mountHppCatalog(root, options = {}) {
     catalogError, pluginList, workspace));
   details.open = false;
 
-  root.replaceChildren(details);
+  if(options.catalog){
+    const bridge=options.catalog;
+    let ready, generation=0;
+    bridge.choose=id=>{
+      generation++;
+      clearSession();
+      const plugin=plugins.find(p=>p.id===id);
+      ready=plugin?selectPlugin(plugin):null;
+    };
+    bridge.search=async keyword=>{
+      const ticket=generation;
+      await ready;
+      if(disposed || ticket!==generation || !bridge.active)return;
+      searchInput.value=keyword;
+      submitSearch();
+    };
+    searchForm.remove();
+    probeBox.remove();
+    selectedMetaLine.remove();
+    root.replaceChildren(workspace);
+  }else root.replaceChildren(details);
 
   function setCatalogError(message) {
     setMessageNode(catalogError, message);
@@ -1855,6 +1875,7 @@ export function mountHppCatalog(root, options = {}) {
         unique.push(plugin);
       }
       plugins = unique;
+      options.catalog?.setPlugins(plugins);
       catalogStatus.textContent = plugins.length
         ? '已加载 ' + plugins.length + ' 个已启用插件。'
         : '当前没有已启用的 HPP 插件。';
@@ -1867,6 +1888,7 @@ export function mountHppCatalog(root, options = {}) {
     } catch (error) {
       if (alive() && seq === catalogSeq) {
         setCatalogError(errorMessage(error, '无法加载 HPP 插件列表，现有列表已保留。'));
+        options.catalog?.setPlugins(plugins, loadCatalog);
         catalogStatus.textContent = plugins.length ? '刷新失败，仍显示上次取得的列表。' : '无法加载插件列表。';
         renderPluginList();
       }
@@ -2006,6 +2028,7 @@ export function mountHppCatalog(root, options = {}) {
 
   async function runSearch(keyword, page, cursor = '') {
     if (!activeClient || selectionBusy || searchBusy) return;
+    if(options.catalog)notifySessionReset();
     const seq = ++searchSeq;
     searchBusy = true;
     detailSeq += 1;

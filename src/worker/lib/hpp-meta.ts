@@ -30,7 +30,7 @@ const MAX_META_DEPTH = 32;
 const MAX_META_NODES = 4096;
 const MAX_TEMPLATE_DEPTH = 64;
 
-type LiteralValue = string | number | boolean | null | LiteralValue[] | Map<string, LiteralValue>;
+type LiteralValue = string | number | boolean | null | LiteralValue[] | Map<string, LiteralValue> | { readonly regexLiteral: string };
 
 class StaticParseError extends Error {}
 
@@ -480,10 +480,18 @@ function scanForMetaObject(input: string): number | null {
 class StaticLiteralParser {
   private readonly nodes = { count: 0 };
   private strict = false;
+  private allowRegex = false;
   public pos: number;
 
   constructor(private readonly text: string, start: number) {
     this.pos = start;
+  }
+
+  /** Parse a top-level immutable constant initializer: literal values and regex literals only. */
+  parseStaticExpression(): number {
+    this.allowRegex = true;
+    this.parseValue(0);
+    return this.pos;
   }
 
   /** Strict metadata literal: no duplicates, no prototype keys, no template keys. */
@@ -523,6 +531,7 @@ class StaticLiteralParser {
     if (ch === "[") return this.parseArray(depth);
     if (ch === "'" || ch === '"') return this.parseString(ch);
     if (ch === "`") return this.parseTemplate();
+    if (ch === "/" && this.allowRegex) return this.parseRegexLiteral();
     if (ch === "-" || ch === "+" || ch === "." || (ch >= "0" && ch <= "9")) return this.parseNumber();
     if (this.isWordStart()) {
       const word = this.readWord();
@@ -659,6 +668,40 @@ class StaticLiteralParser {
       this.pos++;
     }
     throw new StaticParseError("unterminated template literal");
+  }
+
+  private parseRegexLiteral(): { readonly regexLiteral: string } {
+    const start = this.pos;
+    let inClass = false;
+    let closed = false;
+    this.pos++;
+    while (this.pos < this.text.length) {
+      const ch = this.text[this.pos];
+      if (ch === "\\") {
+        this.pos += 2;
+        if (this.pos > this.text.length) throw new StaticParseError("unterminated regex escape");
+        continue;
+      }
+      if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
+        throw new StaticParseError("unterminated regex literal");
+      }
+      if (ch === "[") inClass = true;
+      else if (ch === "]") inClass = false;
+      else if (ch === "/" && !inClass) {
+        this.pos++;
+        closed = true;
+        break;
+      }
+      this.pos++;
+    }
+    if (!closed) throw new StaticParseError("unterminated regex literal");
+    const flagsStart = this.pos;
+    while (this.pos < this.text.length && isIdentifierPart(this.text.charCodeAt(this.pos))) this.pos++;
+    const flags = this.text.slice(flagsStart, this.pos);
+    if (!/^[dgimsuvy]*$/.test(flags) || new Set(flags).size !== flags.length || (flags.includes("u") && flags.includes("v"))) {
+      throw new StaticParseError("invalid regex flags");
+    }
+    return { regexLiteral: this.text.slice(start, this.pos) };
   }
 
   /** Returns null for a line continuation, otherwise the decoded character(s). */
@@ -925,18 +968,46 @@ function scanFunctionBody(scanner: JavaScriptScanner): void {
   }
 }
 
+const RUNTIME_RESERVED_BINDINGS = new Set([
+  "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+  "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
+  "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "package",
+  "private", "protected", "public", "return", "static", "super", "switch", "this", "throw",
+  "true", "try", "typeof", "var", "void", "while", "with", "yield",
+]);
+
+function validateStaticRegexLiteral(raw: string): void {
+  const lastSlash = raw.lastIndexOf("/");
+  if (lastSlash <= 0) throw new StaticParseError("invalid regex literal");
+  const flags = raw.slice(lastSlash + 1);
+  if (!/^[dgimsuvy]*$/.test(flags) || new Set(flags).size !== flags.length || (flags.includes("u") && flags.includes("v"))) {
+    throw new StaticParseError("invalid regex flags");
+  }
+}
+
+function isStaticInitializerToken(token: ScannedToken): boolean {
+  if (token.kind === "string" || token.kind === "template" || token.kind === "number") return true;
+  if (token.kind === "word") return token.value === "true" || token.value === "false" || token.value === "null";
+  return token.kind === "punct" && ["{", "[", "+", "-", "."].includes(token.value);
+}
+
 /**
  * Strict install/runtime admission for an HPP module.
  *
  * Accepted shape is deliberately narrow and evaluation-free at module load:
+ *   [immutable static const declarations]
  *   export const meta = { ...literal fields... };
+ *   [immutable static const declarations]
  *   export default [async] function [name](...) { ... }
+ * or a block-body arrow factory:
+ *   export default [async] (hg) => { ... }
  *
- * Any top-level statement before or after those two declarations, any extra
- * import/export, computed/getter/method/spread metadata, duplicate keys,
- * prototype keys, or references to the module `meta` binding from the plugin
- * function are rejected. Strings, templates and regex literals are scanned as
- * inert regions and never evaluated.
+ * Every additional top-level declaration must be a `const` initialized only by
+ * a literal, array/object of literals, or regex literal. Arbitrary expressions,
+ * calls, imports, mutable bindings, extra exports, computed/getter/method/spread
+ * metadata, duplicate keys, prototype keys, or references to the module `meta`
+ * binding from the plugin function are rejected. Strings, templates and regex
+ * literals are scanned as text and never evaluated by the Worker.
  */
 export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
   if (typeof input !== "string") {
@@ -952,66 +1023,148 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
   let fields: Map<string, LiteralValue>;
   try {
     const scanner = new JavaScriptScanner(input);
-    requireTopWord(scanner, "export");
-    requireTopWord(scanner, "const");
-    requireTopWord(scanner, "meta");
-    requireTopPunct(scanner, "=");
-    const open = requireTopPunct(scanner, "{");
-
-    const parsed = new StaticLiteralParser(input, open.start).parseStrictRoot();
-    fields = parsed.value;
-    scanner.seek(parsed.end);
-
-    let next = scanner.next();
-    let hadSemicolon = false;
-    if (next?.kind === "punct" && next.value === ";") {
-      hadSemicolon = true;
-      next = scanner.next();
-    }
-    if (!next) {
-      throw new StaticParseError("missing default export");
-    }
-    if (!hadSemicolon && !/[\r\n\u2028\u2029]/.test(input.slice(parsed.end, next.start))) {
-      throw new StaticParseError("missing declaration boundary after meta");
-    }
-
-    if (next.kind !== "word" || next.value !== "export") {
-      throw new StaticParseError("unexpected top-level statement after meta");
-    }
-    requireTopWord(scanner, "default");
-    let token = scanner.next();
-    if (token?.kind === "word" && token.value === "async") token = scanner.next();
-    if (!token || token.kind !== "word" || token.value !== "function") {
-      throw new StaticParseError("default export must be a function declaration");
-    }
-
-    token = scanner.next();
-    if (token?.kind === "punct" && token.value === "*") {
-      throw new StaticParseError("generator default export is not supported");
-    }
-    if (token?.kind === "word") {
-      if (token.value === "meta" || token.value === "eval" || token.value === "Function") {
-        throw new StaticParseError("reserved default function name");
+    let buffered: ScannedToken | null | undefined;
+    const readToken = (): ScannedToken | null => {
+      if (buffered !== undefined) {
+        const token = buffered;
+        buffered = undefined;
+        return token;
       }
-      token = scanner.next();
-    }
-    if (!token || token.kind !== "punct" || token.value !== "(") {
-      throw new StaticParseError("default function must have a parameter list");
-    }
-    scanner.enableModuleExpressionChecks();
-    scanFunctionParameters(scanner);
-    requireTopPunct(scanner, "{");
-    scanFunctionBody(scanner);
+      return scanner.next();
+    };
+    const expectWord = (word: string): ScannedToken => {
+      const token = readToken();
+      if (!token || token.kind !== "word" || token.value !== word) {
+        throw new StaticParseError(`expected ${word}`);
+      }
+      return token;
+    };
+    const expectPunct = (punct: string): ScannedToken => {
+      const token = readToken();
+      if (!token || token.kind !== "punct" || token.value !== punct) {
+        throw new StaticParseError(`expected ${punct}`);
+      }
+      return token;
+    };
+    const finishStatement = (end: number): void => {
+      let next = readToken();
+      if (next?.kind === "punct" && next.value === ";") {
+        next = readToken();
+      } else if (next && !/[\r\n\u2028\u2029]/.test(input.slice(end, next.start))) {
+        throw new StaticParseError("missing top-level statement boundary");
+      }
+      buffered = next;
+    };
 
-    let tail = scanner.next();
-    if (tail?.kind === "punct" && tail.value === ";") tail = scanner.next();
-    if (tail) {
-      throw new StaticParseError("unexpected top-level statement after default export");
+    const declared = new Set<string>();
+    let parsedMeta: Map<string, LiteralValue> | undefined;
+    let sawDefault = false;
+
+    while (true) {
+      const token = readToken();
+      if (!token) break;
+      if (token.kind === "punct" && token.value === ";") continue;
+
+      if (token.kind === "word" && token.value === "const") {
+        const nameToken = readToken();
+        if (!nameToken || nameToken.kind !== "word" || RUNTIME_RESERVED_BINDINGS.has(nameToken.value)
+          || nameToken.value === "meta" || nameToken.value === "eval" || nameToken.value === "Function"
+          || declared.has(nameToken.value)) {
+          throw new StaticParseError("invalid or duplicate top-level static constant binding");
+        }
+        declared.add(nameToken.value);
+        expectPunct("=");
+        const initializer = readToken();
+        if (!initializer) throw new StaticParseError("missing static constant initializer");
+        let end: number;
+        if (initializer.kind === "regex") {
+          validateStaticRegexLiteral(input.slice(initializer.start, scanner.pos));
+          end = scanner.pos;
+        } else if (isStaticInitializerToken(initializer)) {
+          end = new StaticLiteralParser(input, initializer.start).parseStaticExpression();
+          scanner.seek(end);
+        } else {
+          throw new StaticParseError("top-level constant initializer is not static");
+        }
+        finishStatement(end);
+        continue;
+      }
+
+      if (token.kind === "word" && token.value === "export") {
+        const kind = readToken();
+        if (kind?.kind === "word" && kind.value === "const") {
+          if (parsedMeta) throw new StaticParseError("duplicate meta export");
+          expectWord("meta");
+          expectPunct("=");
+          const open = expectPunct("{");
+          const parsed = new StaticLiteralParser(input, open.start).parseStrictRoot();
+          parsedMeta = parsed.value;
+          scanner.seek(parsed.end);
+          finishStatement(parsed.end);
+          continue;
+        }
+        if (kind?.kind === "word" && kind.value === "default") {
+          if (sawDefault) throw new StaticParseError("duplicate default export");
+          let tokenAfterDefault = readToken();
+          if (tokenAfterDefault?.kind === "word" && tokenAfterDefault.value === "async") {
+            tokenAfterDefault = readToken();
+          }
+          if (tokenAfterDefault?.kind === "word" && tokenAfterDefault.value === "function") {
+            tokenAfterDefault = readToken();
+            if (tokenAfterDefault?.kind === "punct" && tokenAfterDefault.value === "*") {
+              throw new StaticParseError("generator default export is not supported");
+            }
+            if (tokenAfterDefault?.kind === "word") {
+              if (tokenAfterDefault.value === "meta" || tokenAfterDefault.value === "eval" || tokenAfterDefault.value === "Function") {
+                throw new StaticParseError("reserved default function name");
+              }
+              tokenAfterDefault = readToken();
+            }
+            if (!tokenAfterDefault || tokenAfterDefault.kind !== "punct" || tokenAfterDefault.value !== "(") {
+              throw new StaticParseError("default function must have a parameter list");
+            }
+            scanner.enableModuleExpressionChecks();
+            scanFunctionParameters(scanner);
+            requireTopPunct(scanner, "{");
+            scanFunctionBody(scanner);
+          } else if (tokenAfterDefault?.kind === "word") {
+            if (RUNTIME_RESERVED_BINDINGS.has(tokenAfterDefault.value)) {
+              throw new StaticParseError("invalid arrow factory parameter");
+            }
+            rejectForbiddenFunctionToken(tokenAfterDefault, "(", false, null);
+            scanner.enableModuleExpressionChecks();
+            expectPunct("=");
+            expectPunct(">");
+            requireTopPunct(scanner, "{");
+            scanFunctionBody(scanner);
+          } else if (tokenAfterDefault?.kind === "punct" && tokenAfterDefault.value === "(") {
+            scanner.enableModuleExpressionChecks();
+            scanFunctionParameters(scanner);
+            expectPunct("=");
+            expectPunct(">");
+            requireTopPunct(scanner, "{");
+            scanFunctionBody(scanner);
+          } else {
+            throw new StaticParseError("default export must be a function declaration or block-body arrow factory");
+          }
+          sawDefault = true;
+          finishStatement(scanner.pos);
+          continue;
+        }
+        throw new StaticParseError("only meta and default exports are allowed");
+      }
+
+      throw new StaticParseError("unexpected top-level statement");
     }
+
+    if (!parsedMeta || !sawDefault) {
+      throw new StaticParseError("missing meta or default export");
+    }
+    fields = parsedMeta;
   } catch (error) {
     if (error instanceof HttpError) throw error;
     if (error instanceof StaticParseError) {
-      throw invalidMeta("HPP 模块结构不符合纯声明契约：仅允许字面量 meta 与默认函数，禁止其他顶层语句或动态访问");
+      throw invalidMeta("HPP 模块结构不符合受限声明契约：仅允许静态常量、字面量 meta 与默认函数或块体箭头工厂，禁止副作用和动态访问");
     }
     throw error;
   }

@@ -82,6 +82,21 @@ function normalizeSummary(value) {
   };
 }
 
+function normalizeCapability(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.label !== 'string' || !value.label.trim() || typeof value.supported !== 'boolean') return null;
+  const capability = {
+    runtime: typeof value.runtime === 'string' ? value.runtime.slice(0, 40) : 'unknown',
+    label: value.label.trim().slice(0, 80),
+    supported: value.supported,
+    host: typeof value.host === 'string' ? value.host.slice(0, 40) : 'none',
+  };
+  if (typeof value.blocker === 'string' && value.blocker.trim()) {
+    capability.blocker = value.blocker.trim().slice(0, 500);
+  }
+  return capability;
+}
+
 function normalizeEntry(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
   const normalized = {
@@ -98,6 +113,9 @@ function normalizeEntry(entry) {
   } else if (typeof entry.version === 'number' && Number.isFinite(entry.version)) {
     normalized.version = String(entry.version);
   }
+  const capability = normalizeCapability(entry.capability);
+  if (capability) normalized.capability = capability;
+  if (entry.manualConfirmation === true) normalized.manualConfirmation = true;
   return normalized;
 }
 
@@ -180,7 +198,16 @@ function formatTime(value) {
 }
 
 function dependencyNote(entry) {
+  const capability = entry.capability;
+  if (capability && capability.supported === false) {
+    const blocker = capability.blocker || '当前宿主没有可用运行器，仅保留只读声明。';
+    return '依赖说明：' + capability.label + ' 需要外部运行器，当前宿主不可运行；' + blocker + '不下载或执行外部代码。';
+  }
   if (entry.kind === 'cms') {
+    if (entry.manualConfirmation === true) {
+      if (entry.reason?.startsWith('Type 4')) return '依赖说明：Type 4 声明的 MacCMS 候选，须手动确认检测，不支持专用 Spider 协议。';
+      return '依赖说明：TVBox JS rule 静态提取的 MacCMS 候选；未执行脚本，须手动勾选并确认后再检测。';
+    }
     return '依赖说明：MacCMS JSON/XML 搜索与详情接口；检测时须填写关键词，媒体主机与 HLS 播放仍需人工确认。';
   }
   if (entry.kind === 'live') {
@@ -207,8 +234,8 @@ function pluginVersion(entry) {
 
 function kindLabel(entry) {
   if (entry && entry.kind === 'unsupported'
-    && typeof entry.reason === 'string'
-    && entry.reason.includes('需要外部运行器')) {
+    && ((typeof entry.reason === 'string' && entry.reason.includes('需要外部运行器'))
+      || (entry.capability && entry.capability.supported === false && entry.capability.host === 'external'))) {
     return '需要外部运行器';
   }
   return KIND_LABELS[entry && entry.kind] || KIND_LABELS.unsupported;
@@ -633,6 +660,16 @@ export function mountSubscriptions(root, options = {}) {
 
     const details = [entry.id, hostOf(entry.url), entry.reason].filter(Boolean).join(' · ');
     const flags = [];
+    if (entry.capability) {
+      flags.push(h('span', { class: 'badge badge-muted' }, entry.capability.label));
+      if (!entry.capability.supported) {
+        flags.push(h('span', { class: 'badge is-off' },
+          entry.capability.host === 'external' ? '当前宿主不可运行' : '当前不可用'));
+      }
+    }
+    if (entry.manualConfirmation === true) {
+      flags.push(h('span', { class: 'badge badge-muted' }, '需手动确认检测'));
+    }
     if (entry.mature === true) flags.push(h('span', { class: 'badge is-off' }, '成人标记'));
     if (typeof entry.enabled === 'boolean') {
       flags.push(h('span', { class: 'badge ' + (entry.enabled ? 'is-on' : 'is-off') },
@@ -702,6 +739,7 @@ export function mountSubscriptions(root, options = {}) {
     const inspection = data.inspection;
     const entries = inspection.entries;
     const eligibleCount = entries.filter(entry => entry.kind === 'cms' || entry.kind === 'hpp').length;
+    const blockedCount = entries.filter(entry => entry.capability && entry.capability.supported === false).length;
     const checkboxes = [];
     const keywordInput = h('input', {
       id: 'subscription-check-keyword',
@@ -843,6 +881,7 @@ export function mountSubscriptions(root, options = {}) {
         h('span', { class: 'badge badge-muted' }, formatLabel(inspection.format || summary.format))),
       h('p', { class: 'field-hint' },
         '共 ' + entries.length + ' 个条目' + (eligibleCount ? '，其中 ' + eligibleCount + ' 个可检测。' : '。')
+        + (blockedCount ? ' 另有 ' + blockedCount + ' 个条目运行受阻，仅展示能力与阻塞原因，不执行外部代码。' : '')
         + ' 快照只保存解析结果，不保存插件正文或原始文本。'),
       ...warnings,
       h('div', { class: 'preview-block' },

@@ -475,7 +475,7 @@ async function openUnlockedDetail(api: ReturnType<typeof vi.fn>, harness = creat
   const ctx = createPrivateView(api, harness);
   await flush();
   ctx.view.entry.dispatchEvent(new Event("click"));
-  const pin = findAll(ctx.view.bar, node => node.getAttribute("type") === "password")[0];
+  const pin = findAll(ctx.view.dialog!, node => node.getAttribute("type") === "password")[0];
   pin.value = "123456";
   pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
   await flush();
@@ -560,7 +560,11 @@ describe("VOD content and privacy", () => {
     const status = findClass(view.bar, "vprivacy-status")[0];
     expect(status.textContent).toContain("已设置 PIN");
     expect(status.textContent).toContain("已锁定");
-    expect(findButton(view.bar, "内容与隐私")).toBeTruthy();
+    expect(view.entry.getAttribute("role")).toBe("switch");
+    expect(view.entry.getAttribute("aria-checked")).toBe("false");
+    expect(view.entry.textContent).toContain("隐私");
+    expect(view.entry.textContent).not.toContain("内容与隐私");
+    expect(view.dialog).toBeNull();
     expect(view.zone.hidden).toBe(true);
     expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
       redirectOn401: false,
@@ -569,16 +573,82 @@ describe("VOD content and privacy", () => {
     expect(harness.doc.hidden).toBe(false);
   });
 
+  it("opens an accessible six-digit PIN dialog, validates input and returns focus on cancel", async () => {
+    const api = baseApi();
+    const {view, harness} = createPrivateView(api as any);
+    await flush();
+    view.entry.dispatchEvent(new Event("click"));
+    const dialog = view.dialog!;
+    expect(dialog.tagName).toBe("DIALOG");
+    expect(dialog.open).toBe(true);
+    expect(dialog.getAttribute("role")).toBe("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const titleId = dialog.getAttribute("aria-labelledby");
+    const hintId = dialog.getAttribute("aria-describedby");
+    expect(titleId).toBeTruthy();
+    expect(hintId).toBeTruthy();
+    expect(dialog.querySelector("#" + titleId!)?.textContent).toContain("开启隐私模式");
+    expect(dialog.querySelector("#" + hintId!)?.textContent).toContain("不会保存到浏览器存储");
+    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
+    expect(pin).toBeTruthy();
+    expect(pin.getAttribute("inputmode")).toBe("numeric");
+    expect(pin.getAttribute("maxlength")).toBe("6");
+    expect(pin.getAttribute("autocomplete")).toBe("off");
+    expect(pin.focused).toBe(true);
+    expect(pin.closest("form")!.getAttribute("novalidate")).toBe("");
+
+    pin.value = "12ab";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    expect(api.mock.calls.some(([, init]) => init?.body?.action === "unlock")).toBe(false);
+    expect(pin.getAttribute("aria-invalid")).toBe("true");
+    expect(pin.value).toBe("");
+    const error = findClass(dialog, "vprivacy-error")[0];
+    expect(error.hidden).toBe(false);
+    expect(error.textContent).toContain("六位数字 PIN");
+    expect(pin.focused).toBe(true);
+
+    dialog.dispatchEvent(new Event("cancel", {cancelable: true}));
+    await flush();
+    expect(dialog.open).toBe(false);
+    expect(view.dialog).toBeNull();
+    expect(view.entry.focused).toBe(true);
+    expect(harness.storage.values.size).toBe(0);
+  });
+
+  it("explains the admin setup path when no privacy PIN exists", async () => {
+    const api = vi.fn(async (path: string) => {
+      if (path === "/api/privacy") return {pinSet: false, unlocked: false, idleMinutes: 15};
+      throw new Error("unexpected request " + path);
+    });
+    const {view} = createPrivateView(api as any);
+    await flush();
+    expect(view.entry.getAttribute("aria-checked")).toBe("false");
+    expect(view.entry.getAttribute("aria-busy")).toBeNull();
+    view.entry.dispatchEvent(new Event("click"));
+    expect(view.dialog?.open).toBe(true);
+    expect(view.dialog?.textContent).toContain("尚未设置隐私 PIN");
+    expect(view.dialog?.textContent).toContain("来源管理 → 点播源 → 内容与隐私");
+    expect(findAll(view.dialog!, node => node.getAttribute("type") === "password")).toHaveLength(0);
+    findButton(view.dialog!, "知道了")!.dispatchEvent(new Event("click"));
+    expect(view.dialog).toBeNull();
+    expect(view.entry.focused).toBe(true);
+  });
+
   it("unlocks with a six-digit PIN and keeps private browsing single-source and isolated", async () => {
     const api = baseApi();
     const {view, normalList, normalSearch} = createPrivateView(api as any);
     await flush();
-    findButton(view.bar, "内容与隐私")!.dispatchEvent(new Event("click"));
-    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    view.entry.dispatchEvent(new Event("click"));
+    expect(view.dialog?.open).toBe(true);
+    expect(view.entry.getAttribute("aria-checked")).toBe("false");
+    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
 
+    expect(view.dialog).toBeNull();
+    expect(view.entry.getAttribute("aria-checked")).toBe("true");
     expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
       method: "POST", body: {action: "unlock", pin: "123456"}, redirectOn401: false,
     }));
@@ -644,7 +714,7 @@ describe("VOD content and privacy", () => {
     const {view} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -678,8 +748,9 @@ describe("VOD content and privacy", () => {
       expect(String(img.getAttribute("src") || "").startsWith("https://")).toBe(false);
     }
 
-    findButton(view.bar, "手动锁定")!.dispatchEvent(new Event("click"));
+    view.entry.dispatchEvent(new Event("click"));
     await flush();
+    expect(view.entry.getAttribute("aria-checked")).toBe("false");
     expect(view.zone.children).toHaveLength(0);
     expect(cardImg.getAttribute("src")).toBeNull();
     expect(detailImg.getAttribute("src")).toBeNull();
@@ -701,7 +772,7 @@ describe("VOD content and privacy", () => {
     const {view} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -785,7 +856,7 @@ describe("VOD content and privacy", () => {
       // Locking clears the private DOM and removes the whole-page gate. A
       // normal /vod player must remain controllable with a PIN configured and
       // locked; the removed private video itself is no longer connected/usable.
-      findButton(ctx.view.bar, "手动锁定")!.dispatchEvent(new Event("click"));
+      ctx.view.entry.dispatchEvent(new Event("click"));
       await flush();
       expect(ctx.root.dataset.mytvRemoteGate).toBeUndefined();
       expect(ctx.view.zone.children).toHaveLength(0);
@@ -852,7 +923,8 @@ describe("VOD content and privacy", () => {
     const {view} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    const dialog = view.dialog!;
+    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
     pin.value = "000000";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -864,11 +936,13 @@ describe("VOD content and privacy", () => {
     expect(view.zone.hidden).toBe(true);
     expect(view.isUnlocked()).toBe(false);
     expect(privacyModule.getPrivacySnapshot().unlocked).toBe(false);
-    const error = findClass(view.bar, "vprivacy-error")[0];
+    expect(view.dialog).toBe(dialog);
+    const error = findClass(dialog, "vprivacy-error")[0];
     expect(error.hidden).toBe(false);
     expect(error.textContent).toContain("PIN 不正确");
     expect(pin.disabled).toBe(false);
-    expect(findButton(view.bar, "解锁")).toBeTruthy();
+    expect(pin.getAttribute("aria-invalid")).toBe("true");
+    expect(findButton(dialog, "解锁")).toBeTruthy();
   });
 
   it("locks immediately by destroying HLS, clearing src and removing the restricted DOM", async () => {
@@ -898,7 +972,7 @@ describe("VOD content and privacy", () => {
       .filter(Boolean);
     expect(requestSignals.length).toBeGreaterThan(0);
 
-    findButton(view.bar, "手动锁定")!.dispatchEvent(new Event("click"));
+    view.entry.dispatchEvent(new Event("click"));
     await flush();
 
     expect(hls.destroy).toHaveBeenCalledTimes(1);
@@ -911,6 +985,7 @@ describe("VOD content and privacy", () => {
     expect(view.zone.children).toHaveLength(0);
     expect(view.isActive()).toBe(false);
     expect(view.isUnlocked()).toBe(false);
+    expect(view.entry.getAttribute("aria-checked")).toBe("false");
     expect(view.getState().unlocked).toBe(false);
     expect(normalList.hidden).toBe(false);
     expect(api).toHaveBeenCalledWith("/api/privacy", expect.objectContaining({
@@ -956,7 +1031,7 @@ describe("VOD content and privacy", () => {
     const {view} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
     pin.value = "654321";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -990,7 +1065,7 @@ describe("VOD content and privacy", () => {
     const {view, harness} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     const unlockCall = api.mock.calls.find(([, init]) => init?.body?.action === "unlock");
@@ -1009,6 +1084,7 @@ describe("VOD content and privacy", () => {
     expect(view.isUnlocked()).toBe(false);
     expect(view.getState().unlocked).toBe(false);
     expect(privacyModule.getPrivacySnapshot().unlocked).toBe(false);
+    expect(view.dialog).toBeNull();
   });
 
   it("locks and clears DOM when a restricted request returns 403", async () => {
@@ -1023,7 +1099,7 @@ describe("VOD content and privacy", () => {
     const {view, normalList} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.bar, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -1088,6 +1164,7 @@ describe("VOD content and privacy", () => {
     await flush();
     channel.emit({type: "lock", at: Date.now(), id: "other-tab"});
     expect(view.isActive()).toBe(false);
+    expect(view.entry.getAttribute("aria-checked")).toBe("false");
     expect(view.zone.hidden).toBe(true);
     expect(view.zone.children).toHaveLength(0);
 
@@ -1169,6 +1246,7 @@ describe("VOD content and privacy", () => {
 
     expect(view.isUnlocked()).toBe(false);
     expect(view.isActive()).toBe(false);
+    expect(view.entry.getAttribute("aria-checked")).toBe("false");
     expect(view.zone.hidden).toBe(true);
     expect(view.zone.children).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
@@ -1261,7 +1339,81 @@ describe("VOD content and privacy", () => {
     expect(zones).toHaveLength(1);
     expect(zones[0].hidden).toBe(true);
     expect(zones[0].children).toHaveLength(0);
+    const nav = findClass(root, "vtabs")[0];
+    expect(nav).toBeTruthy();
+    const privacySwitch = findClass(nav, "vprivacy-switch")[0];
+    const favoritesTab = findButton(nav, "收藏")!;
+    const historyTab = findButton(nav, "历史")!;
+    expect(privacySwitch.parentNode).toBe(nav);
+    const directChildren = nav.children.filter((child): child is FakeNode => typeof child !== "string");
+    expect(directChildren.indexOf(privacySwitch)).toBeGreaterThanOrEqual(0);
+    expect(directChildren.indexOf(privacySwitch)).toBeLessThan(directChildren.indexOf(favoritesTab));
+    expect(directChildren.indexOf(favoritesTab)).toBeLessThan(directChildren.indexOf(historyTab));
+    expect(findClass(nav, "vprivacy-entry")[0]?.getAttribute("role")).toBe("switch");
+    expect(findClass(root, "vprivacy-panel")).toHaveLength(0);
     expect(sync.put).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({private: true}));
+    cleanup();
+  });
+
+  it("keeps the compact switch in the tab row to enter and immediately lock the private zone", async () => {
+    const doc = new FakeDocument();
+    const storage = createStorage();
+    const win = new FakeWindow(doc, storage);
+    const privateApi = baseApi();
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/preferences") return {live: {}, vod: {}};
+      if (path === "/api/vod/sources") return {sources: []};
+      if (path.startsWith("/api/vod?")) return {list: [], categories: [], more: false};
+      return privateApi(path, init);
+    });
+    const sync = {
+      list: vi.fn(() => []),
+      put: vi.fn(),
+      remove: vi.fn(),
+      subscribe: vi.fn(() => () => {}),
+      flush: vi.fn(async () => {}),
+      importLegacy: vi.fn(),
+    };
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("localStorage", storage);
+    const root = new FakeNode("main");
+    root.markConnected();
+    root.ownerDocument = doc;
+    const cleanup = mountVod(root, fakeH, api, "user-1", sync);
+    await flush(30);
+
+    const nav = findClass(root, "vtabs")[0];
+    const entry = findClass(nav, "vprivacy-entry")[0];
+    expect(entry.getAttribute("role")).toBe("switch");
+    expect(entry.getAttribute("aria-checked")).toBe("false");
+    expect(findButton(nav, "收藏")).toBeTruthy();
+    expect(findButton(nav, "历史")).toBeTruthy();
+
+    entry.dispatchEvent(new Event("click"));
+    const dialog = findClass(root, "vprivacy-dialog")[0];
+    expect(dialog?.open).toBe(true);
+    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
+    pin.value = "123456";
+    pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush(30);
+
+    expect(findClass(root, "vprivacy-dialog")).toHaveLength(0);
+    expect(entry.getAttribute("aria-checked")).toBe("true");
+    expect(nav.classList.contains("is-private")).toBe(true);
+    expect(findButton(nav, "收藏")).toBeUndefined();
+    expect(findButton(nav, "历史")).toBeUndefined();
+    expect(findClass(root, "vprivate")[0].hidden).toBe(false);
+    for (const value of storage.values.values()) expect(value).not.toContain("123456");
+
+    entry.dispatchEvent(new Event("click"));
+    await flush(30);
+    expect(entry.getAttribute("aria-checked")).toBe("false");
+    expect(nav.classList.contains("is-private")).toBe(false);
+    expect(findButton(nav, "收藏")).toBeTruthy();
+    expect(findButton(nav, "历史")).toBeTruthy();
+    expect(findClass(root, "vprivate")[0].hidden).toBe(true);
+    expect(findClass(root, "vprivate")[0].children).toHaveLength(0);
     cleanup();
   });
 
