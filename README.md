@@ -1,4 +1,6 @@
-# MyTV 0.9.5.5
+# MyTV 0.9.6
+
+[0.9.6 播放中断恢复与插件诊断](docs/0.9.6-release-notes.md)
 
 > **第一次自行部署？** 从 GitHub 自行部署与初始化 → [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
 

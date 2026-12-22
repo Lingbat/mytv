@@ -157,6 +157,12 @@ export function parseMediaPlaylist(text, baseUrl) {
   let endList = false;
   let targetDuration = 0;
   let mediaSequence = 0;
+  let playlistType = '';
+  let timelineKnown = true;
+  let encrypted = false;
+  let currentEncrypted = false;
+  let malformed = false;
+  let gapNext = false;
   let duration = null;
   let range = null;
   let lastRangeEnd = 0;
@@ -169,14 +175,25 @@ export function parseMediaPlaylist(text, baseUrl) {
       isMaster = true;
       continue;
     }
+    if (line.startsWith('#EXT-X-PLAYLIST-TYPE:')) {
+      playlistType = line.slice('#EXT-X-PLAYLIST-TYPE:'.length).trim().toUpperCase();
+      continue;
+    }
     if (line.startsWith('#EXTINF:')) {
-      const value = Number(line.slice('#EXTINF:'.length).split(',')[0]);
-      duration = Number.isFinite(value) ? value : null;
+      const rawValue = line.slice('#EXTINF:'.length).split(',')[0].trim();
+      const value = rawValue ? Number(rawValue) : NaN;
+      if (Number.isFinite(value) && value > 0) {
+        duration = value;
+      } else {
+        duration = null;
+        timelineKnown = false;
+      }
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE:')) {
       const parsed = parseByteRange(line.slice('#EXT-X-BYTERANGE:'.length), lastRangeEnd);
       if (parsed) range = { rangeStart: parsed.offset, rangeEnd: parsed.offset + parsed.length };
+      else { range = null; malformed = true; }
       continue;
     }
     if (line.startsWith('#EXT-X-MAP:')) {
@@ -190,10 +207,15 @@ export function parseMediaPlaylist(text, baseUrl) {
           if (parsed) {
             rangeStart = parsed.offset;
             rangeEnd = parsed.offset + parsed.length;
+          } else {
+            malformed = true;
           }
         }
         currentMap = { url, rangeStart, rangeEnd };
         maps.push(currentMap);
+      } else {
+        currentMap = null;
+        malformed = true;
       }
       continue;
     }
@@ -202,15 +224,34 @@ export function parseMediaPlaylist(text, baseUrl) {
       const method = String(attrs.METHOD || '').toUpperCase();
       if (method === 'NONE') {
         currentKeys = [];
-      } else if (attrs.URI) {
-        const url = resolveUrl(attrs.URI, baseUrl);
-        if (url) {
-          const key = { url, method: method || 'AES-128', iv: attrs.IV || '', rangeStart: 0, rangeEnd: 0 };
-          keys.push(key);
-          // A later EXT-X-KEY replaces the active key for following segments.
-          currentKeys = [key];
+        currentEncrypted = false;
+      } else {
+        encrypted = true;
+        currentEncrypted = true;
+        if (attrs.URI) {
+          const url = resolveUrl(attrs.URI, baseUrl);
+          if (url) {
+            const key = { url, method: method || 'AES-128', iv: attrs.IV || '', rangeStart: 0, rangeEnd: 0 };
+            keys.push(key);
+            // A later EXT-X-KEY replaces the active key for following segments.
+            currentKeys = [key];
+          } else {
+            currentKeys = [];
+            malformed = true;
+          }
+        } else {
+          currentKeys = [];
+          malformed = true;
         }
       }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-GAP')) {
+      gapNext = true;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-SKIP:')) {
+      timelineKnown = false;
       continue;
     }
     if (line.startsWith('#EXT-X-ENDLIST')) {
@@ -227,11 +268,19 @@ export function parseMediaPlaylist(text, baseUrl) {
     }
     if (line.startsWith('#')) continue;
     if (isMaster) continue;
-    if (duration === null) continue;
+    if (duration === null) {
+      timelineKnown = false;
+      range = null;
+      gapNext = false;
+      continue;
+    }
     const url = resolveUrl(line, baseUrl);
     if (!url) {
       duration = null;
       range = null;
+      gapNext = false;
+      timelineKnown = false;
+      malformed = true;
       continue;
     }
     segments.push({
@@ -241,13 +290,29 @@ export function parseMediaPlaylist(text, baseUrl) {
       rangeEnd: range ? range.rangeEnd : undefined,
       map: currentMap,
       keys: currentKeys.slice(),
+      encrypted: currentEncrypted,
+      gap: gapNext,
       sequence: mediaSequence + segments.length,
     });
     if (range) lastRangeEnd = range.rangeEnd;
     duration = null;
     range = null;
+    gapNext = false;
   }
-  return { isMaster, endList, targetDuration, mediaSequence, segments, maps, keys };
+  if (duration !== null || gapNext) timelineKnown = false;
+  return {
+    isMaster,
+    endList,
+    targetDuration,
+    mediaSequence,
+    playlistType,
+    timelineKnown,
+    encrypted,
+    malformed,
+    segments,
+    maps,
+    keys,
+  };
 }
 
 /** Parse `length[@offset]`; a missing offset continues from lastEnd. */
@@ -258,6 +323,53 @@ export function parseByteRange(value, lastEnd = 0) {
   if (!(length > 0)) return null;
   const offset = match[2] !== undefined ? Number(match[2]) : Number(lastEnd) || 0;
   return { length, offset };
+}
+
+/** Only same-origin, credential-free `/p/` proxy URLs may be fetched or cached. */
+export function isAllowedProxyUrl(url, baseUrl) {
+  if (typeof url !== 'string' || !url) return false;
+  try {
+    const base = new URL(baseUrl || DEFAULT_BASE);
+    if (base.protocol !== 'https:' && base.protocol !== 'http:') return false;
+    const parsed = new URL(url, base);
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.origin === base.origin &&
+      !parsed.username && !parsed.password &&
+      parsed.pathname.startsWith('/p/') &&
+      !/%(?:2e|2f|5c)/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Detect HTML/JSON error documents that servers sometimes return with HTTP 200. */
+function looksLikeErrorDocument(contentType, bytes) {
+  const type = String(contentType || '');
+  if (/^\s*(?:text\/html|application\/xhtml\+xml|application\/json|application\/problem\+json)\b/i.test(type)) {
+    return true;
+  }
+  if (!bytes || !bytes.byteLength) return false;
+  const sample = decodeText(bytes.subarray(0, Math.min(bytes.byteLength, 512)))
+    .replace(/^\uFEFF/, '')
+    .trimStart()
+    .toLowerCase();
+  if (/^<\?xml\b/.test(sample)) return /<html\b/.test(sample);
+  return /^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<title\b|<h1\b|<!--)/.test(sample);
+}
+
+/** Whether a playlist declares a non-NONE media or session key. */
+function declaresEncryptedKey(text) {
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith('#EXT-X-KEY:') && !line.startsWith('#EXT-X-SESSION-KEY:')) continue;
+    const attrs = parseAttributeList(line.slice(line.indexOf(':') + 1));
+    if (String(attrs.METHOD || '').toUpperCase() !== 'NONE') return true;
+  }
+  return false;
+}
+
+function roundSeconds(value) {
+  return Math.round(value * 1e6) / 1e6;
 }
 
 /**
@@ -408,12 +520,15 @@ function copyBytes(data) {
  * full LoaderStats object and a fresh ArrayBuffer copy (hls.js may transfer
  * the buffer to its demux worker). Any miss, range mismatch, ABR/invalid
  * URL, or cleared cache defers to the original hls.js loader completely.
+ * With `strict: true`, cached init/key entries, ranged segments and encrypted
+ * segments are also skipped to the default loader.
  */
 export function createCacheLoader(Hls, cache, options = {}) {
   const DefaultLoader = options.DefaultLoader || Hls?.DefaultConfig?.loader;
   if (typeof DefaultLoader !== 'function') throw new Error('hls.js default loader unavailable');
   const baseUrl = options.baseUrl || '';
   const defer = options.defer !== false;
+  const strict = options.strict === true;
   return class PrefetchCacheLoader extends DefaultLoader {
     constructor(config) {
       super(config);
@@ -423,7 +538,12 @@ export function createCacheLoader(Hls, cache, options = {}) {
     load(context, config, callbacks) {
       const key = prefetchCacheKey(context?.url, context?.rangeStart, context?.rangeEnd, baseUrl);
       const entry = cache && key ? cache.getByKey(key) : null;
-      if (!entry) {
+      const unsafeStrictEntry = strict && entry && (
+        entry.kind === 'init' || entry.kind === 'key' ||
+        entry.encrypted === true || entry.ranged === true ||
+        /\|bytes=\d+-\d+$/.test(key)
+      );
+      if (!entry || unsafeStrictEntry) {
         if (cache) cache.missCount = (cache.missCount || 0) + 1;
         return super.load(context, config, callbacks);
       }
@@ -550,7 +670,7 @@ async function readResponseBytes(response, limit, signal) {
 }
 
 /**
- * Prefetch the next episode through same-origin `/p` URLs.
+ * Prefetch the next episode, or a seek window, through same-origin `/p` URLs.
  *
  * options:
  *   requestGrant   async () => {url, expiresAt, leaseId}  (POST /api/play)
@@ -558,9 +678,23 @@ async function readResponseBytes(response, limit, signal) {
  *   releaseLease   async (leaseId) => void  (only for a brand-new lease)
  *   fetchImpl, baseUrl, signal, now, cache
  *   maxSegments, maxBytes, maxMillis, maxAgeMs, playlistBytes
+ *   targetSeconds  optional VOD offset; picks the EXTINF segment containing it
+ *                  and warms at most the next PREFETCH_MAX_SEGMENTS segments
+ *   expectedDuration optional episode duration in seconds for a mismatch guard
+ *   strict         optional strict reuse mode; skips ranged/init/encrypted media
+ *
+ * With neither targetSeconds nor expectedDuration, the original next-episode
+ * behaviour is unchanged. Target mode validates the complete EXTINF timeline,
+ * VOD end marker, duration tolerance, same-origin `/p/` URLs and response
+ * bodies (including HTTP 200 HTML error pages). It returns the warmed window
+ * as {startSeconds, endSeconds, duration} where duration is the full episode.
+ * A warmed cache is in memory only. Passing the cache from a successful target
+ * prefetch lets a later target call reuse already validated entries.
  *
  * Returns {ok:true, grant, leaseId, cache, variantUrl, mediaUrl, segments,
- *          bytes, expiresAt, startedAt} or {ok:false, reason, grant, cache:null}.
+ *          bytes, expiresAt, startedAt, ...} or
+ *          {ok:false, reason, grant, cache:null}; target success also includes
+ *          startSeconds, endSeconds, duration.
  * Every failure leaves an empty cache; never throws.
  */
 export async function prefetchNextEpisode(options = {}) {
@@ -576,13 +710,27 @@ export async function prefetchNextEpisode(options = {}) {
     maxMillis = PREFETCH_MAX_MILLIS,
     maxAgeMs = PREFETCH_TTL_MS,
     playlistBytes = PREFETCH_PLAYLIST_BYTES,
+    targetSeconds,
+    expectedDuration,
+    strict = false,
   } = options;
+  const hasTarget = targetSeconds !== undefined && targetSeconds !== null;
+  const hasExpected = expectedDuration !== undefined && expectedDuration !== null;
+  const strictMode = strict === true;
+  if (hasTarget && !(typeof targetSeconds === 'number' && Number.isFinite(targetSeconds) && targetSeconds >= 0)) {
+    return { ok: false, reason: 'invalid_target', grant: null, cache: null };
+  }
+  if (hasExpected && !(typeof expectedDuration === 'number' && Number.isFinite(expectedDuration) && expectedDuration > 0)) {
+    return { ok: false, reason: 'invalid_expected_duration', grant: null, cache: null };
+  }
   const fetchImpl = options.fetchImpl ||
     (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
   if (typeof requestGrant !== 'function' || typeof fetchImpl !== 'function' || typeof AbortController !== 'function') {
     return { ok: false, reason: 'invalid_options', grant: null, cache: null };
   }
   const cache = options.cache instanceof PrefetchCache ? options.cache : new PrefetchCache();
+  if (cache.cleared) return { ok: false, reason: 'cache_cleared', grant: null, cache: null };
+  const reuse = hasTarget;
   const controller = new AbortController();
   const onCallerAbort = () => controller.abort();
   if (signal) {
@@ -600,8 +748,55 @@ export async function prefetchNextEpisode(options = {}) {
   const startedAt = now();
   const fail = (reason) => ({ ok: false, reason, grant, cache: null });
 
+  const chargeCached = (size) => {
+    const amount = Number(size);
+    if (!Number.isFinite(amount) || amount < 0) throw codedError('FETCH');
+    if (amount > maxBytes - bytes) throw codedError('BUDGET');
+    bytes += amount;
+  };
+
+  const getCachedPlaylist = (url) => {
+    if (!isAllowedProxyUrl(url, baseUrl)) return null;
+    const key = prefetchCacheKey(url, 0, 0);
+    const entry = key ? cache.getByKey(key) : null;
+    if (!entry || entry.kind !== 'playlist' || typeof entry.data !== 'string' || !looksLikePlaylist(entry.data)) return null;
+    const encodedLength = new TextEncoder().encode(entry.data).byteLength;
+    const byteLength = Number.isFinite(entry.byteLength) && entry.byteLength > 0 ? entry.byteLength : encodedLength;
+    const candidate = resolveUrl(entry.responseUrl || entry.url || url, baseUrl);
+    return {
+      text: entry.data,
+      byteLength,
+      url: isAllowedProxyUrl(candidate, baseUrl) ? candidate : url,
+      loadMs: Number.isFinite(entry.loadMs) && entry.loadMs > 0 ? entry.loadMs : 1,
+      contentType: entry.contentType || '',
+    };
+  };
+
+  const getCachedBinary = (url, rangeStart, rangeEnd, kind) => {
+    if (!isAllowedProxyUrl(url, baseUrl)) return null;
+    const key = prefetchCacheKey(url, rangeStart, rangeEnd);
+    const entry = key ? cache.getByKey(key) : null;
+    if (!entry || entry.kind !== kind) return null;
+    const data = entry.data;
+    let view = null;
+    if (typeof ArrayBuffer !== 'undefined' && data instanceof ArrayBuffer) view = new Uint8Array(data);
+    else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(data)) view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (!view || !view.byteLength) return null;
+    if (looksLikeErrorDocument(entry.contentType || '', view)) return null;
+    const candidate = resolveUrl(entry.responseUrl || entry.url || url, baseUrl);
+    return {
+      key,
+      data,
+      byteLength: view.byteLength,
+      url: isAllowedProxyUrl(candidate, baseUrl) ? candidate : url,
+      loadMs: Number.isFinite(entry.loadMs) && entry.loadMs > 0 ? entry.loadMs : 1,
+      contentType: entry.contentType || '',
+    };
+  };
+
   const get = async (url, { asText = false, limit = 0, rangeStart = 0, rangeEnd = 0 } = {}) => {
     if (controller.signal.aborted) throw codedError('ABORT');
+    if (!isAllowedProxyUrl(url, baseUrl)) throw codedError('UNSAFE_URL');
     const remaining = maxBytes - bytes;
     if (remaining <= 0) throw codedError('BUDGET');
     const cap = limit > 0 ? Math.min(limit, remaining) : remaining;
@@ -616,6 +811,7 @@ export async function prefetchNextEpisode(options = {}) {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
+        redirect: 'error',
         headers,
         signal: controller.signal,
       });
@@ -627,21 +823,30 @@ export async function prefetchNextEpisode(options = {}) {
       cancelBody(response);
       throw codedError('ABORT');
     }
-    if (!response || !response.ok) {
-      const status = response?.status || 0;
+    const status = Number(response?.status) || 0;
+    if (!response || !response.ok || (status !== 200 && status !== 206)) {
       cancelBody(response);
       throw codedError('HTTP', status);
     }
     const body = await readResponseBytes(response, cap, controller.signal);
     if (controller.signal.aborted) throw codedError('ABORT');
     bytes += body.byteLength;
-    const responseUrl = typeof response.url === 'string' && response.url ? response.url : url;
+    const rawResponseUrl = typeof response.url === 'string' && response.url ? response.url : url;
+    const responseUrl = resolveUrl(rawResponseUrl, baseUrl);
+    if (!responseUrl || !isAllowedProxyUrl(responseUrl, baseUrl)) throw codedError('UNSAFE_URL');
+    const contentType = response.headers && typeof response.headers.get === 'function'
+      ? String(response.headers.get('content-type') || '')
+      : '';
+    if (looksLikeErrorDocument(contentType, body)) throw codedError('INVALID_RESPONSE');
+    if (!asText && !body.byteLength) throw codedError('INVALID_RESPONSE');
     return {
       data: body,
       text: asText ? decodeText(body) : null,
       byteLength: body.byteLength,
       url: responseUrl,
       loadMs: Math.max(1, now() - requestStarted),
+      status,
+      contentType,
     };
   };
 
@@ -658,42 +863,98 @@ export async function prefetchNextEpisode(options = {}) {
 
     const topUrl = resolveUrl(grant.url, baseUrl);
     if (!topUrl) return fail('bad_grant_url');
-    const top = await get(topUrl, { asText: true, limit: playlistBytes });
+    if (!isAllowedProxyUrl(topUrl, baseUrl)) return fail('unsafe_url');
+    let top = reuse ? getCachedPlaylist(topUrl) : null;
+    if (top) chargeCached(top.byteLength);
+    else top = await get(topUrl, { asText: true, limit: playlistBytes });
     if (!looksLikePlaylist(top.text)) return fail('not_hls');
+    if (strictMode && declaresEncryptedKey(top.text)) return fail('unsafe_reuse');
+    const topResponseUrl = isAllowedProxyUrl(top.url, baseUrl) ? top.url : topUrl;
 
     let mediaText = top.text;
-    let mediaUrl = top.url || topUrl;
+    let mediaUrl = topResponseUrl;
     let variantUrl = null;
     cache.set(prefetchCacheKey(topUrl, 0, 0), {
       kind: 'playlist',
       data: top.text,
       url: mediaUrl,
+      responseUrl: mediaUrl,
       byteLength: top.byteLength,
       loadMs: top.loadMs,
+      contentType: top.contentType || '',
     });
     if (/#EXT-X-STREAM-INF:/.test(top.text)) {
       const master = parseMasterPlaylist(top.text, mediaUrl);
       const variant = chooseVariant(master.variants);
       if (!variant) return fail('no_variant');
+      if (!isAllowedProxyUrl(variant.url, baseUrl)) return fail('unsafe_url');
       variantUrl = variant.url;
-      const variantResponse = await get(variant.url, { asText: true, limit: playlistBytes });
+      let variantResponse = reuse ? getCachedPlaylist(variant.url) : null;
+      if (variantResponse) chargeCached(variantResponse.byteLength);
+      else variantResponse = await get(variant.url, { asText: true, limit: playlistBytes });
       if (!looksLikePlaylist(variantResponse.text) || /#EXT-X-STREAM-INF:/.test(variantResponse.text)) {
         return fail('bad_media_playlist');
       }
       mediaText = variantResponse.text;
-      mediaUrl = variantResponse.url || variant.url;
+      mediaUrl = isAllowedProxyUrl(variantResponse.url, baseUrl) ? variantResponse.url : variant.url;
       cache.set(prefetchCacheKey(variant.url, 0, 0), {
         kind: 'playlist',
         data: mediaText,
         url: mediaUrl,
+        responseUrl: mediaUrl,
         byteLength: variantResponse.byteLength,
         loadMs: variantResponse.loadMs,
+        contentType: variantResponse.contentType || '',
       });
     }
     const media = parseMediaPlaylist(mediaText, mediaUrl);
     if (media.isMaster || !media.segments.length || !media.endList) return fail('not_vod_playlist');
 
-    const chosenSegments = media.segments.slice(0, Math.max(0, Math.floor(maxSegments)));
+    const needsTimeline = hasTarget || hasExpected;
+    const bounds = [];
+    let totalDuration = 0;
+    for (const segment of media.segments) {
+      const startSeconds = totalDuration;
+      totalDuration += Number(segment.duration);
+      bounds.push({ start: startSeconds, end: totalDuration });
+    }
+    if (needsTimeline) {
+      if (media.playlistType && media.playlistType !== 'VOD') return fail('not_vod_playlist');
+      if (!media.timelineKnown || !Number.isFinite(totalDuration) || !(totalDuration > 0)) return fail('timeline_unknown');
+      if (!bounds.every((item) => Number.isFinite(item.start) && Number.isFinite(item.end) && item.end > item.start)) {
+        return fail('timeline_unknown');
+      }
+      if (media.malformed && hasTarget) return fail('bad_media_playlist');
+    }
+    if (hasExpected) {
+      const tolerance = Math.max(3, expectedDuration * 0.01);
+      if (Math.abs(totalDuration - expectedDuration) > tolerance + 1e-9) return fail('duration_mismatch');
+    }
+    let targetIndex = 0;
+    if (hasTarget) {
+      if (targetSeconds >= totalDuration - 1e-9) return fail('target_out_of_range');
+      targetIndex = -1;
+      for (let i = 0; i < bounds.length; i++) {
+        if (targetSeconds + 1e-9 < bounds[i].end) { targetIndex = i; break; }
+      }
+      if (targetIndex < 0) return fail('target_out_of_range');
+    }
+    const chosenLimit = hasTarget
+      ? Math.max(0, Math.min(PREFETCH_MAX_SEGMENTS, Number.isFinite(maxSegments) ? Math.floor(maxSegments) : PREFETCH_MAX_SEGMENTS))
+      : Math.max(0, Math.floor(maxSegments));
+    const chosenSegments = media.segments.slice(targetIndex, targetIndex + chosenLimit);
+
+    if (strictMode) {
+      const risky = chosenSegments.some((segment) =>
+        segment.encrypted || (segment.keys && segment.keys.length) || segment.map ||
+        segment.rangeStart !== undefined || segment.rangeEnd !== undefined || segment.gap,
+      );
+      if (risky || media.malformed || declaresEncryptedKey(top.text) ||
+        (variantUrl && declaresEncryptedKey(mediaText))) {
+        return fail('unsafe_reuse');
+      }
+    }
+
     const maps = new Map();
     const keys = new Map();
     for (const segment of chosenSegments) {
@@ -708,7 +969,15 @@ export async function prefetchNextEpisode(options = {}) {
     }
     const fetchOptional = async (target, kind) => {
       const key = prefetchCacheKey(target.url, target.rangeStart, target.rangeEnd);
-      if (!key || cache.has(key)) return;
+      if (!key) return;
+      if (reuse) {
+        const cached = getCachedBinary(target.url, target.rangeStart || 0, target.rangeEnd || 0, kind);
+        if (cached) {
+          chargeCached(cached.byteLength);
+          return;
+        }
+        if (cache.has(key)) cache.delete(key);
+      } else if (cache.has(key)) return;
       try {
         const got = await get(target.url, {
           rangeStart: target.rangeStart || 0,
@@ -718,11 +987,14 @@ export async function prefetchNextEpisode(options = {}) {
           kind,
           data: got.data,
           url: got.url || target.url,
+          responseUrl: got.url || target.url,
+          contentType: got.contentType || '',
           byteLength: got.byteLength,
           loadMs: got.loadMs,
         });
       } catch (error) {
         if (error?.code === 'ABORT') throw error;
+        if (hasTarget || strictMode) throw error;
         // A missing init segment/key just means hls.js fetches it normally.
       }
     };
@@ -731,30 +1003,71 @@ export async function prefetchNextEpisode(options = {}) {
 
     const fetched = [];
     let lastError = null;
-    for (const segment of chosenSegments) {
+    let lastFetchedIndex = -1;
+    for (let index = 0; index < chosenSegments.length; index++) {
+      const segment = chosenSegments[index];
       const key = prefetchCacheKey(segment.url, segment.rangeStart, segment.rangeEnd);
-      if (!key) continue;
+      if (!key) {
+        if (hasTarget && index === 0) return fail('unsafe_url');
+        continue;
+      }
       try {
-        const got = await get(segment.url, {
-          rangeStart: segment.rangeStart || 0,
-          rangeEnd: segment.rangeEnd || 0,
-        });
+        let got = null;
+        if (reuse) {
+          const cached = getCachedBinary(segment.url, segment.rangeStart || 0, segment.rangeEnd || 0, 'segment');
+          if (cached) {
+            chargeCached(cached.byteLength);
+            got = {
+              data: cached.data,
+              url: cached.url,
+              byteLength: cached.byteLength,
+              loadMs: cached.loadMs,
+              status: 200,
+              contentType: cached.contentType,
+            };
+          } else if (cache.has(key)) {
+            cache.delete(key);
+          }
+        }
+        if (!got) {
+          got = await get(segment.url, {
+            rangeStart: segment.rangeStart || 0,
+            rangeEnd: segment.rangeEnd || 0,
+          });
+        }
+        if (strictMode && got.status === 206) return fail('unsafe_reuse');
+        const segmentUrl = isAllowedProxyUrl(got.url, baseUrl) ? got.url : segment.url;
         cache.set(key, {
           kind: 'segment',
           data: got.data,
-          url: got.url || segment.url,
+          url: segmentUrl,
+          responseUrl: segmentUrl,
+          contentType: got.contentType || '',
+          encrypted: Boolean(segment.encrypted || (segment.keys && segment.keys.length)),
+          ranged: segment.rangeStart !== undefined || segment.rangeEnd !== undefined,
           byteLength: got.byteLength,
           loadMs: got.loadMs,
         });
         fetched.push(key);
+        lastFetchedIndex = targetIndex + index;
       } catch (error) {
         if (error?.code === 'ABORT') throw error;
+        if ((error?.code === 'INVALID_RESPONSE' || error?.code === 'UNSAFE_URL') && (hasTarget || strictMode)) {
+          return fail(error.code === 'INVALID_RESPONSE' ? 'invalid_response' : 'unsafe_url');
+        }
         lastError = error;
+        if (hasTarget && index === 0) return fail(error?.code === 'BUDGET' ? 'budget' : 'target_segment_failed');
         break;
       }
     }
     if (!fetched.length) {
-      return fail(timedOut ? 'timeout' : lastError?.code === 'BUDGET' ? 'budget' : 'no_segment');
+      return fail(
+        timedOut ? 'timeout'
+          : lastError?.code === 'BUDGET' ? 'budget'
+            : lastError?.code === 'INVALID_RESPONSE' ? 'invalid_response'
+              : lastError?.code === 'UNSAFE_URL' ? 'unsafe_url'
+                : hasTarget ? 'target_segment_failed' : 'no_segment',
+      );
     }
     succeeded = true;
     const grantExpiry = Number(grant.expiresAt);
@@ -762,7 +1075,7 @@ export async function prefetchNextEpisode(options = {}) {
       Number.isFinite(grantExpiry) && grantExpiry > 0 ? grantExpiry : Infinity,
       now() + Math.max(1, maxAgeMs),
     );
-    return {
+    const result = {
       ok: true,
       grant,
       leaseId,
@@ -774,13 +1087,21 @@ export async function prefetchNextEpisode(options = {}) {
       expiresAt,
       startedAt,
     };
+    if (hasTarget) {
+      result.startSeconds = roundSeconds(bounds[targetIndex].start);
+      result.endSeconds = roundSeconds(bounds[lastFetchedIndex].end);
+      result.duration = roundSeconds(totalDuration);
+    }
+    return result;
   } catch (error) {
     return fail(
       timedOut ? 'timeout'
         : error?.code === 'ABORT' ? 'aborted'
           : error?.code === 'BUDGET' ? 'budget'
-            : error?.code === 'HTTP' ? 'http_' + (error.status || 0)
-              : 'fetch_failed',
+            : error?.code === 'UNSAFE_URL' ? 'unsafe_url'
+              : error?.code === 'INVALID_RESPONSE' ? 'invalid_response'
+                : error?.code === 'HTTP' ? 'http_' + (error.status || 0)
+                  : 'fetch_failed',
     );
   } finally {
     clearTimeout(timer);

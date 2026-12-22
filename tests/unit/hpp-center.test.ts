@@ -3010,3 +3010,48 @@ it("管理员预览更新会对比版本和别名，必须重新勾选确认，�
   });
   cleanup();
 });
+
+it("管理员预览显示分阶段兼容诊断与修复建议，诊断文本按纯文本渲染", async () => {
+  const meta = { id: "demo.stage", name: "阶段诊断", version: "1.0.0", protocol: 1, mature: false };
+  const code = "export const meta=" + JSON.stringify(meta) + "; export default function(){return {}}";
+  const diagnostics = [
+    { stage: "module", label: "模块", status: "passed", summary: "严格静态模块检查通过", suggestion: "保持无顶层副作用" },
+    { stage: "rating", label: "分级", status: "attention", summary: "未分级，等待人工复核", suggestion: "核实来源、实际内容和使用授权" },
+    { stage: "host", label: "宿主依赖", status: "attention", summary: "可能使用 hg.storage", suggestion: "<img src=x onerror=\"window.__hppDiagExecuted=true\">仅作临时存储" },
+    { stage: "network", label: "网络限制", status: "attention", summary: "可能传入 Referer", suggestion: "移除受限请求头，不扩大网络授权" },
+    { stage: "playback", label: "实际播放（未验证）", status: "unverified", summary: "未访问真实上游，未验证播放", suggestion: "授权后单独完成播放验收" },
+  ];
+  const apiRequest = vi.fn(async (path: string) => {
+    if (path === "/api/admin/hpp") return { plugins: [] };
+    if (path === "/api/admin/hpp/preview") return {
+      code,
+      compatibility: {
+        admitted: false, reviewRequired: true, meta,
+        reason: "未分级。确认来源、实际内容和使用授权后才能按普通内容安装。",
+        warnings: ["旧版警告保持显示"],
+        diagnostics,
+      },
+    };
+    throw new Error("unexpected " + path);
+  });
+  const root = createRoot();
+  const cleanup = mountHppAdmin(root, { h: fakeH, apiRequest });
+  await settle();
+  byField(root, "url").value = "https://example.com/staged.js";
+  oneByAction(root, "preview").dispatchEvent(new Event("click"));
+  await settle(8);
+
+  const section = byRole(root, "compatibility-diagnostics");
+  expect(section.textContent).toContain("分阶段兼容诊断");
+  const rows = findAll(section, (node) => node.getAttribute("data-hpp-stage") !== null);
+  expect(rows.map((node) => node.getAttribute("data-hpp-stage"))).toEqual(["module", "rating", "host", "network", "playback"]);
+  expect(rows.map((node) => node.getAttribute("data-hpp-status"))).toEqual(["passed", "attention", "attention", "attention", "unverified"]);
+  expect(root.textContent).toContain("通过 · 严格静态模块检查通过");
+  expect(root.textContent).toContain("修复建议：移除受限请求头，不扩大网络授权");
+  expect(root.textContent).toContain("未验证 · 未访问真实上游，未验证播放");
+  expect(root.textContent).toContain("后续建议：授权后单独完成播放验收");
+  expect(root.textContent).toContain("旧版警告保持显示");
+  expect(findAll(root, (node) => node.tagName === "IMG" || node.tagName === "SCRIPT")).toEqual([]);
+  expect((globalThis as any).__hppDiagExecuted).toBeUndefined();
+  cleanup();
+});

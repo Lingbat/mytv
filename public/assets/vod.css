@@ -360,3 +360,9 @@
 .aggregate-choice .aggregate-choice-row{display:grid;gap:4px;text-align:left;width:100%;margin:8px 0;overflow-wrap:anywhere}
 .aggregate-choice-row span{color:var(--text-muted);font-size:13px}
 .aggregate-grid .vcard:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+
+.vrecovery{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem;padding:.65rem 0;font-size:.875rem}
+.vrecovery label,.vrecovery summary{cursor:pointer}
+.vrecovery input{accent-color:#5eead4;vertical-align:middle}
+.vrecovery span,.vrecovery-log{color:#a9bbce;overflow-wrap:anywhere}
+.vrecovery-log p{margin:.35rem 0}

@@ -652,3 +652,600 @@ describe("cache-aware hls.js loader", () => {
     expect(() => createCacheLoader({ DefaultConfig: {} }, new PrefetchCache())).toThrow();
   });
 });
+
+/* --------------------------- target seek prefetch ---------------------------- */
+
+type DirectHandler = (url: string, init: any) => Response | Promise<Response>;
+
+function directHarness(media: string, handlers: Record<string, DirectHandler> = {}) {
+  const calls: FetchCall[] = [];
+  const fetchImpl = vi.fn(async (url: string, init: any) => {
+    calls.push({ url, init });
+    const handler = handlers[url];
+    if (handler) return await handler(url, init);
+    if (url === TOP_URL) return textResponse(media, TOP_URL);
+    if (url.startsWith("https://mytv.test/p/media/")) return bytesResponse(bytes(600, 60 + calls.length), url);
+    throw new Error("unexpected URL " + url);
+  });
+  const requestGrant = vi.fn(async () => ({
+    url: "/p/top",
+    leaseId: "lease-1",
+    expiresAt: 1_000_000,
+  }));
+  const releaseLease = vi.fn(async () => {});
+  const run = (overrides: Record<string, unknown> = {}) => prefetchNextEpisode({
+    baseUrl: BASE,
+    requestGrant,
+    leaseId: "lease-1",
+    releaseLease,
+    fetchImpl,
+    now: () => 500_000,
+    ...overrides,
+  });
+  return { calls, fetchImpl, requestGrant, releaseLease, run };
+}
+
+const TARGET_MEDIA = [
+  "#EXTM3U",
+  "#EXT-X-VERSION:3",
+  "#EXT-X-PLAYLIST-TYPE:VOD",
+  "#EXT-X-TARGETDURATION:6",
+  "#EXTINF:5.5,",
+  "/p/media/t0.ts?w=1",
+  "#EXTINF:6.0,",
+  "/p/media/t1.ts?w=1",
+  "#EXTINF:4.5,",
+  "/p/media/t2.ts?w=1",
+  "#EXTINF:6.0,",
+  "/p/media/t3.ts?w=1",
+  "#EXT-X-ENDLIST",
+  "",
+].join("\n");
+
+const T_URLS = [0, 1, 2, 3].map((i) => `https://mytv.test/p/media/t${i}.ts?w=1`);
+
+function hangingResponse(init: any): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => {
+      const error = new Error("aborted");
+      error.name = "AbortError";
+      reject(error);
+    }, { once: true });
+  });
+}
+
+function longClearMedia(count: number, lastDuration: number): string {
+  const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-TARGETDURATION:5"];
+  for (let i = 0; i < count; i++) {
+    lines.push(`#EXTINF:${i === count - 1 ? lastDuration : 5},`);
+    lines.push(`/p/media/long${i}.ts?w=1`);
+  }
+  lines.push("#EXT-X-ENDLIST");
+  return lines.join("\n") + "\n";
+}
+
+describe("prefetchNextEpisode target-window mode", () => {
+  it("locates the EXTINF segment across a boundary and warms at most two segments with its window metadata", async () => {
+    const { calls, run } = directHarness(TARGET_MEDIA);
+    // 8s is inside [5.5, 11.5); maxSegments=9 is clamped to the warm limit of two.
+    const ready = await run({ targetSeconds: 8, expectedDuration: 22, maxSegments: 9 });
+    expect(ready.ok).toBe(true);
+    expect(ready.segments).toEqual([T_URLS[1], T_URLS[2]]);
+    expect(ready.startSeconds).toBe(5.5);
+    expect(ready.endSeconds).toBe(16);
+    expect(ready.duration).toBe(22);
+    expect(calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[1], T_URLS[2]]);
+    expect(ready.cache.getByKey(T_URLS[0])).toBeNull();
+    expect(ready.cache.getByKey(T_URLS[3])).toBeNull();
+
+    // Exactly on a boundary belongs to the following segment.
+    const boundary = directHarness(TARGET_MEDIA);
+    const atBoundary = await boundary.run({ targetSeconds: 11.5 });
+    expect(atBoundary.ok).toBe(true);
+    expect(atBoundary.segments).toEqual([T_URLS[2], T_URLS[3]]);
+    expect(atBoundary.startSeconds).toBe(11.5);
+    expect(atBoundary.endSeconds).toBe(22);
+
+    // The tail warms only the remaining segment and reports the real end.
+    const tail = directHarness(TARGET_MEDIA);
+    const nearEnd = await tail.run({ targetSeconds: 21.9, expectedDuration: 22 });
+    expect(nearEnd.ok).toBe(true);
+    expect(nearEnd.segments).toEqual([T_URLS[3]]);
+    expect(nearEnd.startSeconds).toBe(16);
+    expect(nearEnd.endSeconds).toBe(22);
+    expect(tail.calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[3]]);
+
+    // Zero selects the opening segment, while maxSegments=1 still limits the window.
+    const start = directHarness(TARGET_MEDIA);
+    const first = await start.run({ targetSeconds: 0, maxSegments: 1 });
+    expect(first.ok).toBe(true);
+    expect(first.segments).toEqual([T_URLS[0]]);
+    expect(first.startSeconds).toBe(0);
+    expect(first.endSeconds).toBe(5.5);
+  });
+
+  it("validates expectedDuration with max(3s, 1%) tolerance", async () => {
+    const withinThree = await directHarness(TARGET_MEDIA).run({ targetSeconds: 8, expectedDuration: 25 });
+    expect(withinThree.ok).toBe(true);
+    expect(withinThree.duration).toBe(22);
+
+    const outsideThree = await directHarness(TARGET_MEDIA).run({ targetSeconds: 8, expectedDuration: 25.01 });
+    expect(outsideThree.ok).toBe(false);
+    expect(outsideThree.reason).toBe("duration_mismatch");
+    expect(outsideThree.cache).toBeNull();
+
+    // 79 * 5 + 3.2 = 398.2 seconds: the one-percent tolerance (3.95s) exceeds three seconds.
+    const longMedia = longClearMedia(80, 3.2);
+    const withinPercent = await directHarness(longMedia).run({ targetSeconds: 0, expectedDuration: 395 });
+    expect(withinPercent.ok).toBe(true);
+    expect(withinPercent.duration).toBe(398.2);
+
+    const outsidePercent = await directHarness(longMedia).run({ targetSeconds: 0, expectedDuration: 394 });
+    expect(outsidePercent.ok).toBe(false);
+    expect(outsidePercent.reason).toBe("duration_mismatch");
+
+    // The guard is optional and also works without a target; the original path then stays metadata-free.
+    const defaultPath = await directHarness(longMedia).run({ expectedDuration: 395 });
+    expect(defaultPath.ok).toBe(true);
+    expect(defaultPath.startSeconds).toBeUndefined();
+    expect(defaultPath.endSeconds).toBeUndefined();
+  });
+
+  it("rejects invalid target values and invalid expected durations before requesting a grant", async () => {
+    for (const targetSeconds of [-0.01, Number.NaN, Number.POSITIVE_INFINITY, "8"]) {
+      const { run, requestGrant, fetchImpl } = directHarness(TARGET_MEDIA);
+      const result = await run({ targetSeconds });
+      expect(result.ok, String(targetSeconds)).toBe(false);
+      expect(result.reason, String(targetSeconds)).toBe("invalid_target");
+      expect(requestGrant).not.toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+    for (const expectedDuration of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "22"]) {
+      const { run, requestGrant, fetchImpl } = directHarness(TARGET_MEDIA);
+      const result = await run({ targetSeconds: 8, expectedDuration });
+      expect(result.ok, String(expectedDuration)).toBe(false);
+      expect(result.reason, String(expectedDuration)).toBe("invalid_expected_duration");
+      expect(requestGrant).not.toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rejects non-VOD, unclear timelines and out-of-range targets without warming segments", async () => {
+    const live = TARGET_MEDIA.replace("#EXT-X-ENDLIST", "");
+    const liveResult = await directHarness(live).run({ targetSeconds: 8 });
+    expect(liveResult.ok).toBe(false);
+    expect(liveResult.reason).toBe("not_vod_playlist");
+
+    const event = TARGET_MEDIA.replace("#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-PLAYLIST-TYPE:EVENT");
+    const eventResult = await directHarness(event).run({ targetSeconds: 8 });
+    expect(eventResult.ok).toBe(false);
+    expect(eventResult.reason).toBe("not_vod_playlist");
+
+    const missingExtinf = [
+      "#EXTM3U",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      "#EXTINF:4,",
+      "/p/media/missing0.ts?w=1",
+      "/p/media/missing1.ts?w=1",
+      "#EXTINF:4,",
+      "/p/media/missing2.ts?w=1",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    const unknown = directHarness(missingExtinf);
+    const unknownResult = await unknown.run({ targetSeconds: 2 });
+    expect(unknownResult.ok).toBe(false);
+    expect(unknownResult.reason).toBe("timeline_unknown");
+    expect(unknown.calls.map((call) => call.url)).toEqual([TOP_URL]);
+
+    const badExtinf = missingExtinf.replace("#EXTINF:4,\n/p/media/missing2.ts?w=1", "#EXTINF:not-a-number,\n/p/media/missing2.ts?w=1");
+    const badResult = await directHarness(badExtinf).run({ targetSeconds: 2 });
+    expect(badResult.ok).toBe(false);
+    expect(badResult.reason).toBe("timeline_unknown");
+
+    for (const targetSeconds of [22, 22.01, 100]) {
+      const { run, calls } = directHarness(TARGET_MEDIA);
+      const result = await run({ targetSeconds });
+      expect(result.ok, String(targetSeconds)).toBe(false);
+      expect(result.reason, String(targetSeconds)).toBe("target_out_of_range");
+      expect(calls.map((call) => call.url)).toEqual([TOP_URL]);
+    }
+  });
+
+  it("rejects non-same-origin, non-/p/ and redirected URLs before warming them", async () => {
+    const badGrant = directHarness(TARGET_MEDIA);
+    const grantResult = await badGrant.run({
+      requestGrant: async () => ({ url: "/api/play", leaseId: "lease-1", expiresAt: 1_000_000 }),
+      targetSeconds: 0,
+    });
+    expect(grantResult.ok).toBe(false);
+    expect(grantResult.reason).toBe("unsafe_url");
+    expect(badGrant.fetchImpl).not.toHaveBeenCalled();
+
+    for (const segmentUrl of ["https://evil.example/p/stolen.ts", "/api/internal.ts", "/p/%2e%2e/api/internal.ts"]) {
+      const media = TARGET_MEDIA.replace("/p/media/t0.ts?w=1", segmentUrl);
+      const harness = directHarness(media);
+      const result = await harness.run({ targetSeconds: 0 });
+      expect(result.ok, segmentUrl).toBe(false);
+      expect(result.reason, segmentUrl).toBe("unsafe_url");
+      expect(harness.calls.map((call) => call.url), segmentUrl).toEqual([TOP_URL]);
+    }
+
+    const externalVariant = [
+      "#EXTM3U",
+      "#EXT-X-STREAM-INF:BANDWIDTH=1000000",
+      "https://evil.example/master.m3u8",
+      "",
+    ].join("\n");
+    const masterHarness = directHarness(externalVariant);
+    const masterResult = await masterHarness.run({ targetSeconds: 0 });
+    expect(masterResult.ok).toBe(false);
+    expect(masterResult.reason).toBe("unsafe_url");
+    expect(masterHarness.calls.map((call) => call.url)).toEqual([TOP_URL]);
+
+    // A proxy response whose final URL escaped the protected same-origin prefix is rejected.
+    const redirected = directHarness(TARGET_MEDIA, {
+      [T_URLS[0]]: () => bytesResponse(bytes(600, 1), "https://evil.example/p/escaped.ts"),
+    });
+    const redirectResult = await redirected.run({ targetSeconds: 0 });
+    expect(redirectResult.ok).toBe(false);
+    expect(redirectResult.reason).toBe("unsafe_url");
+    expect(redirectResult.cache).toBeNull();
+    expect(redirected.calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[0]]);
+
+    const wrongPath = directHarness(TARGET_MEDIA, {
+      [T_URLS[0]]: () => bytesResponse(bytes(600, 1), "https://mytv.test/api/not-a-proxy"),
+    });
+    const wrongPathResult = await wrongPath.run({ targetSeconds: 0 });
+    expect(wrongPathResult.ok).toBe(false);
+    expect(wrongPathResult.reason).toBe("unsafe_url");
+  });
+
+  it("never accepts an HTTP 200 HTML or empty response as a warmed playlist, key, init or segment", async () => {
+    const html = "<!DOCTYPE html><html><head><title>Gateway error</title></head><body>try later</body></html>";
+    const topHtml = directHarness("");
+    topHtml.fetchImpl.mockImplementationOnce(async () => textResponse(html, TOP_URL));
+    const topResult = await topHtml.run({ targetSeconds: 0 });
+    expect(topResult.ok).toBe(false);
+    expect(topResult.reason).toBe("invalid_response");
+    expect(topResult.cache).toBeNull();
+
+    const segmentHtml = directHarness(TARGET_MEDIA, {
+      [T_URLS[0]]: () => textResponse(html, T_URLS[0]),
+    });
+    const segmentResult = await segmentHtml.run({ targetSeconds: 0 });
+    expect(segmentResult.ok).toBe(false);
+    expect(segmentResult.reason).toBe("invalid_response");
+    expect(segmentResult.cache).toBeNull();
+    expect(segmentHtml.calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[0]]);
+
+    const typedHtml = directHarness(TARGET_MEDIA, {
+      [T_URLS[0]]: () => new Response(bytes(600, 1) as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }),
+    });
+    const typedResult = await typedHtml.run({ targetSeconds: 0 });
+    expect(typedResult.ok).toBe(false);
+    expect(typedResult.reason).toBe("invalid_response");
+
+    const empty = directHarness(TARGET_MEDIA, {
+      [T_URLS[0]]: () => new Response(null, { status: 200 }),
+    });
+    const emptyResult = await empty.run({ targetSeconds: 0 });
+    expect(emptyResult.ok).toBe(false);
+    expect(emptyResult.reason).toBe("invalid_response");
+
+    const noContent = directHarness(TARGET_MEDIA, {
+      [T_URLS[0]]: () => new Response(null, { status: 204 }),
+    });
+    const noContentResult = await noContent.run({ targetSeconds: 0 });
+    expect(noContentResult.ok).toBe(false);
+    expect(noContentResult.reason).toBe("target_segment_failed");
+
+    const keyHtml = directHarness(MEDIA, {
+      [KEY_URL]: () => textResponse(html, KEY_URL),
+    });
+    const keyResult = await keyHtml.run({ targetSeconds: 0 });
+    expect(keyResult.ok).toBe(false);
+    expect(keyResult.reason).toBe("invalid_response");
+    expect(keyResult.cache).toBeNull();
+    expect(keyHtml.calls.some((call) => call.url.startsWith("https://mytv.test/p/media/s"))).toBe(false);
+
+    const initHtml = directHarness(MEDIA, {
+      [INIT_URL]: () => new Response(html, { status: 200, headers: { "content-type": "text/html" } }),
+    });
+    const initResult = await initHtml.run({ targetSeconds: 0 });
+    expect(initResult.ok).toBe(false);
+    expect(initResult.reason).toBe("invalid_response");
+    expect(initResult.cache).toBeNull();
+  });
+
+  it("keeps the next-episode path compatible while allowing a partial warm after the target succeeds", async () => {
+    // Original next-episode mode: first segment is usable, the second fails mid-way, first stays cached.
+    const defaultHarness = runPrefetch({ fetchImpl: makeFetch({ failUrl: SEG_URLS[1] }).fetchImpl });
+    const defaultReady = await defaultHarness.result;
+    expect(defaultReady.ok).toBe(true);
+    expect(defaultReady.segments).toEqual([SEG_URLS[0]]);
+    expect(defaultReady.cache.getByKey(SEG_URLS[0]).kind).toBe("segment");
+    expect(defaultReady.cache.getByKey(SEG_URLS[1])).toBeNull();
+    expect(defaultReady.startSeconds).toBeUndefined();
+
+    // Target mode: the target segment succeeds, the following segment has a transport failure.
+    const target = directHarness(TARGET_MEDIA, {
+      [T_URLS[1]]: () => new Response("gateway timeout", { status: 504 }),
+    });
+    const partial = await target.run({ targetSeconds: 3 });
+    expect(partial.ok).toBe(true);
+    expect(partial.segments).toEqual([T_URLS[0]]);
+    expect(partial.startSeconds).toBe(0);
+    expect(partial.endSeconds).toBe(5.5);
+    expect(partial.duration).toBe(22);
+    expect(partial.cache.getByKey(T_URLS[1])).toBeNull();
+    expect(target.calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[0], T_URLS[1]]);
+
+    // A bad HTTP 200 document on the following segment is an illegal response, not a partial success.
+    const secondHtml = directHarness(TARGET_MEDIA, {
+      [T_URLS[1]]: () => textResponse("<!DOCTYPE html><html><body>edge error</body></html>", T_URLS[1]),
+    });
+    const secondHtmlResult = await secondHtml.run({ targetSeconds: 3 });
+    expect(secondHtmlResult.ok).toBe(false);
+    expect(secondHtmlResult.reason).toBe("invalid_response");
+    expect(secondHtmlResult.cache).toBeNull();
+  });
+
+  it("rejects a failed target segment and clears every partial entry", async () => {
+    const cache = new PrefetchCache();
+    const forbidden = directHarness(TARGET_MEDIA, {
+      [T_URLS[1]]: () => new Response("forbidden", { status: 403 }),
+    });
+    const denied = await forbidden.run({ targetSeconds: 8, cache });
+    expect(denied.ok).toBe(false);
+    expect(denied.reason).toBe("target_segment_failed");
+    expect(denied.cache).toBeNull();
+    expect(cache.size).toBe(0);
+    expect(cache.cleared).toBe(true);
+    expect(forbidden.calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[1]]);
+
+    const dropped = directHarness(TARGET_MEDIA, {
+      [T_URLS[1]]: () => { throw new Error("socket closed"); },
+    });
+    const droppedResult = await dropped.run({ targetSeconds: 8 });
+    expect(droppedResult.ok).toBe(false);
+    expect(droppedResult.reason).toBe("target_segment_failed");
+    expect(droppedResult.cache).toBeNull();
+  });
+
+  it("counts both playlists, optional init/key and media segments against maxBytes", async () => {
+    const playlistBytes = new TextEncoder().encode(MASTER).byteLength +
+      new TextEncoder().encode(MEDIA).byteLength;
+    const noRoomForMedia = playlistBytes - 1;
+    const tooSmall = runPrefetch({ targetSeconds: 0, maxBytes: noRoomForMedia });
+    const budgetFailed = await tooSmall.result;
+    expect(budgetFailed.ok).toBe(false);
+    expect(budgetFailed.reason).toBe("budget");
+    expect(budgetFailed.cache).toBeNull();
+
+    // Room for the playlists, init, key and exactly one 600-byte segment; maxSegments is clamped to two.
+    const budget = playlistBytes + 8 + 4 + 700;
+    const cache = new PrefetchCache();
+    const partial = runPrefetch({ targetSeconds: 5, maxSegments: 5, maxBytes: budget, cache });
+    const warm = await partial.result;
+    expect(warm.ok).toBe(true);
+    expect(warm.segments).toEqual([SEG_URLS[1]]);
+    expect(warm.startSeconds).toBe(4);
+    expect(warm.endSeconds).toBe(8);
+    expect(warm.duration).toBe(12);
+    expect(warm.bytes).toBeLessThanOrEqual(budget);
+    expect(warm.bytes).toBe(playlistBytes + 8 + 4 + 600);
+    expect(warm.cache.getByKey(SEG_URLS[2])).toBeNull();
+  });
+
+  it("supports strict reuse mode only for plain clear segments and otherwise skips without warming", async () => {
+    const clear = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      "#EXT-X-TARGETDURATION:4",
+      "#EXTINF:4,",
+      "/p/media/clear0.ts?strict=1",
+      "#EXTINF:4,",
+      "/p/media/clear1.ts?strict=1",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    const clearHarness = directHarness(clear);
+    const strictReady = await clearHarness.run({ targetSeconds: 1, strict: true });
+    expect(strictReady.ok).toBe(true);
+    expect(strictReady.segments).toEqual([
+      "https://mytv.test/p/media/clear0.ts?strict=1",
+      "https://mytv.test/p/media/clear1.ts?strict=1",
+    ]);
+    expect(strictReady.startSeconds).toBe(0);
+    expect(strictReady.endSeconds).toBe(8);
+
+    // The default next-episode path also accepts plain clear media under strict mode.
+    const strictDefaultHarness = directHarness(clear);
+    const strictDefault = await strictDefaultHarness.run({ strict: true });
+    expect(strictDefault.ok).toBe(true);
+    expect(strictDefault.segments).toHaveLength(2);
+
+    // The master → variant fixture is rejected in strict mode after parsing, before init/key/media.
+    const strictMasterHarness = runPrefetch({ strict: true });
+    const strictMaster = await strictMasterHarness.result;
+    expect(strictMaster.ok).toBe(false);
+    expect(strictMaster.reason).toBe("unsafe_reuse");
+    expect(strictMaster.cache).toBeNull();
+    expect(strictMasterHarness.calls.map((call: FetchCall) => call.url)).toEqual([TOP_URL, LOW_URL]);
+
+    // Existing fixtures with EXT-X-MAP + encrypted key are still accepted by the legacy default...
+    const legacy = await runPrefetch().result;
+    expect(legacy.ok).toBe(true);
+
+    // ...and a strict loader refuses those cached init/key/encrypted entries, falling back to hls.js.
+    const StrictLoader = createCacheLoader(FAKE_HLS, legacy.cache, { baseUrl: BASE, defer: false, strict: true });
+    for (const url of [INIT_URL, KEY_URL, SEG_URLS[0], SEG_URLS[1]]) {
+      const strictInstance = new StrictLoader({});
+      const strictCallbacks = { onSuccess: vi.fn(), onError: vi.fn(), onTimeout: vi.fn(), onAbort: vi.fn() };
+      strictInstance.load({ url, responseType: "arraybuffer", type: "media-fragment", rangeStart: 0, rangeEnd: 0 }, { loadPolicy: {} }, strictCallbacks);
+      expect(strictInstance.fallbackCalls, url).toHaveLength(1);
+      expect(strictCallbacks.onSuccess, url).not.toHaveBeenCalled();
+    }
+    // A plain clear strict warm is served by the same strict loader without a fallback.
+    const clearStrictLoader = createCacheLoader(FAKE_HLS, strictReady.cache, { baseUrl: BASE, defer: false, strict: true });
+    const clearInstance = new clearStrictLoader({});
+    const clearCallbacks = { onSuccess: vi.fn(), onError: vi.fn(), onTimeout: vi.fn(), onAbort: vi.fn() };
+    clearInstance.load({
+      url: "https://mytv.test/p/media/clear0.ts?strict=1",
+      responseType: "arraybuffer",
+      type: "media-fragment",
+      rangeStart: 0,
+      rangeEnd: 0,
+    }, { loadPolicy: {} }, clearCallbacks);
+    expect(clearInstance.fallbackCalls).toHaveLength(0);
+    expect(clearCallbacks.onSuccess).toHaveBeenCalledTimes(1);
+
+    // ...but strict mode skips them before any init/key/segment request.
+    const strictEncryptedHarness = directHarness(MEDIA);
+    const strictEncrypted = await strictEncryptedHarness.run({ targetSeconds: 0, strict: true });
+    expect(strictEncrypted.ok).toBe(false);
+    expect(strictEncrypted.reason).toBe("unsafe_reuse");
+    expect(strictEncrypted.cache).toBeNull();
+    expect(strictEncryptedHarness.calls.map((call) => call.url)).toEqual([TOP_URL]);
+
+    const variants: Array<[string, string]> = [
+      ["range", [
+        "#EXTM3U", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-TARGETDURATION:4",
+        "#EXTINF:4,", "#EXT-X-BYTERANGE:600@0", "/p/media/ranged.ts?strict=1", "#EXT-X-ENDLIST",
+      ].join("\n")],
+      ["init", [
+        "#EXTM3U", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-TARGETDURATION:4",
+        '#EXT-X-MAP:URI="/p/media/init-only.mp4?strict=1"',
+        "#EXTINF:4,", "/p/media/init-seg.ts?strict=1", "#EXT-X-ENDLIST",
+      ].join("\n")],
+      ["key", [
+        "#EXTM3U", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-TARGETDURATION:4",
+        '#EXT-X-KEY:METHOD=AES-128,URI="/p/media/key-only.bin?strict=1"',
+        "#EXTINF:4,", "/p/media/key-seg.ts?strict=1", "#EXT-X-ENDLIST",
+      ].join("\n")],
+      ["sample-aes", [
+        "#EXTM3U", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-TARGETDURATION:4",
+        '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay-key"',
+        "#EXTINF:4,", "/p/media/sample-aes.ts?strict=1", "#EXT-X-ENDLIST",
+      ].join("\n")],
+      ["session-key", [
+        "#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=1000000",
+        "#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"https://keys.example/session.bin\"",
+        "/p/media/session-low.m3u8?strict=1",
+      ].join("\n")],
+    ];
+    for (const [label, source] of variants) {
+      const harness = directHarness(source);
+      const result = await harness.run({ targetSeconds: 0, strict: true });
+      expect(result.ok, label).toBe(false);
+      expect(result.reason, label).toBe("unsafe_reuse");
+      expect(result.cache, label).toBeNull();
+      expect(harness.calls.every((call) => call.url === TOP_URL), label).toBe(true);
+    }
+  });
+
+  it("aborts a target warm in flight without committing the already fetched first segment", async () => {
+    const controller = new AbortController();
+    let enteredSecond!: () => void;
+    const secondStarted = new Promise<void>((resolve) => { enteredSecond = resolve; });
+    const cache = new PrefetchCache();
+    const harness = directHarness(TARGET_MEDIA, {
+      [T_URLS[1]]: (_url, init) => {
+        enteredSecond();
+        return hangingResponse(init);
+      },
+    });
+    // The opening segment resolves normally; the second chosen segment blocks until cancellation.
+    const pending = harness.run({ targetSeconds: 3, signal: controller.signal, cache, maxMillis: 5_000 });
+    await secondStarted;
+    expect(harness.calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[0], T_URLS[1]]);
+    expect(harness.calls[2].init.signal).toBeInstanceOf(AbortSignal);
+    // The playlist and first segment are already cached while the second request is pending.
+    expect(cache.getByKey(T_URLS[0])).toBeTruthy();
+    controller.abort();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("aborted");
+    expect(result.cache).toBeNull();
+    expect(cache.size).toBe(0);
+    expect(cache.cleared).toBe(true);
+  });
+
+  it("aborts when the caller signal activates during the target segment", async () => {
+    const controller = new AbortController();
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    const harness = directHarness(TARGET_MEDIA, {
+      [T_URLS[1]]: (_url, init) => {
+        started();
+        return hangingResponse(init);
+      },
+    });
+    const pending = harness.run({ targetSeconds: 8, signal: controller.signal, maxMillis: 5_000 });
+    await entered;
+    controller.abort();
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("aborted");
+    expect(result.cache).toBeNull();
+    expect(harness.calls.map((call) => call.url)).toEqual([TOP_URL, T_URLS[1]]);
+  });
+
+  it("reuses validated target entries in memory without another network request and feeds the hls.js loader", async () => {
+    const { calls, fetchImpl } = makeFetch();
+    const cache = new PrefetchCache();
+    const requestGrant = vi.fn(async () => ({
+      url: "/p/top",
+      leaseId: "lease-1",
+      expiresAt: 1_000_000,
+    }));
+    const common = {
+      baseUrl: BASE,
+      requestGrant,
+      leaseId: "lease-1",
+      fetchImpl,
+      now: () => 500_000,
+      cache,
+      targetSeconds: 5,
+      maxSegments: 5,
+    };
+    const first = await prefetchNextEpisode(common);
+    expect(first.ok).toBe(true);
+    expect(first.segments).toEqual([SEG_URLS[1], SEG_URLS[2]]);
+    expect(first.startSeconds).toBe(4);
+    expect(first.endSeconds).toBe(12);
+    expect(first.duration).toBe(12);
+    expect(calls.map((call) => call.url)).toEqual([
+      TOP_URL, LOW_URL, INIT_URL, KEY_URL, SEG_URLS[1], SEG_URLS[2],
+    ]);
+    const networkCalls = calls.length;
+
+    const second = await prefetchNextEpisode(common);
+    expect(second.ok).toBe(true);
+    expect(calls.length).toBe(networkCalls);
+    expect(second.cache).toBe(first.cache);
+    expect(second.segments).toEqual([SEG_URLS[1], SEG_URLS[2]]);
+    expect(second.startSeconds).toBe(4);
+    expect(second.endSeconds).toBe(12);
+    expect(second.duration).toBe(12);
+    expect(second.bytes).toBe(first.bytes);
+    expect(second.bytes).toBeLessThanOrEqual(6 * 1024 * 1024);
+    expect(cache.getByKey(SEG_URLS[0])).toBeNull();
+
+    // The warmed middle window is served from the same in-memory cache through hls.js' loader.
+    const Loader = createCacheLoader(FAKE_HLS, cache, { baseUrl: BASE, defer: false });
+    const loader = new Loader({});
+    const callbacks = { onSuccess: vi.fn(), onError: vi.fn(), onTimeout: vi.fn(), onAbort: vi.fn() };
+    const context = { url: SEG_URLS[1], responseType: "arraybuffer", type: "media-fragment", rangeStart: 0, rangeEnd: 0 };
+    loader.load(context, { loadPolicy: {} }, callbacks);
+    expect(loader.fallbackCalls).toHaveLength(0);
+    expect(callbacks.onSuccess).toHaveBeenCalledTimes(1);
+    const delivered = callbacks.onSuccess.mock.calls[0][0].data as ArrayBuffer;
+    expect(delivered.byteLength).toBe(600);
+    expect(new Uint8Array(delivered)[0]).toBe(41);
+    expect(cache.get(SEG_URLS[1])?.data).toBeInstanceOf(Uint8Array);
+  });
+});

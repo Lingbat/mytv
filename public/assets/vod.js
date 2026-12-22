@@ -1,3 +1,5 @@
+import {probeBackup} from './vod-recovery.js';
+import {canRecoverMedia} from './failover-match.js';
 import {observePlayback} from './playback-baseline.js';
 import {createAggregateView} from './aggregate-view.js';
 import {FAVORITE_SOURCES} from './aggregate-settings.js';
@@ -3302,7 +3304,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     old?.cache?.clear?.();
     return null;
   }
-  function stop({keepalive=false,keepPlayer=false}={}){
+  function stop({keepalive=false,keepPlayer=false,keepLease=false}={}){
     aggregate.stop();
     ++playing;cleanupPlayback?.();cleanupPlayback=null;
     if(!keepPlayer){detachPlayer?.();detachPlayer=null}
@@ -3312,7 +3314,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     disposePrefetch();playingCache?.clear();playingCache=null;
     const v=body.querySelector('video');
     if(v){v.pause();v.removeAttribute('src');v.load()}
-    if(lease){
+    if(lease&&!keepLease){
       const id=lease;lease=null;
       api('/api/play/stop',{method:'POST',body:{leaseId:id},...(keepalive?{keepalive:true}:{})}).catch(()=>{});
     }
@@ -3953,9 +3955,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     tmdb.replaceChildren(...nodes);tmdb.hidden=false;
     peopleView.enhanceCast(tmdb);
   }
-  async function detail(item,resume=false,offset=window.scrollY,fallback=null,tried=new Set(),forced='',restorePlay=null){
+  async function detail(item,resume=false,offset=window.scrollY,fallback=null,tried=new Set(),forced='',restorePlay=null,handoff=null){
     listingController.abort();listingController=new AbortController();
-    stop();inDetail=true;const id=++seq;
+    stop({keepLease:!!handoff});inDetail=true;const id=++seq;
     detailContext={
       mode:restorePlay?'play':'detail',
       item:snapshotItem(item),
@@ -4054,7 +4056,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     }
     let v;
     try{
-      v=await fetchDetail(source);
+      v=handoff?.candidate||await fetchDetail(source);
       if(title(v.name)!==title(item.name)||(v.year&&item.year&&v.year!==item.year))throw Error('片源信息变更');
     }catch{if(id===seq)void alternate(fallback);return}
     if(id!==seq)return;
@@ -4168,8 +4170,32 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     },'vprimary',{vodAction:'retry'});
     retry.hidden=true;
     const retryBar=box('vactions verror',retry);retryBar.hidden=true;
+    // The opt-in belongs to this detail session, never the account or a
+    // different episode reached via browser history.
+    const groupEntries=candidateSets.get(candidateKey)||[];
+    const knownSources=handoff?.sources||merge(
+      ...(scope?[]:[options]),
+      ...groupEntries.filter(e=>e.source.kind==='vod').map(e=>e.item.options||[]));
+    const backups=knownSources.filter(o=>sourceIdOf(o)!==sourceIdOf(v)&&/^[a-z]{2}-\d{1,10}$/.test(o.id));
+    const canWarm=backups.length>0&&window.Hls?.isSupported?.()===true;
+    const auto=h('input',{type:'checkbox','aria-label':'自动换源'});
+    auto.checked=!!handoff;
+    const probeLog=box('vrecovery-log');
+    const recovery=canWarm?box('vrecovery',
+      h('label',{},auto,' 自动换源'),
+      h('span',{},'仅本次观看 · 故障时最多检测两个备用源，会额外消耗流量'),
+      h('details',{},h('summary',{},'备用来源 · '+backups.length),probeLog)):null;
+    const probeRows=new Map();
+    function showProbe(option,message){
+      if(!probeRows.has(option.id)){
+        const row=h('p',{});probeRows.set(option.id,row);probeLog.append(row);
+      }
+      probeRows.get(option.id).textContent=(option.source||sourceIdOf(option))+' · '+message;
+    }
+    for(const option of backups)showProbe(option,'未检测');
+    let transferred=handoff?.warm||null;
     const stage=box('vstage',video,status,box('vactions',speed,
-      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),retryBar);
+      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),recovery,retryBar);
     stage.hidden=true;
     v.episodes.forEach((t,n)=>episodes.append(button(t,()=>play(n,0),'',{vodEpisode:String(n)})));
     body.replaceChildren(...[back,choices,bindBar,intro,stage,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes,tmdb].filter(Boolean));
@@ -4229,7 +4255,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       retryPlayback=null;retry.disabled=false;retry.hidden=true;retryBar.hidden=true;
       // Only the immediately following episode on the same lease may reuse a
       // prefetch: a manual pick, source fallback or 403 renewal clears it.
-      const warm=takePrefetch(n,!switched&&!renewed);
+      const warm=transferred||takePrefetch(n,!switched&&!renewed);
+      transferred=null;
       if(!renewed&&!switched)tried=new Set([source]);
       save?.();save=null;player?.destroy();player=null;
       playingCache?.clear();playingCache=null;
@@ -4248,7 +4275,58 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         video.onloadedmetadata=null;video.ontimeupdate=null;video.onpause=null;video.onplay=null;
         video.onplaying=null;video.onwaiting=null;video.onstalled=null;video.onended=null;video.onerror=null;
       };
-      cleanupPlayback=()=>{clearTimers();clearHandlers();if(activeAttempt===attempt)activeAttempt=null};
+      let probe=null,probeTimer=null,probeCount=0;
+      let failedSegment=null;
+      let restricted=false;
+      const canTry=()=>current()&&!restricted&&!switched&&canWarm&&auto.checked&&lease&&!closed&&!document.hidden&&
+        !privateView?.isActive()&&!catalog.active&&!video.ended&&!video.seeking&&
+        !window.navigator?.connection?.saveData&&Number.isFinite(video.duration)&&video.duration>0&&
+        backups.some(o=>!tried.has(o.id));
+      function discardProbe(){
+        clearTimeout(probeTimer);probeTimer=null;
+        const old=probe;probe=null;
+        old?.controller.abort();
+        old?.ready?.warm.cache.clear();
+      }
+      function prepareBackup(){
+        if(probe)return probe.promise;
+        if(!canTry()||probeCount>=2)return Promise.resolve(null);
+        probeCount++;
+        disposePrefetch();
+        const target=Math.max(watchedTime,failedSegment||0);
+        const slot={controller:new AbortController(),target};
+        probe=slot;
+        slot.promise=probeBackup({film:v,episode:n,candidates:backups,time:target,duration:video.duration,
+          leaseId:lease,signal:slot.controller.signal,api,tried,baseUrl:location.href,
+          fetchImpl:(url,init)=>fetch(url,init),
+          notify:(o,m)=>{if(probe===slot&&current())showProbe(o,clock(target)+' · '+m);}
+        }).then(result=>{
+          if(probe!==slot||!current()){result?.warm.cache.clear();return null;}
+          slot.ready=result;
+          return result;
+        }).catch(()=>null);
+        return slot.promise;
+      }
+      function scheduleProbe(){
+        if(!reported||handled||probeTimer!==null||probe||!canTry()||video.paused)return;
+        const before=video.currentTime;
+        probeTimer=setTimeout(()=>{
+          probeTimer=null;
+          if(current()&&!handled&&!video.paused&&Math.abs(video.currentTime-before)<0.25){
+            status.textContent='正在检查备用来源…';
+            void prepareBackup();
+          }
+        },2500);
+      }
+      auto.onchange=()=>{
+        if(!auto.checked)discardProbe();
+        else if(video.readyState<3)scheduleProbe();
+      };
+      video.onseeking=()=>{if(!handled){discardProbe();failedSegment=null;}};
+      cleanupPlayback=()=>{
+        discardProbe();auto.onchange=null;video.onseeking=null;
+        clearTimers();clearHandlers();if(activeAttempt===attempt)activeAttempt=null;
+      };
       position=()=>({label:v.episodes[n],time:watchedTime,single:v.episodes.length===1});
       changeEpisode=step=>{
         const target=n+step;
@@ -4280,12 +4358,38 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         const label=reason==='forbidden'?'播放授权失败':reason==='startup'?'首帧加载超时':reason==='stall'?'播放长时间卡顿':message||'当前片源播放失败';
         status.textContent=label+(at.time>=0.5?'，已保留 '+clock(at.time)+' 进度':'')+'，请重试本集。';
       };
+      async function recover(reason,message){
+        const expectedLease=lease;
+        const at=watchedTime;
+        status.textContent='当前线路中断，正在核对备用来源和故障分片…';
+        let result=await prepareBackup();
+        if(!current())return;
+        if(!canTry()||!result||expectedLease!==lease||
+           !isPrefetchUsable({...result.warm,episode:result.index},{episode:result.index,leaseId:lease})||
+           Math.max(at,failedSegment||0)>=result.warm.endSeconds){
+          discardProbe();
+          showFailure(reason,message);return;
+        }
+        const {candidate,index}=result;
+        probe=null; // transfer ownership of the warm bytes to the new player
+        report(false);
+        tried.add(candidate.id);
+        if(scope){
+          scope=candidate.sourceId;picker.restoreSelection(scope);paintNav();
+        }
+        await detail({...candidate,options:scope?[{id:candidate.id,source:candidate.source}]:options},false,window.scrollY,null,tried,candidate.id,null,
+          {candidate,index,time:at,warm:result.warm,sources:knownSources});
+      }
       const failure=(code=0,reason='error',message='')=>{
         if(!current()||handled)return;
         handled=true;clearTimers();
         if(code===403&&!renewed){
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
           void play(n,watchedTime,switched,true,'none');
+          return;
+        }
+        if(canTry()&&canRecoverMedia({status:code,reason:reason==='stall'?'timeout':reason})){
+          void recover(reason,message).catch(()=>{if(current())showFailure(reason,message)});
           return;
         }
         showFailure(reason,message);
@@ -4355,7 +4459,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           if(Number.isFinite(video.currentTime)){watchedTime=video.currentTime;if(detailContext&&detailContext.mode==='play')detailContext.time=video.currentTime||0}
           const tail=seconds(skip.tail);
           const remaining=video.duration-video.currentTime-(tail<video.duration/2?tail:0);
-          if(n+1<v.episodes.length){
+          if(!probe&&!handled&&n+1<v.episodes.length){
             if(prefetch&&!isPrefetchUsable(prefetch,{episode:n+1,leaseId:lease,now:Date.now()})){disposePrefetch();prefetchAttempted=false}
             if(!prefetch&&!prefetchAbort&&!prefetchAttempted&&shouldPrefetchNext({episodeIndex:n,episodeCount:v.episodes.length,remaining,
               paused:video.paused,stopAtEnd:video.dataset.stopAtEnd==='1',saveData:!!window.navigator.connection?.saveData})){
@@ -4369,7 +4473,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         };
         video.onpause=()=>{
           if(!current())return;
-          pausedByUser=true;clearTimers();
+          pausedByUser=true;clearTimers();if(!handled)discardProbe();
           if(mediaReady&&Number.isFinite(video.currentTime))watchedTime=video.currentTime;
           save?.();void sync.flush();
         };
@@ -4381,6 +4485,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         };
         video.onplaying=()=>{
           if(!current())return;
+          if(handled)return;
+          discardProbe();failedSegment=null;
           pausedByUser=false;clearTimers();mediaReady=true;
           if(Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
           report(true);
@@ -4396,10 +4502,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         const waiting=()=>{
           if(!current()||handled||video.paused)return;
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
-          if(!reported)scheduleStartup();else scheduleStall();
+          if(!reported)scheduleStartup();else {scheduleStall();scheduleProbe();}
         };
         video.onwaiting=waiting;video.onstalled=waiting;
-        video.onerror=()=>failure(0,'error');
+        video.onerror=()=>failure(0,video.error?.code===3?'decode':video.error?.code===2?'network':'error');
         const run=()=>{
           if(!current())return;
           let attempt;
@@ -4415,14 +4521,24 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           const Hls=window.Hls;
           const config={startPosition:time||0,maxBufferLength:24,backBufferLength:30,lowLatencyMode:false};
           if(warm){
-            const loaders=createPrefetchLoaders(Hls,warm.cache,{baseUrl:location.href});
+            const loaders=createPrefetchLoaders(Hls,warm.cache,{baseUrl:location.href,strict:switched});
             config.loader=loaders.loader;config.pLoader=loaders.pLoader;config.fLoader=loaders.fLoader;
             // hls.js would auto-load the first level as soon as the manifest is
             // parsed; wait so we can pin startLevel to the prefetched variant.
             config.autoStartLoad=false;
           }
           const inst=player=new Hls(config);
-          inst.on(window.Hls.Events.ERROR,(_,d)=>{if(d.fatal)failure(d.response?.code)});
+          inst.on(window.Hls.Events.ERROR,(_,d)=>{
+            if(!current()||handled||!d)return;
+            const code=Number(d.response?.code||d.networkDetails?.status||0);
+            const segment=/^frag/.test(d.details||'');
+            const reason=segment?'segment':d.type==='networkError'?'network':d.type==='mediaError'?'decode':'error';
+            if(segment&&Number.isFinite(d.frag?.start))failedSegment=d.frag.start;
+            if([401,402,403,407,429].includes(code))restricted=true;
+            if(!canRecoverMedia({status:code,reason}))discardProbe();
+            if(d.fatal)failure(code,reason);
+            else if(segment&&canRecoverMedia({status:code,reason}))scheduleProbe();
+          });
           inst.on(window.Hls.Events.MANIFEST_PARSED,(_,data)=>{
             if(warm){
               const level=findLevelIndex(data?.levels,warm.variantUrl||warm.mediaUrl,location.href);
@@ -4464,7 +4580,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         prefetch={...result,episode,leaseId:expectedLease,expiresAt:result.expiresAt};
       }).catch(()=>{if(prefetchAbort===controller)prefetchAbort=null});
     }
-    if(fallback){
+    if(handoff){
+      await play(handoff.index,handoff.time,true,false,'replace');
+    }else if(fallback){
       const match=matchEpisode(fallback.label);
       if(match>=0 || (fallback.single && v.episodes.length===1))play(Math.max(0,match),fallback.time,true,false,'replace');
       else episodes.before(note('来源已切换，集数标记不同，请重新选集。'));

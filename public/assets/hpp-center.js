@@ -697,6 +697,47 @@ function renderMetaList(h, meta) {
   return list;
 }
 
+const COMPATIBILITY_STATUS_LABELS = Object.freeze({
+  passed: '通过',
+  attention: '需关注',
+  blocked: '阻断',
+  unverified: '未验证',
+});
+
+function renderCompatibilityDiagnostics(h, diagnostics) {
+  if (!Array.isArray(diagnostics) || !diagnostics.length) return null;
+  const list = h('dl', { class: 'hpp-meta-grid' });
+  let rendered = 0;
+  for (const item of diagnostics.slice(0, 8)) {
+    if (!isObject(item)) continue;
+    const stage = textValue(item.stage, 40) || 'stage';
+    const label = textValue(item.label, 60) || stage;
+    const status = textValue(item.status, 24) || 'unverified';
+    const statusLabel = Object.prototype.hasOwnProperty.call(COMPATIBILITY_STATUS_LABELS, status)
+      ? COMPATIBILITY_STATUS_LABELS[status]
+      : status;
+    const summary = textValue(item.summary, 520);
+    const suggestion = textValue(item.suggestion, 520);
+    const detail = h('dd', {},
+      h('strong', {}, statusLabel + (summary ? ' · ' : '')),
+      summary);
+    if (suggestion) {
+      const prefix = status === 'passed' || status === 'unverified' ? '后续建议：' : '修复建议：';
+      detail.append(h('span', { class: 'field-hint' }, ' ' + prefix + suggestion));
+    }
+    list.append(h('div', {
+      class: 'hpp-meta-row',
+      'data-hpp-stage': stage,
+      'data-hpp-status': status,
+    }, h('dt', {}, label), detail));
+    rendered += 1;
+  }
+  if (!rendered) return null;
+  return h('div', { 'data-hpp-role': 'compatibility-diagnostics' },
+    h('h5', { class: 'hpp-subtitle' }, '分阶段兼容诊断'),
+    list);
+}
+
 /* --------------------------------- admin UI --------------------------------- */
 
 export function mountHppAdmin(root, options = {}) {
@@ -984,6 +1025,8 @@ export function mountHppAdmin(root, options = {}) {
     const check=previewState.compatibility;
     if(check){
       metaContent.append(h('p',{class:check.admitted?'field-hint':'hpp-warning','data-hpp-role':'compatibility'},check.reason));
+      const diagnostics=renderCompatibilityDiagnostics(h,check.diagnostics);
+      if(diagnostics)metaContent.append(diagnostics);
       for(const warning of check.warnings||[])metaContent.append(h('p',{class:'hpp-warning'},warning));
     }
     const old=previewState.previous;
