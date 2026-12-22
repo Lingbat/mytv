@@ -151,7 +151,6 @@
 
 .hpp-admin-list,
 .hpp-plugin-list,
-.hpp-results,
 .hpp-stream-list,
 .hpp-chip-list,
 .hpp-episode-list {
@@ -161,8 +160,7 @@
 }
 
 .hpp-admin-item,
-.hpp-plugin-item,
-.hpp-result-item {
+.hpp-plugin-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -181,8 +179,7 @@
 }
 
 .hpp-admin-item-main,
-.hpp-plugin-info,
-.hpp-result-text {
+.hpp-plugin-info {
   display: grid;
   gap: 4px;
   min-width: 0;
@@ -198,8 +195,7 @@
 }
 
 .hpp-admin-item-title strong,
-.hpp-plugin-info strong,
-.hpp-result-text strong {
+.hpp-plugin-info strong {
   color: var(--text);
   overflow-wrap: anywhere;
 }
@@ -382,14 +378,6 @@
   margin: 0;
 }
 
-.hpp-result-item {
-  align-items: flex-start;
-}
-
-.hpp-result-text span {
-  overflow-wrap: anywhere;
-}
-
 .hpp-pager {
   display: flex;
   align-items: center;
@@ -482,8 +470,7 @@
   }
 
   .hpp-admin-item,
-  .hpp-plugin-item,
-  .hpp-result-item {
+  .hpp-plugin-item {
     align-items: stretch;
     flex-direction: column;
   }
@@ -719,14 +706,20 @@
 }
 
 .hpp-results {
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  min-width: 0;
   align-items: stretch;
 }
 
 .hpp-result-item {
-  align-items: flex-start;
-  height: 100%;
-  padding: 11px;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
 }
 
 .hpp-poster {
@@ -753,23 +746,6 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-}
-
-.hpp-result-text {
-  gap: 5px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.hpp-result-credit {
-  color: var(--text-muted);
-  font-size: 0.75rem;
-  line-height: 1.45;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  overflow-wrap: anywhere;
 }
 
 .hpp-detail-toolbar {
@@ -897,17 +873,6 @@
   margin: 0;
 }
 
-@media (max-width: 760px) {
-  .hpp-result-item {
-    flex-direction: row;
-    align-items: flex-start;
-  }
-
-  .hpp-result-item > .btn {
-    flex: 0 0 auto;
-  }
-}
-
 @media (max-width: 520px) {
   .hpp-detail-hero {
     grid-template-columns: 78px minmax(0, 1fr);
@@ -917,8 +882,29 @@
     width: 78px;
     flex-basis: 78px;
   }
-
-  .hpp-results {
-    grid-template-columns: 1fr;
-  }
 }
+
+/* Keep browsing, detail and playback in the same column. */
+.hpp-workspace:has(.hpp-detail:not([hidden])) > :is([data-hpp-role="results"], .hpp-pager, .hpp-search-status),
+.hpp-workspace:has(.hpp-vod-player:not([hidden])) > :is(.hpp-workspace-head,.hpp-play),
+.hpp-vod-player:not([hidden]) + .hpp-detail .hpp-line-section { display:none }
+.hpp-watch-actions, .hpp-watch-actions .hpp-library-actions {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0;
+}
+.hpp-watch-actions { justify-content:space-between }
+.hpp-watch-actions .hpp-library-actions button { white-space:nowrap; text-align:center; width:auto }
+.hpp-workspace .hpp-vod-player { margin:0; padding:0; border:0; background:none; scroll-margin-top:76px; gap:8px }
+.hpp-workspace .hpp-vod-player video { max-height:min(58dvh,680px); aspect-ratio:16/9; object-fit:contain }
+.hpp-workspace .hpp-vod-player-head { min-width:0; overflow-wrap:anywhere }
+.hpp-workspace .hpp-vod-player:not([hidden]) + .hpp-detail { padding-top:0; border:0 }
+.hpp-vod-player:not([hidden]) + .hpp-detail .hpp-detail-hero { border-top:1px solid var(--border); padding-top:16px }
+.hpp-vod-player:not([hidden]) + .hpp-detail .hpp-episode-list { max-height:12rem; overflow:auto }
+@media(max-width:600px) {
+  .hpp-watch-actions .hpp-library-actions { gap:5px }
+  .hpp-watch-actions .hpp-library-actions button { padding:8px 10px; font-size:13px }
+}
+
+.hpp-watch-actions .hpp-library-actions [data-hpp-action="bind"] {
+  max-width:100%; min-width:0; white-space:normal; overflow-wrap:anywhere;
+}
+.hpp-results > .field-hint { grid-column:1/-1 }

@@ -1761,6 +1761,7 @@ window.__hppExecuted = true;
     oneByAction(root, "episode").dispatchEvent(new Event("click"));
     await settle(8);
     expect(byAction(root, "resume")).toHaveLength(1);
+    expect(oneByAction(root, "resume").textContent).toBe("继续观看");
     expect(onPlay).toHaveBeenCalledTimes(2);
     expect((onPlay.mock.calls.at(-1)?.[1] as any)?.resumeTime).toBe(90);
 
@@ -1832,6 +1833,95 @@ window.__hppExecuted = true;
     expect(rebound?.workId).toBe(oldWork.workId);
     expect(rebound?.groups).toContain("保留");
     expect(rebound?.sources.some((ref: any) => ref.sourceId === "newp")).toBe(true);
+    cleanup();
+  });
+
+  it("列表结果复用普通片源卡片并由整卡进入详情，详情海报与署名保持原样", async () => {
+    const client = makeClient({
+      search: vi.fn(async () => ({
+        items: [
+          {
+            id: "m1",
+            title: "影片一",
+            year: 2026,
+            type: "movie",
+            cover: "https://media.example/poster-a.jpg",
+            author: { name: "作者甲", description: "CC BY 4.0" },
+          },
+          {
+            id: "m2",
+            title: "影片二",
+            year: 2025,
+            type: "series",
+          },
+        ],
+        next: null,
+      })),
+      getDetail: vi.fn(async () => ({
+        id: "m1",
+        title: "影片一",
+        cover: "https://media.example/poster-a.jpg",
+        description: "保留的简介",
+        author: { name: "作者甲", description: "完整署名" },
+        playlists: [{ id: "main", label: "正片", episodes: [{ id: "e1", index: 1, title: "正片" }] }],
+      })),
+    });
+    const code = "export const meta = { id: 'demo', name: 'Demo', version: '1' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "cardp", name: "卡片插件" })] };
+      if (path === "/api/hpp/cardp") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, { h: fakeH, apiRequest, createClient: async () => client });
+    await settle();
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(8);
+    const searchInput = byField(root, "search");
+    searchInput.value = "影片";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+
+    const results = byRole(root, "results");
+    expect(results.className.split(/\s+/)).toEqual(expect.arrayContaining(["vgrid", "hpp-results"]));
+    const cards = findAll(results, (node) => node.tagName === "BUTTON");
+    expect(cards).toHaveLength(2);
+    expect(results.textContent).not.toContain("查看详情");
+
+    for (const card of cards) {
+      expect(card.className.split(/\s+/)).toEqual(expect.arrayContaining(["vcard", "hpp-result-item"]));
+      expect(card.getAttribute("data-hpp-action")).toBe("detail");
+      expect(findAll(card, (node) => node.tagName === "BUTTON")).toEqual([card]);
+      expect(findAll(card, (node) => node.className.split(/\s+/).includes("vposter"))).toHaveLength(1);
+      expect(findAll(card, (node) => node.tagName === "STRONG")).toHaveLength(1);
+      expect(findAll(card, (node) => node.className.split(/\s+/).includes("vhint"))).toHaveLength(1);
+    }
+
+    const first = cards[0];
+    expect(first.getAttribute("aria-label")).toBe("查看详情：影片一");
+    expect(first.getAttribute("data-hpp-result-id")).toBe("m1");
+    expect(findAll(first, (node) => node.tagName === "STRONG")[0].textContent).toBe("影片一");
+    const hint = findAll(first, (node) => node.className.split(/\s+/).includes("vhint"))[0].textContent;
+    expect(hint).toContain("2026");
+    expect(hint).toContain("作者甲");
+    expect(hint).toContain("CC BY 4.0");
+
+    first.dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(client.getDetail).toHaveBeenCalledWith(
+      code,
+      { id: "m1" },
+      { signal: expect.any(AbortSignal) },
+    );
+
+    const detail = byRole(root, "detail");
+    const detailPoster = findAll(detail, (node) => node.className.split(/\s+/).includes("hpp-poster"))[0];
+    expect(detailPoster).toBeTruthy();
+    expect(detailPoster.className.split(/\s+/)).not.toContain("vposter");
+    const creditBox = findAll(detail, (node) => node.className.split(/\s+/).includes("hpp-credit-box"))[0];
+    expect(creditBox).toBeTruthy();
+    expect(creditBox.textContent).toContain("作者甲");
+    expect(creditBox.textContent).toContain("完整署名");
     cleanup();
   });
 });

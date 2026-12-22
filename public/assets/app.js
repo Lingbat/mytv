@@ -663,6 +663,7 @@ function renderRoute(options = {}) {
     const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync,catalog);
     const hppRoot = h('section', {class:'hpp-center hpp-vod-entry',id:'hpp-vod-panel'});
     const hppPlayerRoot = h('section', {class:'hpp-vod-player',id:'hpp-vod-player',hidden:true});
+    catalog.playerRoot = hppPlayerRoot;
     const picker = main.querySelector('.vod-source-picker');
     if (picker) (main.querySelector('.vtabs') || picker).after(hppPlayerRoot, hppRoot);
     else main.append(hppRoot, hppPlayerRoot);
@@ -1210,7 +1211,9 @@ function createHppVodPlayer(root, h) {
     const tryPlay = () => {
       try {
         const result = element.play();
-        if (result && typeof result.catch === 'function') result.catch(() => {});
+        if (result && typeof result.catch === 'function') result.catch(error => {
+          if (token === generation && error?.name === 'NotAllowedError') status.textContent = '请点视频上的播放键开始观看';
+        });
       } catch { /* browser gesture policy */ }
     };
 
@@ -1225,7 +1228,7 @@ function createHppVodPlayer(root, h) {
         markPlaybackError('视频加载失败，可点击重试或切换线路、清晰度。');
       });
       element.addEventListener('playing', () => {
-        if (token === generation) status.textContent = '正在播放（同源受控代理）';
+        if (token === generation) status.textContent = '正在播放';
       });
     }
 
@@ -1334,6 +1337,13 @@ function createHppVodPlayer(root, h) {
     if (controls.children && controls.children.length) nodes.push(controls);
     root.replaceChildren(...nodes);
     root.hidden = false;
+    if (!info.restoring && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => {
+      if (token !== generation || root.hidden || !root.isConnected) return;
+      const rect = root.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > window.innerHeight - 96) {
+        root.scrollIntoView({block:'start', behavior:'instant'});
+      }
+    });
 
     if (kind === 'hls') {
       const HlsCtor = window.Hls;
@@ -1363,7 +1373,7 @@ function createHppVodPlayer(root, h) {
         if (parsedEvent) {
           instance.on(parsedEvent, () => {
             if (token !== generation) return;
-            status.textContent = '正在播放（同源受控代理）';
+            status.textContent = '正在缓冲…';
             tryPlay();
           });
         }
@@ -1372,7 +1382,7 @@ function createHppVodPlayer(root, h) {
       } else if (typeof element.canPlayType === 'function' && element.canPlayType('application/vnd.apple.mpegurl')) {
         element.src = safePath;
         element.load();
-        status.textContent = '正在播放（同源受控代理）';
+        status.textContent = '正在缓冲…';
         tryPlay();
       } else {
         throw new Error('当前浏览器不支持 HLS 播放。');
@@ -1380,7 +1390,7 @@ function createHppVodPlayer(root, h) {
     } else {
       element.src = safePath;
       element.load();
-      status.textContent = '正在播放（同源受控代理）';
+      status.textContent = '正在缓冲…';
       tryPlay();
     }
   }

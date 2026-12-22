@@ -108,6 +108,13 @@ with sync_playwright() as engine:
         picker.click()
         page.get_by_role("button", name="Blender 开放电影", exact=True).click()
         page.wait_for_function("document.querySelectorAll('.hpp-result-item').length===4")
+        assert not page.get_by_text("正在加载插件首页…",exact=True).is_visible()
+        poster=page.locator(".hpp-results .vposter").first
+        poster.click()
+        page.locator(".hpp-detail:visible").wait_for()
+        assert page.locator(".hpp-results").is_hidden()
+        page.locator('[data-hpp-action="detail-back"]').click()
+        poster.wait_for()
         page.go_back()
         page.get_by_text("普通影片2-1",exact=True).first.wait_for()
         assert page.locator('select[aria-label="全部年份"]').input_value()=="2025"
@@ -132,7 +139,10 @@ with sync_playwright() as engine:
         page.wait_for_function("document.querySelector('button.vod-picker-select').textContent.includes('测试插件')")
         page.locator(".vsearch input").fill("测试")
         page.locator(".vsearch button").click()
-        page.get_by_text("查看详情", exact=True).first.click()
+        card=page.locator(".hpp-results .vcard").first
+        assert card.locator("button").count()==0
+        assert page.get_by_text("查看详情",exact=True).count()==0
+        card.locator("strong").click()
         page.locator('[data-hpp-action="favorite"]').click()
         assert page.locator('[data-hpp-action="favorite"]').get_attribute("aria-pressed")=="true"
         page.locator('[data-hpp-action="follow"]').click()
@@ -144,6 +154,15 @@ with sync_playwright() as engine:
           return video && video.videoWidth === 320 && video.currentTime > 2.5;
         }""", timeout=10000)
         check_safe()
+        def check_controls():
+            player=page.locator("#hpp-vod-player").bounding_box()
+            controls=page.locator(".hpp-library-actions").bounding_box()
+            assert 0 <= controls["y"] - player["y"] - player["height"] < 100, (player,controls)
+            assert page.locator(".hpp-results").is_hidden()
+        check_controls()
+        page.set_viewport_size({"width":390,"height":844})
+        check_controls()
+        page.set_viewport_size({"width":1280,"height":800})
         count=len(grants)
         page.go_back()
         page.locator("#hpp-vod-player").wait_for(state="hidden")
@@ -170,6 +189,17 @@ with sync_playwright() as engine:
         page.locator('[data-hpp-action="favorite"][aria-pressed=true]').wait_for()
         print("PASS library favorite, tracking and reopening plugin")
         page.set_viewport_size({"width": 390, "height": 844})
+        page.route("**/api/hpp/*/play",lambda r:r.fulfill(status=502,json={
+            "error":{"code":"hpp_dns_unavailable","message":"媒体主机解析暂时不可用，请稍后重试"}
+        }),times=1)
+        page.locator('[data-hpp-action="episode"]').first.tap()
+        page.locator('[data-hpp-role="play-error"]:visible').wait_for()
+        assert page.locator("#hpp-vod-player").is_hidden()
+        page.locator('[data-hpp-action="retry"]').tap()
+        page.wait_for_function("document.querySelector('#hpp-vod-player video')?.videoWidth===320")
+        check_controls()
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        print("PASS mobile playback authorization failure, retry and adjacent controls")
         page.locator(".vod-source-info-current").tap()
         floating=page.locator(".source-info-popover")
         floating.wait_for()

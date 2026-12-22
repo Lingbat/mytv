@@ -1907,7 +1907,7 @@ export function mountHppCatalog(root, options = {}) {
   const searchStatus = h('p', { class: 'field-hint hpp-search-status', 'data-hpp-role': 'search-status' });
   const searchError = h('p', { class: 'form-error hpp-error', role: 'alert', 'data-hpp-role': 'search-error' });
   setHidden(searchError, true);
-  const resultList = h('div', { class: 'hpp-results', 'data-hpp-role': 'results', 'aria-live': 'polite' });
+  const resultList = h('div', { class: 'vgrid hpp-results', 'data-hpp-role': 'results', 'aria-live': 'polite' });
   const pageStatus = h('span', { class: 'hpp-page-status', 'data-hpp-role': 'page-status' }, '第 1 页');
   const prevBtn = h('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'data-hpp-action': 'prev-page' }, '上一页');
   const nextBtn = h('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'data-hpp-action': 'next-page' }, '下一页');
@@ -1952,7 +1952,7 @@ export function mountHppCatalog(root, options = {}) {
       probeBox),
     workspaceError,
     searchForm, searchError, searchStatus, resultList, pager,
-    detailStatus, detailError, detailBox,
+    detailStatus, detailError, bridge?.playerRoot || null, detailBox,
     playBox);
   setHidden(workspace, true);
 
@@ -2535,7 +2535,7 @@ export function mountHppCatalog(root, options = {}) {
       searchBtn.disabled = false;
 
       if (!selectOptions.skipHome && pluginCapabilities.home) {
-        setWorkspaceStatus('正在加载插件首页…');
+        setWorkspaceStatus('');
         await runSearch('', 1, '', { home: true, internal: true });
         if (!currentSelection(seq)) return false;
       } else if (pluginCapabilities.emptyQuery) {
@@ -2579,8 +2579,8 @@ export function mountHppCatalog(root, options = {}) {
     nextBtn.disabled = locked || !searchState || !searchState.hasMore || searchState.items.length === 0;
   }
 
-  function posterNode(cover, name) {
-    const box = h('div', { class: 'hpp-poster' },
+  function posterNode(cover, name, posterClass = 'hpp-poster') {
+    const box = h('div', { class: posterClass },
       h('span', { 'aria-hidden': 'true' }, textValue(name, 60) || '影片'));
     if (cover) {
       let image = null;
@@ -2609,26 +2609,23 @@ export function mountHppCatalog(root, options = {}) {
         searchState.keyword ? '未找到匹配结果。' : '插件没有返回可浏览内容。'));
     } else {
       const rows = searchState.items.map((item) => {
-        const detailBtn = h('button', {
+        const hint = [item.note, item.credit].filter(Boolean).join(' · ');
+        const card = h('button', {
           type: 'button',
-          class: 'btn btn-soft btn-xs',
+          class: 'vcard hpp-result-item',
           'data-hpp-action': 'detail',
+          'data-hpp-result-id': item.id || '',
           'aria-label': '查看详情：' + item.name,
-        }, '查看详情');
-        detailBtn.disabled = !item.id || !pluginCapabilities.getDetail || detailBusy || searchBusy;
-        detailBtn.addEventListener('click', () => {
+          title: [item.name, hint].filter(Boolean).join(' · '),
+        },
+        posterNode(item.cover, item.name, 'vposter'),
+        h('strong', {}, item.name),
+        h('span', { class: 'vhint' }, hint));
+        card.disabled = !item.id || !pluginCapabilities.getDetail || detailBusy || searchBusy;
+        card.addEventListener('click', () => {
           void runStep(() => openDetail(item));
         });
-        return h('article', {
-          class: 'hpp-result-item',
-          'data-hpp-result-id': item.id || '',
-        },
-        posterNode(item.cover, item.name),
-        h('div', { class: 'hpp-result-text' },
-          h('strong', {}, item.name),
-          item.note ? h('span', { class: 'field-hint' }, item.note) : null,
-          item.credit ? h('span', { class: 'hpp-result-credit' }, item.credit) : null),
-        detailBtn);
+        return card;
       });
       resultList.replaceChildren(...rows);
     }
@@ -3025,7 +3022,7 @@ export function mountHppCatalog(root, options = {}) {
             type: 'button',
             class: 'btn btn-primary btn-sm',
             'data-hpp-action': 'resume',
-          }, '▶ 继续观看 · ' + textValue(detailState.lines[target.lineIndex].episodes[target.episodeIndex].name, 120));
+          }, '继续观看');
           resumeBtn.addEventListener('click', () => {
             if (!detailState || playBusy || detailBusy) return;
             detailState.lineIndex = target.lineIndex;
@@ -3085,14 +3082,20 @@ export function mountHppCatalog(root, options = {}) {
     }
     renderEpisodes();
     const metadata = metadataNode();
-    detailBox.replaceChildren(...[toolbar, hero, credit || h('span', { hidden: true }), actionBar, lineSection, episodeSection, metadata].filter(Boolean));
+    // Keep the video in its own stable sibling. Repainting controls after
+    // progress or metadata updates must never detach the media element.
+    const controls = h('div', {class:'hpp-watch-actions'}, toolbar, actionBar);
+    const sections = playbackRequested
+      ? [controls, lineSection, episodeSection, hero, credit, metadata]
+      : [hero, controls, lineSection, episodeSection, credit, metadata];
+    detailBox.replaceChildren(...sections.filter(Boolean));
     setHidden(detailBox, false);
     if (!detailState.lines.length) {
       setDetailStatus('该插件未返回可播放的线路或分集。');
     } else if (playbackRequested) {
-      setDetailStatus('正在播放。可在播放器或上方切换线路与清晰度。');
+      setDetailStatus('');
     } else {
-      setDetailStatus('点击分集播放；默认线路与单集单流会直接开始，播放器支持切换线路、清晰度与重试。');
+      setDetailStatus('');
     }
   }
 
@@ -3226,7 +3229,7 @@ export function mountHppCatalog(root, options = {}) {
     const selection = selectionSeq;
     const playToken = playSeq;
     const detailToken = detailSeq;
-    const context = buildPlaybackContext(index);
+    const context = { ...buildPlaybackContext(index), restoring: restoreDepth > 0 };
     currentStreamIndex = index;
     currentPlayError = '';
     setMessageNode(playError, '');
@@ -3258,6 +3261,7 @@ export function mountHppCatalog(root, options = {}) {
       return false;
     } catch (error) {
       if (stillCurrent()) {
+        playbackRequested = false;
         currentPlayError = errorMessage(error, '播放处理失败，请重新选择媒体流或重试。');
         showSafeDetails(selected, index, '播放失败，可重试或切换清晰度');
         setMessageNode(playError, currentPlayError);
