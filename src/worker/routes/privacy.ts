@@ -27,12 +27,33 @@ import {
   isValidPrivacyGrantId,
   isValidPrivacyPin,
   normalizePrivacyIdleMinutes,
+  requirePrivateGrant,
   revokeInvalidPrivacyGrant,
   revokePrivacyGrantForSession,
   verifyPin,
   type PrivacyIdleMinutes,
   type PrivacySnapshot,
 } from "../lib/privacy";
+import {
+  PRIVATE_SPACE_BODY_LIMIT,
+  PRIVATE_SPACE_META_PATH,
+  PRIVATE_SPACE_PATH,
+  clearPrivateSpace,
+  isPrivateMetadataOptIn,
+  readPrivateSpaceState,
+  removePrivateSpaceRecord,
+  savePrivateSpaceRecord,
+  updatePrivateSpaceSettings,
+  validatePrivateSpaceFilmQuery,
+} from "../lib/private-space";
+import { resolveTmdbCredentials } from "../lib/integrations";
+import { TmdbUnavailableError, tmdbEnabled, tmdbLookupNoStore, type TmdbMeta } from "../lib/tmdb";
+import { one } from "./vod";
+
+export {
+  PRIVATE_SPACE_META_PATH,
+  PRIVATE_SPACE_PATH,
+} from "../lib/private-space";
 
 export {
   ALLOWED_IDLE_MINUTES,
@@ -48,7 +69,12 @@ export {
  *   GET  /api/privacy  当前会话状态（requireAuth）
  *   POST /api/privacy  setup | unlock | lock | touch（requireAuth + CSRF）
  *
- * 所有成功响应统一为 { configured, unlocked, expiresAt, idleMinutes }。
+ * 隐私独立空间接口（0.9.1.3，均要求登录会话与实时 requirePrivateGrant）：
+ *   GET  /api/privacy/space       当前账号的独立空间设置与记录
+ *   POST /api/privacy/space       收藏、可选同步记录、设置、删除与授权清理
+ *   POST /api/privacy/space/meta  仅在账号显式开启后查询当前隐私影片的第三方资料
+ *
+ * 所有 /api/privacy 成功响应保持 { configured, unlocked, expiresAt, idleMinutes }。
  * expiresAt 为毫秒时间戳；未配置、已上锁或无有效 grant 时恒为 null。
  */
 
@@ -461,6 +487,113 @@ async function handleTouch(env: Env, auth: AuthContext): Promise<Response> {
   return json(await currentSnapshot(env, auth));
 }
 
+async function handlePrivateSpace(request: Request, env: Env): Promise<Response> {
+  requireMethod(request, ["GET", "POST"]);
+  const auth = await requireAuth(request, env);
+  if (request.method.toUpperCase() === "GET") {
+    await requirePrivateGrant(env, auth);
+    return json(await readPrivateSpaceState(env, auth.user.id));
+  }
+
+  assertSameOrigin(request);
+  await requireCsrf(request, auth);
+  await requirePrivateGrant(env, auth);
+  const body = readBodyObject(await readJson<unknown>(request, PRIVATE_SPACE_BODY_LIMIT));
+
+  switch (body.action) {
+    case "updateSettings":
+      return json(await updatePrivateSpaceSettings(env, auth.user.id, body.settings));
+    case "favorite":
+      return json({
+        ok: true,
+        item: await savePrivateSpaceRecord(env, auth.user.id, "favorite", body.item),
+      });
+    case "recordHistory":
+      return json({
+        ok: true,
+        item: await savePrivateSpaceRecord(env, auth.user.id, "history", body.item),
+      });
+    case "recordProgress":
+      return json({
+        ok: true,
+        item: await savePrivateSpaceRecord(env, auth.user.id, "progress", body.item),
+      });
+    case "recordSearch":
+      return json({
+        ok: true,
+        item: await savePrivateSpaceRecord(env, auth.user.id, "search", {
+          sourceId: body.sourceId,
+          query: body.query,
+        }),
+      });
+    case "remove":
+      return json({
+        ok: true,
+        removed: await removePrivateSpaceRecord(env, auth.user.id, body.kind, body.itemId),
+      });
+    case "clear":
+      return json(await clearPrivateSpace(env, auth.user.id, body.scope));
+    default:
+      throw new HttpError(400, "invalid_action", "隐私空间操作无效");
+  }
+}
+
+function sanitizedThirdPartyMeta(meta: TmdbMeta) {
+  return {
+    tmdbId: meta.tmdbId,
+    mediaType: meta.mediaType,
+    title: meta.title,
+    originalTitle: meta.originalTitle,
+    overview: meta.overview,
+    tagline: meta.tagline,
+    rating: meta.rating,
+    voteCount: meta.voteCount,
+    genres: meta.genres,
+    runtime: meta.runtime,
+    seasons: meta.seasons,
+    episodes: meta.episodes,
+    releaseDate: meta.releaseDate,
+    countries: meta.countries,
+    directors: meta.directors,
+    writers: meta.writers,
+    cast: meta.cast.map(person => ({ name: person.name, character: person.character })),
+  };
+}
+
+async function handlePrivateSpaceMeta(request: Request, env: Env): Promise<Response> {
+  requireMethod(request, ["POST"]);
+  const auth = await requireAuth(request, env);
+  assertSameOrigin(request);
+  await requireCsrf(request, auth);
+  await requirePrivateGrant(env, auth);
+  const body = readBodyObject(await readJson<unknown>(request, PRIVATE_SPACE_BODY_LIMIT));
+  const { sourceId, filmId } = validatePrivateSpaceFilmQuery(body.sourceId, body.filmId);
+
+  // 第三方资料默认关闭；未显式开启前不访问片源上游或 TMDB。
+  if (!(await isPrivateMetadataOptIn(env, auth.user.id))) {
+    return json({ enabled: false, matched: false });
+  }
+
+  const tmdb = await resolveTmdbCredentials(env);
+  if (!tmdbEnabled(tmdb)) return json({ enabled: false, matched: false });
+
+  const film = await one(filmId, env, true);
+  if (film.sourceId !== sourceId) {
+    throw new HttpError(404, "bad_vod", "影片编号无效或来源不可用");
+  }
+  let meta: TmdbMeta | null;
+  try {
+    meta = await tmdbLookupNoStore({ name: film.name, year: film.year, type: film.type }, tmdb);
+  } catch (error) {
+    if (error instanceof TmdbUnavailableError) {
+      return json({ enabled: true, matched: false, unavailable: true });
+    }
+    throw error;
+  }
+  if (!meta) return json({ enabled: true, matched: false });
+  return json({ enabled: true, matched: true, meta: sanitizedThirdPartyMeta(meta) });
+}
+
 /**
  * 未知路径返回 null；已拥有路径的错误方法返回 405。所有 POST 在解析请求
  * 体前先完成登录、同源与 CSRF 校验。GET 只要求登录，不要求 CSRF。
@@ -470,6 +603,8 @@ export async function privacyRoutes(
   env: Env,
   pathname: string,
 ): Promise<Response | null> {
+  if (pathname === PRIVATE_SPACE_PATH) return handlePrivateSpace(request, env);
+  if (pathname === PRIVATE_SPACE_META_PATH) return handlePrivateSpaceMeta(request, env);
   if (pathname !== PRIVACY_PATH) return null;
   requireMethod(request, ["GET", "POST"]);
 

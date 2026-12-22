@@ -11,6 +11,7 @@ films = dict(id="12345678-1234-4234-8234-123456789abd", name="Blender 开放电�
 grants = []
 errors = []
 fixtures = {
+    "/api/epg": dict(programmes=[]),
     "/api/live/sources": dict(sources=[dict(id="src",name="测试直播")]),
     "/api/live/catalog": dict(source=dict(id="src", name="测试直播"),groups=[dict(name="频道",count=1)],
                               channels=[dict(id="test-tv",title="验证频道",name="验证频道",group="频道",lineCount=1)]),
@@ -53,9 +54,9 @@ def intercept(route):
 
 with sync_playwright() as engine:
     browser = engine.chromium.launch()
-    page = browser.new_page(service_workers="block")
+    page = browser.new_page(service_workers="block",has_touch=True)
     page.route("**/*", intercept)
-    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("pageerror", lambda error: errors.append(error.stack))
     page.set_default_timeout(4500)
     def check_safe():
         snapshot = page.evaluate("JSON.stringify([history.state, location.href])")
@@ -74,6 +75,15 @@ with sync_playwright() as engine:
         page.wait_for_function("document.querySelector('#video-player')?.videoWidth===320")
         assert len(grants)>count
         check_safe()
+        count=len(grants)
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))")
+        page.wait_for_function("document.querySelector('#video-player')?.videoWidth===320")
+        page.wait_for_timeout(400)
+        assert len(grants)==count+1, grants
+        page.reload()
+        page.locator('[data-action=play-channel]').first.wait_for()
+        assert page.locator('#video-player').evaluate('v=>v.videoWidth')==0
+        print("PASS simulated BFCache re-grant and clean reload")
         print("PASS live channel → back → forward, fresh grant")
 
     page.goto("http://localhost/vod")
@@ -105,6 +115,10 @@ with sync_playwright() as engine:
         page.wait_for_function("document.querySelectorAll('.hpp-result-item').length===4")
         page.locator(".vsearch input").fill("Bunny")
         page.locator(".vsearch button").click()
+        page.wait_for_function("document.querySelectorAll('.hpp-result-item').length===1")
+        page.locator(".vsearch input").fill("")
+        page.wait_for_function("document.querySelectorAll('.hpp-result-item').length===4")
+        page.go_back()
         page.wait_for_function("document.querySelectorAll('.hpp-result-item').length===1")
         check_safe()
         picker.click()
@@ -156,6 +170,13 @@ with sync_playwright() as engine:
         page.locator('[data-hpp-action="favorite"][aria-pressed=true]').wait_for()
         print("PASS library favorite, tracking and reopening plugin")
         page.set_viewport_size({"width": 390, "height": 844})
+        page.locator(".vod-source-info-current").tap()
+        floating=page.locator(".source-info-popover")
+        floating.wait_for()
+        rect=floating.bounding_box()
+        assert rect["x"]>=0 and rect["x"]+rect["width"]<=391
+        page.keyboard.press("Escape")
+        floating.wait_for(state="hidden")
         picker.click()
         item.click()
         switch = page.locator(".vprivacy-entry")

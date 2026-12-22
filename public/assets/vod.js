@@ -653,6 +653,7 @@ export function mountPrivateVod(options = {}) {
   let unlockController = null;
   let generation = 0;
   let privateController = null;
+  let progressController = null;
   let touchController = null;
   let touchInFlight = false;
   let lastTouchAt = 0;
@@ -682,6 +683,31 @@ export function mountPrivateVod(options = {}) {
   let playSequence = 0;
   let mediaListenerCleanups = [];
   const privateImages = new Set();
+
+  // 0.9.1.3 private-space state lives only inside this mount and is cleared on lock.
+  const PRIVATE_SPACE_PATH = '/api/privacy/space';
+  const PRIVATE_SPACE_META_PATH = '/api/privacy/space/meta';
+  let spaceSettings = defaultPrivateSpaceSettings();
+  let spaceLoaded = false;
+  let spaceLoadFailed = false;
+  let spaceLoading = null;
+  let spacePanel = 'browse';
+  let spaceFavorites = [];
+  let spaceHistory = [];
+  let spaceProgress = [];
+  let spaceSearches = [];
+  let incognito = false;
+  let spaceTabsEl = null;
+  let favoriteButtonEl = null;
+  let thirdPartyMetaEl = null;
+  let thirdPartyMetaData = null;
+  let thirdPartyMetaToken = 0;
+  let detailFavorite = false;
+  let detailReturnPanel = 'browse';
+  let pendingResume = null;
+  let activePlaybackMeta = null;
+  let lastProgressSaveAt = 0;
+  let suppressPrivateWrites = false;
 
   const entryButton = h('button', {
     type: 'button',
@@ -723,6 +749,720 @@ export function mountPrivateVod(options = {}) {
 
   function isAuthorized(now = Date.now()) {
     return isPrivacyStatusValid(state, now);
+  }
+
+  function defaultPrivateSpaceSettings() {
+    return {historySync: false, progressSync: false, searchSync: false, metadataOptIn: false};
+  }
+
+  function normalizedSpaceSettings(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    return {
+      historySync: source.historySync === true,
+      progressSync: source.progressSync === true,
+      searchSync: source.searchSync === true,
+      metadataOptIn: source.metadataOptIn === true,
+    };
+  }
+
+  function normalizedSpaceRecord(raw, kind) {
+    if (!raw || typeof raw !== 'object' || !text(raw.itemId) || !raw.itemId) return null;
+    const updatedAt = Number(raw.updatedAt) || 0;
+    if (kind === 'search') {
+      if (!text(raw.sourceId) || !text(raw.query)) return null;
+      return {
+        itemId: clip(raw.itemId, 512),
+        sourceId: raw.sourceId,
+        sourceName: text(raw.sourceName) ? clip(raw.sourceName, 80) : '',
+        query: clip(raw.query, 80),
+        updatedAt,
+      };
+    }
+    if (!text(raw.id) || !text(raw.sourceId) || !raw.id || !raw.sourceId) return null;
+    const out = {
+      itemId: clip(raw.itemId, 512),
+      id: raw.id,
+      sourceId: raw.sourceId,
+      sourceName: text(raw.sourceName) ? clip(raw.sourceName, 80) : '',
+      name: text(raw.name) && raw.name.trim() ? clip(raw.name, 160) : '隐私影片',
+      year: text(raw.year) ? clip(raw.year, 8) : '',
+      type: text(raw.type) ? clip(raw.type, 40) : '',
+      updatedAt,
+    };
+    if (kind === 'favorite') {
+      out.addedAt = Number(raw.addedAt) || updatedAt;
+    } else if (kind === 'history' || kind === 'progress') {
+      const episode = Number(raw.episodeIndex);
+      out.episodeIndex = Number.isInteger(episode) && episode >= 0 ? episode : 0;
+      out.episodeLabel = text(raw.episodeLabel) ? clip(raw.episodeLabel, 120) : '';
+      if (kind === 'history') out.watchedAt = Number(raw.watchedAt) || updatedAt;
+      else {
+        out.time = Number.isFinite(Number(raw.time)) ? Math.max(0, Number(raw.time)) : 0;
+        out.duration = Number.isFinite(Number(raw.duration)) ? Math.max(0, Number(raw.duration)) : 0;
+      }
+    }
+    return out;
+  }
+
+  function normalizedSpaceList(raw, kind) {
+    if (!Array.isArray(raw)) return [];
+    const limit = kind === 'progress' ? 500 : (kind === 'search' ? 50 : 200);
+    return raw.map(item => normalizedSpaceRecord(item, kind)).filter(Boolean).slice(0, limit);
+  }
+
+  function applySpaceState(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const items = source.items && typeof source.items === 'object' ? source.items : {};
+    spaceSettings = normalizedSpaceSettings(source.settings);
+    spaceFavorites = normalizedSpaceList(items.favorite, 'favorite');
+    spaceHistory = normalizedSpaceList(items.history, 'history');
+    spaceProgress = normalizedSpaceList(items.progress, 'progress');
+    spaceSearches = normalizedSpaceList(items.search, 'search');
+    spaceLoaded = true;
+    spaceLoadFailed = false;
+  }
+
+  function resetPrivateSpaceMemory() {
+    try { progressController?.abort?.(); } catch { /* ignore stale progress abort */ }
+    progressController = null;
+    spaceSettings = defaultPrivateSpaceSettings();
+    spaceLoaded = false;
+    spaceLoadFailed = false;
+    spaceLoading = null;
+    spacePanel = 'browse';
+    spaceFavorites = [];
+    spaceHistory = [];
+    spaceProgress = [];
+    spaceSearches = [];
+    incognito = false;
+    spaceTabsEl = null;
+    favoriteButtonEl = null;
+    thirdPartyMetaEl = null;
+    thirdPartyMetaData = null;
+    thirdPartyMetaToken += 1;
+    detailFavorite = false;
+    detailReturnPanel = 'browse';
+    pendingResume = null;
+    activePlaybackMeta = null;
+    lastProgressSaveAt = 0;
+    suppressPrivateWrites = false;
+  }
+
+  function clearSystemMediaSession() {
+    try {
+      const nav = (win && win.navigator) || (typeof navigator !== 'undefined' ? navigator : null);
+      const session = nav && nav.mediaSession;
+      if (!session) return;
+      for (const action of ['play', 'pause', 'stop', 'seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack']) {
+        try { session.setActionHandler(action, null); } catch { /* ignore unsupported action */ }
+      }
+      try { session.metadata = null; } catch { /* ignore unavailable metadata setter */ }
+      try { session.playbackState = 'none'; } catch { /* ignore */ }
+    } catch { /* system media integration is best-effort isolation */ }
+  }
+
+  function privateSpaceErrorText(err, fallback) {
+    if (err && err.code === 'private_space_unavailable') {
+      return '隐私独立空间数据表尚未迁移，请先完成站点升级。';
+    }
+    if (err && err.code === 'private_sync_disabled') {
+      return '该类型尚未开启跨端同步。';
+    }
+    return (err && err.message) || fallback;
+  }
+
+  function upsertSpaceItem(list, item, limit) {
+    if (!item) return;
+    const index = list.findIndex(row => row && row.itemId === item.itemId);
+    if (index >= 0) list.splice(index, 1);
+    list.unshift(item);
+    if (list.length > limit) list.length = limit;
+  }
+
+  function loadSpaceState(gen, {force = false, silent = false} = {}) {
+    if (destroyed || !privateActive || gen !== generation || !isAuthorized()) return Promise.resolve(false);
+    if (spaceLoaded && !force) return Promise.resolve(true);
+    if (spaceLoadFailed && !force) return Promise.resolve(false);
+    if (spaceLoading) return spaceLoading;
+    let task;
+    task = (async () => {
+      try {
+        const raw = await privateRequest(PRIVATE_SPACE_PATH, {method: 'GET'}, gen);
+        if (destroyed || !privateActive || gen !== generation || !isAuthorized()) return false;
+        applySpaceState(raw);
+        renderSpaceBar();
+        return true;
+      } catch (err) {
+        if (err && err.stale) return false;
+        spaceLoadFailed = true;
+        if (!silent) setMessage(privateSpaceErrorText(err, '隐私独立空间暂时不可用。'));
+        return false;
+      } finally {
+        if (spaceLoading === task) spaceLoading = null;
+      }
+    })();
+    spaceLoading = task;
+    return task;
+  }
+
+  function renderSpaceBar() {
+    if (!spaceTabsEl) return;
+    const buttonFor = (label, panel) => h('button', {
+      type: 'button',
+      class: 'vprivate-space-tab' + (spacePanel === panel ? ' is-active' : ''),
+      'aria-pressed': String(spacePanel === panel),
+      on: {click: () => switchSpacePanel(panel)},
+    }, label);
+    const anySync = spaceSettings.historySync || spaceSettings.progressSync || spaceSettings.searchSync;
+    spaceTabsEl.replaceChildren(
+      buttonFor('浏览', 'browse'),
+      buttonFor('收藏', 'favorites'),
+      buttonFor('记录', 'activity'),
+      buttonFor('设置', 'settings'),
+      h('button', {
+        type: 'button',
+        class: 'vprivate-incognito-btn' + (incognito ? ' is-active' : ''),
+        'aria-pressed': String(incognito),
+        title: incognito ? '无痕模式已开启：本次不保存隐私记录' : '开启无痕模式：本次不保存隐私记录',
+        on: {click: () => toggleIncognito()},
+      }, incognito ? '无痕：开' : '无痕'),
+      h('span', {class: 'vprivate-space-meta'},
+        incognito ? '不保存本次记录' : (anySync ? '跨端同步已按选项开启' : '同步默认关闭')),
+    );
+  }
+
+  function toggleIncognito() {
+    if (!privateActive) return;
+    incognito = !incognito;
+    if (incognito && thirdPartyMetaEl) {
+      thirdPartyMetaEl.hidden = true;
+      thirdPartyMetaEl.replaceChildren();
+    }
+    renderSpaceBar();
+    if (!detailData) {
+      if (spacePanel === 'favorites') renderFavoritesPanel(generation);
+      else if (spacePanel === 'activity') renderActivityPanel(generation);
+      else if (spacePanel === 'settings') renderSettingsPanel(generation);
+    }
+    setMessage(incognito
+      ? '无痕模式已开启：本次收藏、历史、进度、搜索与第三方资料均不保存。'
+      : '无痕模式已关闭。');
+  }
+
+  function renderFavoritesPanel(gen) {
+    if (!contentEl || gen !== generation) return;
+    const nodes = [
+      h('div', {class: 'vprivate-panel-head'},
+        h('h3', {}, '隐私收藏'),
+        h('span', {class: 'field-hint'}, incognito ? '无痕模式下不会新增收藏' : '仅当前账号与解锁会话可见')),
+    ];
+    if (incognito) nodes.push(h('p', {class: 'vnote'}, '无痕模式已开启：查看现有收藏不会写入历史或进度。'));
+    if (!spaceFavorites.length) {
+      nodes.push(h('p', {class: 'vnote'}, '暂无隐私收藏。在隐私影片详情中点击“☆ 收藏”即可主动保存。'));
+    } else {
+      nodes.push(h('div', {class: 'vgrid vprivate-grid'}, ...spaceFavorites.map(item => {
+        const available = privateSources.some(row => row.id === item.sourceId);
+        const meta = [item.sourceName, item.year, item.type, available ? '' : '片源暂不可用'].filter(Boolean).join(' · ');
+        return h('button', {
+          type: 'button',
+          class: 'vcard vprivate-card vprivate-favorite-card',
+          title: clip(item.name, 120),
+          on: {click: () => openPrivateFilm(item, 'favorites')},
+        },
+          h('div', {class: 'vposter'}, h('span', {'aria-hidden': 'true'}, '隐私收藏')),
+          h('strong', {}, clip(item.name, 120)),
+          h('span', {class: 'vhint'}, meta || '隐私片源'));
+      })));
+    }
+    contentEl.replaceChildren(...nodes);
+  }
+
+  function renderActivityPanel(gen) {
+    if (!contentEl || gen !== generation) return;
+    const nodes = [
+      h('div', {class: 'vprivate-panel-head'},
+        h('h3', {}, '隐私历史与搜索'),
+        h('span', {class: 'field-hint'}, incognito ? '无痕模式：本次不写入' : '仅显示已开启跨端同步的记录')),
+    ];
+    if (!spaceSettings.historySync && !spaceSettings.progressSync && !spaceSettings.searchSync) {
+      nodes.push(
+        h('p', {class: 'vnote'}, '历史、进度和搜索跨端同步默认关闭。只有显式开启后才会写入独立空间并跨设备同步。'),
+        h('button', {type: 'button', class: 'btn btn-soft btn-sm', on: {click: () => switchSpacePanel('settings')}}, '打开同步设置'),
+      );
+      contentEl.replaceChildren(...nodes);
+      return;
+    }
+
+    if (spaceSettings.historySync) {
+      const section = h('section', {class: 'vprivate-record-section'}, h('h4', {}, '观看历史'));
+      if (!spaceHistory.length) section.append(h('p', {class: 'vnote'}, '暂无隐私历史。'));
+      else section.append(h('div', {class: 'vprivate-record-list'}, ...spaceHistory.map(item =>
+        h('button', {
+          type: 'button',
+          class: 'vprivate-record',
+          title: clip(item.name, 120),
+          on: {click: () => openPrivateFilm(item, 'activity')},
+        },
+        h('strong', {}, clip(item.name, 120)),
+        h('span', {class: 'vhint'}, [item.sourceName, item.episodeLabel].filter(Boolean).join(' · ') || '隐私影片')))));
+      nodes.push(section);
+    }
+
+    if (spaceSettings.progressSync) {
+      const section = h('section', {class: 'vprivate-record-section'}, h('h4', {}, '续播进度'));
+      if (!spaceProgress.length) section.append(h('p', {class: 'vnote'}, '暂无隐私进度。'));
+      else section.append(h('div', {class: 'vprivate-record-list'}, ...spaceProgress.map(item => {
+        const total = item.duration > 0 ? ' / ' + clock(item.duration) : '';
+        return h('button', {
+          type: 'button',
+          class: 'vprivate-record',
+          title: clip(item.name, 120),
+          on: {click: () => openPrivateFilm(item, 'activity', {episodeIndex: item.episodeIndex, time: item.time})},
+        },
+        h('strong', {}, clip(item.name, 120)),
+        h('span', {class: 'vhint'}, [item.episodeLabel, clock(item.time) + total].filter(Boolean).join(' · ')));
+      })));
+      nodes.push(section);
+    }
+
+    if (spaceSettings.searchSync) {
+      const section = h('section', {class: 'vprivate-record-section'}, h('h4', {}, '最近搜索'));
+      if (!spaceSearches.length) section.append(h('p', {class: 'vnote'}, '暂无隐私搜索。'));
+      else section.append(h('div', {class: 'vprivate-record-list'}, ...spaceSearches.map(item =>
+        h('div', {class: 'vprivate-record-row'},
+          h('button', {
+            type: 'button',
+            class: 'vprivate-record',
+            title: clip(item.query, 80),
+            on: {click: () => runPrivateSearch(item.sourceId, item.query)},
+          }, '“' + clip(item.query, 80) + '”', h('span', {class: 'vhint'}, item.sourceName || '隐私片源')),
+          h('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            'aria-label': '移除搜索 ' + clip(item.query, 60),
+            on: {click: () => {
+              if (incognito) { setMessage('无痕模式已开启，本次不会修改隐私记录。'); return; }
+              void removeSpaceItem('search', item.itemId, gen);
+            }},
+          }, '移除')))));
+      nodes.push(section);
+    }
+    nodes.push(h('p', {class: 'field-hint'}, '未开启的类型不会写入云端；关闭同步会同时清除对应类型的隐私记录。'));
+    contentEl.replaceChildren(...nodes);
+  }
+
+  function renderSettingsPanel(gen) {
+    if (!contentEl || gen !== generation) return;
+    const row = (key, label, description) => {
+      const input = h('input', {type: 'checkbox', 'aria-label': label});
+      input.checked = Boolean(spaceSettings[key]);
+      input.addEventListener('change', () => {
+        if (!privateActive || gen !== generation) return;
+        void saveSpaceSettings({[key]: Boolean(input.checked)}, gen);
+      });
+      return h('label', {class: 'vprivate-setting-row'}, input,
+        h('span', {class: 'vprivate-setting-copy'}, h('strong', {}, label), h('small', {}, description)));
+    };
+    const clearButton = (scope, label) => h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      on: {click: () => void clearPrivateSpaceRecords(scope, gen)},
+    }, label);
+    contentEl.replaceChildren(
+      h('div', {class: 'vprivate-panel-head'},
+        h('h3', {}, '隐私空间设置'),
+        h('span', {class: 'field-hint'}, '默认全部关闭；仅当前账号解锁后可修改')),
+      h('div', {class: 'vprivate-settings'},
+        row('historySync', '历史记录跨端同步', '显式开启后，在当前账号的其他设备解锁后可查看；关闭会清除云端历史。'),
+        row('progressSync', '播放进度跨端同步', '显式开启后同步各集进度与续播时间；关闭会清除云端进度。'),
+        row('searchSync', '搜索记录跨端同步', '显式开启后同步当前隐私片源内的搜索词；关闭会清除云端搜索。'),
+        row('metadataOptIn', '第三方影片资料（TMDB）', '默认关闭。开启后仅在隐私详情中按当前影片标题查询文本资料，失败回退片源资料。')),
+      h('div', {class: 'vprivate-clear'},
+        h('h4', {}, '授权清理'),
+        h('p', {class: 'field-hint'}, '只清理当前账号的隐私独立空间，不影响普通收藏、历史、搜索或同步。'),
+        h('div', {class: 'vprivate-clear-actions'},
+          clearButton('favorite', '清除收藏'),
+          clearButton('history', '清除历史'),
+          clearButton('progress', '清除进度'),
+          clearButton('search', '清除搜索'),
+          clearButton('all', '清除全部隐私记录'))),
+    );
+  }
+
+  function renderSpacePanel(panel, gen) {
+    if (!privateActive || gen !== generation) return;
+    if (panel === 'favorites') renderFavoritesPanel(gen);
+    else if (panel === 'activity') renderActivityPanel(gen);
+    else if (panel === 'settings') renderSettingsPanel(gen);
+  }
+
+  async function openSpacePanel(panel, gen) {
+    const ok = await loadSpaceState(gen, {force: true, silent: false});
+    if (destroyed || !privateActive || gen !== generation || spacePanel !== panel || !contentEl) return;
+    if (!ok) {
+      contentEl.replaceChildren(
+        h('p', {class: 'vnote', role: 'status'}, '隐私独立空间暂时不可用，请稍后重试。'),
+        h('button', {type: 'button', class: 'btn btn-soft btn-sm', on: {click: () => {
+          if (gen === generation) void openSpacePanel(panel, gen);
+        }}}, '重试'),
+      );
+      return;
+    }
+    renderSpacePanel(panel, gen);
+  }
+
+  function switchSpacePanel(panel) {
+    if (destroyed || !privateActive) return;
+    if (!isAuthorized()) {
+      lock({notify: false, broadcast: true, reason: 'idle'});
+      return;
+    }
+    void savePrivateProgress(true);
+    stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+    detailData = null;
+    spacePanel = panel;
+    renderSpaceBar();
+    if (!contentEl) return;
+    if (panel === 'browse') {
+      const gen = rotatePrivateContext();
+      if (selectedSource) void loadList(gen);
+      else contentEl.replaceChildren(h('p', {class: 'vnote'}, '请选择隐私片源；隐私收藏与同步设置可在上方单独打开。'));
+      return;
+    }
+    const gen = rotatePrivateContext();
+    contentEl.replaceChildren(h('p', {class: 'vnote', role: 'status'}, '正在读取隐私独立空间…'));
+    void openSpacePanel(panel, gen);
+  }
+
+  async function saveSpaceSettings(patch, gen) {
+    if (destroyed || !privateActive || gen !== generation) return;
+    const previous = {...spaceSettings};
+    spaceSettings = {...spaceSettings, ...patch};
+    renderSpaceBar();
+    try {
+      const raw = await privateRequest(PRIVATE_SPACE_PATH, {
+        method: 'POST',
+        body: {action: 'updateSettings', settings: patch},
+      }, gen);
+      if (destroyed || !privateActive || gen !== generation) return;
+      applySpaceState(raw);
+      renderSpaceBar();
+      if (spacePanel === 'settings') renderSettingsPanel(gen);
+      else if (spacePanel === 'activity') renderActivityPanel(gen);
+      else if (spacePanel === 'favorites') renderFavoritesPanel(gen);
+      setMessage('隐私空间设置已保存。');
+    } catch (err) {
+      if (err && err.stale) return;
+      spaceSettings = previous;
+      renderSpaceBar();
+      if (spacePanel === 'settings') renderSettingsPanel(gen);
+      setMessage(privateSpaceErrorText(err, '隐私空间设置保存失败。'));
+    }
+  }
+
+  async function clearPrivateSpaceRecords(scope, gen) {
+    if (destroyed || !privateActive || gen !== generation) return;
+    const labels = {favorite: '收藏', history: '历史', progress: '进度', search: '搜索', all: '全部隐私记录'};
+    const promptText = '确定清除当前账号的隐私' + (labels[scope] || '记录') + '？此操作不影响普通点播数据。';
+    let confirmed = true;
+    try {
+      if (win && typeof win.confirm === 'function') confirmed = win.confirm(promptText);
+    } catch { confirmed = true; }
+    if (!confirmed) return;
+    try {
+      const raw = await privateRequest(PRIVATE_SPACE_PATH, {
+        method: 'POST',
+        body: {action: 'clear', scope},
+      }, gen);
+      if (destroyed || !privateActive || gen !== generation) return;
+      applySpaceState(raw);
+      renderSpaceBar();
+      if (spacePanel === 'settings') renderSettingsPanel(gen);
+      else if (spacePanel === 'activity') renderActivityPanel(gen);
+      else if (spacePanel === 'favorites') renderFavoritesPanel(gen);
+      setMessage('已清理当前账号的隐私' + (labels[scope] || '记录') + '。');
+    } catch (err) {
+      if (err && err.stale) return;
+      setMessage(privateSpaceErrorText(err, '隐私记录清理失败。'));
+    }
+  }
+
+  async function removeSpaceItem(kind, itemId, gen) {
+    if (destroyed || !privateActive || gen !== generation) return false;
+    if (incognito) {
+      setMessage('无痕模式已开启，本次不会修改隐私记录。');
+      return false;
+    }
+    try {
+      const raw = await privateRequest(PRIVATE_SPACE_PATH, {
+        method: 'POST',
+        body: {action: 'remove', kind, itemId},
+      }, gen);
+      if (destroyed || !privateActive || gen !== generation) return false;
+      if (kind === 'favorite') spaceFavorites = spaceFavorites.filter(row => row.itemId !== itemId);
+      else if (kind === 'history') spaceHistory = spaceHistory.filter(row => row.itemId !== itemId);
+      else if (kind === 'progress') spaceProgress = spaceProgress.filter(row => row.itemId !== itemId);
+      else if (kind === 'search') spaceSearches = spaceSearches.filter(row => row.itemId !== itemId);
+      if (spacePanel === 'activity') renderActivityPanel(gen);
+      else if (spacePanel === 'favorites') renderFavoritesPanel(gen);
+      setMessage(raw && raw.removed ? '已移除隐私记录。' : '记录已不存在。');
+      return true;
+    } catch (err) {
+      if (err && err.stale) return false;
+      setMessage(privateSpaceErrorText(err, '隐私记录移除失败。'));
+      return false;
+    }
+  }
+
+  function syncFavoriteButton() {
+    if (!favoriteButtonEl) return;
+    favoriteButtonEl.textContent = detailFavorite ? '★ 已收藏' : '☆ 收藏';
+    favoriteButtonEl.setAttribute('aria-pressed', String(detailFavorite));
+  }
+
+  async function toggleCurrentFavorite() {
+    if (destroyed || !privateActive || !detailData || !selectedSource || !isAuthorized()) return;
+    if (incognito) {
+      setMessage('无痕模式已开启，本次不会保存收藏。');
+      return;
+    }
+    const gen = generation;
+    if (!spaceLoaded) {
+      const ok = await loadSpaceState(gen, {force: spaceLoadFailed, silent: false});
+      if (!ok || destroyed || !privateActive || gen !== generation) return;
+    }
+    const sourceId = selectedSource;
+    const data = detailData;
+    const year = text(data.year) ? data.year : (data.year ? String(data.year) : '');
+    const existing = spaceFavorites.find(row => row.sourceId === sourceId && row.id === data.id);
+    try {
+      if (existing) {
+        const raw = await privateRequest(PRIVATE_SPACE_PATH, {
+          method: 'POST',
+          body: {action: 'remove', kind: 'favorite', itemId: existing.itemId},
+        }, gen);
+        if (destroyed || !privateActive || gen !== generation || detailData !== data) return;
+        spaceFavorites = spaceFavorites.filter(row => row.itemId !== existing.itemId);
+        detailFavorite = false;
+        syncFavoriteButton();
+        setMessage(raw && raw.removed ? '已取消隐私收藏。' : '隐私收藏已不存在。');
+      } else {
+        const raw = await privateRequest(PRIVATE_SPACE_PATH, {
+          method: 'POST',
+          body: {
+            action: 'favorite',
+            item: {
+              id: data.id,
+              sourceId,
+              name: data.name,
+              year,
+              type: data.type || '',
+            },
+          },
+        }, gen);
+        if (destroyed || !privateActive || gen !== generation || detailData !== data) return;
+        const saved = normalizedSpaceRecord(raw && raw.item, 'favorite');
+        if (saved) upsertSpaceItem(spaceFavorites, saved, 200);
+        detailFavorite = true;
+        syncFavoriteButton();
+        setMessage('已加入隐私收藏。');
+      }
+    } catch (err) {
+      if (err && err.stale) return;
+      setMessage(privateSpaceErrorText(err, '隐私收藏操作失败。'));
+    }
+  }
+
+  function openPrivateFilm(item, returnPanel = 'browse', resume = null) {
+    if (!privateActive || !item || !text(item.id) || !text(item.sourceId)) return;
+    if (!privateSources.some(row => row.id === item.sourceId)) {
+      setMessage('对应隐私片源当前不可用，私有记录已保留。');
+      return;
+    }
+    void savePrivateProgress(true);
+    selectedSource = item.sourceId;
+    if (sourceSelect) sourceSelect.value = selectedSource;
+    detailReturnPanel = returnPanel;
+    void openDetail({
+      id: item.id,
+      sourceId: item.sourceId,
+      name: item.name,
+      year: item.year,
+      type: item.type,
+    }, {returnPanel, resume});
+  }
+
+  function runPrivateSearch(sourceId, searchText) {
+    if (!privateActive || !text(sourceId) || !text(searchText)) return;
+    if (!privateSources.some(row => row.id === sourceId)) {
+      setMessage('对应隐私片源当前不可用。');
+      return;
+    }
+    void savePrivateProgress(true);
+    selectedSource = sourceId;
+    if (sourceSelect) sourceSelect.value = selectedSource;
+    spacePanel = 'browse';
+    renderSpaceBar();
+    query = clip(searchText.trim(), 50);
+    category = '';
+    page = 1;
+    listData = null;
+    detailData = null;
+    if (searchInput) searchInput.value = query;
+    stopMedia({keepEnhancer: false, removeVideo: true, release: true});
+    const gen = rotatePrivateContext();
+    void loadList(gen);
+  }
+
+  async function maybeRecordSearch(sourceId, searchText, gen) {
+    if (incognito || suppressPrivateWrites || !privateActive || !searchText) return;
+    const ready = await loadSpaceState(gen, {silent: true});
+    if (!ready || destroyed || !privateActive || gen !== generation || incognito || !spaceSettings.searchSync) return;
+    try {
+      const raw = await privateRequest(PRIVATE_SPACE_PATH, {
+        method: 'POST',
+        body: {action: 'recordSearch', sourceId, query: searchText},
+      }, gen);
+      if (destroyed || !privateActive || gen !== generation) return;
+      const saved = normalizedSpaceRecord(raw && raw.item, 'search');
+      if (saved) upsertSpaceItem(spaceSearches, saved, 50);
+    } catch (err) {
+      if (err && err.stale) return;
+    }
+  }
+
+  async function maybeRecordHistory(meta, gen) {
+    if (incognito || suppressPrivateWrites || !privateActive || !meta) return;
+    const ready = await loadSpaceState(gen, {silent: true});
+    if (!ready || destroyed || !privateActive || gen !== generation || incognito || !spaceSettings.historySync) return;
+    try {
+      const raw = await privateRequest(PRIVATE_SPACE_PATH, {
+        method: 'POST',
+        body: {action: 'recordHistory', item: meta},
+      }, gen);
+      if (destroyed || !privateActive || gen !== generation) return;
+      const saved = normalizedSpaceRecord(raw && raw.item, 'history');
+      if (saved) upsertSpaceItem(spaceHistory, saved, 200);
+    } catch (err) {
+      if (err && err.stale) return;
+    }
+  }
+
+  function savePrivateProgress(force = false) {
+    if (suppressPrivateWrites || incognito || !privateActive || !isAuthorized() || !activeVideo || !activePlaybackMeta) {
+      return Promise.resolve(false);
+    }
+    const gen = generation;
+    const now = Date.now();
+    if (!force && now - lastProgressSaveAt < 10000) return Promise.resolve(false);
+    const time = Number(activeVideo.currentTime);
+    if (!Number.isFinite(time) || time <= 0) return Promise.resolve(false);
+    const duration = Number(activeVideo.duration);
+    const meta = {
+      id: activePlaybackMeta.id,
+      sourceId: activePlaybackMeta.sourceId,
+      name: activePlaybackMeta.name,
+      year: activePlaybackMeta.year || '',
+      type: activePlaybackMeta.type || '',
+      episodeIndex: activePlaybackMeta.episodeIndex,
+      episodeLabel: activePlaybackMeta.episodeLabel || '',
+      time: Math.round(time),
+      duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0,
+    };
+    return (async () => {
+      let progressEnabled = spaceSettings.progressSync;
+      if (!spaceLoaded) {
+        try {
+          const state = await privateProgressRequest(PRIVATE_SPACE_PATH, {method: 'GET'});
+          if (destroyed || !privateActive || incognito || suppressPrivateWrites) return false;
+          const loadedSettings = normalizedSpaceSettings(state && state.settings);
+          progressEnabled = loadedSettings.progressSync;
+          if (gen === generation && !spaceLoaded) {
+            applySpaceState(state);
+            renderSpaceBar();
+          }
+        } catch (err) {
+          if (err && err.stale) return false;
+          return false;
+        }
+      }
+      if (destroyed || !privateActive || incognito ||
+          suppressPrivateWrites || !progressEnabled) return false;
+      lastProgressSaveAt = now;
+      try {
+        const raw = await privateProgressRequest(PRIVATE_SPACE_PATH, {
+          method: 'POST',
+          body: {action: 'recordProgress', item: meta},
+        });
+        if (destroyed || !privateActive) return false;
+        const saved = normalizedSpaceRecord(raw && raw.item, 'progress');
+        if (saved && gen === generation) upsertSpaceItem(spaceProgress, saved, 500);
+        return true;
+      } catch (err) {
+        if (err && err.stale) return false;
+        return false;
+      }
+    })();
+  }
+
+  function paintThirdPartyMeta(raw) {
+    if (!thirdPartyMetaEl) return;
+    const meta = raw && typeof raw === 'object' && raw.meta && typeof raw.meta === 'object' ? raw.meta : null;
+    if (!raw || raw.enabled !== true || raw.matched !== true || !meta) {
+      thirdPartyMetaEl.hidden = true;
+      thirdPartyMetaEl.replaceChildren();
+      return;
+    }
+    const strings = value => Array.isArray(value) ? value.filter(text).map(value => clip(value, 100)) : [];
+    const nodes = [h('h3', {}, '第三方资料（已授权）')];
+    const title = clip(meta.title || '', 160);
+    const original = clip(meta.originalTitle || '', 160);
+    if (title || original) nodes.push(h('p', {class: 'vprivate-thirdparty-title'},
+      title || original, original && original !== title ? ' · ' + original : ''));
+    const facts = [];
+    if (Number.isFinite(Number(meta.rating)) && Number(meta.rating) > 0) facts.push('评分 ' + Number(meta.rating).toFixed(1));
+    if (text(meta.releaseDate)) facts.push(meta.releaseDate);
+    const genres = strings(meta.genres);
+    if (genres.length) facts.push(genres.join(' / '));
+    if (Number(meta.runtime) > 0) facts.push(Number(meta.runtime) + ' 分钟');
+    if (Number(meta.seasons) > 0) facts.push(Number(meta.seasons) + ' 季');
+    if (Number(meta.episodes) > 0) facts.push(Number(meta.episodes) + ' 集');
+    if (facts.length) nodes.push(h('p', {class: 'vprivate-thirdparty-facts'}, facts.join(' · ')));
+    if (text(meta.tagline) && meta.tagline.trim()) nodes.push(h('p', {class: 'vprivate-thirdparty-tagline'}, '“' + clip(meta.tagline, 200) + '”'));
+    if (text(meta.overview) && meta.overview.trim()) nodes.push(h('p', {class: 'vprivate-thirdparty-overview'}, clip(meta.overview, 1200)));
+    const directors = strings(meta.directors);
+    const writers = strings(meta.writers);
+    if (directors.length) nodes.push(h('p', {}, '导演：' + directors.join('、')));
+    if (writers.length) nodes.push(h('p', {}, '编剧：' + writers.join('、')));
+    if (Array.isArray(meta.cast)) {
+      const cast = meta.cast.filter(person => person && text(person.name)).slice(0, 12)
+        .map(person => clip(person.name, 80) + (text(person.character) && person.character.trim() ? '（' + clip(person.character, 80) + '）' : ''));
+      if (cast.length) nodes.push(h('p', {}, '演员：' + cast.join('、')));
+    }
+    nodes.push(h('p', {class: 'vprivate-thirdparty-credit'}, '资料来自 TMDB；本产品使用 TMDB API，但未获 TMDB 认可或认证。'));
+    thirdPartyMetaEl.replaceChildren(...nodes);
+    thirdPartyMetaEl.hidden = false;
+  }
+
+  async function maybeLoadThirdPartyMeta(data, gen) {
+    if (incognito || !privateActive || gen !== generation || !data) return;
+    const ready = await loadSpaceState(gen, {silent: true});
+    if (!ready || destroyed || !privateActive || gen !== generation || incognito ||
+        !spaceSettings.metadataOptIn || detailData !== data) return;
+    const token = ++thirdPartyMetaToken;
+    const sourceId = selectedSource;
+    try {
+      const raw = await privateRequest(PRIVATE_SPACE_META_PATH, {
+        method: 'POST',
+        body: {sourceId, filmId: String(data.id)},
+      }, gen);
+      if (destroyed || !privateActive || gen !== generation || token !== thirdPartyMetaToken ||
+          incognito || !spaceSettings.metadataOptIn || detailData !== data || thirdPartyMetaData !== data) return;
+      paintThirdPartyMeta(raw);
+    } catch (err) {
+      if (err && err.stale) return;
+      if (thirdPartyMetaData === data) paintThirdPartyMeta(null);
+    }
   }
 
   function updateStatusText() {
@@ -1200,6 +1940,41 @@ export function mountPrivateVod(options = {}) {
       });
   }
 
+  // Progress saves can outlive a page-step rotation inside the same unlocked
+  // private session. They use their own abort boundary so navigation does not
+  // cancel the final save; lock/clear still aborts it immediately.
+  function privateProgressRequest(path, init) {
+    if (destroyed || !privateActive || !isAuthorized()) {
+      return Promise.reject(Object.assign(new Error('stale privacy request'), {stale: true}));
+    }
+    progressController?.abort?.();
+    const controller = new AbortController();
+    progressController = controller;
+    return Promise.resolve()
+      .then(() => {
+        if (destroyed || !privateActive || controller.signal.aborted || !isAuthorized()) {
+          throw Object.assign(new Error('stale privacy request'), {stale: true});
+        }
+        return api(path, {...init, signal: controller.signal, redirectOn401: false});
+      })
+      .then(data => {
+        if (destroyed || !privateActive || controller.signal.aborted || !isAuthorized()) {
+          throw Object.assign(new Error('stale privacy response'), {stale: true});
+        }
+        return data;
+      })
+      .catch(err => {
+        if (err && (err.status === 403 || err.status === 401)) {
+          if (!destroyed) lock({notify: false, broadcast: true, reason: err.status === 403 ? 'forbidden' : 'unauthorized'});
+          throw Object.assign(new Error('privacy authorization expired'), {stale: true, status: err.status});
+        }
+        throw err;
+      })
+      .finally(() => {
+        if (progressController === controller) progressController = null;
+      });
+  }
+
   function canTouchState() {
     return !destroyed && isAuthorized() && (state.unlocked || privateActive);
   }
@@ -1289,6 +2064,7 @@ export function mountPrivateVod(options = {}) {
     removeMediaListeners();
     try { activeHls?.destroy?.(); } catch { /* ignore */ }
     activeHls = null;
+    activePlaybackMeta = null;
     const video = activeVideo;
     if (video) {
       try { video.pause?.(); } catch { /* ignore */ }
@@ -1308,7 +2084,9 @@ export function mountPrivateVod(options = {}) {
   }
 
   function clearPrivateDom() {
+    suppressPrivateWrites = true;
     stopMedia({keepEnhancer: false, removeVideo: true, release: false});
+    clearSystemMediaSession();
     try {
       for (const img of zone.querySelectorAll?.('img') || []) {
         img.removeAttribute?.('src');
@@ -1332,6 +2110,8 @@ export function mountPrivateVod(options = {}) {
     messageEl = null;
     contentEl = null;
     zoneTitleEl = null;
+    resetPrivateSpaceMemory();
+    clearSystemMediaSession();
   }
 
   function lock(opts = {}) {
@@ -1457,6 +2237,9 @@ export function mountPrivateVod(options = {}) {
           page = 1;
           listData = null;
           detailData = null;
+          spacePanel = 'browse';
+          renderSpaceBar();
+          void savePrivateProgress(true);
           stopMedia({keepEnhancer: false, removeVideo: true, release: true});
           const nextGen = rotatePrivateContext();
           if (selectedSource) void loadList(nextGen);
@@ -1490,9 +2273,13 @@ export function mountPrivateVod(options = {}) {
           page = 1;
           listData = null;
           detailData = null;
+          spacePanel = 'browse';
+          renderSpaceBar();
+          void savePrivateProgress(true);
           stopMedia({keepEnhancer: false, removeVideo: true, release: true});
           const nextGen = rotatePrivateContext();
           void loadList(nextGen);
+          if (query) void maybeRecordSearch(selectedSource, query, nextGen);
         },
       },
     }, searchInput, searchButton);
@@ -1503,6 +2290,7 @@ export function mountPrivateVod(options = {}) {
       on: {
         click: () => {
           if (!privateActive) return;
+          void savePrivateProgress(true);
           stopMedia({keepEnhancer: false, removeVideo: true, release: true});
           selectedSource = '';
           privateSources = [];
@@ -1511,6 +2299,8 @@ export function mountPrivateVod(options = {}) {
           page = 1;
           listData = null;
           detailData = null;
+          spacePanel = 'browse';
+          renderSpaceBar();
           const nextGen = rotatePrivateContext();
           if (sourceSelect) {
             sourceSelect.replaceChildren(h('option', {value: ''}, '请选择隐私片源'));
@@ -1526,12 +2316,14 @@ export function mountPrivateVod(options = {}) {
 
     messageEl = h('p', {class: 'vprivate-status', role: 'status', 'aria-live': 'polite'}, '正在加载隐私片源…');
     contentEl = h('div', {class: 'vprivate-content'});
+    spaceTabsEl = h('div', {class: 'vprivate-space-bar', role: 'group', 'aria-label': '隐私独立空间功能'});
     zoneTitleEl = h('h2', {tabindex: '-1'}, '隐私专区');
     zone.replaceChildren(
       h('div', {class: 'vprivate-head'},
         h('div', {},
           zoneTitleEl,
-          h('p', {class: 'field-hint'}, '仅浏览当前所选的单一来源。分类、搜索、详情与播放都不会合并其他来源。'))),
+          h('p', {class: 'field-hint'}, '仅浏览当前所选的单一来源。分类、搜索、详情与播放都不会合并其他来源；独立收藏与同步默认与普通数据隔离。'))),
+      spaceTabsEl,
       h('div', {class: 'vprivate-source'},
         h('label', {class: 'vod-picker-field'},
           h('span', {class: 'vod-picker-label'}, '隐私片源'),
@@ -1541,6 +2333,7 @@ export function mountPrivateVod(options = {}) {
       messageEl,
       contentEl,
     );
+    renderSpaceBar();
   }
 
   async function loadSources(gen) {
@@ -1557,12 +2350,18 @@ export function mountPrivateVod(options = {}) {
       sourceSelect.replaceChildren(...options);
       sourceSelect.value = '';
       sourceSelect.disabled = privateSources.length === 0;
+      renderSpaceBar();
+      if (spacePanel === 'favorites' && spaceLoaded) renderFavoritesPanel(gen);
       if (!privateSources.length) {
-        setMessage('没有可用的隐私片源。请管理员解锁后，为成人或混合分级来源开启隐私专区。');
-        contentEl?.replaceChildren();
+        if (spacePanel === 'browse') {
+          setMessage('没有可用的隐私片源。请管理员解锁后，为成人或混合分级来源开启隐私专区。');
+          contentEl?.replaceChildren();
+        }
         return;
       }
-      setMessage('请选择隐私片源；受限内容不会进入普通点播列表或记忆。');
+      if (spacePanel === 'browse') {
+        setMessage('请选择隐私片源；受限内容不会进入普通点播列表或记忆。');
+      }
     } catch (err) {
       if (err && err.stale) return;
       if (destroyed || !privateActive || gen !== generation) return;
@@ -1677,9 +2476,11 @@ export function mountPrivateVod(options = {}) {
     }
   }
 
-  async function openDetail(item) {
+  async function openDetail(item, opts = {}) {
     if (!privateActive || !selectedSource || !item || typeof item.id !== 'string') return;
     const requestedSource = selectedSource;
+    detailReturnPanel = text(opts && opts.returnPanel) ? opts.returnPanel : 'browse';
+    pendingResume = opts && opts.resume && typeof opts.resume === 'object' ? opts.resume : null;
     stopMedia({keepEnhancer: false, removeVideo: true, release: true});
     detailData = null;
     listData = null;
@@ -1696,10 +2497,20 @@ export function mountPrivateVod(options = {}) {
       if (err && err.stale) return;
       if (destroyed || !privateActive || gen !== generation) return;
       setMessage((err && err.message) || '影片详情暂时不可用。');
+      const target = detailReturnPanel;
       const back = h('button', {type: 'button', class: 'vback', on: {click: () => {
         const nextGen = rotatePrivateContext();
-        void loadList(nextGen);
-      }}}, '‹ 返回当前片源列表');
+        if (target === 'favorites' || target === 'activity') {
+          spacePanel = target;
+          renderSpaceBar();
+          if (contentEl) contentEl.replaceChildren(h('p', {class: 'vnote'}, '正在读取隐私独立空间…'));
+          void openSpacePanel(target, nextGen);
+        } else {
+          spacePanel = 'browse';
+          renderSpaceBar();
+          void loadList(nextGen);
+        }
+      }}}, target === 'favorites' ? '‹ 返回隐私收藏' : (target === 'activity' ? '‹ 返回隐私记录' : '‹ 返回当前片源列表'));
       contentEl.replaceChildren(back);
     }
   }
@@ -1714,11 +2525,29 @@ export function mountPrivateVod(options = {}) {
       video.addEventListener(event, handler);
       mediaListenerCleanups.push(() => video.removeEventListener?.(event, handler));
     };
-    add('playing', mediaActivity);
-    add('timeupdate', mediaActivity);
+    add('play', () => clearSystemMediaSession());
+    add('playing', () => {
+      clearSystemMediaSession();
+      mediaActivity();
+      void savePrivateProgress(false);
+    });
+    add('timeupdate', () => {
+      mediaActivity();
+      void savePrivateProgress(false);
+    });
+    add('pause', () => {
+      clearSystemMediaSession();
+      void savePrivateProgress(true);
+    });
+    add('ended', () => {
+      clearSystemMediaSession();
+      void savePrivateProgress(true);
+    });
+    add('emptied', () => clearSystemMediaSession());
   }
 
   function handlePlaybackFailure(code) {
+    clearSystemMediaSession();
     if (Number(code) === 403) {
       lock({notify: false, broadcast: true, reason: 'forbidden'});
       return;
@@ -1730,35 +2559,71 @@ export function mountPrivateVod(options = {}) {
     const data = payload && typeof payload === 'object' ? {...payload} : {};
     if (typeof data.id !== 'string' || !data.id) data.id = fallback.id;
     if (typeof data.name !== 'string' || !data.name) data.name = fallback.name;
+    if (!text(data.sourceId) || !data.sourceId) data.sourceId = selectedSource;
     data.episodes = Array.isArray(data.episodes)
       ? data.episodes.filter(episode => typeof episode === 'string' && episode.trim()) : [];
     detailData = data;
+    detailFavorite = spaceFavorites.some(row => row.sourceId === (data.sourceId || selectedSource) && row.id === data.id);
+    const initialResume = pendingResume;
+    pendingResume = null;
 
+    const backLabel = detailReturnPanel === 'favorites'
+      ? '‹ 返回隐私收藏'
+      : (detailReturnPanel === 'activity' ? '‹ 返回隐私记录' : '‹ 返回当前片源列表');
     const back = h('button', {
       type: 'button', class: 'vback',
       on: {click: () => {
         if (!privateActive) return;
+        void savePrivateProgress(true);
         stopMedia({keepEnhancer: false, removeVideo: true, release: true});
         detailData = null;
-        const nextGen = rotatePrivateContext();
-        void loadList(nextGen);
+        favoriteButtonEl = null;
+        thirdPartyMetaEl = null;
+        thirdPartyMetaData = null;
+        const target = detailReturnPanel;
+        if (target === 'favorites' || target === 'activity') {
+          spacePanel = target;
+          renderSpaceBar();
+          const nextGen = rotatePrivateContext();
+          if (contentEl) contentEl.replaceChildren(h('p', {class: 'vnote', role: 'status'}, '正在读取隐私独立空间…'));
+          void openSpacePanel(target, nextGen);
+        } else {
+          spacePanel = 'browse';
+          renderSpaceBar();
+          const nextGen = rotatePrivateContext();
+          void loadList(nextGen);
+        }
       }},
-    }, '‹ 返回当前片源列表');
+    }, backLabel);
 
     const metaTags = [data.year, data.area, data.language, data.type, ...(Array.isArray(data.genres) ? data.genres : [])]
       .filter(Boolean).slice(0, 12);
+    favoriteButtonEl = h('button', {
+      type: 'button',
+      class: 'btn btn-soft btn-sm vprivate-favorite-btn',
+      'aria-pressed': String(detailFavorite),
+      on: {click: () => void toggleCurrentFavorite()},
+    }, detailFavorite ? '★ 已收藏' : '☆ 收藏');
+    const normalizedYear = text(data.year) ? data.year : (data.year ? String(data.year) : '');
     const intro = h('div', {class: 'vintro vprivate-intro'},
       posterNode(data),
       h('div', {class: 'vinfo'},
         h('h1', {}, clip(data.name, 160)),
         metaTags.length ? h('div', {class: 'vtags'}, ...metaTags.map(tag => h('span', {}, clip(String(tag), 80)))) : null,
         h('p', {class: 'vsynopsis'}, clip(data.desc, 1200) || '暂无简介。'),
-        h('p', {class: 'field-hint'}, '本详情仅来自当前所选隐私片源，不附带普通收藏、历史、推荐或 TMDB 资料。')));
+        h('p', {class: 'field-hint'}, '本详情仅来自当前所选隐私片源；独立收藏与同步默认隔离，第三方资料默认关闭。'),
+        h('div', {class: 'vprivate-actions'}, favoriteButtonEl)));
 
     const video = h('video', {controls: true, playsinline: true, preload: 'metadata'});
-    video.dataset.vodId = String(data.id);
+    video.dataset.privateMedia = '1';
     video.dataset.remoteBlocked = '1';
     video.setAttribute('data-remote-blocked', '1');
+    video.disableRemotePlayback = true;
+    video.disablePictureInPicture = true;
+    try {
+      video.setAttribute('disableremoteplayback', '');
+      video.setAttribute('disablepictureinpicture', '');
+    } catch { /* ignore attribute support */ }
     activeVideo = video;
     const status = h('p', {class: 'vnote', role: 'status'}, '选择剧集开始播放');
     activeStatusEl = status;
@@ -1774,14 +2639,33 @@ export function mountPrivateVod(options = {}) {
       h('div', {class: 'vtitle'}, h('h2', {}, '选集'),
         h('span', {class: 'field-hint'}, '共 ' + data.episodes.length + ' 集')),
       episodes);
+    thirdPartyMetaEl = h('section', {class: 'vprivate-thirdparty', hidden: true});
+    thirdPartyMetaData = data;
 
-    contentEl.replaceChildren(back, intro, stage, episodeBlock);
-    activeEnhancerDispose = enhance(video, {live: false, getHls: () => activeHls, timerState: {}}) || null;
+    contentEl.replaceChildren(back, intro, thirdPartyMetaEl, stage, episodeBlock);
+    activeEnhancerDispose = enhance(video, {
+      live: false,
+      getHls: () => activeHls,
+      timerState: {},
+      mediaSession: false,
+    }) || null;
 
-    async function startPlayback(index) {
+    if (!incognito) {
+      void loadSpaceState(gen, {silent: true}).then(ok => {
+        if (!ok || destroyed || !privateActive || gen !== generation || detailData !== data || incognito) return;
+        detailFavorite = spaceFavorites.some(row => row.sourceId === (data.sourceId || selectedSource) && row.id === data.id);
+        syncFavoriteButton();
+        if (spaceSettings.metadataOptIn) void maybeLoadThirdPartyMeta(data, gen);
+      });
+    }
+
+    async function startPlayback(index, resumeAt = null) {
       if (destroyed || !privateActive || gen !== generation || !isAuthorized() || detailData !== data) return;
       const episodeCount = data.episodes.length;
       if (!Number.isInteger(index) || index < 0 || index >= episodeCount) return;
+      const resumeSeconds = Number(resumeAt);
+      const startAt = Number.isFinite(resumeSeconds) && resumeSeconds > 0 ? resumeSeconds : 0;
+      void savePrivateProgress(true);
       stopMedia({keepEnhancer: true, removeVideo: false, release: false});
       const token = ++playSequence;
       stage.hidden = false;
@@ -1800,7 +2684,21 @@ export function mountPrivateVod(options = {}) {
         }
         const videoEl = activeVideo;
         if (!videoEl) return;
+        activePlaybackMeta = {
+          id: data.id,
+          sourceId: data.sourceId || selectedSource,
+          name: data.name,
+          year: normalizedYear,
+          type: data.type || '',
+          episodeIndex: index,
+          episodeLabel: data.episodes[index] || '',
+        };
+        lastProgressSaveAt = 0;
         bindMediaActivity(videoEl);
+        const applyResume = () => {
+          if (startAt <= 0) return;
+          try { videoEl.currentTime = startAt; } catch { /* ignore media seek failure */ }
+        };
         const HlsImpl = win && win.Hls;
         if (HlsImpl && typeof HlsImpl.isSupported === 'function' && HlsImpl.isSupported()) {
           const inst = new HlsImpl({
@@ -1818,6 +2716,7 @@ export function mountPrivateVod(options = {}) {
             });
             inst.on(events.MANIFEST_PARSED || 'hlsManifestParsed', () => {
               if (destroyed || gen !== generation || token !== playSequence || !isAuthorized()) return;
+              applyResume();
               Promise.resolve().then(() => videoEl.play?.()).catch(() => {
                 if (activeStatusEl) activeStatusEl.textContent = '点击播放器开始播放。';
               });
@@ -1826,6 +2725,17 @@ export function mountPrivateVod(options = {}) {
           inst.attachMedia?.(videoEl);
           inst.loadSource?.(url);
         } else {
+          if (startAt > 0) {
+            const onLoaded = () => {
+              applyResume();
+              try { videoEl.removeEventListener?.('loadedmetadata', onLoaded); } catch { /* ignore */ }
+            };
+            if (typeof videoEl.addEventListener === 'function') {
+              videoEl.addEventListener('loadedmetadata', onLoaded);
+              mediaListenerCleanups.push(() => videoEl.removeEventListener?.('loadedmetadata', onLoaded));
+            }
+            if (Number(videoEl.readyState) >= 1) applyResume();
+          }
           videoEl.src = url;
           try { videoEl.load?.(); } catch { /* ignore */ }
           Promise.resolve().then(() => videoEl.play?.()).catch(() => {
@@ -1834,10 +2744,19 @@ export function mountPrivateVod(options = {}) {
         }
         if (typeof status.textContent === 'string') status.textContent = '正在播放 · ' + clip(data.name, 80);
         void touch();
+        void maybeRecordHistory(activePlaybackMeta, gen);
+        void savePrivateProgress(true);
       } catch (err) {
         if (err && (err.stale || err.status === 403)) return;
         if (destroyed || gen !== generation || token !== playSequence) return;
         status.textContent = (err && err.message) || '无法获取播放地址，请稍后重试。';
+      }
+    }
+
+    if (initialResume && Number.isInteger(Number(initialResume.episodeIndex))) {
+      const resumeIndex = Number(initialResume.episodeIndex);
+      if (resumeIndex >= 0 && resumeIndex < data.episodes.length) {
+        void startPlayback(resumeIndex, Number(initialResume.time) || 0);
       }
     }
   }
@@ -1849,6 +2768,8 @@ export function mountPrivateVod(options = {}) {
       else renderBar();
       return false;
     }
+    resetPrivateSpaceMemory();
+    suppressPrivateWrites = false;
     stopMedia({keepEnhancer: false, removeVideo: true, release: true});
     privateActive = true;
     rememberNormalVisibility(true);
@@ -2208,6 +3129,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   }
   recent.hidden=true;
   search.onfocus=()=>{if(!catalog.active)showRecent()};
+  search.oninput=()=>{
+    if(catalog.active&&!privateView?.isActive()&&!search.value.trim()&&catalog.capturePlugin?.()?.query){
+      void catalog.search('');
+    }
+  };
   root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
   const privacyHost=box('vprivate-host');

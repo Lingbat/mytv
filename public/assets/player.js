@@ -119,7 +119,10 @@ export function mediaSessionInfo({live=false,title='',episode='',pageTitle='',ar
 // this at module scope lets an older/disposed player avoid clearing newer state.
 let mediaSessionOwner=null;
 
-export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={}){
+export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},mediaSession:mediaSessionEnabled=true}={}){
+  // Private-space playback is an explicit system-media exclusion boundary.
+  // Both the caller option and the DOM marker disable Media Session ownership.
+  const allowMediaSession=mediaSessionEnabled!==false&&video?.dataset?.privateMedia!=='1';
   let disposed=false, deadline=0, objectURL, track, loading=0, hintTimer, sleepTimer, gesture;
   let subtitleText='',subtitleOffset=readSubtitleOffset();
   const sessionOwner={};
@@ -402,6 +405,7 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={}}={
   // Media Session: expose the active video to OS/lock-screen controls. Every
   // call is guarded so browsers without the API keep their native controls.
   function mediaSessionApi(){
+    if(!allowMediaSession)return null;
     try{return typeof navigator!=='undefined'&&navigator.mediaSession?navigator.mediaSession:null}catch{return null}
   }
   function mediaInfo(){

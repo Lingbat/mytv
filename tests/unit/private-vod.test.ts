@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 
 const privacyModule = await import(pathToFileURL(resolve("public/assets/vod.js")).href);
 const { mountPrivateVod, normalizePrivacyStatus, formatPrivacyRemaining, mountVod } = privacyModule;
+const { enhancePlayer } = await import(pathToFileURL(resolve("public/assets/player.js")).href);
 const { mountVodSources } = await import(pathToFileURL(resolve("public/assets/source-inspector.js")).href);
 const { createRemote } = await import(pathToFileURL(resolve("public/assets/remote.js")).href);
 
@@ -490,7 +491,7 @@ function createMediaHarness() {
   }
   win.Hls = FakeHls;
   const dispose = vi.fn();
-  const enhancePlayerImpl = vi.fn((video: FakeNode) => {
+  const enhancePlayerImpl = vi.fn((video: FakeNode, _options?: Record<string, unknown>) => {
     video.dataset.enhanced = "1";
     return dispose;
   });
@@ -2127,3 +2128,438 @@ describe("VOD step navigation", () => {
     harness.cleanup();
   });
  });
+
+describe("0.9.1.3 private independent space UI", () => {
+  type SpaceRecord = Record<string, any>;
+  type SpaceState = {
+    settings: {historySync: boolean; progressSync: boolean; searchSync: boolean; metadataOptIn: boolean};
+    items: {favorite: SpaceRecord[]; history: SpaceRecord[]; progress: SpaceRecord[]; search: SpaceRecord[]};
+    limits: Record<string, number>;
+  };
+
+  function createSpaceState(overrides: Partial<SpaceState["settings"]> = {}): SpaceState {
+    return {
+      settings: {historySync: false, progressSync: false, searchSync: false, metadataOptIn: false, ...overrides},
+      items: {favorite: [], history: [], progress: [], search: []},
+      limits: {favorite: 200, history: 200, progress: 500, search: 50},
+    };
+  }
+
+  function createSpaceApi(
+    initial = createSpaceState(),
+    options: {onLock?: () => void} = {},
+  ) {
+    const space = initial;
+    const calls = {space: [] as Array<Record<string, any>>, meta: [] as Array<Record<string, any>>, play: [] as Array<Record<string, any>>};
+    let clock = 1_800_000_000_000;
+    const snapshot = () => JSON.parse(JSON.stringify(space));
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/privacy" && (!init?.method || init.method === "GET")) {
+        return {pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: Date.now() + 900000};
+      }
+      if (path === "/api/privacy" && init?.method === "POST") {
+        if (init.body.action === "touch") {
+          return {pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: Date.now() + 900000};
+        }
+        if (init.body.action === "lock") {
+          options.onLock?.();
+          return {ok: true};
+        }
+        if (init.body.action === "unlock") {
+          return {pinSet: true, unlocked: true, idleMinutes: 15, expiresAt: Date.now() + 900000};
+        }
+      }
+      if (path === "/api/vod/sources?private=1") {
+        return {sources: [{id: "s1", name: "隐私来源一", rating: "adult", privateEnabled: true}]};
+      }
+      if (path.startsWith("/api/vod?private=1&source=s1&id=s1-1")) {
+        return {
+          id: "s1-1", sourceId: "s1", name: "隐私影片", year: 2026, type: "电影",
+          desc: "仅当前来源可见", episodes: ["第1集", "第2集"],
+        };
+      }
+      if (path.startsWith("/api/vod?private=1&source=s1")) {
+        return {
+          categories: [{id: "cat1", name: "隐私分类"}],
+          list: [{id: "s1-1", name: "隐私影片", year: 2026, type: "电影"}],
+          more: false,
+        };
+      }
+      if (path === "/api/privacy/space" && (!init?.method || init.method === "GET")) {
+        return snapshot();
+      }
+      if (path === "/api/privacy/space" && init?.method === "POST") {
+        const body = init.body;
+        calls.space.push(body);
+        if (body.action === "updateSettings") {
+          for (const [key, value] of Object.entries(body.settings || {})) {
+            (space.settings as any)[key] = Boolean(value);
+            if (value === false && (key === "historySync" || key === "progressSync" || key === "searchSync")) {
+              const kind = key === "historySync" ? "history" : key === "progressSync" ? "progress" : "search";
+              (space.items as any)[kind] = [];
+            }
+          }
+          return snapshot();
+        }
+        if (body.action === "favorite") {
+          clock += 1000;
+          const item = {
+            ...body.item,
+            sourceName: "隐私来源一",
+            itemId: body.item.sourceId + ":" + body.item.id,
+            addedAt: clock,
+            updatedAt: clock,
+          };
+          space.items.favorite = space.items.favorite.filter(row => row.itemId !== item.itemId);
+          space.items.favorite.unshift(item);
+          return {ok: true, item};
+        }
+        if (body.action === "recordHistory") {
+          clock += 1000;
+          const item = {
+            ...body.item,
+            sourceName: "隐私来源一",
+            itemId: body.item.sourceId + ":" + body.item.id,
+            watchedAt: clock,
+            updatedAt: clock,
+          };
+          space.items.history = space.items.history.filter(row => row.itemId !== item.itemId);
+          space.items.history.unshift(item);
+          return {ok: true, item};
+        }
+        if (body.action === "recordProgress") {
+          clock += 1000;
+          const item = {
+            ...body.item,
+            sourceName: "隐私来源一",
+            itemId: body.item.sourceId + ":" + body.item.id + ":" + body.item.episodeIndex,
+            updatedAt: clock,
+          };
+          space.items.progress = space.items.progress.filter(row => row.itemId !== item.itemId);
+          space.items.progress.unshift(item);
+          return {ok: true, item};
+        }
+        if (body.action === "recordSearch") {
+          clock += 1000;
+          const item = {
+            sourceId: body.sourceId,
+            sourceName: "隐私来源一",
+            query: body.query,
+            itemId: body.sourceId + ":query:" + body.query,
+            updatedAt: clock,
+          };
+          space.items.search = space.items.search.filter(row => row.itemId !== item.itemId);
+          space.items.search.unshift(item);
+          return {ok: true, item};
+        }
+        if (body.action === "remove") {
+          const list = (space.items as any)[body.kind] as SpaceRecord[];
+          const before = list.length;
+          (space.items as any)[body.kind] = list.filter(row => row.itemId !== body.itemId);
+          return {ok: true, removed: (space.items as any)[body.kind].length < before};
+        }
+        if (body.action === "clear") {
+          if (body.scope === "all") {
+            space.settings = {historySync: false, progressSync: false, searchSync: false, metadataOptIn: false};
+            space.items = {favorite: [], history: [], progress: [], search: []};
+          } else {
+            (space.items as any)[body.scope] = [];
+          }
+          return snapshot();
+        }
+      }
+      if (path === "/api/privacy/space/meta" && init?.method === "POST") {
+        calls.meta.push(init.body);
+        if (!space.settings.metadataOptIn) return {enabled: false, matched: false};
+        return {
+          enabled: true, matched: true,
+          meta: {
+            title: "第三方影片资料", originalTitle: "Third Party",
+            overview: "第三方简介", genres: ["剧情"],
+            cast: [{name: "演员甲", character: "角色乙"}],
+          },
+        };
+      }
+      if (path === "/api/play" && init?.method === "POST") {
+        calls.play.push(init.body);
+        return {leaseId: "lease-space", url: "/p/protected-space-token", lineIndex: init.body.lineIndex};
+      }
+      if (path === "/api/play/stop") return {ok: true};
+      throw new Error("unexpected request " + path);
+    });
+    return {api, space, calls};
+  }
+
+  async function enterSpace(api: ReturnType<typeof vi.fn>, harness = createMediaHarness()) {
+    const ctx = createPrivateView(api as any, harness);
+    await flush();
+    expect(ctx.view.enter()).toBe(true);
+    await flush();
+    return ctx;
+  }
+
+  async function selectSourceAndOpenDetail(view: any) {
+    const select = findAll(view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")[0];
+    select.value = "s1";
+    select.dispatchEvent(new Event("change"));
+    await flush();
+    const card = findAll(view.zone, node => node.classList.contains("vprivate-card"))[0];
+    card.dispatchEvent(new Event("click"));
+    await flush();
+    return findAll(view.zone, node => node.tagName === "VIDEO")[0];
+  }
+
+  it("renders opt-out defaults, saves explicit settings, toggles incognito and performs authorized cleanup", async () => {
+    const {api, space, calls} = createSpaceApi();
+    const {view} = await enterSpace(api as any);
+    expect(findButton(view.zone, "浏览")).toBeTruthy();
+    expect(findButton(view.zone, "收藏")).toBeTruthy();
+    expect(findButton(view.zone, "记录")).toBeTruthy();
+    expect(findButton(view.zone, "设置")).toBeTruthy();
+    expect(findButton(view.zone, "无痕")).toBeTruthy();
+    expect(view.zone.textContent).toContain("同步默认关闭");
+
+    findButton(view.zone, "设置")!.dispatchEvent(new Event("click"));
+    await flush();
+    const inputs = findAll(view.zone, node => node.tagName === "INPUT" &&
+      ["历史记录跨端同步", "播放进度跨端同步", "搜索记录跨端同步", "第三方影片资料（TMDB）"]
+        .includes(node.getAttribute("aria-label") || ""));
+    expect(inputs).toHaveLength(4);
+    expect(inputs.every(input => (input as any).checked === false)).toBe(true);
+
+    const history = inputs.find(input => input.getAttribute("aria-label") === "历史记录跨端同步")! as any;
+    history.checked = true;
+    history.dispatchEvent(new Event("change"));
+    await flush();
+    expect(calls.space[calls.space.length - 1]).toEqual({
+      action: "updateSettings",
+      settings: {historySync: true},
+    });
+    expect(space.settings.historySync).toBe(true);
+    expect(view.zone.textContent).toContain("跨端同步已按选项开启");
+
+    const metadata = inputs.find(input => input.getAttribute("aria-label") === "第三方影片资料（TMDB）")! as any;
+    metadata.checked = true;
+    metadata.dispatchEvent(new Event("change"));
+    await flush();
+    expect(space.settings.metadataOptIn).toBe(true);
+
+    let incognitoButton = findClass(view.zone, "vprivate-incognito-btn")[0];
+    incognitoButton.dispatchEvent(new Event("click"));
+    incognitoButton = findClass(view.zone, "vprivate-incognito-btn")[0];
+    expect(incognitoButton.getAttribute("aria-pressed")).toBe("true");
+    expect(incognitoButton.textContent).toContain("无痕：开");
+    expect(view.zone.textContent).toContain("无痕模式已开启");
+
+    // FakeWindow has no confirm(); the explicit cleanup action proceeds without touching ordinary data.
+    findButton(view.zone, "清除全部隐私记录")!.dispatchEvent(new Event("click"));
+    await flush();
+    expect(calls.space[calls.space.length - 1]).toEqual({action: "clear", scope: "all"});
+    expect(space.settings).toEqual({historySync: false, progressSync: false, searchSync: false, metadataOptIn: false});
+    expect(findButton(view.zone, "清除全部隐私记录")).toBeTruthy();
+  });
+
+  it("supports deliberate favorite toggling, synced list display, and suppresses writes during incognito", async () => {
+    const {api, space, calls} = createSpaceApi();
+    const {view, harness} = await enterSpace(api as any);
+    await selectSourceAndOpenDetail(view);
+    const favorite = findButton(view.zone, "☆ 收藏")!;
+    favorite.dispatchEvent(new Event("click"));
+    await flush();
+    const favoriteCalls = calls.space.filter(body => body.action === "favorite");
+    expect(favoriteCalls).toHaveLength(1);
+    expect(favoriteCalls[0].item).toMatchObject({
+      id: "s1-1", sourceId: "s1", name: "隐私影片", year: "2026", type: "电影",
+    });
+    expect(space.items.favorite).toHaveLength(1);
+    expect(findButton(view.zone, "★ 已收藏")).toBeTruthy();
+
+    findButton(view.zone, "收藏")!.dispatchEvent(new Event("click"));
+    await flush();
+    expect(view.zone.textContent).toContain("隐私影片");
+    expect(view.zone.textContent).toContain("隐私来源一");
+
+    // Open the saved favorite, enable incognito, and confirm no write is dispatched.
+    const savedCard = findAll(view.zone, node => node.classList.contains("vprivate-favorite-card"))[0];
+    savedCard.dispatchEvent(new Event("click"));
+    await flush(20);
+    const incognitoButton = findClass(view.zone, "vprivate-incognito-btn")[0];
+    incognitoButton.dispatchEvent(new Event("click"));
+    const before = calls.space.length;
+    findButton(view.zone, "★ 已收藏")!.dispatchEvent(new Event("click"));
+    await flush();
+    expect(calls.space).toHaveLength(before);
+    expect(view.zone.textContent).toContain("无痕模式已开启");
+    expect(harness.storage.values.size).toBe(0);
+  });
+
+  it("records optional history/progress/search only when opted in, and lock clears media, DOM and system media session", async () => {
+    const {api, space, calls} = createSpaceApi(createSpaceState({
+      historySync: true, progressSync: true, searchSync: true,
+    }));
+    const harness = createMediaHarness();
+    const mediaSession = {
+      metadata: {title: "private secret"},
+      playbackState: "playing",
+      setActionHandler: vi.fn(),
+    };
+    (harness.win as any).navigator = {mediaSession};
+    const {view} = await enterSpace(api as any, harness);
+    await flush();
+
+    const sourceSelect = findAll(view.zone, node => node.getAttribute("aria-label") === "选择隐私片源")[0];
+    sourceSelect.value = "s1";
+    sourceSelect.dispatchEvent(new Event("change"));
+    await flush();
+    const input = findAll(view.zone, node => node.getAttribute("aria-label") === "在隐私片源内搜索片名")[0];
+    input.value = "隐私查询";
+    input.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
+    await flush();
+    expect(calls.space.some(body => body.action === "recordSearch" &&
+      body.sourceId === "s1" && body.query === "隐私查询")).toBe(true);
+
+    const video = await selectSourceAndOpenDetail(view) as any;
+    await flush();
+    expect(harness.enhancePlayerImpl.mock.calls.at(-1)?.[1]).toMatchObject({mediaSession: false});
+    expect(video.getAttribute("data-vod-id")).toBeNull();
+    expect(video.getAttribute("data-remote-blocked")).toBe("1");
+    expect(video.disableRemotePlayback).toBe(true);
+    expect(video.disablePictureInPicture).toBe(true);
+    findButton(view.zone, "第1集")!.dispatchEvent(new Event("click"));
+    await flush(20);
+    expect(calls.space.some(body => body.action === "recordHistory" &&
+      body.item.id === "s1-1" && body.item.episodeIndex === 0 && body.item.episodeLabel === "第1集")).toBe(true);
+
+    video.duration = 100;
+    video.currentTime = 42;
+    video.dispatchEvent(new Event("playing"));
+    video.dispatchEvent(new Event("timeupdate"));
+    await flush(20);
+    expect(calls.space.some(body => body.action === "recordProgress" &&
+      body.item.time === 42 && body.item.episodeIndex === 0)).toBe(true);
+    expect(mediaSession.metadata).toBeNull();
+    expect(mediaSession.playbackState).toBe("none");
+    expect(mediaSession.setActionHandler).toHaveBeenCalledWith("play", null);
+
+    const beforeIncognitoWrites = calls.space.length;
+    findClass(view.zone, "vprivate-incognito-btn")[0].dispatchEvent(new Event("click"));
+    video.currentTime = 51;
+    video.dispatchEvent(new Event("timeupdate"));
+    await flush(10);
+    expect(calls.space).toHaveLength(beforeIncognitoWrites);
+
+    view.entry.dispatchEvent(new Event("click"));
+    await flush();
+    expect(view.zone.children).toHaveLength(0);
+    expect(view.zone.hidden).toBe(true);
+    expect(view.isActive()).toBe(false);
+    expect(video.getAttribute("src")).toBeNull();
+    expect(mediaSession.metadata).toBeNull();
+    expect(harness.storage.values.size).toBe(0);
+    expect(space.items.history).toHaveLength(1);
+    expect(space.items.progress).toHaveLength(1);
+  });
+
+  it("sends the final private progress save before back navigation rotates the request context", async () => {
+    const {api, calls} = createSpaceApi(createSpaceState({progressSync: true}));
+    const {view} = await enterSpace(api as any);
+    await flush();
+    const video = await selectSourceAndOpenDetail(view) as any;
+    await flush(20);
+    findButton(view.zone, "第1集")!.dispatchEvent(new Event("click"));
+    await flush(30);
+    video.duration = 200;
+    video.currentTime = 88;
+    const before = calls.space.filter(body => body.action === "recordProgress").length;
+    findButton(view.zone, "‹ 返回当前片源列表")!.dispatchEvent(new Event("click"));
+    await flush(40);
+    const progressCalls = calls.space.filter(body => body.action === "recordProgress");
+    expect(progressCalls.length).toBeGreaterThan(before);
+    expect(progressCalls.at(-1)?.item).toMatchObject({id: "s1-1", episodeIndex: 0, time: 88});
+  });
+
+  it("keeps system Media Session empty for private-marked playback across visibility updates", async () => {
+    const doc = new FakeDocument();
+    const win = new FakeWindow(doc, createStorage());
+    const intro = doc.createElement("div");
+    intro.className = "vintro";
+    const info = doc.createElement("div");
+    info.className = "vinfo";
+    const heading = doc.createElement("h1");
+    heading.textContent = "绝密影片";
+    info.append(heading);
+    const poster = doc.createElement("div");
+    poster.className = "vposter";
+    const img = doc.createElement("img");
+    (img as any).src = "/api/vod/image/private?token=private-poster-token";
+    poster.append(img);
+    intro.append(info, poster);
+    const video = doc.createElement("video") as any;
+    video.style = {filter: "", objectFit: ""};
+    video.dataset.privateMedia = "1";
+    video.paused = false;
+    video.ended = false;
+    video.volume = 1;
+    video.muted = false;
+    video.readyState = 1;
+    video.seekable = {length: 1, start: () => 0, end: () => 100};
+    video.buffered = {length: 0};
+    intro.append(video);
+    doc.body.append(intro);
+
+    const created: Array<Record<string, unknown>> = [];
+    class FakeMediaMetadata {
+      constructor(value: Record<string, unknown>) { created.push(value); }
+    }
+    const mediaSession = {
+      metadata: null as unknown,
+      playbackState: "none",
+      setActionHandler: vi.fn(),
+    };
+    const navigatorStub = {mediaSession, wakeLock: null};
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("localStorage", win.localStorage);
+    vi.stubGlobal("navigator", navigatorStub);
+    vi.stubGlobal("MediaMetadata", FakeMediaMetadata);
+
+    const dispose = enhancePlayer(video, {live: false, getHls: () => null, timerState: {}});
+    try {
+      video.dispatchEvent(new Event("loadedmetadata"));
+      video.dispatchEvent(new Event("playing"));
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      doc.visibilityState = "visible";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      expect(mediaSession.metadata).toBeNull();
+      expect(mediaSession.playbackState).toBe("none");
+      expect(mediaSession.setActionHandler).not.toHaveBeenCalled();
+      expect(created).toHaveLength(0);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("keeps third-party metadata off by default and renders only opted-in text with no third-party images", async () => {
+    const off = createSpaceApi();
+    const {view: offView} = await enterSpace(off.api as any);
+    await selectSourceAndOpenDetail(offView);
+    await flush(20);
+    expect(off.calls.meta).toHaveLength(0);
+    expect(findClass(offView.zone, "vprivate-thirdparty")[0].hidden).toBe(true);
+
+    try { offView.destroy(); } catch { /* ignore cleanup */ }
+    const on = createSpaceApi(createSpaceState({metadataOptIn: true}));
+    const {view: onView} = await enterSpace(on.api as any);
+    await selectSourceAndOpenDetail(onView);
+    await flush(20);
+    expect(on.calls.meta).toHaveLength(1);
+    expect(on.calls.meta[0]).toEqual({sourceId: "s1", filmId: "s1-1"});
+    const panel = findClass(onView.zone, "vprivate-thirdparty")[0];
+    expect(panel.hidden).toBe(false);
+    expect(panel.textContent).toContain("第三方影片资料");
+    expect(panel.textContent).toContain("演员甲");
+    expect(findAll(panel, node => node.tagName === "IMG")).toHaveLength(0);
+    expect(findAll(panel, node => node.tagName === "A")).toHaveLength(0);
+  });
+});

@@ -788,6 +788,75 @@ export async function tmdbLookup(
   }
 }
 
+async function searchTmdbNoStore(
+  mediaType: TmdbMediaType,
+  query: string,
+  env: Pick<Env, "TMDB_READ_ACCESS_TOKEN" | "TMDB_API_KEY">,
+  deps: TmdbDeps,
+): Promise<Candidate[]> {
+  const data = await tmdbRequest(
+    `/search/${mediaType}`,
+    { query, language: "zh-CN", include_adult: "false", page: "1" },
+    env,
+    deps,
+  );
+  return rawArray(data.results)
+    .slice(0, 20)
+    .map((item) => candidateFrom(item, mediaType))
+    .filter((item): item is Candidate => item !== null);
+}
+
+async function detailTmdbNoStore(
+  mediaType: TmdbMediaType,
+  id: number,
+  env: Pick<Env, "TMDB_READ_ACCESS_TOKEN" | "TMDB_API_KEY">,
+  deps: TmdbDeps,
+): Promise<TmdbMeta> {
+  const data = await tmdbRequest(
+    `/${mediaType}/${id}`,
+    {
+      language: "zh-CN",
+      append_to_response: "credits,videos,recommendations,similar",
+    },
+    env,
+    deps,
+  );
+  return normalizeTmdbDetail(data, mediaType, id);
+}
+
+/**
+ * Cache-free TMDB lookup for privacy-space metadata opt-in.
+ *
+ * It deliberately neither reads nor writes `searches`, `details`, `lookups` or
+ * `pending`. Keeping private film titles out of those shared in-process maps
+ * prevents a later ordinary request from observing cached private lookups and
+ * avoids a private result entering shared cache. Callers must handle the same
+ * `TmdbUnavailableError` and null-match contract as `tmdbLookup`.
+ */
+export async function tmdbLookupNoStore(
+  film: TmdbFilm,
+  env: Pick<Env, "TMDB_READ_ACCESS_TOKEN" | "TMDB_API_KEY">,
+  deps: TmdbDeps = {},
+): Promise<TmdbMeta | null> {
+  if (!tmdbEnabled(env)) return null;
+  const query = tmdbText(film.name, 100);
+  if (!query) return null;
+  const year = /^\d{4}$/.test(film.year ?? "") ? film.year! : "";
+  const hint = mediaHint(film.type);
+  const [movies, shows] = await Promise.all([
+    searchTmdbNoStore("movie", query, env, deps),
+    searchTmdbNoStore("tv", query, env, deps),
+  ]);
+  let best: { candidate: Candidate; score: number } | null = null;
+  for (const candidate of [...movies, ...shows]) {
+    const score = scoreTmdbCandidate(query, year, hint, candidate);
+    if (score === null) continue;
+    if (!best || score > best.score) best = { candidate, score };
+  }
+  if (!best) return null;
+  return detailTmdbNoStore(best.candidate.mediaType, best.candidate.id, env, deps);
+}
+
 function popularityOf(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;

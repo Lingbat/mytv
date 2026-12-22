@@ -2964,7 +2964,11 @@ function renderLivePage(initialSnapshot = null) {
 
   // 页面被真正卸载/离开时尽力释放租约（keepalive + 当前 CSRF）。
   window.addEventListener('pagehide', (event) => {
-    if (!event.persisted) {closeAllViews(); playback.dispose();}
+    closeAllViews();
+    // The history engine has already captured the channel. Drop the lease
+    // even when the document is frozen, so pageshow must obtain a fresh one.
+    if (event.persisted) playback.reset();
+    else playback.dispose();
   }, { signal });
 
 
