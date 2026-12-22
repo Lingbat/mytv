@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Worker as NodeWorker } from "node:worker_threads";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -769,9 +769,10 @@ describe("HPP built Worker end-to-end", () => {
   it("times out a real built Worker run, terminates it, and ignores the late proxy response", async () => {
     installGlobalWorker(BuiltWorkerHarness);
     let release: (() => void) | undefined;
-    let proxyCalls = 0;
+    let started!: () => void;
+    const inFlight = new Promise<void>(resolve => { started = resolve; });
     const apiRequest: ClientOptions["apiRequest"] = async () => {
-      proxyCalls += 1;
+      started();
       await new Promise<void>((resolve) => {
         release = resolve;
       });
@@ -787,15 +788,26 @@ describe("HPP built Worker end-to-end", () => {
       const res = await hg.http.fetch({ url: "https://api.example.test/slow", responseType: "json" });
       return { items: [{ id: "m1", title: res.data.title }] };
     `);
-    const run = client.search(source, { query: "x" }, { timeoutMs: 150 });
-    await waitUntil(() => proxyCalls === 1);
-    const harness = BuiltWorkerHarness.instances[BuiltWorkerHarness.instances.length - 1];
-    await expect(run).rejects.toMatchObject({ code: "hpp_timeout" });
-    expect(harness.terminated).toBe(true);
-    release?.();
-    await flush(30);
-    await expect(run).rejects.toMatchObject({ code: "hpp_timeout" });
-    client.dispose();
+    // Keep the actual Worker and proxy bridge. Only advance the parent
+    // deadline once the Worker has finished cold start and asked for HTTP.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const run = client.search(source, { query: "x" }, { timeoutMs: 150 });
+      await Promise.race([inFlight, run.then(() => { throw new Error("unexpected result"); })]);
+      const harness = BuiltWorkerHarness.instances[BuiltWorkerHarness.instances.length - 1];
+      vi.advanceTimersByTime(149);
+      expect(harness.terminated).toBe(false);
+      const expired = expect(run).rejects.toMatchObject({ code: "hpp_timeout" });
+      vi.advanceTimersByTime(1);
+      await expired;
+      expect(harness.terminated).toBe(true);
+      release?.();
+      await vi.advanceTimersByTimeAsync(30);
+      await expect(run).rejects.toMatchObject({ code: "hpp_timeout" });
+    } finally {
+      client.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("runs at most two real built Workers concurrently and starts queued work as runs finish", async () => {
