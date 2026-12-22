@@ -2952,7 +2952,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   const favorites=()=>vodLibrary.favorites();
   const groups=()=>sync.list(G).filter(g=>text(g.name));
   const searches=()=>sync.list(Q).filter(r=>text(r.name));
-  let active='推荐',sub=0,page=1,query='',seq=0,playing=0,lease=null,player=null,save=null,closed=false;
+  let active='推荐',sub=0,page=1,query='',seq=0,playing=0,lease=null,player=null,save=null,closed=false,cleanupPlayback=null;
   // Next-episode prefetch state. `prefetch` only ever holds a completed result
   // for the episode after the one currently playing; `playingCache` is the
   // cache bound to the live hls.js instance and is released on the next play.
@@ -3231,8 +3231,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     old?.cache?.clear?.();
     return null;
   }
-  function stop({keepalive=false}={}){
-    ++playing;detachPlayer?.();detachPlayer=null;changeEpisode=null;
+  function stop({keepalive=false,keepPlayer=false}={}){
+    ++playing;cleanupPlayback?.();cleanupPlayback=null;
+    if(!keepPlayer){detachPlayer?.();detachPlayer=null}
+    changeEpisode=null;
     save?.();save=null;
     player?.destroy();player=null;
     disposePrefetch();playingCache?.clear();playingCache=null;
@@ -4072,8 +4074,17 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       }}});
       return h('label',{},label,field,'秒');
     }
+    let retryPlayback=null;
+    const retry=button('重试本集',()=>{
+      const target=retryPlayback;
+      if(!target)return;
+      retryPlayback=null;retry.disabled=true;retry.hidden=true;retryBar.hidden=true;
+      void play(target.episode,target.time,false,false,'replace');
+    },'vprimary',{vodAction:'retry'});
+    retry.hidden=true;
+    const retryBar=box('vactions verror',retry);retryBar.hidden=true;
     const stage=box('vstage',video,status,box('vactions',speed,
-      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')));
+      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),retryBar);
     stage.hidden=true;
     v.episodes.forEach((t,n)=>episodes.append(button(t,()=>play(n,0),'',{vodEpisode:String(n)})));
     body.replaceChildren(...[back,choices,bindBar,intro,stage,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes,tmdb].filter(Boolean));
@@ -4100,7 +4111,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       if(related.length)body.append(box('vsection',box('vtitle',h('h2',{},'相关推荐')),box('vgrid',related.map(x=>card(x)))));
     }).catch(()=>{});
 
+    let activeAttempt=null;
     async function play(n,time,switched=false,renewed=false,historyMode='push'){
+      const requestKey=v.id+'\0'+n;
+      if(!renewed&&!switched&&activeAttempt&&activeAttempt.detailId===id&&activeAttempt.token===playing&&activeAttempt.key===requestKey)return;
       const wasPlaying=detailContext?.mode==='play';
       const canRecord=!restoringNavigation;
       if(canRecord&&historyMode==='push'&&!wasPlaying){
@@ -4121,7 +4135,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         }
       }
       const token=++playing,started=Date.now();
+      cleanupPlayback?.();cleanupPlayback=null;
+      const attempt={detailId:id,token,key:requestKey};
+      activeAttempt=attempt;
       video.dataset.episode=String(n);
+      retryPlayback=null;retry.disabled=false;retry.hidden=true;retryBar.hidden=true;
       // Only the immediately following episode on the same lease may reuse a
       // prefetch: a manual pick, source fallback or 403 renewal clears it.
       const warm=takePrefetch(n,!switched&&!renewed);
@@ -4133,8 +4151,22 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       status.textContent='正在加载 '+v.name+' · '+v.episodes[n]+'…';
       Array.from(episodes.children).forEach((b,i)=>b.classList.toggle('selected',i===n));
       const current=()=>token===playing&&seq===id&&!closed;
-      let handled=false,startup,reported=false;
-      position=()=>({label:v.episodes[n],time:video.currentTime||time,single:v.episodes.length===1});
+      let handled=false,startup=null,stallTimer=null,reported=false,mediaReady=false,pausedByUser=false;
+      let watchedTime=Number.isFinite(Number(time))?Math.max(0,Number(time)):0;
+      const clearTimers=()=>{
+        if(startup!==null){clearTimeout(startup);startup=null}
+        if(stallTimer!==null){clearTimeout(stallTimer);stallTimer=null}
+      };
+      const clearHandlers=()=>{
+        video.onloadedmetadata=null;video.ontimeupdate=null;video.onpause=null;video.onplay=null;
+        video.onplaying=null;video.onwaiting=null;video.onstalled=null;video.onended=null;video.onerror=null;
+      };
+      cleanupPlayback=()=>{clearTimers();clearHandlers();if(activeAttempt===attempt)activeAttempt=null};
+      position=()=>({label:v.episodes[n],time:watchedTime,single:v.episodes.length===1});
+      changeEpisode=step=>{
+        const target=n+step;
+        if(target>=0&&target<v.episodes.length)play(target,0);
+      };
       const report=ok=>{
         if(reported&&ok)return;
         const latency=Date.now()-started;
@@ -4146,19 +4178,61 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         // failures/fallbacks keep the previous value until a provider succeeds.
         if(ok)void rememberSource(api,'vod',canonicalKey,stableSource);
       };
-      const failure=(code=0)=>{
-        if(!current()||handled)return;
-        handled=true;clearTimeout(startup);
-        if(code===403&&!renewed){void play(n,position().time,switched,true,'none');return}
-        report(false);
+      const showFailure=(reason='error',message='')=>{
+        if(!current())return;
+        if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
         const at=position();
-        stop();
-        void alternate(at);
+        if(detailContext&&detailContext.mode==='play')detailContext.time=at.time;
+        syncCurrentSnapshot();
+        position=()=>({label:v.episodes[n],time:at.time,single:v.episodes.length===1});
+        report(false);
+        stop({keepPlayer:true});
+        retryPlayback={episode:n,time:at.time};
+        retry.dataset.vodEpisode=String(n);
+        retry.disabled=false;retry.hidden=false;retryBar.hidden=false;
+        const label=reason==='forbidden'?'播放授权失败':reason==='startup'?'首帧加载超时':reason==='stall'?'播放长时间卡顿':message||'当前片源播放失败';
+        status.textContent=label+(at.time>=0.5?'，已保留 '+clock(at.time)+' 进度':'')+'，请重试本集。';
       };
-      video.onended=null;video.onerror=null;video.ontimeupdate=null;video.onplaying=null;
+      const failure=(code=0,reason='error',message='')=>{
+        if(!current()||handled)return;
+        handled=true;clearTimers();
+        if(code===403&&!renewed){
+          if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
+          void play(n,watchedTime,switched,true,'none');
+          return;
+        }
+        showFailure(reason,message);
+      };
+      const scheduleStartup=()=>{
+        if(!current()||handled||reported||pausedByUser||startup!==null)return;
+        startup=setTimeout(()=>{
+          startup=null;
+          if(current()&&!handled&&!reported&&!pausedByUser)failure(0,'startup');
+        },12000);
+      };
+      const scheduleStall=()=>{
+        if(!current()||handled||!reported||video.paused||stallTimer!==null)return;
+        const at=Number(video.currentTime)||0;
+        stallTimer=setTimeout(()=>{
+          stallTimer=null;
+          if(!current()||handled||video.paused||video.ended)return;
+          const progress=Math.abs((Number(video.currentTime)||0)-at);
+          if(progress<0.25)failure(0,'stall');
+          else if(video.readyState<3)scheduleStall();
+        },15000);
+      };
       try{
         if(warm){playingCache=warm.cache}
-        const grant=warm?warm.grant:await api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:n,leaseId:lease}});
+        let grant=warm?warm.grant:null;
+        if(!grant){
+          try{
+            grant=await api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:n,leaseId:lease}});
+          }catch(e){
+            if(!current())return;
+            failure(0,e?.status===403?'forbidden':'error',text(e?.message)?e.message:'');
+            return;
+          }
+        }
         if(!current()){
           if(grant.leaseId!==lease)api('/api/play/stop',{method:'POST',body:{leaseId:grant.leaseId}}).catch(()=>{});
           return;
@@ -4166,10 +4240,12 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         lease=grant.leaseId;
         let last=0,lastTime=-1,lastEnded=false,prefetchAttempted=false;
         save=()=>{
-          if(!Number.isFinite(video.duration)||!video.duration||video.currentTime<0.5)return;
+          const at=Number(video.currentTime)||0;
+          if(!Number.isFinite(video.duration)||!video.duration||at<0.5)return;
           if(video.currentTime===lastTime&&video.ended===lastEnded)return;
           lastTime=video.currentTime;lastEnded=video.ended;
-          if(detailContext&&detailContext.mode==='play')detailContext.time=video.ended?0:video.currentTime;
+          watchedTime=at;
+          if(detailContext&&detailContext.mode==='play')detailContext.time=video.ended?0:at;
           vodLibrary.recordHistory({
             work:{...v,externalIds:data.externalIds,ratings:data.ratings},
             source:vodSourceRef({playId:v.id,sourceId:sourceIdOf(v),source:v.source}),
@@ -4182,13 +4258,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         video.defaultPlaybackRate=video.playbackRate=Number(speed.value);
         video.onloadedmetadata=()=>{
           if(!current())return;
+          mediaReady=true;
           const head=v.episodes.length>1?seconds(skip.head):0;
-          if(!time&&head&&head<video.duration/2)video.currentTime=head;
-          else if(time&&!player)video.currentTime=time;
+          if(!time&&head&&head<video.duration/2){video.currentTime=head;watchedTime=head}
+          else if(time&&!player){video.currentTime=time;watchedTime=time}
         };
         video.ontimeupdate=()=>{
           if(!current())return;
-          if(detailContext&&detailContext.mode==='play')detailContext.time=video.currentTime||0;
+          if(Number.isFinite(video.currentTime)){watchedTime=video.currentTime;if(detailContext&&detailContext.mode==='play')detailContext.time=video.currentTime||0}
           const tail=seconds(skip.tail);
           const remaining=video.duration-video.currentTime-(tail<video.duration/2?tail:0);
           if(n+1<v.episodes.length){
@@ -4203,14 +4280,50 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           }
           if(Date.now()-last>30000)save?.();
         };
-        video.onpause=()=>{if(current()){save?.();void sync.flush()}};
-        video.onplaying=()=>{clearTimeout(startup);if(current()){report(true);status.textContent=(switched?'已自动换源 · ':'')+'正在播放 · '+v.name+' · '+v.episodes[n]}};
-        video.onended=()=>{if(current()){save?.();if(video.dataset.stopAtEnd==='1'){delete video.dataset.stopAtEnd;return}if(n+1<v.episodes.length)play(n+1,0,false,false,'replace')}};
-        video.onerror=failure;
-        const stalled=()=>{if(!reported)return;clearTimeout(startup);startup=setTimeout(()=>{if(current()&&video.readyState<2&&!video.paused)failure()},15000)};
-        video.onwaiting=stalled;
-        startup=setTimeout(()=>{if(current()&&video.readyState<2)failure()},12000);
-        const run=()=>{if(current())video.play().catch(e=>{if(current()&&e.name==='NotAllowedError')status.textContent='点击播放器开始播放'})};
+        video.onpause=()=>{
+          if(!current())return;
+          pausedByUser=true;clearTimers();
+          if(mediaReady&&Number.isFinite(video.currentTime))watchedTime=video.currentTime;
+          save?.();void sync.flush();
+        };
+        video.onplay=()=>{
+          if(!current()||handled)return;
+          pausedByUser=false;
+          if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
+          if(!reported)scheduleStartup();else if(video.readyState<3)scheduleStall();
+        };
+        video.onplaying=()=>{
+          if(!current())return;
+          pausedByUser=false;clearTimers();mediaReady=true;
+          if(Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
+          report(true);
+          status.textContent=(switched?'已自动换源 · ':'')+'正在播放 · '+v.name+' · '+v.episodes[n];
+        };
+        video.onended=()=>{
+          if(!current())return;
+          if(activeAttempt===attempt)activeAttempt=null;
+          clearTimers();save?.();
+          if(video.dataset.stopAtEnd==='1'){delete video.dataset.stopAtEnd;return}
+          if(n+1<v.episodes.length)play(n+1,0,false,false,'replace');
+        };
+        const waiting=()=>{
+          if(!current()||handled||video.paused)return;
+          if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
+          if(!reported)scheduleStartup();else scheduleStall();
+        };
+        video.onwaiting=waiting;video.onstalled=waiting;
+        video.onerror=()=>failure(0,'error');
+        const run=()=>{
+          if(!current())return;
+          let attempt;
+          try{attempt=video.play()}catch(e){failure(0,'error',text(e?.message)?e.message:'');return}
+          if(attempt&&typeof attempt.catch==='function')attempt.catch(e=>{
+            if(!current())return;
+            if(e?.name==='NotAllowedError'){clearTimers();status.textContent='点击播放器开始播放'}
+            else if(e?.name!=='AbortError')failure(0,'error',text(e?.message)?e.message:'');
+          });
+        };
+        scheduleStartup();
         if(window.Hls?.isSupported()){
           const Hls=window.Hls;
           const config={startPosition:time||0,maxBufferLength:24,backBufferLength:30,lowLatencyMode:false};
@@ -4235,7 +4348,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         }else{
           video.src=(warm?warm.grant.url:grant.url);run();
         }
-      }catch(e){if([400,404,502,503,504].includes(e.status))failure();else if(current())status.textContent=e.message||'加载失败，请重试'}
+      }catch(e){
+        if(!current())return;
+        failure(0,'error',text(e?.message)?e.message:'');
+      }
     }
     // Warm the next episode with real bytes: POST /api/play reuses the active
     // lease (no second concurrency slot; existing tokens stay valid), then fetch

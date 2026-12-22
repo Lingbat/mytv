@@ -1757,6 +1757,93 @@ function clampedInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, number));
 }
 
+function playbackResumeSeconds(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+}
+
+function compactEpisodeLabel(value) {
+  if (typeof value !== 'string') return '';
+  return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function episodeLabelIdentity(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const label = value.normalize('NFKC').trim();
+  const seasonEpisode = /S(\d+)\s*E(\d+)/i.exec(label);
+  if (seasonEpisode) {
+    return { season: Number(seasonEpisode[1]), number: Number(seasonEpisode[2]) };
+  }
+  const numbered = /第\s*0*(\d+)\s*[集话期]/.exec(label);
+  if (numbered) return { number: Number(numbered[1]) };
+  const episodeOnly = /(?:^|[^\p{L}\p{N}])E(?:P|pisode)?\s*0*(\d+)(?:$|[^\p{L}\p{N}])/i.exec(label);
+  if (episodeOnly) return { number: Number(episodeOnly[1]) };
+  const bare = /^0*(\d+)$/.exec(label);
+  if (bare) return { number: Number(bare[1]) };
+  return null;
+}
+
+function episodeLineIdentity(episode) {
+  const raw = isObject(episode) && isObject(episode.raw) ? episode.raw : {};
+  const rawSeason = Number(raw.season ?? raw.seasonNumber ?? raw.season_number);
+  const rawNumber = Number(raw.episodeNumber ?? raw.episode_number ?? raw.number);
+  const rawIndex = Number(raw.index ?? raw.episodeIndex ?? raw.ep);
+  const explicitSeason = Number.isSafeInteger(rawSeason) && rawSeason >= 0 ? rawSeason : undefined;
+  const explicitNumber = Number.isSafeInteger(rawNumber) && rawNumber > 0 ? rawNumber : undefined;
+  const indexNumber = Number.isSafeInteger(rawIndex) && rawIndex >= 0 ? rawIndex : undefined;
+  const label = episode && typeof episode.name === 'string' ? episode.name : '';
+  const parsed = episodeLabelIdentity(label);
+  const normalizedSeason = episode ? Number(episode.season) : NaN;
+  const season = explicitSeason ?? parsed?.season ?? (
+    Number.isSafeInteger(normalizedSeason) && normalizedSeason >= 0 ? normalizedSeason : undefined
+  );
+  const number = explicitNumber ?? parsed?.number;
+  return {
+    explicitNumber,
+    indexNumber,
+    season,
+    number,
+    label: compactEpisodeLabel(label),
+  };
+}
+
+function episodeLineMatchQuality(source, candidate) {
+  const left = episodeLineIdentity(source);
+  const right = episodeLineIdentity(candidate);
+  if (left.season !== undefined && right.season !== undefined && left.season !== right.season) return 0;
+  // Providers can count from zero or reorder the same episodes.
+  // Treat an index conflict as ambiguous only without a shared episode number.
+  if ((left.number === undefined || right.number === undefined) &&
+      left.indexNumber !== undefined && right.indexNumber !== undefined &&
+      left.indexNumber !== right.indexNumber) return 0;
+  if (left.number !== undefined && right.number !== undefined && left.number !== right.number) return 0;
+  if (left.label && right.label && left.label === right.label) return 100;
+  if (left.explicitNumber !== undefined && right.explicitNumber !== undefined &&
+      left.explicitNumber === right.explicitNumber) return 80;
+  if (left.number !== undefined && right.number !== undefined && left.number === right.number) return 60;
+  return 0;
+}
+
+function findMatchingEpisodeIndex(sourceEpisode, episodes) {
+  if (!sourceEpisode || !Array.isArray(episodes) || !episodes.length) return -1;
+  let bestIndex = -1;
+  let bestQuality = 0;
+  let tied = false;
+  episodes.forEach((episode, index) => {
+    const quality = episodeLineMatchQuality(sourceEpisode, episode);
+    if (quality > bestQuality) {
+      bestQuality = quality;
+      bestIndex = index;
+      tied = false;
+    } else if (quality > 0 && quality === bestQuality) {
+      tied = true;
+    }
+  });
+  return bestIndex >= 0 && !tied ? bestIndex : -1;
+}
+
 export function mountHppCatalog(root, options = {}) {
   const { h, apiRequest, onPlay } = options || {};
   if (!root || typeof root.replaceChildren !== 'function' ||
@@ -1810,6 +1897,7 @@ export function mountHppCatalog(root, options = {}) {
   let currentStreamIndex = -1;
   let currentPlayError = '';
   let playbackRequested = false;
+  let activePlaybackContext = null;
   let sessionController = null;
   let stepDepth = 0;
   let restoreDepth = 0;
@@ -2144,6 +2232,7 @@ export function mountHppCatalog(root, options = {}) {
   function clearPlaybackState(stopPlayer = true) {
     playSeq += 1;
     chooseSeq += 1;
+    activePlaybackContext = null;
     playBusy = false;
     onPlayBusy = false;
     streams = [];
@@ -2167,6 +2256,7 @@ export function mountHppCatalog(root, options = {}) {
     searchSeq += 1;
     detailSeq += 1;
     playSeq += 1;
+    activePlaybackContext = null;
     selectionBusy = false;
     notifySessionReset();
     if (sessionController) {
@@ -2314,6 +2404,7 @@ export function mountHppCatalog(root, options = {}) {
     detailSeq += 1;
     playSeq += 1;
     chooseSeq += 1;
+    activePlaybackContext = null;
     searchBusy = false;
     detailBusy = false;
     playBusy = false;
@@ -2647,6 +2738,7 @@ export function mountHppCatalog(root, options = {}) {
     }
     const selection = selectionSeq;
     const seq = ++searchSeq;
+    activePlaybackContext = null;
     searchBusy = true;
     detailSeq += 1;
     playSeq += 1;
@@ -2758,6 +2850,7 @@ export function mountHppCatalog(root, options = {}) {
     }
     const seq = ++detailSeq;
     const selection = selectionSeq;
+    activePlaybackContext = null;
     playSeq += 1;
     chooseSeq += 1;
     playBusy = false;
@@ -2830,6 +2923,7 @@ export function mountHppCatalog(root, options = {}) {
     detailSeq += 1;
     playSeq += 1;
     chooseSeq += 1;
+    activePlaybackContext = null;
     detailBusy = false;
     playBusy = false;
     onPlayBusy = false;
@@ -3159,7 +3253,26 @@ export function mountHppCatalog(root, options = {}) {
     safeDetails.hidden = false;
   }
 
-  function buildPlaybackContext(streamIndex) {
+  function isPlaybackContextCurrent(contextState) {
+    return Boolean(contextState)
+      && contextState === activePlaybackContext
+      && contextState.ready === true
+      && currentSelection(contextState.selectionSeq)
+      && contextState.detailSeq === detailSeq
+      && contextState.playSeq === playSeq
+      && contextState.chooseSeq === chooseSeq
+      && playbackRequested === true
+      && Boolean(detailState && playContext)
+      && detailState.id === contextState.detailId
+      && detailState.lineIndex === contextState.lineIndex
+      && detailState.episodeIndex === contextState.episodeIndex
+      && playContext.lineIndex === contextState.lineIndex
+      && playContext.episodeIndex === contextState.episodeIndex;
+  }
+
+  function buildPlaybackContext(streamIndex, playbackOptions = {}) {
+    const contextState = playbackOptions.contextState || null;
+    const contextCurrent = () => isPlaybackContextCurrent(contextState);
     const lines = detailState ? detailState.lines.map((line, index) => ({
       index,
       name: line.name,
@@ -3181,7 +3294,9 @@ export function mountHppCatalog(root, options = {}) {
       episodeNumber: episodeRaw.episodeNumber ?? episodeRaw.episode_number ?? episodeRaw.number ?? episodeRaw.index,
     };
     const resumeMatches = currentResume && episodeMatchScore(currentResume, episodeInfo) > 0;
-    const resumeTime = resumeMatches && !currentResume.completed ? Number(currentResume.time) || 0 : 0;
+    const historyResume = resumeMatches && !currentResume.completed ? Number(currentResume.time) || 0 : 0;
+    const overrideResume = playbackResumeSeconds(playbackOptions.seconds);
+    const resumeTime = overrideResume !== null ? overrideResume : historyResume;
 
     return {
       plugin: selectedPlugin ? {
@@ -3207,18 +3322,38 @@ export function mountHppCatalog(root, options = {}) {
       streams: streamOptions,
       streamIndex,
       lines,
-      onSelectStream: (nextIndex) => {
+      onSelectStream: (nextIndex, seconds) => {
+        if (!contextCurrent()) return Promise.resolve(false);
         const index = Number(nextIndex);
         if (!Number.isInteger(index) || index < 0 || index >= streams.length) return Promise.resolve(false);
         const stream = streams[index];
-        return runStep(() => chooseStream(stream, index, { fromPlayer: true }));
+        return runStep(() => chooseStream(stream, index, { fromPlayer: true, seconds }));
       },
-      onSelectLine: (nextLineIndex) => {
+      onSelectLine: (nextLineIndex, seconds) => {
+        if (!contextCurrent()) return Promise.resolve(false);
         const index = Number(nextLineIndex);
-        if (!Number.isInteger(index) || index < 0) return Promise.resolve(false);
-        return runStep(() => switchLine(index, { resume: true }));
+        if (!Number.isInteger(index) || index < 0 || index >= detailState.lines.length) return Promise.resolve(false);
+        return runStep(() => switchLine(index, { resume: true, seconds }));
       },
-      onRetry: () => runStep(() => retryPlayback()),
+      onRetry: (seconds) => {
+        if (!contextCurrent()) return Promise.resolve(false);
+        return runStep(() => retryPlayback(seconds));
+      },
+      onEnded: () => {
+        if (!contextCurrent() || contextState.ended) return Promise.resolve(false);
+        const line = detailState && detailState.lines && detailState.lines[detailState.lineIndex];
+        const nextEpisodeIndex = contextState.episodeIndex + 1;
+        if (!line || !Array.isArray(line.episodes) ||
+            nextEpisodeIndex < 0 || nextEpisodeIndex >= line.episodes.length) {
+          return Promise.resolve(false);
+        }
+        contextState.ended = true;
+        return runStep(() => resolveEpisode(nextEpisodeIndex, {
+          forcePlay: true,
+          streamIndexHint: contextState.streamIndex,
+          seconds: 0,
+        }));
+      },
     };
   }
 
@@ -3229,7 +3364,23 @@ export function mountHppCatalog(root, options = {}) {
     const selection = selectionSeq;
     const playToken = playSeq;
     const detailToken = detailSeq;
-    const context = { ...buildPlaybackContext(index), restoring: restoreDepth > 0 };
+    activePlaybackContext = null;
+    const contextState = {
+      ready: false,
+      ended: false,
+      selectionSeq: selection,
+      detailSeq: detailToken,
+      playSeq: playToken,
+      chooseSeq: seq,
+      detailId: detailState ? detailState.id : '',
+      lineIndex: playContext ? playContext.lineIndex : -1,
+      episodeIndex: playContext ? playContext.episodeIndex : -1,
+      streamIndex: index,
+    };
+    const context = {
+      ...buildPlaybackContext(index, { contextState, seconds: chooseOptions.seconds }),
+      restoring: restoreDepth > 0,
+    };
     currentStreamIndex = index;
     currentPlayError = '';
     setMessageNode(playError, '');
@@ -3254,6 +3405,8 @@ export function mountHppCatalog(root, options = {}) {
     try {
       await onPlay(selected, context);
       if (stillCurrent()) {
+        contextState.ready = true;
+        activePlaybackContext = contextState;
         showSafeDetails(selected, index, '已提交给播放器');
         setPlayStatus(chooseOptions.auto ? '已开始播放。可切换线路、清晰度或重试。' : '已切换媒体流。');
         return true;
@@ -3261,6 +3414,7 @@ export function mountHppCatalog(root, options = {}) {
       return false;
     } catch (error) {
       if (stillCurrent()) {
+        activePlaybackContext = null;
         playbackRequested = false;
         currentPlayError = errorMessage(error, '播放处理失败，请重新选择媒体流或重试。');
         showSafeDetails(selected, index, '播放失败，可重试或切换清晰度');
@@ -3295,6 +3449,7 @@ export function mountHppCatalog(root, options = {}) {
     const detailToken = detailSeq;
     const seq = ++playSeq;
     chooseSeq += 1;
+    activePlaybackContext = null;
     onPlayBusy = false;
     playBusy = true;
     playbackRequested = false;
@@ -3381,7 +3536,11 @@ export function mountHppCatalog(root, options = {}) {
       renderStreams();
       if (autoIndex >= 0) {
         const targetStream = streams[autoIndex];
-        return await chooseStream(targetStream, autoIndex, { auto: true, retry: resolveOptions.retry === true });
+        return await chooseStream(targetStream, autoIndex, {
+          auto: true,
+          retry: resolveOptions.retry === true,
+          seconds: resolveOptions.seconds,
+        });
       }
       return true;
     } catch (error) {
@@ -3410,12 +3569,16 @@ export function mountHppCatalog(root, options = {}) {
     const previousLine = detailState.lineIndex;
     if (previousLine === lineIndex) return true;
     const targetEpisode = detailState.episodeIndex;
+    const sourceEpisode = targetEpisode >= 0 && detailState.lines[previousLine]
+      ? detailState.lines[previousLine].episodes[targetEpisode] || null
+      : null;
     const streamHint = Number.isInteger(Number(lineOptions.streamIndexHint))
       ? Number(lineOptions.streamIndexHint)
       : currentStreamIndex;
     const shouldResume = lineOptions.resume === true || playbackRequested || streams.length > 0;
     playSeq += 1;
     chooseSeq += 1;
+    activePlaybackContext = null;
     playBusy = false;
     onPlayBusy = false;
     playbackRequested = false;
@@ -3434,8 +3597,8 @@ export function mountHppCatalog(root, options = {}) {
     setMessageNode(playError, '');
     setPlayStatus('');
     notifySessionReset();
-    const resumeEpisode = shouldResume && targetEpisode >= 0 && targetEpisode < nextLine.episodes.length
-      ? targetEpisode
+    const resumeEpisode = shouldResume && targetEpisode >= 0
+      ? findMatchingEpisodeIndex(sourceEpisode, nextLine.episodes)
       : -1;
     if (resumeEpisode >= 0) {
       detailState.episodeIndex = resumeEpisode;
@@ -3443,22 +3606,30 @@ export function mountHppCatalog(root, options = {}) {
       return resolveEpisode(resumeEpisode, {
         forcePlay: true,
         streamIndexHint: streamHint,
+        seconds: lineOptions.seconds,
       });
     }
     renderDetail();
     if (previousLine !== lineIndex) {
-      setDetailStatus('已切换线路。' + (nextLine.episodes.length ? '请选择分集播放。' : '该线路没有分集。'));
+      if (shouldResume && targetEpisode >= 0) {
+        setDetailStatus(nextLine.episodes.length
+          ? '新线路未找到同一集，请手动选择分集。'
+          : '该线路没有分集。');
+      } else {
+        setDetailStatus('已切换线路。' + (nextLine.episodes.length ? '请选择分集播放。' : '该线路没有分集。'));
+      }
     }
-    return true;
+    return !(shouldResume && targetEpisode >= 0);
   }
 
-  async function retryPlayback() {
+  async function retryPlayback(seconds) {
     if (!detailState || detailState.episodeIndex < 0 || playBusy || onPlayBusy) return false;
     const hint = currentStreamIndex;
     return resolveEpisode(detailState.episodeIndex, {
       forcePlay: true,
       streamIndexHint: hint,
       retry: true,
+      seconds,
     });
   }
 
@@ -3614,6 +3785,7 @@ export function mountHppCatalog(root, options = {}) {
     playSeq += 1;
     chooseSeq += 1;
     restoreSeq += 1;
+    activePlaybackContext = null;
     notifySessionReset();
     if (sessionController) {
       try { sessionController.abort(); } catch { /* ignore */ }

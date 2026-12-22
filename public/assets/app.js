@@ -1089,6 +1089,7 @@ function createHppVodPlayer(root, h) {
   let leaseId = null;
   let pluginId = '';
   let flushProgress = null;
+  let cancelBufferWatch = null;
   const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
 
   function cleanLabel(value, max = 100) {
@@ -1111,6 +1112,8 @@ function createHppVodPlayer(root, h) {
   }
 
   function clearMedia() {
+    cancelBufferWatch?.();
+    cancelBufferWatch = null;
     const flush = flushProgress;
     flushProgress = null;
     if (typeof flush === 'function') {
@@ -1161,6 +1164,30 @@ function createHppVodPlayer(root, h) {
     });
     video = element;
 
+    let endedHandled = false;
+    let timer = null;
+    let lastPosition = Number(info.resumeTime) || 0;
+    let started = false;
+    const current = () => token === generation && video === element;
+    const position = () => {
+      const time = Number(element.currentTime);
+      if (!started && !time && lastPosition > 0) return lastPosition;
+      return Number.isFinite(time) && time >= 0 ? time : lastPosition;
+    };
+    const cancelWatch = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    };
+    cancelBufferWatch = cancelWatch;
+    // One timer per active video, no automatic grant renewal or source changes.
+    const watchBuffer = () => {
+      if (!current() || timer !== null || typeof setTimeout !== 'function') return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!current() || element.ended || (started && element.paused)) return;
+        status.textContent = started ? '播放中断，请重试或切换线路' : '首帧加载超时，请重试或切换线路';
+      }, 15000);
+    };
     let lastProgressAt = 0;
     let lastProgressTime = -1;
     let lastProgressEnded = false;
@@ -1193,32 +1220,55 @@ function createHppVodPlayer(root, h) {
         const resume = Number(context && context.resumeTime);
         const duration = Number(element.duration);
         if (Number.isFinite(resume) && resume > 0 && Number.isFinite(duration) &&
-            duration > 0 && resume < duration - 5) {
+            duration > 0 && resume < duration) {
           try { element.currentTime = resume; } catch { /* browser may reject seek */ }
         }
       });
       element.addEventListener('timeupdate', () => {
-        if (token === generation) reportProgress(false, false);
+        if (!current()) return;
+        const time = position();
+        if (time !== lastPosition) {
+          lastPosition = time;
+          cancelWatch();
+          if (!element.paused && !element.ended) watchBuffer();
+        }
+        reportProgress(false, false);
       });
       element.addEventListener('pause', () => {
-        if (token === generation) reportProgress(false, true);
+        if (!current()) return;
+        cancelWatch();
+        reportProgress(false, true);
       });
       element.addEventListener('ended', () => {
-        if (token === generation) reportProgress(true, true);
+        if (!current() || endedHandled) return;
+        endedHandled = true;
+        cancelWatch();
+        reportProgress(true, true);
+        status.textContent = '本集播放完毕';
+        if (typeof info.onEnded === 'function') {
+          Promise.resolve().then(() => current() && endedHandled && info.onEnded()).catch(() => {
+            if (current()) status.textContent = '下一集加载失败，请手动选择分集';
+          });
+        }
       });
     }
 
     const tryPlay = () => {
+      if (!current()) return;
       try {
         const result = element.play();
         if (result && typeof result.catch === 'function') result.catch(error => {
-          if (token === generation && error?.name === 'NotAllowedError') status.textContent = '请点视频上的播放键开始观看';
+          if (current() && error?.name === 'NotAllowedError') {
+            cancelWatch();
+            status.textContent = '请点视频上的播放键开始观看';
+          }
         });
       } catch { /* browser gesture policy */ }
     };
 
     const markPlaybackError = (message) => {
       if (token !== generation) return;
+      cancelWatch();
       status.textContent = message;
       if (retryButton) retryButton.disabled = false;
     };
@@ -1228,8 +1278,19 @@ function createHppVodPlayer(root, h) {
         markPlaybackError('视频加载失败，可点击重试或切换线路、清晰度。');
       });
       element.addEventListener('playing', () => {
-        if (token === generation) status.textContent = '正在播放';
+        if (!current()) return;
+        started = true;
+        endedHandled = false;
+        cancelWatch();
+        watchBuffer();
+        status.textContent = '正在播放';
       });
+      element.addEventListener('waiting', () => {
+        if (!current() || element.paused || element.ended) return;
+        status.textContent = '正在缓冲…';
+        watchBuffer();
+      });
+      element.addEventListener('play', watchBuffer);
     }
 
     const controls = h('div', { class: 'hpp-vod-player-controls' });
@@ -1249,9 +1310,9 @@ function createHppVodPlayer(root, h) {
           'aria-pressed': String(selected),
         }, cleanLabel(line.name, 40) || '线路 ' + (index + 1));
         button.addEventListener('click', () => {
-          if (index === Number(info.lineIndex)) return;
+          if (!current() || index === Number(info.lineIndex)) return;
           try {
-            const pending = info.onSelectLine(index);
+            const pending = info.onSelectLine(index, position());
             if (pending && typeof pending.catch === 'function') {
               pending.catch(() => markPlaybackError('切换线路失败，请重试。'));
             }
@@ -1282,9 +1343,9 @@ function createHppVodPlayer(root, h) {
           'aria-pressed': String(selected),
         }, label);
         button.addEventListener('click', () => {
-          if (index === Number(info.streamIndex)) return;
+          if (!current() || index === Number(info.streamIndex)) return;
           try {
-            const pending = info.onSelectStream(index);
+            const pending = info.onSelectStream(index, position());
             if (pending && typeof pending.catch === 'function') {
               pending.catch(() => markPlaybackError('切换清晰度失败，请重试。'));
             }
@@ -1312,7 +1373,7 @@ function createHppVodPlayer(root, h) {
         retryButton.disabled = true;
         status.textContent = '正在重新解析播放地址…';
         try {
-          const result = await info.onRetry();
+          const result = await info.onRetry(position());
           if (token !== generation) return;
           if (result === false) {
             retrying = false;
@@ -1333,6 +1394,7 @@ function createHppVodPlayer(root, h) {
       controls.append(retryButton);
     }
 
+    watchBuffer();
     const nodes = [title, status, element];
     if (controls.children && controls.children.length) nodes.push(controls);
     root.replaceChildren(...nodes);
@@ -1443,7 +1505,11 @@ function createHppVodPlayer(root, h) {
         '/api/hpp/' + encodeURIComponent(currentPluginId) + '/play',
         { method: 'POST', body, signal: controller.signal },
       );
-      if (token !== generation || controller.signal.aborted) return;
+      if (token !== generation || controller.signal.aborted) {
+        const late = grant?.leaseId;
+        if (typeof late === 'string' && late && late !== leaseId && late !== reuseLease) stopLease(late);
+        return;
+      }
       const safePath = hppSameOriginPlaybackPath(grant && grant.url);
       grantedLease = grant && typeof grant.leaseId === 'string' ? grant.leaseId : '';
       if (!safePath || !grantedLease) throw new Error('播放服务返回了无效的同源播放地址。');

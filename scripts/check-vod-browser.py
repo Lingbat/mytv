@@ -52,7 +52,7 @@ def intercept(route):
     route.abort()
 
 
-with sync_playwright() as engine:
+def check_browser(engine):
     browser = engine.chromium.launch()
     page = browser.new_page(service_workers="block",has_touch=True)
     page.route("**/*", intercept)
@@ -235,3 +235,8 @@ with sync_playwright() as engine:
         raise
     finally:
         browser.close()
+
+
+if __name__ == "__main__":
+    with sync_playwright() as engine:
+        check_browser(engine)

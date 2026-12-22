@@ -1,6 +1,6 @@
 {
   "name": "mytv-cloudflare-live",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "private": true,
   "type": "module",
   "description": "Private live-TV and VOD web app on Cloudflare Pages with a same-origin HLS relay.",

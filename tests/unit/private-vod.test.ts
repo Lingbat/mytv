@@ -2129,6 +2129,423 @@ describe("VOD step navigation", () => {
   });
  });
 
+describe("VOD ordinary playback resilience", () => {
+  type PlaybackRequest = {path: string; init?: Record<string, any>};
+  let fixtureSeq = 0;
+
+  function createPlaybackApi(playHandler?: (init: Record<string, any> | undefined, index: number) => any) {
+    const requests: PlaybackRequest[] = [];
+    const stops: string[] = [];
+    let grants = 0;
+    const card = {
+      id: "iq-1", name: `点播播放测试 ${++fixtureSeq}`, year: "2024", type: "电影", genres: ["动作"], rating: 8.1, source: "iq",
+      options: [{id: "iq-1", source: "爱奇资源"}, {id: "yt-1", source: "优选资源"}],
+    };
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      requests.push({path, init});
+      const url = new URL(path, "https://mytv.test");
+      if (url.pathname === "/api/preferences") return {live: {}, vod: {}};
+      if (url.pathname === "/api/privacy") return {pinSet: true, unlocked: false, idleMinutes: 15};
+      if (url.pathname === "/api/vod/sources") {
+        return {sources: [{id: "iq", name: "爱奇资源", builtin: true}, {id: "yt", name: "优选资源", builtin: false}]};
+      }
+      if (url.pathname === "/api/play/stop") {
+        if (init?.body?.leaseId) stops.push(String(init.body.leaseId));
+        return {ok: true};
+      }
+      if (url.pathname === "/api/play" && init?.method === "POST") {
+        grants += 1;
+        if (playHandler) return playHandler(init, grants);
+        return {leaseId: `lease-${grants}`, url: `/p/media-${grants}`, lineIndex: Number(init?.body?.lineIndex) || 0};
+      }
+      if (url.pathname === "/api/vod/meta") return {enabled: false};
+      if (url.pathname === "/api/vod") {
+        if (url.searchParams.has("relatedTo")) return {list: []};
+        const id = url.searchParams.get("id");
+        if (id) {
+          const isYt = id.startsWith("yt-");
+          return {...card, id, source: isYt ? "yt" : "iq", desc: "普通点播播放测试", episodes: ["第1集", "第2集"]};
+        }
+        return {list: [card], categories: [], more: false};
+      }
+      throw new Error("unexpected request " + path);
+    });
+    return {api, requests, stops, get grants() { return grants; }};
+  }
+
+  async function openOrdinaryPlayback(harness: ReturnType<typeof createVodHistoryHarness>, episode = "第1集") {
+    await flush(60);
+    const card = findClass(harness.root, "vcard")[0];
+    expect(card).toBeTruthy();
+    card.dispatchEvent(new Event("click"));
+    await flush(80);
+    const episodeButton = findButton(harness.root, episode);
+    expect(episodeButton).toBeTruthy();
+    episodeButton!.dispatchEvent(new Event("click"));
+    await flush(30);
+    const video = findAll(harness.root, node => node.tagName === "VIDEO")[0];
+    expect(video).toBeTruthy();
+    return video;
+  }
+
+  function mediaEvent(video: FakeNode, name: string, arg?: unknown) {
+    const handler = (video as any)[`on${name}`];
+    if (typeof handler === "function") handler(arg);
+  }
+
+  function playCalls(requests: PlaybackRequest[]) {
+    return requests.filter(request => request.path === "/api/play" && request.init?.method === "POST");
+  }
+
+  function createFakeHlsClass() {
+    return class FakeHls extends EventTarget {
+      static instances: FakeHls[] = [];
+      static Events = {ERROR: "hlsError", MANIFEST_PARSED: "hlsManifestParsed"};
+      static isSupported() { return true; }
+      handlers = new Map<string, Array<(event: unknown, data: any) => void>>();
+      destroy = vi.fn();
+      attachMedia = vi.fn();
+      loadSource = vi.fn((url: string) => { this.url = url; });
+      url = "";
+      constructor(public config: Record<string, unknown>) {
+        super();
+        FakeHls.instances.push(this);
+      }
+      on(event: string, handler: (event: unknown, data: any) => void) {
+        const list = this.handlers.get(event) || [];
+        list.push(handler);
+        this.handlers.set(event, list);
+      }
+      emit(event: string, data?: unknown) {
+        for (const handler of this.handlers.get(event) || []) handler({}, data);
+      }
+    };
+  }
+
+  it("同集失败显示显式重试并保留进度，不自动跨源且重试只申请一次授权", async () => {
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    const video = await openOrdinaryPlayback(harness);
+    expect(playback.grants).toBe(1);
+    expect((video as any).src).toBe("/p/media-1");
+
+    video.duration = 120;
+    video.readyState = 4;
+    video.currentTime = 37;
+    mediaEvent(video, "loadedmetadata");
+    mediaEvent(video, "playing");
+    const indexAtPlay = harness.history.index;
+    const vodRequestsBefore = playback.requests.filter(request => request.path.startsWith("/api/vod")).length;
+
+    mediaEvent(video, "error");
+    await flush(20);
+    expect(playback.grants).toBe(1);
+    expect(playback.stops).toContain("lease-1");
+    expect(playback.requests.filter(request => request.path.startsWith("/api/vod"))).toHaveLength(vodRequestsBefore);
+    expect(harness.history.index).toBe(indexAtPlay);
+    const retry = findButton(harness.root, "重试本集");
+    expect(retry).toBeTruthy();
+    expect(retry!.hidden).toBe(false);
+    const status = findClass(harness.root, "vnote").find(node => node.textContent.includes("重试本集"));
+    expect(status?.textContent).toContain("37");
+
+    video.currentTime = 0;
+    retry!.dispatchEvent(new Event("click"));
+    retry!.dispatchEvent(new Event("click"));
+    await flush(30);
+    expect(playback.grants).toBe(2);
+    const calls = playCalls(playback.requests);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].init?.body).toMatchObject({channelId: "vod:iq-1", lineIndex: 0});
+    expect(playback.requests.some(request => request.path.startsWith("/api/vod?") && request.path.includes("source="))).toBe(false);
+    mediaEvent(video, "loadedmetadata");
+    expect(video.currentTime).toBe(37);
+    expect(findButton(harness.root, "重试本集")?.hidden).toBe(true);
+    harness.cleanup();
+  });
+
+  it("同一集播放授权在途时忽略重复点击，重试也只发出一次授权申请", async () => {
+    const deferred: Array<(value: any) => void> = [];
+    const playback = createPlaybackApi(() => new Promise(resolve => { deferred.push(resolve); }));
+    const harness = createVodHistoryHarness(playback.api);
+    await flush(60);
+    findClass(harness.root, "vcard")[0].dispatchEvent(new Event("click"));
+    await flush(80);
+    const indexBefore = harness.history.index;
+    const episode = findButton(harness.root, "第1集")!;
+    episode.dispatchEvent(new Event("click"));
+    episode.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(playCalls(playback.requests)).toHaveLength(1);
+    expect(harness.history.index).toBe(indexBefore + 1);
+    deferred[0]({leaseId: "lease-1", url: "/p/media-1", lineIndex: 0});
+    await flush(20);
+    expect(playback.grants).toBe(1);
+    episode.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(playback.grants).toBe(1);
+
+    const video = findAll(harness.root, node => node.tagName === "VIDEO")[0];
+    video.readyState = 4;
+    mediaEvent(video, "playing");
+    episode.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(playback.grants).toBe(1);
+    mediaEvent(video, "error");
+    await flush(10);
+    const retry = findButton(harness.root, "重试本集")!;
+    retry.dispatchEvent(new Event("click"));
+    retry.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(playback.grants).toBe(2);
+    expect(playCalls(playback.requests)).toHaveLength(2);
+    deferred[1]({leaseId: "lease-2", url: "/p/media-2", lineIndex: 0});
+    await flush(10);
+    harness.cleanup();
+  });
+
+  it("HLS 清单迟迟不返回也会触发首帧超时并保留同源重试", async () => {
+    vi.useFakeTimers();
+    const FakeHls = createFakeHlsClass();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    harness.win.Hls = FakeHls;
+    await openOrdinaryPlayback(harness);
+    expect(FakeHls.instances).toHaveLength(1);
+    expect(playback.grants).toBe(1);
+    expect(FakeHls.instances[0].loadSource).toHaveBeenCalledWith("/p/media-1");
+
+    vi.advanceTimersByTime(12001);
+    await flush(20);
+    const retry = findButton(harness.root, "重试本集")!;
+    expect(retry.hidden).toBe(false);
+    expect(playback.stops).toEqual(["lease-1"]);
+    expect(playback.grants).toBe(1);
+    expect(findClass(harness.root, "vnote").find(node => node.textContent.includes("首帧加载超时"))?.textContent).toContain("重试本集");
+
+    retry.dispatchEvent(new Event("click"));
+    await flush(20);
+    expect(playback.grants).toBe(2);
+    expect(FakeHls.instances).toHaveLength(2);
+    expect(FakeHls.instances[1].loadSource).toHaveBeenCalledWith("/p/media-2");
+    const calls = playCalls(playback.requests);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].init?.body).toMatchObject({channelId: "vod:iq-1", lineIndex: 0});
+    harness.cleanup();
+  });
+
+  it("授权后重复点击不重启，已有续播时间但没有 playing 仍会超时", async () => {
+    vi.useFakeTimers();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    const video = await openOrdinaryPlayback(harness);
+    video.readyState = 2;
+    video.currentTime = 26;
+    mediaEvent(video, "loadedmetadata");
+    findButton(harness.root, "第1集")!.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(playback.grants).toBe(1);
+    vi.advanceTimersByTime(12001);
+    await flush(20);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(false);
+    expect(playback.stops).toEqual(["lease-1"]);
+    harness.cleanup();
+  });
+
+  it("暂停会清理首帧计时器，恢复播放后首帧超时可显式重试且保持同源同集", async () => {
+    vi.useFakeTimers();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    const video = await openOrdinaryPlayback(harness);
+    expect(playback.grants).toBe(1);
+
+    video.paused = true;
+    mediaEvent(video, "pause");
+    vi.advanceTimersByTime(12001);
+    await flush(10);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(true);
+    expect(playback.stops).toHaveLength(0);
+
+    video.paused = false;
+    mediaEvent(video, "play");
+    vi.advanceTimersByTime(12001);
+    await flush(20);
+    const retry = findButton(harness.root, "重试本集")!;
+    expect(retry.hidden).toBe(false);
+    expect(playback.stops).toEqual(["lease-1"]);
+    expect(playback.grants).toBe(1);
+    expect(findClass(harness.root, "vnote").find(node => node.textContent.includes("首帧加载超时"))?.textContent).toContain("重试本集");
+
+    retry.dispatchEvent(new Event("click"));
+    await flush(20);
+    expect(playback.grants).toBe(2);
+    const calls = playCalls(playback.requests);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].init?.body).toMatchObject({channelId: "vod:iq-1", lineIndex: 0});
+    harness.cleanup();
+  });
+
+  it("播放中长时间 waiting 只计一次超时，暂停清理后恢复计时，重试保留进度", async () => {
+    vi.useFakeTimers();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    const video = await openOrdinaryPlayback(harness);
+    video.duration = 120;
+    video.readyState = 4;
+    video.currentTime = 24;
+    mediaEvent(video, "loadedmetadata");
+    mediaEvent(video, "playing");
+
+    video.readyState = 2;
+    mediaEvent(video, "waiting");
+    vi.advanceTimersByTime(5000);
+    mediaEvent(video, "waiting");
+    vi.advanceTimersByTime(10001);
+    await flush(20);
+    expect(playback.grants).toBe(1);
+    expect(playback.stops).toEqual(["lease-1"]);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(false);
+    expect(findClass(harness.root, "vnote").find(node => node.textContent.includes("卡顿"))?.textContent).toContain("24");
+
+    video.currentTime = 0;
+    findButton(harness.root, "重试本集")!.dispatchEvent(new Event("click"));
+    await flush(20);
+    expect(playback.grants).toBe(2);
+    mediaEvent(video, "loadedmetadata");
+    expect(video.currentTime).toBe(24);
+
+    video.readyState = 4;
+    video.currentTime = 59;
+    mediaEvent(video, "playing");
+    video.readyState = 2;
+    mediaEvent(video, "waiting");
+    vi.advanceTimersByTime(5000);
+    video.paused = true;
+    mediaEvent(video, "pause");
+    vi.advanceTimersByTime(15001);
+    await flush(20);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(true);
+    expect(playback.grants).toBe(2);
+
+    video.paused = false;
+    mediaEvent(video, "play");
+    vi.advanceTimersByTime(15001);
+    await flush(20);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(false);
+    expect(playCalls(playback.requests)).toHaveLength(2);
+    expect(findClass(harness.root, "vnote").find(node => node.textContent.includes("卡顿"))?.textContent).toContain("59");
+    harness.cleanup();
+  });
+
+  it("HLS 403 仅同源续租一次，第二次失败转为显式重试而不自动跨源", async () => {
+    const FakeHls = createFakeHlsClass();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    harness.win.Hls = FakeHls;
+    const video = await openOrdinaryPlayback(harness);
+    expect(FakeHls.instances).toHaveLength(1);
+    video.duration = 120;
+    video.currentTime = 18;
+    mediaEvent(video, "loadedmetadata");
+
+    FakeHls.instances[0].emit("hlsError", {fatal: true, response: {code: 403}});
+    FakeHls.instances[0].emit("hlsError", {fatal: true, response: {code: 403}});
+    await flush(30);
+    expect(playback.grants).toBe(2);
+    expect(FakeHls.instances).toHaveLength(2);
+    expect(FakeHls.instances[1].config.startPosition).toBe(18);
+    const calls = playCalls(playback.requests);
+    expect(calls).toHaveLength(2);
+    expect(calls.every(call => call.init?.body?.channelId === "vod:iq-1" && call.init?.body?.lineIndex === 0)).toBe(true);
+
+    const vodRequestsBefore = playback.requests.filter(request => request.path.startsWith("/api/vod")).length;
+    FakeHls.instances[1].emit("hlsError", {fatal: true, response: {code: 403}});
+    await flush(20);
+    expect(playback.grants).toBe(2);
+    expect(playback.stops).toContain("lease-2");
+    expect(playback.requests.filter(request => request.path.startsWith("/api/vod"))).toHaveLength(vodRequestsBefore);
+    const retry = findButton(harness.root, "重试本集")!;
+    expect(retry.hidden).toBe(false);
+
+    retry.dispatchEvent(new Event("click"));
+    await flush(20);
+    expect(playback.grants).toBe(3);
+    const retried = playCalls(playback.requests);
+    expect(retried).toHaveLength(3);
+    expect(retried[2].init?.body).toMatchObject({channelId: "vod:iq-1", lineIndex: 0});
+    harness.cleanup();
+  });
+
+  it("显式切源会清理旧播放计时器与授权，离开时清理当前播放", async () => {
+    vi.useFakeTimers();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    const video = await openOrdinaryPlayback(harness);
+    video.duration = 120;
+    video.readyState = 4;
+    video.currentTime = 30;
+    mediaEvent(video, "loadedmetadata");
+    mediaEvent(video, "playing");
+    video.readyState = 2;
+    mediaEvent(video, "waiting");
+
+    findButton(harness.root, "优选资源")!.dispatchEvent(new Event("click"));
+    await flush(80);
+    expect(playback.stops).toContain("lease-1");
+    expect(playback.grants).toBe(2);
+    const calls = playCalls(playback.requests);
+    expect(calls[1].init?.body).toMatchObject({channelId: "vod:yt-1", lineIndex: 0});
+    const nextVideo = findAll(harness.root, node => node.tagName === "VIDEO")[0];
+    nextVideo.readyState = 4;
+    mediaEvent(nextVideo, "loadedmetadata");
+    mediaEvent(nextVideo, "playing");
+    vi.advanceTimersByTime(16001);
+    await flush(20);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(true);
+    expect(playback.grants).toBe(2);
+
+    nextVideo.readyState = 2;
+    mediaEvent(nextVideo, "waiting");
+    harness.cleanup();
+    await flush(10);
+    expect(playback.stops).toContain("lease-2");
+    const stopsAfterCleanup = playback.stops.length;
+    vi.advanceTimersByTime(16001);
+    await flush(10);
+    expect(playback.stops).toHaveLength(stopsAfterCleanup);
+    expect(playback.grants).toBe(2);
+  });
+
+  it("切源时旧授权晚到会释放旧租约，不会接入新来源", async () => {
+    const deferred: Array<(value: any) => void> = [];
+    const playback = createPlaybackApi(() => new Promise(resolve => { deferred.push(resolve); }));
+    const harness = createVodHistoryHarness(playback.api);
+    await flush(60);
+    findClass(harness.root, "vcard")[0].dispatchEvent(new Event("click"));
+    await flush(80);
+    findButton(harness.root, "第1集")!.dispatchEvent(new Event("click"));
+    await flush(10);
+    expect(playCalls(playback.requests)).toHaveLength(1);
+
+    findButton(harness.root, "优选资源")!.dispatchEvent(new Event("click"));
+    await flush(80);
+    const calls = playCalls(playback.requests);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].init?.body).toMatchObject({channelId: "vod:yt-1", lineIndex: 0});
+
+    deferred[1]({leaseId: "lease-yt", url: "/p/media-yt", lineIndex: 0});
+    await flush(20);
+    const video = findAll(harness.root, node => node.tagName === "VIDEO")[0] as any;
+    expect(video.src).toBe("/p/media-yt");
+    deferred[0]({leaseId: "lease-iq", url: "/p/media-iq", lineIndex: 0});
+    await flush(20);
+    expect(video.src).toBe("/p/media-yt");
+    expect(playback.stops).toContain("lease-iq");
+    expect(playback.grants).toBe(2);
+    harness.cleanup();
+  });
+});
+
 describe("0.9.1.3 private independent space UI", () => {
   type SpaceRecord = Record<string, any>;
   type SpaceState = {

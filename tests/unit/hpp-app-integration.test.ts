@@ -359,23 +359,26 @@ describe("HPP app.js 接线与同源播放契约", () => {
       onRetry,
     });
 
+    const activeVideo = root.children.find((n:any)=>n.tagName==="VIDEO");
+    activeVideo.currentTime=32.75;
     const lineButtons = nodesByPlayerAction(root, "line");
     expect(lineButtons).toHaveLength(2);
     expect(lineButtons[1]["aria-pressed"]).toBe("true");
     lineButtons[0].dispatch("click");
-    expect(onSelectLine).toHaveBeenCalledWith(0);
+    expect(onSelectLine).toHaveBeenCalledWith(0, 32.75);
 
     const qualityButtons = nodesByPlayerAction(root, "quality");
     expect(qualityButtons).toHaveLength(2);
     expect(qualityButtons[0]["aria-pressed"]).toBe("true");
     qualityButtons[1].dispatch("click");
-    expect(onSelectStream).toHaveBeenCalledWith(1);
+    expect(onSelectStream).toHaveBeenCalledWith(1, 32.75);
 
     const retryButton = nodesByPlayerAction(root, "retry")[0];
     expect(retryButton).toBeTruthy();
     retryButton.dispatch("click");
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith(32.75);
     expect(nodeText(root)).toContain("重试失败");
     expect(retryButton.disabled).toBe(false);
 
@@ -487,4 +490,42 @@ describe("HPP app.js 接线与同源播放契约", () => {
     expect(swSource).toContain("'/assets/vod-library.js'");
     player.destroy({ keepalive: true });
   });
+});
+
+it("HPP 首帧与卡顿计时可取消，自动连播拒绝已离开的旧播放器", async () => {
+  vi.useFakeTimers();
+  try {
+    const block = between(appSource, "const HPP_MEDIA_HEADER_ALLOWLIST = new Set([", "function createPlaybackController(options) {");
+    const apiRequest = vi.fn(async () => ({ url: "/p/fixture", leaseId: "fixture", kind: "progressive" }));
+    const vm: any = { window: { location: { origin: "https://mytv.test" } }, URL, AbortController,
+      apiRequest, sendStopKeepalive: vi.fn(), setTimeout, clearTimeout };
+    runInNewContext(block + "\nthis.create = createHppVodPlayer;", vm);
+    const root = fakeElement("section");
+    const player = vm.create(root, fakeH);
+    const onEnded = vi.fn(async () => false);
+    const info = { plugin: { id: "local" }, onEnded };
+    const stream = { url: "https://media.example/test.mp4", format: "progressive" };
+    await player.play(stream, info);
+    const video = root.children.find((node:any) => node.tagName === "VIDEO");
+    vi.advanceTimersByTime(15000);
+    expect(nodeText(root)).toContain("首帧加载超时");
+    video.dispatch("playing");
+    video.dispatch("pause");
+    vi.advanceTimersByTime(16000);
+    expect(nodeText(root)).not.toContain("播放中断");
+    video.dispatch("playing");
+    video.dispatch("waiting");
+    vi.advanceTimersByTime(15000);
+    expect(nodeText(root)).toContain("播放中断");
+    video.dispatch("ended");
+    video.dispatch("ended");
+    await Promise.resolve();
+    expect(onEnded).toHaveBeenCalledTimes(1);
+    video.dispatch("playing");
+    video.dispatch("ended");
+    player.destroy();
+    await Promise.resolve();
+    expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
 });

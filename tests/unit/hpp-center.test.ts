@@ -1176,13 +1176,17 @@ window.__hppExecuted = true;
     expect(firstStreamButtons).toHaveLength(2);
     expect(firstStreamButtons[0].className).toContain("is-selected");
 
-    await firstContext.onSelectStream(1);
+    await firstContext.onSelectStream(1, 37.25);
     await settle(8);
     expect(onPlay).toHaveBeenCalledTimes(2);
     expect(onPlay.mock.calls[1][0]).toMatchObject({ label: "720P", height: 720 });
+    expect(onPlay.mock.calls[1][1]).toMatchObject({ streamIndex: 1, resumeTime: 37.25 });
     expect(byAction(root, "stream")[1].className).toContain("is-selected");
+    const secondContext = onPlay.mock.calls[1][1];
+    expect(await firstContext.onSelectLine(1, 73.5)).toBe(false);
+    expect(onPlay).toHaveBeenCalledTimes(2);
 
-    await firstContext.onSelectLine(1);
+    await secondContext.onSelectLine(1, 73.5);
     await settle(12);
     expect(resolvePlayback).toHaveBeenLastCalledWith(
       code,
@@ -1190,7 +1194,12 @@ window.__hppExecuted = true;
       { signal: expect.any(AbortSignal) },
     );
     expect(onPlay).toHaveBeenCalledTimes(3);
-    expect(onPlay.mock.calls[2][1]).toMatchObject({ lineIndex: 1, lineName: "备用线路", episodeIndex: 0 });
+    expect(onPlay.mock.calls[2][1]).toMatchObject({
+      lineIndex: 1,
+      lineName: "备用线路",
+      episodeIndex: 0,
+      resumeTime: 73.5,
+    });
 
     failNextPlay = true;
     oneByAction(root, "retry").dispatchEvent(new Event("click"));
@@ -1207,6 +1216,319 @@ window.__hppExecuted = true;
     expect(onSessionReset.mock.calls.length).toBeGreaterThanOrEqual(3);
     expect(root.textContent).not.toContain("media.example");
     expect(root.textContent).not.toContain("token=secret");
+    cleanup();
+    expect(client.dispose).toHaveBeenCalled();
+  });
+
+  it("播放器上下文精确保留进度，旧回调立即失效且只提交一次新的播放", async () => {
+    const onPlay = vi.fn(async (_stream: any, _context: any) => undefined);
+    const resolvePlayback = vi.fn(async (_code: string, params: any) => {
+      if (params.playlistId === "line-b") {
+        return {
+          streams: [{
+            url: "https://media.example/b-" + params.episodeId + ".mp4?token=secret",
+            format: "progressive",
+            label: "720P",
+            height: 720,
+          }],
+        };
+      }
+      return {
+        streams: [
+          { url: "https://media.example/a-1080.m3u8?token=secret", format: "hls", label: "1080P", height: 1080 },
+          { url: "https://media.example/a-720.m3u8?token=secret", format: "hls", label: "720P", height: 720 },
+        ],
+      };
+    });
+    const client = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "precision", name: "进度插件", version: "1.0.0", protocol: 1 },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [{ id: "m1", title: "进度剧" }], next: null })),
+      getDetail: vi.fn(async () => ({
+        id: "m1",
+        title: "进度剧详情",
+        playlists: [
+          {
+            id: "line-a",
+            label: "主线路",
+            episodes: [
+              { id: "a1", index: 1, title: "第 1 集" },
+              { id: "a2", index: 2, title: "第 2 集" },
+            ],
+          },
+          {
+            id: "line-b",
+            label: "备用线路",
+            episodes: [
+              { id: "b2", index: 2, title: "第 2 集" },
+              { id: "b1", index: 0, episodeNumber: 1, title: "第 1 集" },
+            ],
+          },
+        ],
+      })),
+      resolvePlayback,
+    });
+    const code = "export const meta = { id: 'precision', name: '进度插件', version: '1.0.0' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "precision-install", name: "进度插件" })] };
+      if (path === "/api/hpp/precision-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, {
+      h: fakeH,
+      apiRequest,
+      onPlay,
+      createClient: async () => client,
+    });
+    await settle();
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+    const searchInput = byField(root, "search");
+    searchInput.value = "进度";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    oneByAction(root, "detail").dispatchEvent(new Event("click"));
+    await settle(8);
+    byAction(root, "episode")[0].dispatchEvent(new Event("click"));
+    await settle(12);
+
+    expect(onPlay).toHaveBeenCalledTimes(1);
+    const firstContext = onPlay.mock.calls[0][1];
+    expect(firstContext.resumeTime).toBe(0);
+
+    await firstContext.onSelectStream(1, 37.25);
+    await settle(8);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+    const secondContext = onPlay.mock.calls[1][1];
+    expect(secondContext).toMatchObject({
+      streamIndex: 1,
+      episodeIndex: 0,
+      lineIndex: 0,
+      resumeTime: 37.25,
+    });
+    expect(await firstContext.onSelectStream(0, 12)).toBe(false);
+    expect(await firstContext.onSelectLine(1, 12)).toBe(false);
+    expect(await firstContext.onRetry(12)).toBe(false);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+
+    await secondContext.onSelectLine(1, 73.125);
+    await settle(12);
+    expect(resolvePlayback).toHaveBeenLastCalledWith(
+      code,
+      { mediaId: "m1", episodeId: "b1", playlistId: "line-b" },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(onPlay).toHaveBeenCalledTimes(3);
+    const thirdContext = onPlay.mock.calls[2][1];
+    expect(thirdContext).toMatchObject({
+      lineIndex: 1,
+      episodeIndex: 1,
+      episode: "b1",
+      resumeTime: 73.125,
+      streamIndex: 0,
+    });
+    expect(await secondContext.onEnded()).toBe(false);
+    expect(onPlay).toHaveBeenCalledTimes(3);
+
+    const resolvesBeforeRetry = resolvePlayback.mock.calls.length;
+    await thirdContext.onRetry(52.75);
+    await settle(12);
+    expect(resolvePlayback).toHaveBeenCalledTimes(resolvesBeforeRetry + 1);
+    expect(onPlay).toHaveBeenCalledTimes(4);
+    const fourthContext = onPlay.mock.calls[3][1];
+    expect(fourthContext).toMatchObject({
+      lineIndex: 1,
+      episodeIndex: 1,
+      resumeTime: 52.75,
+      streamIndex: 0,
+    });
+    expect(await thirdContext.onRetry(80)).toBe(false);
+    expect(await thirdContext.onSelectStream(0, 80)).toBe(false);
+    expect(onPlay).toHaveBeenCalledTimes(4);
+    cleanup();
+    expect(client.dispose).toHaveBeenCalled();
+  });
+
+  it("自然结束仅续播一次并继续下一集，末集停止", async () => {
+    const onPlay = vi.fn(async (_stream: any, _context: any) => undefined);
+    const resolvePlayback = vi.fn(async (_code: string, params: any) => ({
+      streams: [{
+        url: "https://media.example/" + params.episodeId + ".mp4?token=secret",
+        format: "progressive",
+        label: "1080P",
+        height: 1080,
+      }],
+    }));
+    const client = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "continue", name: "连播插件", version: "1.0.0", protocol: 1 },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [{ id: "m1", title: "连播剧" }], next: null })),
+      getDetail: vi.fn(async () => ({
+        id: "m1",
+        title: "连播剧详情",
+        playlists: [{
+          id: "line-a",
+          label: "主线路",
+          episodes: [
+            { id: "a1", index: 1, title: "第 1 集" },
+            { id: "a2", index: 2, title: "第 2 集" },
+          ],
+        }],
+      })),
+      resolvePlayback,
+    });
+    const code = "export const meta = { id: 'continue', name: '连播插件', version: '1.0.0' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "continue-install", name: "连播插件" })] };
+      if (path === "/api/hpp/continue-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, {
+      h: fakeH,
+      apiRequest,
+      onPlay,
+      createClient: async () => client,
+    });
+    await settle();
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+    const searchInput = byField(root, "search");
+    searchInput.value = "连播";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    oneByAction(root, "detail").dispatchEvent(new Event("click"));
+    await settle(8);
+    byAction(root, "episode")[0].dispatchEvent(new Event("click"));
+    await settle(12);
+
+    expect(onPlay).toHaveBeenCalledTimes(1);
+    const firstContext = onPlay.mock.calls[0][1];
+    const continued = firstContext.onEnded();
+    const duplicate = firstContext.onEnded();
+    expect(await duplicate).toBe(false);
+    expect(await continued).toBe(true);
+    await settle(12);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+    expect(resolvePlayback).toHaveBeenLastCalledWith(
+      code,
+      { mediaId: "m1", episodeId: "a2", playlistId: "line-a" },
+      { signal: expect.any(AbortSignal) },
+    );
+    const secondContext = onPlay.mock.calls[1][1];
+    expect(secondContext).toMatchObject({ episodeIndex: 1, episodeName: "第 2 集", resumeTime: 0 });
+    expect(await firstContext.onEnded()).toBe(false);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+
+    const resolvesAtLastEpisode = resolvePlayback.mock.calls.length;
+    expect(await secondContext.onEnded()).toBe(false);
+    await settle(8);
+    expect(resolvePlayback).toHaveBeenCalledTimes(resolvesAtLastEpisode);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+    cleanup();
+    expect(client.dispose).toHaveBeenCalled();
+  });
+
+  it("切线无法匹配同集时提示手动选择，禁止按数组位置错集", async () => {
+    const onPlay = vi.fn(async (_stream: any, _context: any) => undefined);
+    const resolvePlayback = vi.fn(async (_code: string, params: any) => ({
+      streams: [{
+        url: "https://media.example/" + params.episodeId + ".mp4?token=secret",
+        format: "progressive",
+        label: "1080P",
+        height: 1080,
+      }],
+    }));
+    const client = makeClient({
+      probe: vi.fn(async () => ({
+        meta: { id: "nomatch", name: "错集防护插件", version: "1.0.0", protocol: 1 },
+        capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+      })),
+      search: vi.fn(async () => ({ items: [{ id: "m1", title: "错集防护剧" }], next: null })),
+      getDetail: vi.fn(async () => ({
+        id: "m1",
+        title: "错集防护详情",
+        playlists: [
+          {
+            id: "line-a",
+            label: "主线路",
+            episodes: [
+              { id: "a1", index: 1, title: "第 1 集" },
+              { id: "a2", index: 2, title: "第 2 集" },
+            ],
+          },
+          {
+            id: "line-b",
+            label: "花絮线路",
+            episodes: [
+              { id: "c1", index: 1, title: "幕后花絮" },
+              { id: "c2", index: 2, title: "导演访谈" },
+            ],
+          },
+        ],
+      })),
+      resolvePlayback,
+    });
+    const code = "export const meta = { id: 'nomatch', name: '错集防护插件', version: '1.0.0' };";
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "nomatch-install", name: "错集防护插件" })] };
+      if (path === "/api/hpp/nomatch-install") return { code };
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, {
+      h: fakeH,
+      apiRequest,
+      onPlay,
+      createClient: async () => client,
+    });
+    await settle();
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(12);
+    const searchInput = byField(root, "search");
+    searchInput.value = "错集";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    oneByAction(root, "detail").dispatchEvent(new Event("click"));
+    await settle(8);
+    byAction(root, "episode")[0].dispatchEvent(new Event("click"));
+    await settle(12);
+
+    expect(onPlay).toHaveBeenCalledTimes(1);
+    expect(resolvePlayback).toHaveBeenCalledTimes(1);
+    const firstContext = onPlay.mock.calls[0][1];
+    expect(await firstContext.onSelectLine(1, 45.5)).toBe(false);
+    await settle(8);
+    expect(resolvePlayback).toHaveBeenCalledTimes(1);
+    expect(onPlay).toHaveBeenCalledTimes(1);
+    expect(byRole(root, "detail-status").textContent).toContain("手动选择分集");
+    expect(byAction(root, "line")[1].className).toContain("is-selected");
+    expect(byAction(root, "episode").map((node) => node.textContent)).toEqual(["幕后花絮", "导演访谈"]);
+    expect(root.textContent).not.toContain("media.example");
+    expect(await firstContext.onSelectStream(0, 10)).toBe(false);
+
+    byAction(root, "episode")[1].dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(resolvePlayback).toHaveBeenLastCalledWith(
+      code,
+      { mediaId: "m1", episodeId: "c2", playlistId: "line-b" },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(onPlay).toHaveBeenCalledTimes(1);
+    oneByAction(root, "stream").dispatchEvent(new Event("click"));
+    await settle(12);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+    expect(onPlay.mock.calls[1][1]).toMatchObject({
+      lineIndex: 1,
+      episodeIndex: 1,
+      episodeName: "导演访谈",
+      resumeTime: 0,
+    });
     cleanup();
     expect(client.dispose).toHaveBeenCalled();
   });
