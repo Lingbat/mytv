@@ -18,6 +18,7 @@ import { adminUsersRoutes } from "./routes/admin-users";
 import { adminIntegrationsRoutes } from "./routes/admin-integrations";
 import { subscriptionsRoutes } from "./routes/subscriptions";
 import { sourcesRoutes } from "./routes/sources";
+import { v1SourcesRoutes } from "./routes/v1-sources";
 import { liveRoutes } from "./routes/live";
 import { playbackRoutes } from "./routes/playback";
 import { proxyRoutes } from "./routes/proxy";
@@ -41,6 +42,7 @@ const API_ROUTES: RouteHandler[] = [
   vodDiagnostics,
   vodAdminRoutes,
   sourcesRoutes,
+  v1SourcesRoutes,
   liveRoutes,
   vodRoutes,
   vodMetaRoutes,

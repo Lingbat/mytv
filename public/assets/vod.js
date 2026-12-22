@@ -1,3 +1,5 @@
+import {createAggregateView} from './aggregate-view.js';
+import {FAVORITE_SOURCES} from './aggregate-settings.js';
 import {createVodPicker,createCategoryPicker} from './vod-picker.js';
 import {createStepHistory} from './navigation.js';
 import {enhancePlayer} from './player.js';
@@ -2967,7 +2969,63 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   const note=text=>h('p',{class:'vnote',role:'status'},text);
   const search=h('input',{type:'search',placeholder:'搜索片名、剧名',maxlength:50,'aria-label':'搜索片名'});
   let scope='',category='';
-  const picker=createVodPicker(h,api,changeSource);
+  let aggregateMode='',candidateKey='',candidateSerial=0;
+  const candidateSets=new Map();
+  function otherSources(){
+    const entries=candidateSets.get(candidateKey);
+    return entries?button('切换来源 · '+entries.length,()=>chooseCandidate(entries),'',{vodAction:'switchCandidate'}):null;
+  }
+  function invalidateCandidates(){
+    candidateSets.clear();candidateKey='';
+    if(dialog?.classList?.contains('aggregate-choice')){dialog.close();dialog.remove();dialog=null;}
+  }
+  const aggregate=createAggregateView({uid,h,api,poster,open:openCandidate,choose:chooseCandidate,
+    advance:n=>go('搜索',0,n)});
+  const picker=createVodPicker(h,api,changeSource,{uid,onSettingsChange(){
+    aggregate.stop(true);invalidateCandidates();
+    if(closed||privateView?.isActive()||scope||catalog.active||inDetail||active!=='搜索'){
+      if(!closed&&!privateView?.isActive())paintNav();
+      return;
+    }
+    ++seq;
+    body.replaceChildren(note('搜索范围已更新，请重新搜索。'),button('重新搜索',()=>go('搜索')));
+  }});
+  function chooseCandidate(entries){
+    if(privateView?.isActive()||closed)return;
+    const close=()=>{dialog?.close();dialog?.remove();dialog=null;};
+    dialog=h('dialog',{class:'vpick aggregate-choice','aria-label':'选择播放来源',
+      on:{cancel:e=>{e.preventDefault();close()}}},
+      h('h2',{},entries[0].item.name),note('以下为同名、同年、同类型候选，请确认来源。不会自动合并收藏。'),
+      entries.map(entry=>button([h('strong',{},entry.source.name),
+        h('span',{},[entry.item.name,entry.item.year,entry.item.note].filter(Boolean).join(' · '))],
+        ()=>{close();openCandidate(entry,entries)},'aggregate-choice-row')),button('取消',close));
+    root.append(dialog);dialog.showModal();
+  }
+  function openCandidate({source,item},entries=null){
+    if(closed||privateView?.isActive())return;
+    aggregate.stop();
+    let key='';
+    if(entries){
+      key='set-'+(++candidateSerial);
+      candidateSets.set(key,entries);
+      if(candidateSets.size>12)candidateSets.delete(candidateSets.keys().next().value);
+    }
+    picker.restoreSelection(source.id);
+    if(source.kind==='hpp'){
+      return changeSource(source.id,null,false,{pluginId:source.id.slice(4),itemId:item.id,name:item.name,query,page,key});
+    }
+    interruptRestore();stepHistory.replace();
+    candidateKey=key;
+    if(catalog.active){
+      catalog.active=false;catalogSource='';catalog.choose('');catalog.update();
+      body.hidden=false;
+      if(peopleView.elements?.entry)peopleView.elements.entry.hidden=false;
+    }
+    scope=source.id;category='';aggregateMode='';paintNav();
+    const pending=detail(item,false,window.scrollY,null,new Set(),item.id);
+    stepHistory.push();
+    return pending;
+  }
   catalog.setPlugins=picker.setPlugins;
   catalog.setQuery=value=>{if(catalog.active&&!privateView?.isActive())search.value=value;};
   let listingController=new AbortController();
@@ -3003,7 +3061,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       time:Number.isFinite(detailContext.time)?Math.max(0,detailContext.time):0,
     }:null;
     return {
-      version:1,view,active,sub,page,query:catalog.active?(plugin?.query||''):query,scope,category,
+      version:1,view,active,sub,page,aggregateMode,candidateKey,query:catalog.active?(plugin?.query||''):query,scope,category,
       filter:snapshotFilter(filter),rankKey,followView,group,sort,
       catalogActive:Boolean(catalog.active),catalogSource,plugin,detail,
       scrollY:scrollSnapshot(),focus:activeFocusSnapshot(),
@@ -3068,11 +3126,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     }catch{}
     return false;
   }
-  function changeSource(next,libraryRecord=null,resume=false){
+  function changeSource(next,libraryRecord=null,resume=false,candidate=null){
     if(privateView?.isActive())return Promise.resolve();
     const target=text(next)?next:'';
     interruptRestore();
     stepHistory?.replace();
+    aggregate.stop();
+    candidateKey=candidate?.key||'';
+    aggregateMode=target===FAVORITE_SOURCES?target:'';
     listingController.abort();
     listingController=new AbortController();
     if(catalog.active || target.startsWith('hpp:')){
@@ -3084,16 +3145,19 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       if(peopleView.elements?.entry)peopleView.elements.entry.hidden=catalog.active;
       catalog.update?.();
       const pluginId=catalog.active?target.slice(4):'';
-      if(!libraryRecord)catalog.choose?.(pluginId);
+      if(!libraryRecord&&!candidate)catalog.choose?.(pluginId);
       if(catalog.active){
-        nav.replaceChildren(button('返回',()=>catalog.back()),button('全部片源',()=>selectAllSources(),'',{vodAction:'allSources'}),privateView.bar);
+        paintNav();
         stepHistory?.push();
-        if(libraryRecord){
+        if(libraryRecord||candidate){
           const selected=catalogSource;
           const open=async()=>{
             await catalog.ready;
             if(closed||privateView?.isActive()||catalogSource!==selected)return;
-            await catalog.openRecord?.(libraryRecord,{resume,pluginId});
+            if(candidate){
+              search.value=candidate.query;
+              await catalog.openAggregateResult?.(candidate);
+            }else await catalog.openRecord?.(libraryRecord,{resume,pluginId});
             if(catalogSource===selected)syncCurrentSnapshot();
           };
           return open();
@@ -3101,7 +3165,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         return Promise.resolve();
       }
     }
-    scope=target;category='';catalogSource='';memory.clear();
+    scope=aggregateMode?'':target;category='';catalogSource='';memory.clear();
     const pending=go(search.value.trim()?'搜索':'推荐',0,1,{}, {record:false});
     stepHistory?.push();
     return pending;
@@ -3113,7 +3177,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     return changeSource('');
   }
   function resetScope(){
-    scope='';category='';catalogSource='';memory.clear();
+    aggregateMode='';scope='';category='';catalogSource='';memory.clear();
     if(typeof picker.restoreSelection==='function')picker.restoreSelection('');
     else picker.reset();
   }
@@ -3156,6 +3220,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     api,
     normalNodes:[form,recent,picker.element,body,peopleView.elements?.entry,peopleView.elements?.panel].filter(Boolean),
     onEnterPrivate:()=>{
+      aggregate.stop(true);invalidateCandidates();
+      if(dialog){dialog.close();dialog.remove();dialog=null;}
+      picker.closeOverlay?.();
+      if(!scope&&active==='搜索'){query=search.value='';active='推荐';page=1;}
       interruptRestore();
       stepHistory?.reset();
       if(catalog.active){
@@ -3232,6 +3300,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     return null;
   }
   function stop({keepalive=false,keepPlayer=false}={}){
+    aggregate.stop();
     ++playing;cleanupPlayback?.();cleanupPlayback=null;
     if(!keepPlayer){detachPlayer?.();detachPlayer=null}
     changeEpisode=null;
@@ -3252,6 +3321,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       interruptRestore();
       stepHistory?.replace();
     }
+    candidateKey='';
     if(options.scope!==undefined)scope=options.scope;
     if(options.category!==undefined)category=options.category;
     if(scope && tab==='推荐')tab='片源首页';
@@ -3604,12 +3674,13 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     }
     nav.classList.remove('is-private');
     if(catalog.active){
-      nav.replaceChildren(button('返回',()=>catalog.back()),button('全部片源',()=>selectAllSources(),'',{vodAction:'allSources'}),privateView?.bar);
+      nav.replaceChildren(...[button('返回',()=>catalog.back()),otherSources(),button('全部来源',()=>selectAllSources(),'',{vodAction:'allSources'}),privateView?.bar].filter(Boolean));
       return;
     }
     if(scope){
       const items=[button('片源首页',()=>go('片源首页',0,1,{}, {category:''}),active==='片源首页'?'selected':'',{vodTab:'片源首页'}),
-        button('返回',()=>catalog.back()),button('全部片源',()=>selectAllSources(),'',{vodAction:'allSources'})];
+        button('返回',()=>catalog.back()),button('全部来源',()=>selectAllSources(),'',{vodAction:'allSources'})];
+      if(candidateSets.has(candidateKey))items.splice(1,0,otherSources());
       if(privateView?.bar)items.push(privateView.bar);
       nav.replaceChildren(...items);
       return;
@@ -3649,6 +3720,15 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       });
     }
     body.replaceChildren();
+    if(active==='搜索'&&query){
+      const slot=box('vsection aggregate-search');
+      body.append(slot);
+      return aggregate.show(slot,{query,page,mode:aggregateMode,restore:restoringNavigation});
+    }
+    if(aggregateMode&&active==='推荐'){
+      body.append(note('使用顶部搜索框查找常用来源中的影片。可在「管理搜索范围」中设置常用来源。'));
+      return Promise.resolve();
+    }
     if(active==='追剧'){followCenter(id);return Promise.resolve()}
     if(active==='收藏'){library();return Promise.resolve()}
     if(active==='历史'){body.append(historySection(Infinity));return Promise.resolve()}
@@ -3703,6 +3783,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       const nextScope=text(snapshot.scope)?snapshot.scope.slice(0,160):'';
       const nextCategory=text(snapshot.category)?snapshot.category.slice(0,160):'';
       active=nextActive;sub=nextSub;page=nextPage;query=nextQuery;
+      candidateKey=candidateSets.has(snapshot.candidateKey)?snapshot.candidateKey:'';
+      aggregateMode=snapshot.aggregateMode===FAVORITE_SOURCES?FAVORITE_SOURCES:'';
       scope=nextScope;category=nextCategory;
       filter=snapshotFilter(snapshot.filter);
       rankKey=['hitsDay','hits','rating','updated','hitsWeek','hitsMonth'].includes(snapshot.rankKey)?snapshot.rankKey:'hits';
@@ -3735,7 +3817,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       catalog.active=false;catalogSource='';
       body.hidden=false;
       if(peopleView.elements?.entry)peopleView.elements.entry.hidden=false;
-      if(typeof picker.restoreSelection==='function')picker.restoreSelection(scope);
+      if(typeof picker.restoreSelection==='function')picker.restoreSelection(scope||aggregateMode);
       else if(!scope)picker.reset();
       catalog.update?.();
       if(wasCatalog&&typeof catalog.choose==='function')catalog.choose('');
@@ -4421,12 +4503,12 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   };
   const unsubscribe=sync.subscribe(kinds=>{
     if(privateView?.isActive())return;
-    if(!inDetail&&!batch&&!dialog&&[H,F,G].some(k=>kinds.has(k)))render();
+    if(active!=='搜索'&&!inDetail&&!batch&&!dialog&&[H,F,G].some(k=>kinds.has(k)))render();
   });
   const visibility=()=>{if(document.hidden)onHide()};
   document.addEventListener('visibilitychange',visibility);
   window.addEventListener('mytv:save',onHide);
   window.addEventListener('pagehide',onPageHide);
   render();
-  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);window.removeEventListener('pagehide',onPageHide);unsubscribe();closed=true;interruptRestore();if(!catalog.steps)stepHistory?.destroy();listingController.abort();privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush()};
+  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);window.removeEventListener('pagehide',onPageHide);unsubscribe();closed=true;aggregate.stop(true);interruptRestore();if(!catalog.steps)stepHistory?.destroy();listingController.abort();privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush()};
 }

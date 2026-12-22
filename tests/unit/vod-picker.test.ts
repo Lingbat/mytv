@@ -315,6 +315,20 @@ describe("独立片源选择器", () => {
     picker.destroy();
   });
 
+  it("无 options 时保持旧结构，并允许 restoreSelection 识别 @favorites", async () => {
+    const picker = createVodPicker(fakeH, vi.fn(async () => ({
+      sources: [{ id: "iq", name: "爱奇资源", builtin: true }],
+    })), vi.fn());
+    const select = firstByTag(picker.element, "SELECT");
+    await settle();
+
+    expect(picker.restoreSelection("@favorites")).toBe(true);
+    expect(select.value).toBe("@favorites");
+    picker.reset();
+    expect(optionValues(select)).toEqual(["", "iq"]);
+    picker.destroy();
+  });
+
   it("restoreSelection 在 destroy 后不生效", async () => {
     const picker = createVodPicker(fakeH, vi.fn(async () => ({ sources: [] })), vi.fn());
     await settle();

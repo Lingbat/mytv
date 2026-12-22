@@ -1936,13 +1936,13 @@ describe("VOD step navigation", () => {
     const categoryAfterRestore = findAll(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "选择片源分类")[0];
     expect(findAll(categoryAfterRestore, node => node.tagName === "OPTION" && node.selected).map(node => node.value)).toContain("movie");
 
-    const allSources = findButton(root, "全部片源");
+    const allSources = findButton(root, "全部来源");
     expect(allSources).toBeTruthy();
     allSources!.dispatchEvent(new Event("click"));
     await flush(50);
     expect(history.index).toBe(5);
     expect(sourceSelect.value).toBe("");
-    expect(findButton(root, "全部片源")).toBeUndefined();
+    expect(findButton(root, "全部来源")).toBeUndefined();
 
     win.history.back();
     await flush(50);
@@ -2029,7 +2029,7 @@ describe("VOD step navigation", () => {
     expect(catalog.restorePlugin).toHaveBeenCalledTimes(2);
     expect(findAll(root, node => node.tagName === "BUTTON" && node.textContent === "插件 A ▾").length).toBeGreaterThan(0);
     expect(nativeSource.value).toBe("hpp:alpha");
-    expect(findButton(root, "全部片源")).toBeTruthy();
+    expect(findButton(root, "全部来源")).toBeTruthy();
 
     for (const entry of history.entries.slice(1)) {
       const serialized = JSON.stringify(entry.state);

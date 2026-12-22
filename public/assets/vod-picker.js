@@ -1,3 +1,15 @@
+import {getAggregateHealth} from './aggregate-engine.js';
+import {
+  FAVORITE_SOURCES,
+  aggregateConsentForSource,
+  aggregateConsentMatches,
+  loadAggregateSettings,
+  normalizeAggregatePriority,
+  saveAggregateSettings,
+  revokeAggregateSettings, selectAggregateSources,
+  subscribeAggregateSettings,
+} from './aggregate-settings.js';
+
 /* --------------------------------------------------------------------------
  * VOD pickers.
  *
@@ -92,9 +104,10 @@ function normalizeCategories(categories) {
  * @param {(tag: string, attrs?: Record<string, unknown> | null, ...children: unknown[]) => any} h
  * @param {(path: string, options?: Record<string, unknown>) => Promise<any>} api
  * @param {(id: string) => void} [onChange]
- * @returns {{element: any, reset: () => void, closeOverlay: () => boolean, destroy: () => void, setPlugins: (list: any, retryLoad?: () => void) => void}}
+ * @param {{uid?: string | number, onSettingsChange?: () => void}} [options]
+ * @returns {{element: any, reset: () => void, closeOverlay: () => boolean, destroy: () => void, setPlugins: (list: any, retryLoad?: () => void) => void, restoreSelection: (id: string) => boolean}}
  */
-export function createVodPicker(h, api, onChange) {
+export function createVodPicker(h, api, onChange, options = {}) {
   let destroyed = false;
   let loading = false;
   let loadSequence = 0;
@@ -102,7 +115,15 @@ export function createVodPicker(h, api, onChange) {
   let pendingSelection = '', rowsResolved = false;
   let rows = [];
   let known = new Set();
-  const popoverId = 'vod-source-info-' + (++pickerSequence);
+  const pickerId = ++pickerSequence;
+  const popoverId = 'vod-source-info-' + pickerId;
+  const settingsOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const uid = typeof settingsOptions.uid === 'string' || (typeof settingsOptions.uid === 'number' && Number.isFinite(settingsOptions.uid))
+    ? String(settingsOptions.uid).trim()
+    : '';
+  const onSettingsChange = typeof settingsOptions.onSettingsChange === 'function' ? settingsOptions.onSettingsChange : null;
+  const hasSettings = Boolean(uid);
+  const allSourcesLabel = hasSettings ? '全部来源' : '全部片源';
 
   const status = h('span', {
     class: 'vod-picker-status',
@@ -120,15 +141,25 @@ export function createVodPicker(h, api, onChange) {
     class: 'vod-picker-select',
     'aria-label': '选择点播片源',
     on: { change: handleSelection },
-  }, h('option', { value: ALL_SOURCES, selected: true }, '全部片源'));
+  },
+    h('option', { value: ALL_SOURCES, selected: true }, allSourcesLabel),
+    ...(hasSettings ? [h('option', { value: FAVORITE_SOURCES }, '我的常用来源')] : []));
+  const manageButton = hasSettings ? h('button', {
+    type: 'button',
+    class: 'vod-picker-manage',
+    'aria-haspopup': 'dialog',
+    'aria-expanded': 'false',
+    on: { click: () => openSettings() },
+  }, '管理搜索范围') : null;
 
   const element = h('div', {
     class: 'vod-picker vod-source-picker',
     dataset: { state: 'loading' },
   },
-    h('label', { class: 'vod-picker-field' },
-      h('span', { class: 'vod-picker-label' }, '片源'),
-      select),
+    h('div', { class: 'vod-picker-field' },
+      h('span', { class: 'vod-picker-label' }, hasSettings ? '来源' : '片源'),
+      select,
+      ...(manageButton ? [manageButton] : [])),
     status,
     retry);
 
@@ -137,6 +168,8 @@ export function createVodPicker(h, api, onChange) {
   let currentEntry = null, chooseButtons = [], infoButtons = [];
   let activeInfo = null, pinnedInfoKey = '';
   let outsideDocument = null, resizeView = null;
+  let settingsPanel = null, settingsDraft = null;
+  let unsubscribeSettings = null;
 
   function focusNode(node) {
     if (node && typeof node.focus === 'function') node.focus();
@@ -148,11 +181,13 @@ export function createVodPicker(h, api, onChange) {
     if (!Array.isArray(list)) return result;
     for (const raw of list) {
       if (!raw || typeof raw !== 'object') continue;
-      const rawId = raw.id === null || raw.id === undefined ? '' : String(raw.id);
-      if (!rawId.trim() || seen.has(rawId)) continue;
-      seen.add(rawId);
+      const rawId = raw.id === null || raw.id === undefined ? '' : String(raw.id).trim();
+      if (!rawId || rawId === 'hpp:') continue;
+      const id = rawId.startsWith('hpp:') ? rawId : 'hpp:' + rawId;
+      if (seen.has(id)) continue;
+      seen.add(id);
       result.push({
-        id: 'hpp:' + rawId,
+        id,
         name: cleanLabel(raw.name, rawId),
         pluginId: cleanText(raw.pluginId, 120),
         version: cleanText(raw.version, 80),
@@ -163,8 +198,15 @@ export function createVodPicker(h, api, onChange) {
     return result;
   }
 
+  function showFavoritesEntry() {
+    return hasSettings || selected === FAVORITE_SOURCES;
+  }
+
   function buildEntries() {
-    const list = [{ key: 'all', id: ALL_SOURCES, name: '全部片源', kind: 'all' }];
+    const list = [{ key: 'all', id: ALL_SOURCES, name: allSourcesLabel, kind: 'all' }];
+    if (showFavoritesEntry()) {
+      list.push({ key: 'favorites', id: FAVORITE_SOURCES, name: '我的常用来源', kind: 'favorites' });
+    }
     for (const group of SOURCE_GROUPS) {
       for (const row of rows.filter(item => item.builtin === group.builtin)) {
         list.push({
@@ -192,7 +234,19 @@ export function createVodPicker(h, api, onChange) {
   function entryMetadata(entry) {
     const details = [];
     if (entry.kind === 'all') {
-      return { summary: '聚合普通片源，不调用插件', details };
+      return {
+        summary: hasSettings ? '按搜索范围设置聚合已启用的来源' : '聚合普通片源，不调用插件',
+        details,
+      };
+    }
+    if (entry.kind === 'favorites') {
+      return { summary: '聚合标记为常用的来源', details };
+    }
+    const kind=entry.kind==='source'?'vod':'hpp';
+    const health=getAggregateHealth()[kind+':'+entry.id];
+    if(health){
+      details.push(['本页搜索',health.successes+' / '+health.attempts+' 次成功']);
+      if(health.successes)details.push(['平均耗时',Math.round(health.totalSuccessLatencyMs/health.successes)+' ms']);
     }
     if (entry.kind === 'source') {
       if (entry.row.adapter) details.push(['适配器', entry.row.adapter]);
@@ -349,6 +403,10 @@ export function createVodPicker(h, api, onChange) {
 
   function closeOverlay() {
     if (destroyed) return false;
+    if (settingsPanel && !settingsPanel.hidden) {
+      closeSettings();
+      return true;
+    }
     const menuOpen = Boolean(menu && !menu.hidden);
     const infoOpen = Boolean(popover && !popover.hidden);
     if (!menuOpen && !infoOpen) return false;
@@ -364,7 +422,7 @@ export function createVodPicker(h, api, onChange) {
     if (destroyed || !entry) return;
     toggle(false);
     focusNode(trigger);
-    if (selected === entry.id && entry.kind !== 'plugin') return;
+    if (selected === entry.id && entry.kind !== 'plugin' && entry.kind !== 'favorites') return;
     pendingSelection = '';
     selected = entry.id;
     select.value = entry.id;
@@ -408,14 +466,20 @@ export function createVodPicker(h, api, onChange) {
       hidden: true,
     });
     field.replaceWith(h('div', { class: 'vod-picker-field' },
-      h('span', { class: 'vod-picker-label' }, '片源'),
+      h('span', { class: 'vod-picker-label' }, hasSettings ? '来源' : '片源'),
       trigger,
       currentInfoButton,
+      ...(manageButton ? [manageButton] : []),
       menu,
       popover));
 
     element.addEventListener('keydown', event => {
       if (event.key === 'Escape') {
+        if (settingsPanel && !settingsPanel.hidden) {
+          event.preventDefault();
+          closeSettings();
+          return;
+        }
         const menuOpen = menu && !menu.hidden;
         if (activeInfo || menuOpen) {
           event.preventDefault();
@@ -427,6 +491,7 @@ export function createVodPicker(h, api, onChange) {
         }
         return;
       }
+      if(settingsPanel && !settingsPanel.hidden)return;
       const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
       if (!step) return;
       event.preventDefault();
@@ -465,7 +530,7 @@ export function createVodPicker(h, api, onChange) {
     const entries = buildEntries();
     const byId = new Map(entries.map(entry => [entry.id, entry]));
     currentEntry = byId.get(selected) || null;
-    trigger.textContent = (currentEntry ? currentEntry.name : cleanLabel(selected, '全部片源')) + ' ▾';
+    trigger.textContent = (currentEntry ? currentEntry.name : cleanLabel(selected, allSourcesLabel)) + ' ▾';
 
     if (currentEntry) {
       currentInfoButton.hidden = false;
@@ -521,23 +586,322 @@ export function createVodPicker(h, api, onChange) {
     }
 
     nodes.push(optionFor(entries[0]));
+    const favoriteEntry = entries.find(entry => entry.kind === 'favorites');
+    if (favoriteEntry) nodes.push(optionFor(favoriteEntry));
     for (const group of SOURCE_GROUPS) {
       const list = entries.filter(entry => entry.kind === 'source' && entry.row.builtin === group.builtin);
       if (list.length) nodes.push(h('strong', {}, group.label));
       for (const entry of list) nodes.push(optionFor(entry));
     }
     const pluginEntries = entries.filter(entry => entry.kind === 'plugin');
-    if (pluginEntries.length) nodes.push(h('strong', {}, 'HPP 插件'));
+    if (pluginEntries.length) nodes.push(h('strong', {}, hasSettings?'扩展来源':'HPP 插件'));
     for (const entry of pluginEntries) nodes.push(optionFor(entry));
     if (reload) nodes.push(h('button', { type: 'button', class: 'vod-picker-retry', on: { click: reload } }, '插件列表加载失败，重试'));
     menu.replaceChildren(...nodes);
     syncInfoButtons();
   }
 
+  function currentSettingsSources() {
+    const sources = rows.map(row => ({ id: row.id, kind: 'vod', name: row.name }));
+    for (const plugin of plugins) {
+      sources.push({
+        id: plugin.id,
+        kind: 'hpp',
+        name: plugin.name,
+        pluginId: plugin.pluginId,
+        version: plugin.version,
+        apiHost: plugin.apiHost,
+        mediaHost: plugin.mediaHost,
+      });
+    }
+    return sources;
+  }
+
+  function buildSettingsDraft() {
+    const config = loadAggregateSettings(uid);
+    const draft = new Map();
+    for (const source of currentSettingsSources()) {
+      const stored = config.sources[source.id] || null;
+      if (source.kind === 'vod') {
+        draft.set(source.id, {
+          favorite: Boolean(stored && stored.favorite === true),
+          aggregateEnabled: stored && typeof stored.aggregateEnabled === 'boolean'
+            ? stored.aggregateEnabled
+            : true,
+          priority: normalizeAggregatePriority(stored && stored.priority),
+          consent: false,
+          staleConsent: false,
+        });
+      } else {
+        const consentValid = Boolean(stored && aggregateConsentMatches(stored.consent, source));
+        draft.set(source.id, {
+          favorite: Boolean(stored && stored.favorite === true),
+          aggregateEnabled: Boolean(stored && stored.aggregateEnabled === true),
+          priority: normalizeAggregatePriority(stored && stored.priority),
+          consent: consentValid,
+          staleConsent: Boolean(stored?.expired || (stored?.consent && !consentValid)),
+        });
+      }
+    }
+    return draft;
+  }
+
+  function checkboxControl(source, field, labelText, checked, onChange) {
+    const input = h('input', {
+      type: 'checkbox',
+      dataset: { aggregateSource: source.id, aggregateField: field },
+      on: { change: onChange },
+    });
+    input.checked = Boolean(checked);
+    return {
+      input,
+      label: h('label', { class: 'aggregate-settings-check' }, input, h('span', {}, labelText)),
+    };
+  }
+
+  function renderSettingsRow(source) {
+    const state = settingsDraft && settingsDraft.get(source.id);
+    if (!state) return h('div', { class: 'aggregate-settings-row', hidden: true });
+    const favoriteControl = checkboxControl(source, 'favorite', '设为常用', state.favorite, () => {
+      state.favorite = favoriteControl.input.checked === true;
+    });
+    const aggregateControl = checkboxControl(source, 'aggregateEnabled', '参与聚合', state.aggregateEnabled, () => {
+      state.aggregateEnabled = aggregateControl.input.checked === true;
+    });
+    const priorityInput = h('input', {
+      class: 'aggregate-settings-priority-input',
+      type: 'number',
+      step: '1',
+      inputmode: 'numeric',
+      'aria-label': source.name + ' 优先级',
+      dataset: { aggregateSource: source.id, aggregateField: 'priority' },
+      on: {
+        input: () => {
+          const number = Number(priorityInput.value);
+          state.priority = normalizeAggregatePriority(Number.isFinite(number) ? number : 0);
+        },
+        change: () => {
+          const number = Number(priorityInput.value);
+          state.priority = normalizeAggregatePriority(Number.isFinite(number) ? number : 0);
+        },
+      },
+    });
+    priorityInput.value = String(state.priority);
+
+    const metaParts = [];
+    if (source.kind === 'hpp') {
+      if (source.pluginId) metaParts.push('插件 ID：' + source.pluginId);
+      if (source.version) metaParts.push('版本：' + source.version);
+      if (source.apiHost) metaParts.push('API 主机：' + source.apiHost);
+      if (source.mediaHost) metaParts.push('媒体主机：' + source.mediaHost);
+    }
+    const sourceHead = h('div', { class: 'aggregate-settings-source' },
+      h('strong', {}, source.name),
+      h('span', { class: 'aggregate-settings-id' },
+        (source.kind === 'hpp' ? 'HPP 插件' : '普通片源') + ' · ' + source.id));
+    if (metaParts.length) {
+      sourceHead.append(h('p', { class: 'aggregate-settings-meta' }, metaParts.join(' · ')));
+    }
+
+    const controls = h('div', { class: 'aggregate-settings-controls' },
+      favoriteControl.label,
+      aggregateControl.label,
+      h('label', { class: 'aggregate-settings-priority' },
+        h('span', {}, '优先级'),
+        priorityInput));
+    const rowChildren = [sourceHead, controls];
+
+    if (source.kind === 'hpp') {
+      const consent = checkboxControl(source, 'consent', '', state.consent, () => {
+        state.consent = consent.input.checked === true;
+        if (!state.consent) {
+          state.aggregateEnabled = false;
+          state.favorite = false;
+          favoriteControl.input.checked = false;
+          aggregateControl.input.checked = false;
+        } else {
+          state.staleConsent = false;
+        }
+      });
+      const consentWrapper = h('div', { class: 'aggregate-settings-consent-row' },
+        h('label', { class: 'aggregate-settings-consent' },
+          consent.input,
+          h('span', {}, '我已知晓：第三方插件将收到搜索词，并同意按当前安装 ID、版本和主机发送查询。')));
+      if (state.staleConsent) {
+        consentWrapper.append(h('p', { class: 'aggregate-settings-warning' },
+          '插件版本或主机已变化，原授权已失效，需要重新勾选并保存。'));
+      }
+      const revoke = h('button', {
+        type: 'button',
+        class: 'aggregate-settings-revoke',
+        dataset: { aggregateSource: source.id, aggregateAction: 'revoke' },
+        on: {
+          click: () => {
+            if(revokeAggregateSettings(uid,source.id))return;
+            state.consent = false;
+            state.aggregateEnabled = false;
+            state.staleConsent = false;
+            consent.input.checked = false;
+            aggregateControl.input.checked = false;
+            consentWrapper.replaceChildren(
+              h('label', { class: 'aggregate-settings-consent' },
+                consent.input,
+                h('span', {}, '我已知晓：第三方插件将收到搜索词，并同意按当前安装 ID、版本和主机发送查询。')));
+          },
+        },
+      }, '撤销授权');
+      consentWrapper.append(revoke);
+      rowChildren.push(consentWrapper);
+    }
+
+    return h('div', {
+      class: 'aggregate-settings-row' + (source.kind === 'hpp' ? ' is-hpp' : ''),
+      dataset: { aggregateSource: source.id },
+    }, ...rowChildren);
+  }
+
+  function ensureSettingsPanel() {
+    if (settingsPanel) return settingsPanel;
+    settingsPanel = h('div', {
+      class: 'vod-aggregate-settings',
+      id: 'vod-aggregate-settings-' + pickerId,
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'vod-aggregate-settings-title-' + pickerId,
+      tabindex: '-1',
+      hidden: true,
+      on: {
+        click: event => {
+          if (event && event.target === settingsPanel) closeSettings();
+        },
+        keydown: event => {
+          if(event?.key==='Tab'){
+            const nodes=Array.from(settingsPanel.querySelectorAll('button:not(:disabled),input:not(:disabled)'));
+            const first=nodes[0],last=nodes[nodes.length-1];
+            if(first && (event.target===settingsPanel || (event.shiftKey?event.target===first:event.target===last))){
+              event.preventDefault();
+              focusNode(event.shiftKey?last:first);
+            }
+          }
+          if (event && event.key === 'Escape') {
+            event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
+            closeSettings();
+          }
+        },
+      },
+    });
+    element.append(settingsPanel);
+    return settingsPanel;
+  }
+
+  function renderSettingsPanel() {
+    if (!settingsPanel || !settingsDraft) return;
+    const sources = currentSettingsSources();
+    const rowNodes = sources.map(source => renderSettingsRow(source));
+    const card = h('div', { class: 'aggregate-settings-card' },
+      h('div', { class: 'aggregate-settings-head' },
+        h('div', {},
+          h('h3', { id: 'vod-aggregate-settings-title-' + pickerId }, '管理搜索范围'),
+          h('p', {}, '选择“全部来源”和“我的常用来源”使用的片源。常用与参与聚合互不影响。')),
+        h('button', {
+          type: 'button',
+          class: 'aggregate-settings-close',
+          'aria-label': '关闭搜索范围设置',
+          on: { click: () => closeSettings() },
+        }, '×')),
+      rowNodes.length
+        ? h('div', { class: 'aggregate-settings-list' }, ...rowNodes)
+        : h('p', { class: 'aggregate-settings-empty' }, '暂无可管理的来源。'),
+      h('div', { class: 'aggregate-settings-foot' },
+        h('span', { class: 'aggregate-settings-note' }, '参与搜索需点击保存确认。撤销授权立即生效。'),
+        h('div', { class: 'aggregate-settings-actions' },
+          h('button', {
+            type: 'button',
+            class: 'aggregate-settings-cancel',
+            dataset: { aggregateAction: 'cancel' },
+            on: { click: () => closeSettings() },
+          }, '取消'),
+          h('button', {
+            type: 'button',
+            class: 'aggregate-settings-save',
+            dataset: { aggregateAction: 'save' },
+            on: { click: () => { saveSettingsFromPanel(); } },
+          }, '保存'))));
+    settingsPanel.replaceChildren(card);
+  }
+
+  function openSettings() {
+    if (destroyed || !hasSettings) return;
+    closeInfo();
+    closeMenu();
+    const panel = ensureSettingsPanel();
+    settingsDraft = buildSettingsDraft();
+    renderSettingsPanel();
+    panel.hidden = false;
+    if (manageButton) manageButton.setAttribute('aria-expanded', 'true');
+    focusNode(panel);
+  }
+
+  function closeSettings() {
+    if (!settingsPanel || settingsPanel.hidden) return false;
+    settingsPanel.hidden = true;
+    settingsDraft = null;
+    if (manageButton) {
+      manageButton.setAttribute('aria-expanded', 'false');
+      focusNode(manageButton);
+    }
+    return true;
+  }
+
+  function saveSettingsFromPanel() {
+    if (destroyed || !hasSettings || !settingsDraft) return false;
+    const existing = loadAggregateSettings(uid);
+    const nextSources = {};
+    for (const [id, record] of Object.entries(existing.sources)) {
+      nextSources[id] = { ...record };
+    }
+    for (const source of currentSettingsSources()) {
+      const state = settingsDraft.get(source.id);
+      if (!state) continue;
+      if (source.kind === 'vod') {
+        nextSources[source.id] = {
+          favorite: state.favorite === true,
+          aggregateEnabled: state.aggregateEnabled !== false,
+          priority: normalizeAggregatePriority(state.priority),
+        };
+      } else {
+        const consent = state.consent ? aggregateConsentForSource(source) : null;
+        if (!consent && (state.favorite || state.aggregateEnabled)) {
+          const warning=settingsPanel?.querySelector?.('.aggregate-settings-note');
+          if(warning)warning.textContent='请确认「'+source.name+'」接收搜索词，或取消该来源的常用及聚合选项。';
+          const target=Array.from(settingsPanel?.querySelectorAll?.('input[data-aggregate-field="consent"]')||[])
+            .find(n=>n.dataset.aggregateSource===source.id);
+          focusNode(target);
+          return false;
+        }
+        nextSources[source.id] = {
+          favorite: state.favorite === true,
+          aggregateEnabled: Boolean(consent) && state.aggregateEnabled === true,
+          priority: normalizeAggregatePriority(state.priority),
+          consent,
+        };
+      }
+    }
+    const changed = saveAggregateSettings(uid, {
+      version: 1,
+      sources: nextSources,
+    });
+    if (settingsPanel && !settingsPanel.hidden) closeSettings();
+    return changed;
+  }
+
   function setPlugins(list, retryLoad) {
     if (destroyed) return;
     reload = typeof retryLoad === 'function' ? retryLoad : null;
+    if(settingsPanel&&!settingsPanel.hidden)closeSettings();
     plugins = normalizePlugins(list);
+    if(hasSettings)selectAggregateSources(uid,currentSettingsSources(),'');
     enhance();
     draw();
   }
@@ -556,10 +920,18 @@ export function createVodPicker(h, api, onChange) {
   }
 
   function renderOptions() {
-    if (selected && !selected.startsWith('hpp:') && !known.has(selected)) selected = ALL_SOURCES;
+    if (selected && selected !== FAVORITE_SOURCES && !selected.startsWith('hpp:') && !known.has(selected)) {
+      selected = ALL_SOURCES;
+    }
     const options = [
-      h('option', { value: ALL_SOURCES, selected: selected === ALL_SOURCES }, '全部片源'),
+      h('option', { value: ALL_SOURCES, selected: selected === ALL_SOURCES }, allSourcesLabel),
     ];
+    if (showFavoritesEntry()) {
+      options.push(h('option', {
+        value: FAVORITE_SOURCES,
+        selected: selected === FAVORITE_SOURCES,
+      }, '我的常用来源'));
+    }
     for (const group of SOURCE_GROUPS) {
       const items = rows.filter(row => row.builtin === group.builtin);
       if (!items.length) continue;
@@ -577,7 +949,7 @@ export function createVodPicker(h, api, onChange) {
   function handleSelection() {
     if (destroyed) return;
     const raw = typeof select.value === 'string' ? select.value : ALL_SOURCES;
-    selected = raw === ALL_SOURCES || known.has(raw) ? raw : ALL_SOURCES;
+    selected = raw === ALL_SOURCES || raw === FAVORITE_SOURCES || known.has(raw) ? raw : ALL_SOURCES;
     if (select.value !== selected) select.value = selected;
     if (typeof onChange === 'function') onChange(selected);
   }
@@ -611,7 +983,7 @@ export function createVodPicker(h, api, onChange) {
       element.dataset.state = 'error';
       setBusy(false);
       retry.hidden = false;
-      showStatus('片源列表暂时无法加载，仍可使用全部片源。', true);
+      showStatus('片源列表暂时无法加载，仍可使用' + allSourcesLabel + '。', true);
     } finally {
       if (sequence === loadSequence) loading = false;
     }
@@ -621,6 +993,12 @@ export function createVodPicker(h, api, onChange) {
     if (destroyed) return false;
     const id = typeof value === 'string' ? value : '';
     if (id === 'hpp:') return false;
+    if (id === FAVORITE_SOURCES) {
+      pendingSelection = '';
+      selected = id;
+      renderOptions();
+      return true;
+    }
     if (id && !id.startsWith('hpp:') && !known.has(id)) {
       if (rowsResolved) return false;
       pendingSelection = id;
@@ -645,6 +1023,11 @@ export function createVodPicker(h, api, onChange) {
     destroyed = true;
     loading = false;
     loadSequence++;
+    if (unsubscribeSettings) {
+      unsubscribeSettings();
+      unsubscribeSettings = null;
+    }
+    if (settingsPanel) settingsPanel.hidden = true;
     if (outsideDocument) {
       outsideDocument.removeEventListener('pointerdown', handleOutsidePointer, true);
       outsideDocument = null;
@@ -661,6 +1044,7 @@ export function createVodPicker(h, api, onChange) {
       trigger.setAttribute('aria-expanded', 'false');
     }
     if (currentInfoButton) currentInfoButton.disabled = true;
+    if (manageButton) manageButton.disabled = true;
     select.disabled = true;
     select.setAttribute('aria-busy', 'false');
     retry.disabled = true;
@@ -670,6 +1054,16 @@ export function createVodPicker(h, api, onChange) {
   }
 
   void load();
+  if (hasSettings) {
+    unsubscribeSettings = subscribeAggregateSettings(uid, () => {
+      if (destroyed) return;
+      if (settingsPanel && !settingsPanel.hidden) closeSettings();
+      if (trigger) draw();
+      if (onSettingsChange) {
+        try { onSettingsChange(); } catch { /* The caller owns query cleanup. */ }
+      }
+    });
+  }
   return { element, reset, closeOverlay, destroy, setPlugins, restoreSelection };
 }
 

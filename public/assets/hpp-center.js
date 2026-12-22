@@ -1460,14 +1460,29 @@ function normalizePagedResult(raw, requestedPage, assetHosts) {
   const items = itemsRaw.filter((item) => typeof item === 'string' || isObject(item)).map((item) => {
     if (typeof item === 'string') {
       const name = textValue(item, 160) || '未命名结果';
-      return { id: '', name, note: '', cover: '', tags: [], credit: '', raw: item };
+      return {
+        id: '',
+        name,
+        pic: '',
+        year: '',
+        type: '',
+        note: '',
+        cover: '',
+        tags: [],
+        credit: '',
+        description: '',
+        raw: item,
+      };
     }
     const idValue = item.id ?? item.playId ?? item.vodId ?? item.videoId;
     const id = idValue === null || idValue === undefined ? '' : String(idValue).slice(0, 240);
     const name = textValue(item.name ?? item.title ?? item.videoName, 160) || '未命名结果';
+    const rawYear = Number(item.year);
+    const year = Number.isInteger(rawYear) && rawYear >= 1000 && rawYear <= 2999 ? String(rawYear) : '';
+    const type = textValue(item.type ?? item.mediaType, 40);
     const tags = normalizeTagList(item.tags, 5);
     const tagLine = tags.slice(0, 3).join(' · ');
-    const facts = [item.year, item.type, item.area, item.category, tagLine]
+    const facts = [year, type, item.area, item.category, tagLine]
       .map((part) => textValue(part, 40)).filter(Boolean);
     const note = facts.length
       ? facts.join(' · ')
@@ -1475,7 +1490,7 @@ function normalizePagedResult(raw, requestedPage, assetHosts) {
     const cover = safeHppImageUrl(item.cover ?? item.poster ?? item.pic ?? item.image ?? item.thumb, assetHosts);
     const credit = normalizeCredit(item);
     const description = textValue(item.description ?? item.desc ?? '', 260);
-    return { id, name, note, cover, tags, credit, description, raw: item };
+    return { id, name, pic: cover, year, type, note, cover, tags, credit, description, raw: item };
   });
 
   const pageRaw = meta.page ?? meta.currentPage ?? meta.current ?? requestedPage;
@@ -1508,6 +1523,225 @@ function normalizePagedResult(raw, requestedPage, assetHosts) {
     }
   }
   return { items, page, hasMore, nextCursor, total };
+}
+
+const HPP_INSTALL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MAX_HPP_SOURCE_PAGE = MAX_HPP_RESTORE_PAGE;
+
+function hppAdapterError(code, message) {
+  const error = new Error(message);
+  error.name = 'HppAdapterError';
+  error.code = code;
+  return error;
+}
+
+function abortError(signal) {
+  const reason = signal && signal.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error('HPP 操作已取消。');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal) {
+  if (signal && signal.aborted) throw abortError(signal);
+}
+
+function hppRequestOptions(signal) {
+  return signal ? { signal } : undefined;
+}
+
+function disposeHppClient(client) {
+  if (!client) return;
+  try {
+    if (typeof client.dispose === 'function') client.dispose();
+    else if (typeof client.terminate === 'function') client.terminate();
+  } catch { /* cleanup must not block the caller */ }
+}
+
+function isNonGeneralHppSource(value) {
+  if (!isObject(value)) return false;
+  if (value.mature === true || value.adult === true || value.private === true || value.restricted === true) {
+    return true;
+  }
+  const rating = typeof value.rating === 'string' ? value.rating.trim().toLowerCase() : '';
+  return rating === 'adult' || rating === 'mixed' || rating === 'restricted' || rating === 'private';
+}
+
+function validateAggregateSource(source) {
+  if (!isObject(source) || source.kind !== 'hpp') {
+    throw hppAdapterError('hpp_source_invalid', 'HPP 来源参数无效。');
+  }
+  if (source.aggregateEnabled !== true) {
+    throw hppAdapterError('hpp_aggregate_not_allowed', '该 HPP 来源未显式允许参与跨源聚合。');
+  }
+  if (isNonGeneralHppSource(source)) {
+    throw hppAdapterError('hpp_source_not_general', '仅普通 HPP 来源允许跨源聚合。');
+  }
+  if (typeof source.id !== 'string' || !source.id.startsWith('hpp:')) {
+    throw hppAdapterError('hpp_source_invalid', 'HPP 来源标识必须为 hpp:<安装 UUID>。');
+  }
+  const installId = source.id.slice(4);
+  if (!HPP_INSTALL_ID_RE.test(installId)) {
+    throw hppAdapterError('hpp_source_invalid', 'HPP 来源的安装 UUID 无效。');
+  }
+  return installId;
+}
+
+function normalizeSourcePage(value) {
+  if (value === undefined || value === null || value === '') return 1;
+  const page = Number(value);
+  if (!Number.isSafeInteger(page) || page < 1) {
+    throw hppAdapterError('hpp_source_page_invalid', 'HPP 来源页码无效。');
+  }
+  if (page > MAX_HPP_SOURCE_PAGE) {
+    throw hppAdapterError('hpp_source_page_limit', 'HPP 来源分页最多支持到第 ' + MAX_HPP_SOURCE_PAGE + ' 页。');
+  }
+  return page;
+}
+
+async function loadSearchHppRuntime() {
+  let runtime;
+  try {
+    runtime = await import('./hpp-client.js');
+  } catch {
+    throw hppAdapterError('hpp_runtime_unavailable', 'HPP 客户端运行时无法加载；失败不会回退到宿主执行。');
+  }
+  if (!runtime || typeof runtime.createHppClient !== 'function') {
+    throw hppAdapterError('hpp_runtime_unavailable', 'HPP 客户端运行时缺少 createHppClient；失败不会回退到宿主执行。');
+  }
+  return runtime;
+}
+
+/**
+ * Search one explicitly opted-in, currently enabled ordinary HPP source for the
+ * cross-source catalog. Each call uses a fresh isolated client and replays the
+ * source's opaque cursors to reach the requested page; no keyword is cached.
+ */
+export async function searchHppSource(source, options = {}) {
+  const installId = validateAggregateSource(source);
+  const settings = isObject(options) ? options : {};
+  const { apiRequest, signal } = settings;
+  if (typeof apiRequest !== 'function') {
+    throw new TypeError('searchHppSource: apiRequest 必须为函数。');
+  }
+  const page = normalizeSourcePage(settings.page);
+  const query = typeof settings.query === 'string' ? settings.query.trim().slice(0, 80) : '';
+  throwIfAborted(signal);
+
+  let client = null;
+  try {
+    const requestOptions = hppRequestOptions(signal);
+    const catalog = requestOptions
+      ? await apiRequest('/api/hpp', requestOptions)
+      : await apiRequest('/api/hpp');
+    throwIfAborted(signal);
+    if (!catalog || !Array.isArray(catalog.plugins)) {
+      throw hppAdapterError('hpp_source_catalog_invalid', 'HPP 插件列表响应格式无效。');
+    }
+    const rawPlugin = catalog.plugins.find((entry) => isObject(entry)
+      && (entry.id === installId || (entry.id !== undefined && entry.id !== null && String(entry.id) === installId)));
+    if (!rawPlugin || !isPluginEnabled(rawPlugin)) {
+      throw hppAdapterError('hpp_source_disabled', '该 HPP 来源未启用或不存在。');
+    }
+    if (isNonGeneralHppSource(rawPlugin)) {
+      throw hppAdapterError('hpp_source_not_general', '仅普通 HPP 来源允许跨源聚合。');
+    }
+    // Current backend metadata is authoritative. Never take hosts from the
+    // caller-supplied source object or an older rendered list.
+    const currentPlugin = normalizePlugin(rawPlugin);
+    if (typeof settings.allowed==='function' && (!settings.allowed() ||
+        ['pluginId','version','apiHost','mediaHost'].some(k=>(source[k]||'')!==(currentPlugin[k]||'')))) {
+      throw hppAdapterError('hpp_consent_changed','来源信息已变更，请重新确认搜索范围。');
+    }
+    const codePath = '/api/hpp/' + encodeURIComponent(installId);
+    const codeResponse = requestOptions
+      ? await apiRequest(codePath, requestOptions)
+      : await apiRequest(codePath);
+    throwIfAborted(signal);
+    const code = codeResponse && typeof codeResponse.code === 'string' ? codeResponse.code : '';
+    if (!code.trim()) throw hppAdapterError('hpp_source_code_missing', '该 HPP 来源没有可用的代码。');
+    if (byteSize(code) > MAX_HPP_CODE_BYTES) {
+      throw hppAdapterError('hpp_source_code_too_large', 'HPP 插件代码超过 256 KiB 限制，无法启动。');
+    }
+
+    const runtime = await loadSearchHppRuntime();
+    client = runtime.createHppClient({
+      workerUrl: HPP_WORKER_URL,
+      pluginId: installId,
+      apiRequest,
+      allowedApiHost: currentPlugin.apiHost,
+    });
+    const runOptions = hppRequestOptions(signal);
+    let probe = null;
+    if (typeof client.probe === 'function') {
+      try {
+        probe = await client.probe(code, runOptions);
+      } catch (error) {
+        if (signal && signal.aborted) throw abortError(signal);
+        probe = null;
+      }
+    }
+    throwIfAborted(signal);
+    if (isObject(probe) && isObject(probe.meta) && probe.meta.mature === true) {
+      throw hppAdapterError('hpp_source_not_general', '仅普通 HPP 来源允许跨源聚合。');
+    }
+    const capabilities = probe
+      ? catalogCapabilitiesFromProbe(probe, currentPlugin)
+      : catalogCapabilitiesFromProbe(null, currentPlugin);
+    if (!capabilities.search || typeof client.search !== 'function') {
+      throw hppAdapterError('hpp_source_search_unsupported', '该 HPP 来源未声明搜索能力。');
+    }
+    if (!query && !capabilities.emptyQuery) {
+      throw hppAdapterError('hpp_source_query_required', '该 HPP 来源不支持空查询，请提供搜索关键词。');
+    }
+
+    const assetHosts = allowedHppAssetHosts(currentPlugin);
+    const seenCursors = new Set();
+    let cursor = '';
+    let last = null;
+    for (let currentPage = 1; currentPage <= page; currentPage += 1) {
+      throwIfAborted(signal);
+      const params = { query, limit: 20 };
+      if (cursor) params.cursor = cursor;
+      if (typeof settings.allowed==='function' && !settings.allowed()) throw abortError(signal);
+      const raw = await client.search(code, params, runOptions);
+      throwIfAborted(signal);
+      const normalized = normalizePagedResult(raw, currentPage, assetHosts);
+      last = normalized;
+      if (currentPage === page) break;
+      const nextCursor = normalized.nextCursor;
+      if (!nextCursor) {
+        last = { items: [], page, hasMore: false, nextCursor: '', total: normalized.total };
+        break;
+      }
+      if (seenCursors.has(nextCursor)) {
+        throw hppAdapterError('hpp_source_cursor_cycle', 'HPP 来源分页游标未前进，无法加载目标页。');
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+    if (!last) last = { items: [], page, hasMore: false, nextCursor: '', total: null };
+    return {
+      list: last.items.map((item) => ({
+        id: item.id,
+        name: item.name,
+        pic: item.pic,
+        year: item.year,
+        type: item.type,
+        note: item.note,
+        tags: Array.isArray(item.tags) ? item.tags.slice() : [],
+        credit: item.credit,
+        description: item.description,
+      })),
+      more: Boolean(last.hasMore && last.nextCursor),
+    };
+  } catch (error) {
+    if (signal && signal.aborted) throw abortError(signal);
+    throw error;
+  } finally {
+    disposeHppClient(client);
+  }
 }
 
 function normalizeStreamList(raw) {
@@ -1905,6 +2139,7 @@ export function mountHppCatalog(root, options = {}) {
   let currentWork = null;
   let currentDetailSource = null;
   let currentResume = null;
+  let aggregateOpenContext = null;
   let pendingLibraryRecord = null;
   let pendingOpen = null;
   const onSessionReset = typeof options.onSessionReset === 'function' ? options.onSessionReset : null;
@@ -2119,6 +2354,7 @@ export function mountHppCatalog(root, options = {}) {
     };
     bridge.openRecord = async (record, opts = {}) => {
       if (disposed || !isObject(record)) return false;
+      aggregateOpenContext = null;
       const refs = [];
       if (Array.isArray(record.sources)) {
         for (const ref of record.sources) {
@@ -2165,6 +2401,69 @@ export function mountHppCatalog(root, options = {}) {
       }
       return true;
     };
+    bridge.openAggregateResult = async (input = {}) => {
+      if (disposed) return false;
+      const data = isObject(input) ? input : {};
+      const title = textValue(data.name, 160);
+      const rawPluginId = typeof data.pluginId === 'string' ? data.pluginId.trim() : '';
+      const itemId = textValue(data.itemId, 240);
+      if (!rawPluginId || rawPluginId.startsWith('hpp:') || !HPP_INSTALL_ID_RE.test(rawPluginId)) {
+        showAggregateOpenFailure('HPP 安装 UUID 无效；pluginId 不能带 hpp: 前缀。', title);
+        return false;
+      }
+      if (!itemId) {
+        showAggregateOpenFailure('聚合结果缺少可打开的条目 ID。', title);
+        return false;
+      }
+      try {
+        const loaded = await ensureCatalogLoaded();
+        if (disposed) return false;
+        if (!loaded) {
+          showAggregateOpenFailure('无法加载已启用的 HPP 插件列表。', title);
+          return false;
+        }
+        const plugin = plugins.find((entry) => entry.id === rawPluginId);
+        if (!plugin) {
+          showAggregateOpenFailure('对应 HPP 来源未启用或不存在，无法直接打开该条目。', title);
+          return false;
+        }
+        if (!(activeClient && selectedPlugin?.id === plugin.id)) {
+          if (selectionBusy && selectedPlugin?.id === plugin.id) {
+            await bridgeReady;
+          } else {
+            bridgeGeneration += 1;
+            restoreSeq += 1;
+            pendingLibraryRecord = null;
+            clearSession();
+            const selection = selectPlugin(plugin, { skipHome: true });
+            bridgeReady = selection;
+            await selection;
+          }
+        }
+        if (disposed || !activeClient || selectedPlugin?.id !== plugin.id) {
+          if (alive()) showAggregateOpenFailure('无法启动该 HPP 来源或来源当前不可用。', title);
+          return false;
+        }
+        aggregateOpenContext = {
+          query: safeSearchStateText(data.query, 80),
+          page: clampedInt(data.page, 1, MAX_HPP_RESTORE_PAGE, 1),
+        };
+        searchState = null;
+        searchInput.value = aggregateOpenContext.query;
+        const opened = await openDetail({ id: itemId, name: title || '聚合搜索结果' });
+        if (!opened) {
+          setHidden(workspace, false);
+          if (!String(detailError?.textContent || '').trim()) {
+            setMessageNode(detailError, '打开 HPP 聚合结果详情失败。');
+          }
+          return false;
+        }
+        return true;
+      } catch (error) {
+        if (alive()) showAggregateOpenFailure(errorMessage(error, '打开 HPP 聚合结果失败。'), title);
+        return false;
+      }
+    };
     bridge.capturePlugin = () => capturePluginSnapshot();
     bridge.restorePlugin = (snapshot) => {
       bridgeGeneration += 1;
@@ -2210,11 +2509,7 @@ export function mountHppCatalog(root, options = {}) {
   }
 
   function terminateAny(client) {
-    if (!client) return;
-    try {
-      if (typeof client.dispose === 'function') client.dispose();
-      else if (typeof client.terminate === 'function') client.terminate();
-    } catch { /* cleanup must not block switching */ }
+    disposeHppClient(client);
   }
 
   function terminateClient(client = activeClient) {
@@ -2286,6 +2581,7 @@ export function mountHppCatalog(root, options = {}) {
     currentWork = null;
     currentDetailSource = null;
     currentResume = null;
+    aggregateOpenContext = null;
     searchState = null;
     detailState = null;
     streams = [];
@@ -2321,6 +2617,17 @@ export function mountHppCatalog(root, options = {}) {
     selectedTitle.textContent = '请选择一个已启用的插件';
     selectedMetaLine.textContent = '';
     renderPluginList();
+  }
+
+  function showAggregateOpenFailure(message, title = '') {
+    pendingLibraryRecord = null;
+    clearSession();
+    setHidden(workspace, false);
+    setHidden(searchForm, true);
+    selectedTitle.textContent = title || '无法打开 HPP 聚合结果';
+    selectedMetaLine.textContent = '';
+    setWorkspaceStatus('');
+    setWorkspaceError(message || '无法打开 HPP 聚合结果。');
   }
 
   function renderPluginList() {
@@ -2399,6 +2706,7 @@ export function mountHppCatalog(root, options = {}) {
 
   function resetWorkspace(plugin) {
     notifySessionReset();
+    aggregateOpenContext = null;
     pluginAssetHosts = allowedHppAssetHosts(plugin);
     searchSeq += 1;
     detailSeq += 1;
@@ -2738,6 +3046,7 @@ export function mountHppCatalog(root, options = {}) {
     }
     const selection = selectionSeq;
     const seq = ++searchSeq;
+    aggregateOpenContext = null;
     activePlaybackContext = null;
     searchBusy = true;
     detailSeq += 1;
@@ -3661,6 +3970,9 @@ export function mountHppCatalog(root, options = {}) {
       snapshot.searched = true;
       snapshot.query = safeSearchStateText(searchState.keyword, 80);
       snapshot.page = clampedInt(searchState.page, 1, MAX_HPP_RESTORE_PAGE, 1);
+    } else if (aggregateOpenContext) {
+      snapshot.query = safeSearchStateText(aggregateOpenContext.query, 80);
+      snapshot.page = clampedInt(aggregateOpenContext.page, 1, MAX_HPP_RESTORE_PAGE, 1);
     }
     const detailId = detailState ? safeStateId(detailState.id) : '';
     if (detailState && detailId) {
@@ -3703,6 +4015,9 @@ export function mountHppCatalog(root, options = {}) {
         if (!query && !pluginCapabilities.emptyQuery) return false;
         const listRestored = await restoreSearch(query, targetPage);
         if (!listRestored || disposed || seq !== restoreSeq) return false;
+      } else if (query || targetPage > 1) {
+        aggregateOpenContext = { query, page: targetPage };
+        searchInput.value = query;
       }
 
       const detailId = safeStateId(snapshot.detailId);

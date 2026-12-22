@@ -183,7 +183,7 @@ def check_browser(engine):
         page.get_by_role("button", name="普通测试", exact=True).click()
         assert page.locator("#hpp-vod-panel").is_hidden()
         assert page.locator(".vsearch input").input_value() == ""
-        page.get_by_role("button", name="全部片源", exact=True).click()
+        page.get_by_role("button", name="全部来源", exact=True).click()
         page.locator(".vtabs").get_by_text("收藏",exact=True).click()
         page.locator(".vbody .vcard").first.click()
         page.locator('[data-hpp-action="favorite"][aria-pressed=true]').wait_for()
@@ -218,7 +218,7 @@ def check_browser(engine):
         assert page.locator("#hpp-vod-panel").is_hidden()
         switch.click()
         picker.wait_for()
-        assert "全部片源" in picker.inner_text()
+        assert "全部来源" in picker.inner_text()
         assert page.locator(".vbody").is_visible()
         check_safe()
         page.go_back()

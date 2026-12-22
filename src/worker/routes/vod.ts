@@ -331,7 +331,7 @@ async function browseSource(env: Env, source: Catalogue, params: URLSearchParams
 
   const base = typeof source === "string" ? providers[source].base : source.url;
   // Search remains available when a catalogue only implements ac=detail.
-  const categories = await readCategories(base, privateMode).catch(() => {
+  const categories = keyword && !privateMode && params.get("compact")==="1" ? [] : await readCategories(base, privateMode).catch(() => {
     if (keyword) return [];
     throw unavailable();
   });

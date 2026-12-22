@@ -349,3 +349,14 @@
   .vprivate-record .vhint{text-align:left}
   .vprivate-clear-actions .btn{flex:1 1 calc(50% - 8px)}
 }
+
+.aggregate-search{display:grid;gap:14px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.aggregate-toolbar,.aggregate-log{display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap}
+.aggregate-toolbar .vnote{margin-right:auto}
+.aggregate-search progress{height:5px;width:100%;accent-color:var(--accent)}
+.aggregate-status{font-size:13px;color:var(--text-muted)}
+.aggregate-status summary{cursor:pointer;width:fit-content}
+.aggregate-log{padding:12px 0;overflow-wrap:anywhere}
+.aggregate-choice .aggregate-choice-row{display:grid;gap:4px;text-align:left;width:100%;margin:8px 0;overflow-wrap:anywhere}
+.aggregate-choice-row span{color:var(--text-muted);font-size:13px}
+.aggregate-grid .vcard:focus-visible{outline:2px solid var(--accent);outline-offset:4px}

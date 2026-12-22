@@ -908,3 +908,329 @@
   max-width:100%; min-width:0; white-space:normal; overflow-wrap:anywhere;
 }
 .hpp-results > .field-hint { grid-column:1/-1 }
+
+/* 0.9.4: aggregate search scope management and per-account source settings. */
+.vod-source-picker .vod-picker-field {
+  flex-wrap: wrap;
+}
+
+.vod-picker-manage {
+  min-height: 36px;
+  padding: 7px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s, background 0.16s, color 0.16s;
+}
+
+.vod-picker-manage:hover:not(:disabled),
+.vod-picker-manage:focus-visible {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.vod-picker-manage:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.vod-picker-manage:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.vod-aggregate-settings {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(3, 9, 16, 0.76);
+  backdrop-filter: blur(4px);
+}
+
+.vod-aggregate-settings[hidden] {
+  display: none !important;
+}
+
+.aggregate-settings-card {
+  width: min(760px, 100%);
+  max-height: min(84dvh, 760px);
+  overflow: auto;
+  padding: 18px;
+  border: 1px solid #40576b;
+  border-radius: 18px;
+  background: #0d1824;
+  color: #d6e4ef;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.62);
+  text-align: left;
+}
+
+.aggregate-settings-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.aggregate-settings-head h3 {
+  margin: 0 0 5px;
+  color: #f1f7fb;
+  font-size: 1.02rem;
+}
+
+.aggregate-settings-head p {
+  margin: 0;
+  color: #9db6ca;
+  font-size: 0.8rem;
+  line-height: 1.55;
+}
+
+.aggregate-settings-close {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.aggregate-settings-close:hover,
+.aggregate-settings-close:focus-visible {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.aggregate-settings-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.aggregate-settings-row {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 13px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: rgba(15, 25, 38, 0.78);
+}
+
+.aggregate-settings-row.is-hpp {
+  border-color: rgba(94, 234, 212, 0.24);
+}
+
+.aggregate-settings-source {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.aggregate-settings-source strong {
+  color: #f1f7fb;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+
+.aggregate-settings-id,
+.aggregate-settings-meta {
+  margin: 0;
+  color: #88a6bf;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.aggregate-settings-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px 16px;
+}
+
+.aggregate-settings-check,
+.aggregate-settings-priority,
+.aggregate-settings-consent {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: #d6e4ef;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.aggregate-settings-check input[type="checkbox"],
+.aggregate-settings-consent input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--accent-strong);
+}
+
+.aggregate-settings-priority {
+  align-items: center;
+  margin-left: auto;
+}
+
+.aggregate-settings-priority-input {
+  width: 76px;
+  height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  color-scheme: dark;
+}
+
+.aggregate-settings-consent-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid rgba(251, 191, 36, 0.26);
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.06);
+}
+
+.aggregate-settings-consent {
+  color: #fde68a;
+  font-size: 0.78rem;
+}
+
+.aggregate-settings-warning {
+  margin: 0;
+  color: #fecaca;
+  font-size: 0.76rem;
+  line-height: 1.5;
+}
+
+.aggregate-settings-revoke {
+  justify-self: start;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid rgba(254, 202, 202, 0.32);
+  border-radius: 9px;
+  background: rgba(127, 29, 29, 0.26);
+  color: #fecaca;
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aggregate-settings-revoke:hover,
+.aggregate-settings-revoke:focus-visible {
+  border-color: #fecaca;
+  background: rgba(127, 29, 29, 0.42);
+}
+
+.aggregate-settings-empty {
+  margin: 16px 0 0;
+  padding: 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.aggregate-settings-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(136, 166, 191, 0.22);
+}
+
+.aggregate-settings-note {
+  color: #9db6ca;
+  font-size: 0.76rem;
+  line-height: 1.5;
+}
+
+.aggregate-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.aggregate-settings-cancel,
+.aggregate-settings-save {
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 10px;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.aggregate-settings-cancel {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.aggregate-settings-save {
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.aggregate-settings-cancel:hover,
+.aggregate-settings-save:hover,
+.aggregate-settings-cancel:focus-visible,
+.aggregate-settings-save:focus-visible {
+  border-color: var(--accent-border);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 560px) {
+  .vod-aggregate-settings {
+    padding: 10px;
+  }
+
+  .aggregate-settings-card {
+    padding: 14px;
+  }
+
+  .aggregate-settings-priority {
+    margin-left: 0;
+  }
+
+  .aggregate-settings-foot {
+    align-items: stretch;
+  }
+
+  .aggregate-settings-actions {
+    width: 100%;
+  }
+
+  .aggregate-settings-cancel,
+  .aggregate-settings-save {
+    flex: 1 1 0;
+  }
+}

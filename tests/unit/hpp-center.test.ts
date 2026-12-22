@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { mountHppAdmin, mountHppCatalog }: any = await import(
+const { mountHppAdmin, mountHppCatalog, searchHppSource }: any = await import(
   pathToFileURL(resolve("public/assets/hpp-center.js")).href
 );
 const { createVodLibrary, hppSourceRef }: any = await import(
@@ -267,8 +267,73 @@ function makeClient(overrides: Record<string, unknown> = {}) {
   return client;
 }
 
+class AdapterFakeWorker {
+  static instances: AdapterFakeWorker[] = [];
+  static handler: ((message: any, worker: AdapterFakeWorker) => unknown) | null = null;
+  static PENDING = Symbol("pending");
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  onmessageerror: ((event: unknown) => void) | null = null;
+  terminated = false;
+  messages: any[] = [];
+
+  constructor(public url: string, public options?: unknown) {
+    AdapterFakeWorker.instances.push(this);
+  }
+
+  postMessage(message: any): void {
+    this.messages.push(message);
+    if (this.terminated) throw new Error("AdapterFakeWorker: postMessage after terminate");
+    if (!message || message.type !== "runHpp" || !AdapterFakeWorker.handler) return;
+    let handled: unknown;
+    try {
+      handled = AdapterFakeWorker.handler(message, this);
+    } catch (error) {
+      this.emitResult(message.id, false, error);
+      return;
+    }
+    if (handled === AdapterFakeWorker.PENDING) return;
+    if (handled && typeof (handled as PromiseLike<unknown>).then === "function") {
+      Promise.resolve(handled).then(
+        (result) => this.emitResult(message.id, true, result),
+        (error) => this.emitResult(message.id, false, error),
+      );
+    } else {
+      this.emitResult(message.id, true, handled);
+    }
+  }
+
+  emitResult(id: number, ok: boolean, value: unknown): void {
+    Promise.resolve().then(() => {
+      if (this.terminated) return;
+      if (ok) {
+        this.onmessage?.({ data: { type: "hpp-result", id, ok: true, result: value } });
+      } else {
+        const error = value as any;
+        this.onmessage?.({
+          data: {
+            type: "hpp-result",
+            id,
+            ok: false,
+            error: {
+              code: error?.code || "hpp_test_error",
+              message: String(error?.message || error || "test error"),
+            },
+          },
+        });
+      }
+    });
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  AdapterFakeWorker.instances = [];
+  AdapterFakeWorker.handler = null;
 });
 
 describe("HPP 管理界面", () => {
@@ -2245,5 +2310,372 @@ window.__hppExecuted = true;
     expect(creditBox.textContent).toContain("作者甲");
     expect(creditBox.textContent).toContain("完整署名");
     cleanup();
+  });
+});
+
+describe("HPP 0.9.4 跨源适配器", () => {
+  const installId = "3f1c2a9e-8b7d-4e6f-9a1b-2c3d4e5f6a7b";
+  const code = "export const meta = { id: 'demo.adapter', name: '适配器插件', version: '1.0.0', protocol: 1, mature: false };";
+  const adapterSource = {
+    id: "hpp:" + installId,
+    kind: "hpp",
+    name: "适配器插件",
+    pluginId: "demo.adapter",
+    version: "1.0.0",
+    apiHost: "stale.example",
+    mediaHost: "stale.example",
+    aggregateEnabled: true,
+  };
+
+  function stubAdapterGlobals() {
+    vi.stubGlobal("Worker", AdapterFakeWorker);
+    vi.stubGlobal("location", {
+      href: "https://mytv.invalid/app",
+      origin: "https://mytv.invalid",
+    });
+  }
+
+  function adapterApiRequest(pluginOverrides: Record<string, unknown> = {}) {
+    return vi.fn(async (path: string) => {
+      if (path === "/api/hpp") {
+        return {
+          plugins: [catalogPlugin({
+            id: installId,
+            pluginId: "demo.adapter",
+            name: "当前插件",
+            version: "1.0.0",
+            apiHost: "api.example",
+            mediaHost: "media.example",
+            enabled: true,
+            ...pluginOverrides,
+          })],
+        };
+      }
+      if (path === "/api/hpp/" + installId) return { code };
+      throw new Error("unexpected " + path);
+    });
+  }
+
+  it("拒绝未显式许可、成人或未启用的来源，并在读代码前拦截停用项", async () => {
+    const unusedApi = vi.fn();
+    await expect(searchHppSource({ ...adapterSource, aggregateEnabled: false }, {
+      query: "电影", apiRequest: unusedApi,
+    })).rejects.toMatchObject({ code: "hpp_aggregate_not_allowed" });
+    await expect(searchHppSource({ ...adapterSource, aggregateEnabled: undefined }, {
+      query: "电影", apiRequest: unusedApi,
+    })).rejects.toMatchObject({ code: "hpp_aggregate_not_allowed" });
+    await expect(searchHppSource({ ...adapterSource, kind: "vod" }, {
+      query: "电影", apiRequest: unusedApi,
+    })).rejects.toMatchObject({ code: "hpp_source_invalid" });
+    await expect(searchHppSource({ ...adapterSource, id: installId }, {
+      query: "电影", apiRequest: unusedApi,
+    })).rejects.toMatchObject({ code: "hpp_source_invalid" });
+    await expect(searchHppSource({ ...adapterSource, mature: true }, {
+      query: "电影", apiRequest: unusedApi,
+    })).rejects.toMatchObject({ code: "hpp_source_not_general" });
+    expect(unusedApi).not.toHaveBeenCalled();
+
+    const apiRequest = adapterApiRequest({ enabled: false });
+    await expect(searchHppSource(adapterSource, { query: "电影", apiRequest }))
+      .rejects.toMatchObject({ code: "hpp_source_disabled" });
+    expect(apiRequest.mock.calls.map((call: any[]) => call[0])).toEqual(["/api/hpp"]);
+
+    const missingApi = adapterApiRequest({ id: "other-install" });
+    await expect(searchHppSource(adapterSource, { query: "电影", apiRequest: missingApi }))
+      .rejects.toMatchObject({ code: "hpp_source_disabled" });
+    expect(missingApi.mock.calls.map((call: any[]) => call[0])).toEqual(["/api/hpp"]);
+  });
+
+  it("按当前启用元数据授权封面并返回统一列表，空查询遵循显式能力且不缓存关键词", async () => {
+    stubAdapterGlobals();
+    const apiRequest = adapterApiRequest();
+    const searchCalls: any[] = [];
+    AdapterFakeWorker.handler = (message: any) => {
+      if (message.method === "probe") {
+        return {
+          meta: { id: "demo.adapter", name: "当前插件", version: "1.0.0", protocol: 1, mature: false },
+          capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+        };
+      }
+      if (message.method === "search.search") {
+        searchCalls.push(message.params);
+        return {
+          items: [
+            {
+              id: "m1",
+              title: "影片一",
+              year: 2024,
+              type: "movie",
+              tags: ["剧情", "悬疑"],
+              cover: "https://media.example/poster-a.jpg",
+              description: "列表简介",
+              author: { name: "作者甲", description: "CC BY 4.0" },
+            },
+            { id: "m2", title: "API 主机海报", year: 2025, type: "series", cover: "https://api.example/poster-b.jpg" },
+            { id: "m3", title: "伪造来源主机", cover: "https://stale.example/poster-c.jpg" },
+            { id: "m4", title: "子域海报", cover: "https://img.media.example/poster-d.jpg" },
+            { id: "m5", title: "端口海报", cover: "https://media.example:8443/poster-e.jpg" },
+          ],
+          next: "cursor-2",
+          total: 7,
+        };
+      }
+      throw new Error("unexpected method " + message.method);
+    };
+
+    const result = await searchHppSource(adapterSource, { query: "  电影  ", page: 1, apiRequest });
+    expect(searchCalls[0]).toEqual({ query: "电影", limit: 20 });
+    expect(result.more).toBe(true);
+    expect(result.list).toHaveLength(5);
+    expect(result.list[0]).toMatchObject({
+      id: "m1",
+      name: "影片一",
+      pic: "https://media.example/poster-a.jpg",
+      year: "2024",
+      type: "movie",
+      note: "2024 · movie · 剧情 · 悬疑",
+      tags: ["剧情", "悬疑"],
+      credit: "作者甲 · CC BY 4.0",
+      description: "列表简介",
+    });
+    expect(result.list[0]).not.toHaveProperty("raw");
+    expect(result.list[1].pic).toBe("https://api.example/poster-b.jpg");
+    expect(result.list[2].pic).toBe("");
+    expect(result.list[3].pic).toBe("");
+    expect(result.list[4].pic).toBe("");
+    expect(apiRequest.mock.calls.map((call: any[]) => call[0])).toEqual(["/api/hpp", "/api/hpp/" + installId]);
+    await settle();
+    expect(AdapterFakeWorker.instances.every((worker) => worker.terminated)).toBe(true);
+
+    // 同一关键词再次调用仍会重新读取并执行，不做任何关键词结果缓存。
+    await searchHppSource(adapterSource, { query: "电影", page: 1, apiRequest });
+    expect(searchCalls).toHaveLength(2);
+    expect(AdapterFakeWorker.instances).toHaveLength(4);
+
+    const searchOnlyApi = adapterApiRequest();
+    const searchOnlyCalls: any[] = [];
+    AdapterFakeWorker.handler = (message: any) => {
+      if (message.method === "probe") {
+        return {
+          meta: { id: "demo.adapter", name: "仅搜索", version: "1.0.0", protocol: 1, mature: false },
+          capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+        };
+      }
+      searchOnlyCalls.push(message.params);
+      return { items: [], next: null };
+    };
+    await expect(searchHppSource(adapterSource, { query: "", page: 1, apiRequest: searchOnlyApi }))
+      .rejects.toMatchObject({ code: "hpp_source_query_required" });
+    expect(searchOnlyCalls).toHaveLength(0);
+  });
+
+  it("按游标重放分页并限制上限，缺失或循环游标不会静默复用", async () => {
+    stubAdapterGlobals();
+    const apiRequest = adapterApiRequest();
+    const searchCalls: any[] = [];
+    AdapterFakeWorker.handler = (message: any) => {
+      if (message.method === "probe") {
+        return {
+          meta: { id: "demo.adapter", name: "分页", version: "1.0.0", protocol: 1, mature: false },
+          capabilities: { search: { search: true } },
+        };
+      }
+      searchCalls.push(message.params);
+      if (message.params.cursor === "c2") {
+        return { items: [{ id: "p2", title: "第二页", year: 2024, type: "movie" }], next: null, total: 2 };
+      }
+      return { items: [{ id: "p1", title: "第一页", year: 2024, type: "movie" }], next: "c2", total: 2 };
+    };
+    const second = await searchHppSource(adapterSource, { query: "分页", page: 2, apiRequest });
+    expect(searchCalls).toEqual([
+      { query: "分页", limit: 20 },
+      { query: "分页", limit: 20, cursor: "c2" },
+    ]);
+    expect(second.list.map((item: any) => item.id)).toEqual(["p2"]);
+    expect(second.more).toBe(false);
+
+    const limitedApi = vi.fn();
+    await expect(searchHppSource(adapterSource, { query: "分页", page: 41, apiRequest: limitedApi }))
+      .rejects.toMatchObject({ code: "hpp_source_page_limit" });
+    expect(limitedApi).not.toHaveBeenCalled();
+
+    const noMoreCalls: any[] = [];
+    AdapterFakeWorker.handler = (message: any) => {
+      if (message.method === "probe") {
+        return {
+          meta: { id: "demo.adapter", name: "末端", version: "1.0.0", protocol: 1, mature: false },
+          capabilities: { search: { search: true } },
+        };
+      }
+      noMoreCalls.push(message.params);
+      return { items: [{ id: "only", title: "唯一页" }], next: null };
+    };
+    const beyond = await searchHppSource(adapterSource, { query: "末端", page: 2, apiRequest });
+    expect(noMoreCalls).toEqual([{ query: "末端", limit: 20 }]);
+    expect(beyond).toEqual({ list: [], more: false });
+
+    AdapterFakeWorker.handler = (message: any) => {
+      if (message.method === "probe") {
+        return {
+          meta: { id: "demo.adapter", name: "循环", version: "1.0.0", protocol: 1, mature: false },
+          capabilities: { search: { search: true } },
+        };
+      }
+      return { items: [], next: "same-cursor" };
+    };
+    await expect(searchHppSource(adapterSource, { query: "循环", page: 3, apiRequest }))
+      .rejects.toMatchObject({ code: "hpp_source_cursor_cycle" });
+  });
+
+  it("取消搜索会拒绝并释放隔离 Worker", async () => {
+    stubAdapterGlobals();
+    const apiRequest = adapterApiRequest();
+    const controller = new AbortController();
+    let startedResolve: (() => void) | null = null;
+    const started = new Promise<void>((resolve) => { startedResolve = resolve; });
+    AdapterFakeWorker.handler = (message: any) => {
+      if (message.method === "probe") {
+        return {
+          meta: { id: "demo.adapter", name: "取消", version: "1.0.0", protocol: 1, mature: false },
+          capabilities: { search: { search: true } },
+        };
+      }
+      startedResolve?.();
+      return AdapterFakeWorker.PENDING;
+    };
+    const pending = searchHppSource(adapterSource, {
+      query: "取消", page: 1, apiRequest, signal: controller.signal,
+    });
+    await started;
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(AdapterFakeWorker.instances.length).toBeGreaterThanOrEqual(2);
+    expect(AdapterFakeWorker.instances.every((worker) => worker.terminated)).toBe(true);
+  });
+});
+
+describe("HPP 聚合结果打开与历史恢复", () => {
+  it("直接选插件打开详情，不额外搜索、不触发历史步骤，并可由快照恢复且失败可见", async () => {
+    const installId = "agg-install";
+    const code = "export const meta = { id: 'demo.agg', name: '聚合插件', version: '1.0.0' };";
+    const probe = vi.fn(async () => ({
+      meta: {
+        id: "demo.agg", name: "聚合插件", version: "1.0.0", protocol: 1,
+        features: ["catalog.home", "catalog.emptyQuery"],
+      },
+      capabilities: { search: { search: true }, media: { getDetail: true, resolvePlayback: true } },
+    }));
+    const detail = {
+      id: "m1",
+      title: "聚合影片详情",
+      description: "直接打开",
+      playlists: [{ id: "main", label: "正片", episodes: [{ id: "e1", index: 1, title: "正片" }] }],
+    };
+    const client1 = makeClient({
+      probe,
+      search: vi.fn(async () => ({ items: [{ id: "should-not-search", title: "不应出现" }], next: null })),
+      getDetail: vi.fn(async () => detail),
+    });
+    const apiRequest1 = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: installId, name: "聚合插件" })] };
+      if (path === "/api/hpp/" + installId) return { code };
+      if (path.startsWith("/api/vod/meta/hpp")) return { enabled: false };
+      throw new Error("unexpected " + path);
+    });
+    const bridge1: any = {
+      active: true,
+      setPlugins: vi.fn(),
+      beforeStep: vi.fn(),
+      afterStep: vi.fn(),
+      refreshStep: vi.fn(),
+    };
+    const root1 = createRoot();
+    const cleanup1 = mountHppCatalog(root1, {
+      h: fakeH,
+      apiRequest: apiRequest1,
+      createClient: async () => client1,
+      catalog: bridge1,
+    });
+    await settle(8);
+
+    expect(await bridge1.openAggregateResult({
+      pluginId: installId, itemId: "m1", name: "聚合影片", query: "大片", page: 2,
+    })).toBe(true);
+    await settle(4);
+    expect(client1.search).not.toHaveBeenCalled();
+    expect(client1.getDetail).toHaveBeenCalledWith(code, { id: "m1" }, { signal: expect.any(AbortSignal) });
+    expect(bridge1.beforeStep).not.toHaveBeenCalled();
+    expect(bridge1.afterStep).not.toHaveBeenCalled();
+    expect(bridge1.refreshStep).not.toHaveBeenCalled();
+    expect(byRole(root1, "detail").textContent).toContain("聚合影片详情");
+
+    const snapshot = bridge1.capturePlugin();
+    expect(snapshot).toMatchObject({
+      v: 1,
+      kind: "hpp",
+      pluginId: installId,
+      searched: false,
+      query: "大片",
+      page: 2,
+      detailId: "m1",
+      view: "detail",
+    });
+    expect(JSON.stringify(snapshot)).not.toContain("https://");
+    cleanup1();
+
+    const client2 = makeClient({
+      probe,
+      search: vi.fn(async () => ({ items: [], next: null })),
+      getDetail: vi.fn(async (_code: string, params: any) => {
+        if (params.id === "missing") throw new Error("详情不可用");
+        return detail;
+      }),
+    });
+    const apiRequest2 = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: installId, name: "聚合插件" })] };
+      if (path === "/api/hpp/" + installId) return { code };
+      if (path.startsWith("/api/vod/meta/hpp")) return { enabled: false };
+      throw new Error("unexpected " + path);
+    });
+    const bridge2: any = {
+      active: true,
+      setPlugins: vi.fn(),
+      beforeStep: vi.fn(),
+      afterStep: vi.fn(),
+      refreshStep: vi.fn(),
+    };
+    const root2 = createRoot();
+    const cleanup2 = mountHppCatalog(root2, {
+      h: fakeH,
+      apiRequest: apiRequest2,
+      createClient: async () => client2,
+      catalog: bridge2,
+    });
+    await settle(8);
+
+    expect(await bridge2.restorePlugin(snapshot)).toBe(true);
+    await settle(8);
+    expect(client2.search).not.toHaveBeenCalled();
+    expect(client2.getDetail).toHaveBeenCalledWith(code, { id: "m1" }, { signal: expect.any(AbortSignal) });
+    expect(bridge2.beforeStep).not.toHaveBeenCalled();
+    expect(bridge2.afterStep).not.toHaveBeenCalled();
+    expect(byRole(root2, "detail").textContent).toContain("聚合影片详情");
+    expect(bridge2.capturePlugin()).toMatchObject({ query: "大片", page: 2, detailId: "m1", view: "detail" });
+
+    expect(await bridge2.openAggregateResult({
+      pluginId: "hpp:" + installId, itemId: "m1", name: "坏前缀",
+    })).toBe(false);
+    expect(root2.textContent).toContain("不能带 hpp: 前缀");
+
+    expect(await bridge2.openAggregateResult({
+      pluginId: "00000000-0000-4000-8000-000000000000", itemId: "m1", name: "卸载插件",
+    })).toBe(false);
+    expect(root2.textContent).toContain("未启用或不存在");
+
+    expect(await bridge2.openAggregateResult({
+      pluginId: installId, itemId: "missing", name: "坏条目",
+    })).toBe(false);
+    expect(root2.textContent).toContain("详情不可用");
+    cleanup2();
   });
 });
