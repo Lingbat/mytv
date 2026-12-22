@@ -1,4 +1,4 @@
-import {probeBackup} from './vod-recovery.js';
+import {probeBackup,sourceHealth,bufferSeconds} from './vod-recovery.js';
 import {canRecoverMedia} from './failover-match.js';
 import {observePlayback} from './playback-baseline.js';
 import {createAggregateView} from './aggregate-view.js';
@@ -4177,6 +4177,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       ...(scope?[]:[options]),
       ...groupEntries.filter(e=>e.source.kind==='vod').map(e=>e.item.options||[]));
     const backups=knownSources.filter(o=>sourceIdOf(o)!==sourceIdOf(v)&&/^[a-z]{2}-\d{1,10}$/.test(o.id));
+    const observedAt=Date.now();
+    const healthOf=o=>sourceHealth(pref.find(l=>l.id===sourceIdOf(o)||l.id===o.source),observedAt);
+    backups.sort((a,b)=>(healthOf(b)??50)-(healthOf(a)??50));
     const canWarm=backups.length>0&&window.Hls?.isSupported?.()===true;
     const auto=h('input',{type:'checkbox','aria-label':'自动换源'});
     auto.checked=!!handoff;
@@ -4192,10 +4195,15 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       }
       probeRows.get(option.id).textContent=(option.source||sourceIdOf(option))+' · '+message;
     }
-    for(const option of backups)showProbe(option,'未检测');
+    for(const option of backups){
+      const score=healthOf(option);
+      showProbe(option,score===null?'暂无有效样本':score===0?'近期失败':'起播健康度 '+score+'/100');
+    }
+    const diagnosis=box('vrecovery-log');
+
     let transferred=handoff?.warm||null;
     const stage=box('vstage',video,status,box('vactions',speed,
-      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),recovery,retryBar);
+      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),recovery,diagnosis,retryBar);
     stage.hidden=true;
     v.episodes.forEach((t,n)=>episodes.append(button(t,()=>play(n,0),'',{vodEpisode:String(n)})));
     body.replaceChildren(...[back,choices,bindBar,intro,stage,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes,tmdb].filter(Boolean));
@@ -4265,6 +4273,12 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       status.textContent='正在加载 '+v.name+' · '+v.episodes[n]+'…';
       Array.from(episodes.children).forEach((b,i)=>b.classList.toggle('selected',i===n));
       const current=()=>token===playing&&seq===id&&!closed;
+      diagnosis.replaceChildren();
+      const bufferTarget=bufferSeconds(healthOf(v),navigator.connection);
+      let stalls=0,waitingSince=null;
+      const diagnose=reason=>{
+        diagnosis.textContent='播放诊断 · '+clock(watchedTime)+' · '+reason+' · 卡顿 '+stalls+' 次 · 缓冲目标 '+bufferTarget+' 秒';
+      };
       let handled=false,startup=null,stallTimer=null,reported=false,mediaReady=false,pausedByUser=false;
       let watchedTime=Number.isFinite(Number(time))?Math.max(0,Number(time)):0;
       const clearTimers=()=>{
@@ -4346,6 +4360,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       const showFailure=(reason='error',message='')=>{
         if(!current())return;
         if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
+        diagnose(reason==='stall'?'持续卡顿':reason==='decode'?'解码失败':reason==='segment'?'分片失败':reason==='forbidden'?'授权失败':'播放失败');
         const at=position();
         if(detailContext&&detailContext.mode==='play')detailContext.time=at.time;
         syncCurrentSnapshot();
@@ -4489,6 +4504,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           discardProbe();failedSegment=null;
           pausedByUser=false;clearTimers();mediaReady=true;
           if(Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
+          if(waitingSince!==null){
+            if(Date.now()-waitingSince>=1000){stalls++;diagnose('已恢复')}
+            waitingSince=null;
+          }
           report(true);
           status.textContent=(switched?'已自动换源 · ':'')+'正在播放 · '+v.name+' · '+v.episodes[n];
         };
@@ -4502,7 +4521,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         const waiting=()=>{
           if(!current()||handled||video.paused)return;
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
-          if(!reported)scheduleStartup();else {scheduleStall();scheduleProbe();}
+          if(!reported)scheduleStartup();else {if(!video.seeking&&video.readyState<3)waitingSince??=Date.now();scheduleStall();scheduleProbe();}
         };
         video.onwaiting=waiting;video.onstalled=waiting;
         video.onerror=()=>failure(0,video.error?.code===3?'decode':video.error?.code===2?'network':'error');
@@ -4519,7 +4538,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         scheduleStartup();
         if(window.Hls?.isSupported()){
           const Hls=window.Hls;
-          const config={startPosition:time||0,maxBufferLength:24,backBufferLength:30,lowLatencyMode:false};
+          const config={startPosition:time||0,maxBufferLength:bufferTarget,backBufferLength:30,lowLatencyMode:false};
           if(warm){
             const loaders=createPrefetchLoaders(Hls,warm.cache,{baseUrl:location.href,strict:switched});
             config.loader=loaders.loader;config.pLoader=loaders.pLoader;config.fLoader=loaders.fLoader;

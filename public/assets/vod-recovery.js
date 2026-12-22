@@ -77,3 +77,17 @@ export async function probeBackup({film,episode,candidates,time,duration,leaseId
   }
   return null;
 }
+
+// A missing observation is distinct from a failed attempt.
+export function sourceHealth(line,now=Date.now()){
+  if(!line)return null;
+  if(line.failed>now-180000)return 0;
+  if(line.failed||!Number.isFinite(line.latency)||line.latency<=0)return null;
+  return Math.max(1,Math.round(100/(1+line.latency/4000)));
+}
+
+export function bufferSeconds(score,connection){
+  if(connection?.saveData||['slow-2g','2g'].includes(connection?.effectiveType))return 12;
+  if(score===null)return 24;
+  return score<50?36:score>=80?18:24;
+}

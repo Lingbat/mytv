@@ -27,3 +27,13 @@ it('cancels before grant even if detail ignores abort',async()=>{
   expect(await probeBackup({...setup(),signal:controller.signal,api})).toBeNull();
   expect(api).toHaveBeenCalledTimes(1);
 });
+it('distinguishes unknown, failed, slow and fast observations',async()=>{
+  const {sourceHealth,bufferSeconds}=await import(pathToFileURL(resolve('public/assets/vod-recovery.js')).href);
+  expect(sourceHealth(undefined)).toBeNull();
+  expect(sourceHealth({failed:Date.now()})).toBe(0);
+  expect(sourceHealth({failed:Date.now()-190000,latency:123})).toBeNull();
+  expect(bufferSeconds(sourceHealth({latency:1000}))).toBe(18);
+  expect(bufferSeconds(sourceHealth({latency:8000}))).toBe(36);
+  expect(bufferSeconds(null)).toBe(24);
+  expect(bufferSeconds(0,{saveData:true})).toBe(12);
+});
