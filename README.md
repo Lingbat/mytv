@@ -1,4 +1,4 @@
-# MyTV 0.9.4
+# MyTV 0.9.5
 
 > **第一次自行部署？** 从 GitHub 自行部署与初始化 → [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)
 

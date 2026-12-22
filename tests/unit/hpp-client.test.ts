@@ -586,7 +586,7 @@ describe("HPP built Worker end-to-end", () => {
     `);
     const result = await client.search(source, { query: "x" });
     expect(result).toEqual({
-      items: [{ id: "m1", title: "undefined|undefined|undefined|undefined|undefined|PluginError+endpoint+html+http+log", tags: ["1"] }],
+      items: [{ id: "m1", title: "undefined|undefined|undefined|undefined|undefined|PluginError+codec+endpoint+html+http+log", tags: ["1"] }],
     });
     expect(calls).toHaveLength(1);
     expect(calls[0].path).toBe(PROXY_PATH);
@@ -594,6 +594,50 @@ describe("HPP built Worker end-to-end", () => {
     expect((calls[0].options as any).signal).toBeInstanceOf(AbortSignal);
     expect(Object.keys(calls[0].options.body).sort()).toEqual(["body", "headers", "method", "responseType", "url"]);
     expect(JSON.stringify(calls[0].options)).not.toMatch(/cookie|authorization|csrf|apiRequest/i);
+    client.dispose();
+  });
+
+  it("runs bounded hg.codec conversions inside the real built Worker without proxy calls", async () => {
+    installGlobalWorker(BuiltWorkerHarness);
+    let proxyCalls = 0;
+    const apiRequest: ClientOptions["apiRequest"] = async () => {
+      proxyCalls += 1;
+      throw new Error("codec must not invoke the HTTP bridge");
+    };
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+    });
+    const sample = "中文 🚀 café";
+    const expectedBase64 = Buffer.from(sample, "utf8").toString("base64");
+    const expectedHex = Buffer.from(sample, "utf8").toString("hex");
+    const source = asyncSearchPlugin(`
+      const sample = ${JSON.stringify(sample)};
+      const bytes = hg.codec.utf8Encode(sample);
+      const base64 = hg.codec.base64Encode(bytes);
+      const hex = hg.codec.hexEncode(bytes);
+      const base64Text = hg.codec.utf8Decode(hg.codec.base64Decode(base64));
+      const hexText = hg.codec.utf8Decode(hg.codec.hexDecode(hex));
+      let invalid = "unexpected";
+      try {
+        hg.codec.base64Decode("***");
+      } catch (error) {
+        invalid = error && error.code === "INVALID_ARGUMENT" ? "guarded" : "unexpected";
+      }
+      return {
+        items: [{
+          id: "codec",
+          title: [base64Text === sample, hexText === sample, base64, hex, invalid].join("|")
+        }]
+      };
+    `);
+    const result = await client.search(source, { query: "x" });
+    expect(result).toEqual({
+      items: [{ id: "codec", title: `true|true|${expectedBase64}|${expectedHex}|guarded` }],
+    });
+    expect(proxyCalls).toBe(0);
     client.dispose();
   });
 

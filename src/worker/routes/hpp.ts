@@ -1,3 +1,4 @@
+import { inspectHppCompatibility } from "../lib/hpp-compatibility";
 import type { Env } from "../env";
 import type { AuthContext } from "../types";
 import {
@@ -14,7 +15,9 @@ import {
   HPP_HTTP_TIMEOUT_MS,
   MAX_HPP_CODE_BYTES,
   MAX_HPP_RESPONSE_BYTES,
+  configureHppPlugin, upgradeHppPlugin,
   consumeHppRequestBudget,
+  getAdminHppPlugin,
   getEnabledHppPlugin,
   hppNotFound,
   installHppPlugin,
@@ -51,7 +54,9 @@ export { hppMediaPolicy } from "../lib/hpp-store";
  *   GET    /api/admin/hpp                 列出全部已安装插件元数据（不含 code）
  *   POST   /api/admin/hpp/preview         仅经 inspectionUrl + safeFetchText 读取单个 .js 文本
  *   POST   /api/admin/hpp                 静态校验并安装普通插件（默认 enabled=false）
- *   PATCH  /api/admin/hpp/:id             启用/停用（最多同时启用 10 个）
+ *   POST   /api/admin/hpp/:id/upgrade    仅停用时更新同一 ID 的更高版本
+ *   GET    /api/admin/hpp/:id             插件详情（原始名称、revision，不含 code）
+ *   PATCH  /api/admin/hpp/:id             配置显示名/主机，或旧接口启用/停用
  *   DELETE /api/admin/hpp/:id             卸载
  *
  * 登录用户端（每次访问都重新读取 D1）：
@@ -78,10 +83,20 @@ const INSTALL_BODY_LIMIT = 2 * 1024 * 1024;
 const MAX_INSTALL_ID_LENGTH = 128;
 const HPP_USER_AGENT = "MyTV-HPP/0.9";
 const MAX_SAFE_HEADER_VALUE_LENGTH = 200;
+const CONFIGURE_BODY_FIELDS = new Set([
+  "action",
+  "revision",
+  "displayName",
+  "apiHost",
+  "mediaHost",
+  "confirmedHosts",
+]);
+const LEGACY_PATCH_BODY_FIELDS = new Set(["enabled","revision"]);
 
 type HppRouteMatch =
   | { kind: "admin-list" }
   | { kind: "admin-preview" }
+  | { kind: "admin-upgrade"; id: string }
   | { kind: "admin-item"; id: string }
   | { kind: "user-list" }
   | { kind: "user-item"; id: string }
@@ -112,6 +127,8 @@ function matchHppPath(pathname: string): HppRouteMatch | null {
   const adminPrefix = "/api/admin/hpp/";
   if (path.startsWith(adminPrefix)) {
     const rest = path.slice(adminPrefix.length);
+    const upgrade = /^([^/]+)\/upgrade$/.exec(rest);
+    if (upgrade) return {kind:"admin-upgrade",id:decodePathId(upgrade[1])};
     if (!rest || rest.includes("/")) return null;
     return { kind: "admin-item", id: decodePathId(rest) };
   }
@@ -145,6 +162,13 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function validInstallId(id: string): boolean {
   return id.length > 0 && id.length <= MAX_INSTALL_ID_LENGTH;
+}
+
+function rejectUnexpectedFields(body: Record<string, unknown>, allowed: Set<string>): void {
+  const unexpected = Object.keys(body).filter((key) => !allowed.has(key));
+  if (unexpected.length > 0) {
+    throw new HttpError(400, "invalid_body", `请求包含不支持的字段：${unexpected.join("、")}`);
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -187,7 +211,7 @@ async function handleAdminPreview(request: Request): Promise<Response> {
       httpsOnly: true,
       maxBytes: MAX_HPP_CODE_BYTES,
     });
-    return json({ code: fetched.text });
+    return json({ code: fetched.text, compatibility: inspectHppCompatibility(fetched.text) });
   } catch (error) {
     if (error instanceof HttpError && error.status === 413) {
       throw new HttpError(413, "hpp_code_too_large", "HPP 插件代码超过 256 KiB 限制");
@@ -211,6 +235,7 @@ async function handleAdminInstall(
     env,
     {
       code: body.code,
+      displayName: body.displayName,
       apiHost: body.apiHost,
       mediaHost: body.mediaHost,
       confirmedGeneral: body.confirmedGeneral,
@@ -228,10 +253,34 @@ async function handleAdminPatch(
 ): Promise<Response> {
   if (!validInstallId(id)) throw hppNotFound();
   const body = asRecord(await readJson<unknown>(request, ACTION_BODY_LIMIT));
+  if (Object.prototype.hasOwnProperty.call(body, "action")) {
+    if (body.action !== "configure") {
+      throw new HttpError(400, "invalid_action", "action 仅支持 configure");
+    }
+    rejectUnexpectedFields(body, CONFIGURE_BODY_FIELDS);
+    const plugin = await configureHppPlugin(
+      env,
+      id,
+      {
+        revision: body.revision,
+        displayName: body.displayName,
+        apiHost: body.apiHost,
+        mediaHost: body.mediaHost,
+        confirmedHosts: body.confirmedHosts,
+      },
+      auth.user.id,
+    );
+    if (!plugin) throw hppNotFound();
+    return json({ plugin });
+  }
+  rejectUnexpectedFields(body, LEGACY_PATCH_BODY_FIELDS);
   if (typeof body.enabled !== "boolean") {
     throw new HttpError(400, "invalid_enabled", "enabled 必须为布尔值");
   }
-  const plugin = await setHppPluginEnabled(env, id, body.enabled, auth.user.id);
+  if(body.revision!==undefined && (typeof body.revision!=="number" || !Number.isSafeInteger(body.revision) || body.revision<0)){
+    throw new HttpError(400,"invalid_hpp_revision","插件修订号无效");
+  }
+  const plugin = await setHppPluginEnabled(env, id, body.enabled, auth.user.id,body.revision as number|undefined);
   if (!plugin) throw hppNotFound();
   return json({ plugin });
 }
@@ -872,9 +921,25 @@ export async function hppRoutes(
       assertSameOrigin(request);
       return handleAdminPreview(request);
     }
-    case "admin-item": {
-      requireMethod(request, ["PATCH", "DELETE"]);
+    case "admin-upgrade": {
+      requireMethod(request, ["POST"]);
       const auth = await requireAdmin(request, env);
+      await requireCsrf(request, auth);
+      assertSameOrigin(request);
+      if (!validInstallId(match.id)) throw hppNotFound();
+      const body = asRecord(await readJson<unknown>(request, INSTALL_BODY_LIMIT));
+      rejectUnexpectedFields(body,new Set(["revision","code","confirmedGeneral"]));
+      return json({plugin:await upgradeHppPlugin(env,match.id,body,auth.user.id)});
+    }
+    case "admin-item": {
+      requireMethod(request, ["GET", "PATCH", "DELETE"]);
+      const auth = await requireAdmin(request, env);
+      if (method === "GET") {
+        if (!validInstallId(match.id)) throw hppNotFound();
+        const plugin = await getAdminHppPlugin(env, match.id);
+        if (!plugin) throw hppNotFound();
+        return json({ plugin });
+      }
       await requireCsrf(request, auth);
       assertSameOrigin(request);
       if (method === "PATCH") return handleAdminPatch(request, env, match.id, auth);

@@ -280,9 +280,12 @@ describe("真实 privacy_grants 与受限点播代理", () => {
       `/p/${newTopToken}`,
     ))?.status).toBe(200);
 
+    // A fast clock tick can leave last_seen_at equal to now. Keep the
+    // simulated expired record valid even when both actions share a tick.
+    const expiredAt = Date.now() - 1;
     db.prepare(
-      "UPDATE privacy_grants SET expires_at = ? WHERE session_hash = ?",
-    ).run(Date.now() - 1, memberSessionHash);
+      "UPDATE privacy_grants SET expires_at = ?, last_seen_at = MIN(last_seen_at, ?) WHERE session_hash = ?",
+    ).run(expiredAt, expiredAt, memberSessionHash);
     const beforeExpired = calls.length;
     await expect(proxyRoutes(
       memberRequest(`/p/${newTopToken}`),

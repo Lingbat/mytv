@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { probeHpp, runHpp } from "../../src/hpp/runtime-core";
 import { HttpError } from "../../src/worker/lib/http";
 import { readHppMeta, readHppRuntimeMeta } from "../../src/worker/lib/hpp-meta";
 
@@ -278,7 +279,7 @@ export default async hg => {
     ["function call initializer", 'const SITE = buildSite();'],
     ["identifier initializer", 'const SITE = baseUrl;'],
     ["binary expression initializer", 'const SITE = base + "/api";'],
-    ["function initializer", 'const helper = (value) => value;'],
+    ["expression-body arrow initializer", 'const helper = (value) => value;'],
     ["mutable binding", 'let SITE = "https://example.test";'],
     ["dynamic template", 'const SITE = `https://${host}/api`;'],
     ["duplicate constant", 'const SITE = "a"; const SITE = "b";'],
@@ -373,5 +374,158 @@ export default async hg => {
     ["template interpolation", 'return `${meta.mature}`;'],
   ])("prevents post-init meta access/forgery in plugin function: %s", (_label, body) => {
     expect(() => readHppRuntimeMeta(source(undefined, body))).toThrow(HttpError);
+  });
+});
+
+describe("readHppRuntimeMeta top-level helper declarations", () => {
+  const meta = `export const meta = {
+    id: "demo.helpers", name: "Demo Helpers", version: "1.0.0", protocol: 1, mature: false
+  };`;
+  const factory = `export default function(hg) {
+    return { search: { search() { return { items: [] }; } } };
+  }`;
+
+  it.each([
+    ["named function", "function helper(value) { return value; }"],
+    ["async named function", "async function helper(value) { return value; }"],
+    ["parenthesized block arrow", "const helper = (value) => { return value; };"],
+    ["single-parameter block arrow", "const helper = value => { return value; };"],
+    ["async parenthesized block arrow", "const helper = async (value) => { return value; };"],
+    ["async single-parameter block arrow", "const helper = async value => { return value; };"],
+    ["destructured parameter helper", "function helper({ value } = {}) { return value; }"],
+  ])("accepts static helper declaration: %s", (_label, declaration) => {
+    for (const source of [
+      `${declaration}\n${meta}\n${factory}`,
+      `${meta}\n${declaration}\n${factory}`,
+      `${meta}\n${factory}\n${declaration}`,
+    ]) {
+      expect(readHppRuntimeMeta(source)).toMatchObject({ id: "demo.helpers", mature: false });
+    }
+  });
+
+  it("allows inert meta-shaped keys and member accesses inside helper bodies", () => {
+    const source = [
+      meta,
+      `function inspect(value) {
+        const holder = { meta: { mature: true } };
+        const literal = "meta.mature = true";
+        const pattern = /meta\\.mature = true/;
+        return { meta: holder.meta, literal, pattern: pattern.source };
+      }`,
+      `const preview = (value) => { return \`value:\${value}\`; };`,
+      factory,
+    ].join("\n");
+    expect(readHppRuntimeMeta(source)).toMatchObject({ id: "demo.helpers" });
+  });
+
+  it.each([
+    ["generator declaration", "function* helper() { return 1; }"],
+    ["async generator declaration", "async function* helper() { return 1; }"],
+    ["anonymous declaration", "function () { return 1; }"],
+    ["missing parameter list", "function helper { return 1; }"],
+    ["reserved declaration name", "function if() { return 1; }"],
+    ["meta declaration name", "function meta() { return 1; }"],
+    ["eval declaration name", "function eval() { return 1; }"],
+    ["Function declaration name", "function Function() { return 1; }"],
+    ["arguments declaration name", "function arguments() { return 1; }"],
+    ["function expression initializer", "const helper = function (value) { return value; };"],
+    ["expression arrow initializer", "const helper = (value) => value + 1;"],
+    ["async expression arrow initializer", "const helper = async (value) => build(value);"],
+    ["object arrow expression", "const helper = (value) => ({ value });"],
+    ["arrow call initializer", "const helper = (() => { return 1; })();"],
+    ["line break after async", "const helper = async\n(value) => { return value; };"],
+    ["line break before arrow", "const helper = (value)\n=> { return value; };"],
+    ["line break between async and function", "async\nfunction helper() { return 1; }"],
+    ["exported helper", "export function helper() { return 1; }"],
+  ])("rejects unsupported helper declaration: %s", (_label, declaration) => {
+    expect(() => readHppRuntimeMeta(`${meta}\n${declaration}\n${factory}`)).toThrow(HttpError);
+  });
+
+  it.each([
+    ["duplicate named helpers", "function helper() { return 1; }\nfunction helper() { return 2; }"],
+    ["helper conflicts with const", 'const helper = "x";\nfunction helper() { return 1; }'],
+    ["duplicate block arrows", "const helper = () => { return 1; };\nconst helper = () => { return 2; };"],
+    ["arrow conflicts with function", "function helper() { return 1; }\nconst helper = () => { return 2; };"],
+  ])("rejects duplicate top-level helper binding: %s", (_label, declarations) => {
+    expect(() => readHppRuntimeMeta(`${meta}\n${declarations}\n${factory}`)).toThrow(HttpError);
+  });
+
+  it("rejects a named default function that conflicts with a helper binding", () => {
+    const conflicting = `${meta}
+function helper() { return 1; }
+export default function helper(hg) { return hg; }`;
+    expect(() => readHppRuntimeMeta(conflicting)).toThrow(HttpError);
+  });
+
+  const helperForms = [
+    (body: string) => `function helper(value) { ${body} }`,
+    (body: string) => `const helper = (value) => { ${body} };`,
+  ];
+
+  it.each([
+    ["meta reference", "return meta;"],
+    ["meta mutation", "meta.mature = true;"],
+    ["direct eval", 'return eval("1");'],
+    ["Function constructor", 'return new Function("return 1")();'],
+    ["dynamic import", 'return import("x");'],
+    ["export token", "return export;"],
+    ["escaped meta identifier", "return m\\u0065ta;"],
+    ["template meta reference", "return `${meta}`;"],
+  ])("rejects forbidden expression in helper body: %s", (_label, body) => {
+    for (const makeHelper of helperForms) {
+      expect(() => readHppRuntimeMeta(`${meta}\n${makeHelper(body)}\n${factory}`)).toThrow(HttpError);
+    }
+  });
+
+  it.each([
+    ["meta single parameter", "const helper = meta => { return meta; };"],
+    ["eval parenthesized parameter", "const helper = (eval) => { return eval; };"],
+    ["Function default parameter", "const helper = (value = Function) => { return value; };"],
+    ["meta named function parameter", "function helper(meta) { return meta; }"],
+  ])("rejects forbidden helper parameter: %s", (_label, declaration) => {
+    expect(() => readHppRuntimeMeta(`${meta}\n${declaration}\n${factory}`)).toThrow(HttpError);
+  });
+
+  it("loads and runs self-written static helpers through the current QuickJS runner", async () => {
+    const source = `export const meta = {
+  id: "demo.helpers",
+  name: "Demo Helpers",
+  version: "1.0.0",
+  protocol: 1,
+  mature: false
+};
+const normalize = (value) => {
+  return String(value ?? "").trim().toLowerCase();
+};
+function formatItem(value) {
+  const holder = { meta: { source: "helper" } };
+  return { id: "item:" + value, title: holder.meta.source + ":" + value };
+}
+async function collect(params) {
+  return { items: [formatItem(normalize(params.query))], next: null, total: 1 };
+}
+export default async function demo(hg) {
+  return {
+    search: {
+      async search(params) {
+        return collect(params);
+      },
+    },
+  };
+}`;
+    expect(readHppRuntimeMeta(source)).toEqual({
+      id: "demo.helpers",
+      name: "Demo Helpers",
+      version: "1.0.0",
+      protocol: 1,
+      mature: false,
+    });
+    const probe = await probeHpp(source);
+    expect(probe.meta).toMatchObject({ id: "demo.helpers", protocol: 1, mature: false });
+    await expect(runHpp(source, "search.search", { query: "  DEMO " })).resolves.toEqual({
+      items: [{ id: "item:demo", title: "helper:demo" }],
+      next: null,
+      total: 1,
+    });
   });
 });

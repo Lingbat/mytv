@@ -201,6 +201,18 @@ async function patchEnabled(
   });
 }
 
+async function configurePlugin(
+  id: string,
+  body: Json,
+  options: Omit<ApiOptions, "method" | "body"> = {},
+): Promise<Response> {
+  return await api(`/api/admin/hpp/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body,
+    ...options,
+  });
+}
+
 async function installAndEnable(options: {
   id: string;
   apiHost?: string;
@@ -422,7 +434,7 @@ describe("HPP 安装、静态校验与存储", () => {
     });
 
     const adminList = await jsonOf(await api("/api/admin/hpp"));
-    expect(adminList).toEqual({ plugins: [created.plugin] });
+    expect(adminList).toEqual({ plugins: [{...created.plugin,revision:1,originalName:"Demo Plugin"}] });
     expect(JSON.stringify(adminList)).not.toContain("SECRET_BODY_ONLY_IN_DB");
 
     // 禁用状态下普通用户不可见、不可取代码
@@ -661,6 +673,364 @@ describe("HPP 启停、用户可见性与固定 404", () => {
   });
 });
 
+describe("管理员 HPP 详情与配置", () => {
+  it("GET /api/admin/hpp/:id 返回 originalName 与 revision；显示名可修改、清空恢复原名", async () => {
+    const installed = await install({
+      id: "detail-plugin",
+      code: pluginCode({ id: "detail-plugin", name: "Original Name", version: "1.2.3" }),
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+    });
+    expect(installed.response.status).toBe(201);
+    const id = installed.body.plugin.id as string;
+
+    expect((await api(`/api/admin/hpp/${id}`, { token: null })).status).toBe(401);
+    expect((await api(`/api/admin/hpp/${id}`, { token: USER_TOKEN })).status).toBe(403);
+    const initialRes = await api(`/api/admin/hpp/${id}`);
+    expect(initialRes.status).toBe(200);
+    const initial = await jsonOf(initialRes);
+    expect(initial.plugin).toEqual({
+      ...installed.body.plugin,
+      originalName: "Original Name",
+      revision: 1,
+    });
+    expect(JSON.stringify(initial)).not.toContain("HPP_PLUGIN_BODY_detail-plugin");
+    expect(JSON.stringify(initial)).not.toContain("export const meta");
+
+    // 旧启停接口保持可用，并使后续配置表单持有的旧 revision 失效。
+    expect((await patchEnabled(id, true)).status).toBe(200);
+    const enabled = await jsonOf(await api(`/api/admin/hpp/${id}`));
+    expect(enabled.plugin).toMatchObject({ enabled: true, originalName: "Original Name", revision: 2 });
+
+    // 仅改显示名、主机规范化后未变化，不要求停用或确认主机。
+    const renamedRes = await configurePlugin(id, {
+      action: "configure",
+      revision: 2,
+      displayName: "  自定义名称  ",
+      apiHost: " API.Example.:443 ",
+      mediaHost: "cdn.example",
+      confirmedHosts: false,
+    });
+    expect(renamedRes.status).toBe(200);
+    const renamed = await jsonOf(renamedRes);
+    expect(renamed.plugin).toEqual({
+      id,
+      pluginId: "detail-plugin",
+      name: "自定义名称",
+      originalName: "Original Name",
+      version: "1.2.3",
+      enabled: true,
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+      revision: 3,
+    });
+    expect((await jsonOf(await api("/api/hpp", { token: USER_TOKEN }))).plugins[0].name).toBe("自定义名称");
+
+    // displayName 为空（或纯空白）时从原始代码声明恢复，而不是从旧 name 列猜。
+    const restoredRes = await configurePlugin(id, {
+      action: "configure",
+      revision: 3,
+      displayName: "   ",
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+      confirmedHosts: false,
+    });
+    expect(restoredRes.status).toBe(200);
+    const restored = await jsonOf(restoredRes);
+    expect(restored.plugin).toMatchObject({
+      name: "Original Name",
+      originalName: "Original Name",
+      enabled: true,
+      revision: 4,
+    });
+    expect(db.prepare("SELECT name, version, code FROM hpp_plugins WHERE id = ?").get(id)).toMatchObject({
+      name: "Original Name",
+      version: "1.2.3",
+      code: pluginCode({ id: "detail-plugin", name: "Original Name", version: "1.2.3" }),
+    });
+
+    const audits = db.prepare(
+      "SELECT action, detail FROM audit_log WHERE target_id = ? AND action = 'hpp.configure' ORDER BY created_at ASC, rowid ASC",
+    ).all(id) as Array<{ action: string; detail: string }>;
+    expect(audits).toHaveLength(2);
+    expect(JSON.parse(audits[0].detail)).toMatchObject({
+      pluginId: "detail-plugin",
+      revision: 2,
+      hostChanged: false,
+      confirmedHosts: false,
+      enabled: true,
+      before: { name: "Original Name", enabled: true },
+      after: { name: "自定义名称", enabled: true },
+    });
+    expect(JSON.parse(audits[1].detail)).toMatchObject({
+      revision: 3,
+      before: { name: "自定义名称" },
+      after: { name: "Original Name" },
+    });
+  });
+
+  it("修改主机必须先停用并显式确认，保存后保持停用，并复用精确主机规则", async () => {
+    const installed = await install({
+      id: "host-config",
+      apiHost: "api.old.example",
+      mediaHost: "cdn.old.example",
+    });
+    const id = installed.body.plugin.id as string;
+    expect((await patchEnabled(id, true)).status).toBe(200);
+    expect((await jsonOf(await api(`/api/admin/hpp/${id}`))).plugin.revision).toBe(2);
+
+    const whileEnabled = await configurePlugin(id, {
+      action: "configure",
+      revision: 2,
+      displayName: "Demo Plugin",
+      apiHost: "api.new.example",
+      mediaHost: "cdn.old.example",
+      confirmedHosts: true,
+    });
+    expect(whileEnabled.status).toBe(409);
+    expect((await jsonOf(whileEnabled)).error.code).toBe("hpp_plugin_enabled");
+    expect(db.prepare("SELECT api_host, enabled FROM hpp_plugins WHERE id = ?").get(id)).toEqual({
+      api_host: "api.old.example",
+      enabled: 1,
+    });
+
+    expect((await patchEnabled(id, false)).status).toBe(200);
+    expect(db.prepare("SELECT enabled FROM hpp_plugins WHERE id = ?").get(id)).toEqual({ enabled: 0 });
+    const before = await jsonOf(await api(`/api/admin/hpp/${id}`));
+    expect(before.plugin.revision).toBe(3);
+
+    const unconfirmed = await configurePlugin(id, {
+      action: "configure",
+      revision: 3,
+      displayName: "Demo Plugin",
+      apiHost: "api.new.example",
+      mediaHost: "cdn.new.example",
+      confirmedHosts: false,
+    });
+    expect(unconfirmed.status).toBe(400);
+    expect((await jsonOf(unconfirmed)).error.code).toBe("hpp_host_confirmation_required");
+    expect(db.prepare("SELECT api_host, media_host, enabled FROM hpp_plugins WHERE id = ?").get(id)).toEqual({
+      api_host: "api.old.example",
+      media_host: "cdn.old.example",
+      enabled: 0,
+    });
+
+    const changed = await configurePlugin(id, {
+      action: "configure",
+      revision: 3,
+      displayName: "Demo Plugin",
+      apiHost: " API.New.Example.:443 ",
+      mediaHost: "CDN.New.Example.",
+      confirmedHosts: true,
+    });
+    expect(changed.status).toBe(200);
+    const changedBody = await jsonOf(changed);
+    expect(changedBody.plugin).toMatchObject({
+      apiHost: "api.new.example",
+      mediaHost: "cdn.new.example",
+      enabled: false,
+      revision: 4,
+    });
+    expect(db.prepare("SELECT api_host, media_host, enabled FROM hpp_plugins WHERE id = ?").get(id)).toEqual({
+      api_host: "api.new.example",
+      media_host: "cdn.new.example",
+      enabled: 0,
+    });
+
+    const audit = db.prepare(
+      "SELECT detail FROM audit_log WHERE target_id = ? AND action = 'hpp.configure' ORDER BY rowid DESC LIMIT 1",
+    ).get(id) as { detail: string };
+    expect(JSON.parse(audit.detail)).toMatchObject({
+      revision: 3,
+      hostChanged: true,
+      confirmedHosts: true,
+      changedFields: ["apiHost", "mediaHost"],
+      before: { apiHost: "api.old.example", mediaHost: "cdn.old.example", enabled: false },
+      after: { apiHost: "api.new.example", mediaHost: "cdn.new.example", enabled: false },
+    });
+
+    // 清空主机同样属于缩小授权范围，也必须停用后显式确认。
+    const clearUnconfirmed = await configurePlugin(id, {
+      action: "configure",
+      revision: 4,
+      displayName: "Demo Plugin",
+      apiHost: "api.new.example",
+      mediaHost: "",
+      confirmedHosts: false,
+    });
+    expect(clearUnconfirmed.status).toBe(400);
+    const cleared = await configurePlugin(id, {
+      action: "configure",
+      revision: 4,
+      displayName: "Demo Plugin",
+      apiHost: "api.new.example",
+      mediaHost: "",
+      confirmedHosts: true,
+    });
+    expect(cleared.status).toBe(200);
+    expect((await jsonOf(cleared)).plugin).toMatchObject({ mediaHost: "", enabled: false, revision: 5 });
+
+    for (const badHost of ["127.0.0.1", "*.example", "api.example:8443", "http://api.example", "api.example/path"]) {
+      const invalid = await configurePlugin(id, {
+        action: "configure",
+        revision: 5,
+        displayName: "Demo Plugin",
+        apiHost: badHost,
+        mediaHost: "",
+        confirmedHosts: true,
+      });
+      expect(invalid.status).toBe(400);
+      expect((await jsonOf(invalid)).error.code).toBe("invalid_hpp_api_host");
+    }
+    expect((await jsonOf(await api(`/api/admin/hpp/${id}`))).plugin.revision).toBe(5);
+  });
+
+  it("revision 冲突、额外/不可变字段和非法配置值均被拒绝且不写入", async () => {
+    const installed = await install({
+      id: "lock-plugin",
+      code: pluginCode({ id: "lock-plugin", name: "Lock Plugin", version: "1.0.0" }),
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+    });
+    const id = installed.body.plugin.id as string;
+    const first = await configurePlugin(id, {
+      action: "configure",
+      revision: 1,
+      displayName: "First Name",
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+      confirmedHosts: false,
+    });
+    expect(first.status).toBe(200);
+    expect((await jsonOf(first)).plugin.revision).toBe(2);
+
+    const stale = await configurePlugin(id, {
+      action: "configure",
+      revision: 1,
+      displayName: "Stale Name",
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+      confirmedHosts: false,
+    });
+    expect(stale.status).toBe(409);
+    expect((await jsonOf(stale)).error.code).toBe("hpp_configure_conflict");
+    expect(db.prepare("SELECT name, version, plugin_id, enabled FROM hpp_plugins WHERE id = ?").get(id)).toEqual({
+      name: "First Name",
+      version: "1.0.0",
+      plugin_id: "lock-plugin",
+      enabled: 0,
+    });
+    expect(
+      db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE target_id = ? AND action = 'hpp.configure'").get(id),
+    ).toEqual({ n: 1 });
+
+    const baseConfigure = {
+      action: "configure",
+      revision: 2,
+      displayName: "First Name",
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+      confirmedHosts: false,
+    };
+    for (const extra of [
+      { id: "other-id" },
+      { pluginId: "other-plugin" },
+      { code: pluginCode({ id: "evil", mature: true }) },
+      { version: "9.9.9" },
+      { protocol: 2 },
+      { mature: true },
+      { enabled: true },
+    ]) {
+      const rejected = await configurePlugin(id, { ...baseConfigure, ...extra });
+      expect(rejected.status).toBe(400);
+      expect((await jsonOf(rejected)).error.code).toBe("invalid_body");
+    }
+    const legacyWithExtra = await api(`/api/admin/hpp/${id}`, {
+      method: "PATCH",
+      body: { enabled: true, code: "ignored" },
+    });
+    expect(legacyWithExtra.status).toBe(400);
+    expect((await jsonOf(legacyWithExtra)).error.code).toBe("invalid_body");
+
+    const invalidBodies: Array<[Json, string]> = [
+      [{ ...baseConfigure, action: "enable" }, "invalid_action"],
+      [{ ...baseConfigure, revision: "2" }, "invalid_hpp_revision"],
+      [{ ...baseConfigure, revision: -1 }, "invalid_hpp_revision"],
+      [{ ...baseConfigure, revision: 2.5 }, "invalid_hpp_revision"],
+      [{ ...baseConfigure, displayName: 5 }, "invalid_hpp_display_name"],
+      [{ ...baseConfigure, displayName: "bad\nname" }, "invalid_hpp_display_name"],
+      [{ ...baseConfigure, displayName: "n".repeat(161) }, "invalid_hpp_display_name"],
+      [{ ...baseConfigure, confirmedHosts: "true" }, "invalid_hpp_confirmed_hosts"],
+    ];
+    for (const [body, code] of invalidBodies) {
+      const rejected = await configurePlugin(id, body);
+      expect(rejected.status).toBe(400);
+      expect((await jsonOf(rejected)).error.code).toBe(code);
+    }
+
+    const row = db.prepare(
+      "SELECT plugin_id, name, version, api_host, media_host, enabled, code FROM hpp_plugins WHERE id = ?",
+    ).get(id) as Record<string, unknown>;
+    expect(row).toEqual({
+      plugin_id: "lock-plugin",
+      name: "First Name",
+      version: "1.0.0",
+      api_host: "api.example",
+      media_host: "cdn.example",
+      enabled: 0,
+      code: pluginCode({ id: "lock-plugin", name: "Lock Plugin", version: "1.0.0" }),
+    });
+    expect((await jsonOf(await api(`/api/admin/hpp/${id}`))).plugin.revision).toBe(2);
+  });
+
+  it("配置审计写入失败时状态与 revision 一起回滚，并返回固定 503", async () => {
+    const installed = await install({ id: "configure-audit" });
+    const id = installed.body.plugin.id as string;
+    db.exec(`
+      CREATE TRIGGER fail_hpp_configure_audit
+      BEFORE INSERT ON audit_log
+      BEGIN
+        SELECT RAISE(ABORT, 'audit failure');
+      END;
+    `);
+    const failed = await configurePlugin(id, {
+      action: "configure",
+      revision: 1,
+      displayName: "Must Roll Back",
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+      confirmedHosts: false,
+    });
+    expect(failed.status).toBe(503);
+    expect((await jsonOf(failed)).error.code).toBe("hpp_storage_unavailable");
+    expect(db.prepare("SELECT name, updated_at FROM hpp_plugins WHERE id = ?").get(id)).toEqual({
+      name: "Demo Plugin",
+      updated_at: expect.any(Number),
+    });
+    expect((await jsonOf(await api(`/api/admin/hpp/${id}`))).plugin).toMatchObject({
+      name: "Demo Plugin",
+      originalName: "Demo Plugin",
+      revision: 1,
+    });
+    expect(
+      db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE target_id = ? AND action = 'hpp.configure'").get(id),
+    ).toEqual({ n: 0 });
+
+    db.exec("DROP TRIGGER fail_hpp_configure_audit;");
+    const retried = await configurePlugin(id, {
+      action: "configure",
+      revision: 1,
+      displayName: "Must Roll Back",
+      apiHost: "api.example",
+      mediaHost: "cdn.example",
+      confirmedHosts: false,
+    });
+    expect(retried.status).toBe(200);
+    expect((await jsonOf(retried)).plugin).toMatchObject({ name: "Must Roll Back", revision: 2 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE target_id = ?").get(id)).toEqual({ n: 2 });
+  });
+});
+
 describe("POST /api/admin/hpp/preview", () => {
   it("经 inspectionUrl 与 safeFetchText 读取 GitHub .js，只返回 {code}", async () => {
     const code = pluginCode({ id: "preview-demo" });
@@ -680,7 +1050,7 @@ describe("POST /api/admin/hpp/preview", () => {
 
     const response = await api("/api/admin/hpp/preview", { body: { url: blob } });
     expect(response.status).toBe(200);
-    expect(await jsonOf(response)).toEqual({ code });
+    expect(await jsonOf(response)).toMatchObject({ code, compatibility:{admitted:true} });
     const calls = pluginCalls(fetchMock);
     expect(calls).toHaveLength(1);
     expect(calls[0].url.href).toBe(raw);
@@ -1624,5 +1994,42 @@ describe("HPP 缺表 fail-closed", () => {
     const policy = await hppMediaPolicy(env, "missing");
     expect(await policy(new URL("https://cdn.example/video"))).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("0.9.5 插件更新与本地覆盖", () => {
+  it("保留安装身份和本地名称，拒绝越权、旧版、变更 ID、分级和过期修订", async () => {
+    const response=await api("/api/admin/hpp",{body:{
+      code:pluginCode({id:"updatable"}),displayName:"本地片库",
+      apiHost:"",mediaHost:"cdn.example",confirmedGeneral:true,
+    }});
+    expect(response.status).toBe(201);
+    const {plugin}=await jsonOf(response);
+    expect(plugin.name).toBe("本地片库");
+    const path="/api/admin/hpp/"+plugin.id;
+    const detail=async()=> (await jsonOf(await api(path))).plugin;
+    const before=await detail();
+    const code=pluginCode({id:"updatable",version:"1.0.10",name:"新版名称"});
+    const update={revision:before.revision,code,confirmedGeneral:true};
+    const upgrade=(body:Json,extra:ApiOptions={})=>api(path+"/upgrade",{body,...extra});
+    expect((await upgrade(update,{csrf:null})).status).toBe(403);
+    expect((await upgrade(update,{token:USER_TOKEN})).status).toBe(403);
+    expect((await upgrade({...update,mediaHost:"other.example"})).status).toBe(400);
+    expect((await upgrade({...update,confirmedGeneral:false})).status).toBe(400);
+    expect((await upgrade({...update,code:pluginCode({id:"other",version:"2.0.0"})})).status).toBe(422);
+    expect((await upgrade({...update,code:pluginCode({id:"updatable",version:"2.0.0",mature:true})})).status).toBe(422);
+    expect(await detail()).toEqual(before);
+    const updated=await upgrade(update);
+    expect(updated.status).toBe(200);
+    expect((await jsonOf(updated)).plugin).toEqual({...before,name:"本地片库",originalName:"新版名称",version:"1.0.10",revision:before.revision+1});
+    expect((await upgrade(update)).status).toBe(409);
+    expect((await api(path,{method:"PATCH",body:{enabled:true,revision:before.revision}})).status).toBe(409);
+    expect((await detail()).enabled).toBe(false);
+    expect((await jsonOf(await api("/api/admin/hpp"))).plugins[0]).toMatchObject({originalName:"新版名称",name:"本地片库",revision:before.revision+1});
+    expect((await upgrade({...update,revision:before.revision+1,code:pluginCode({id:"updatable",version:"1.0.9"})})).status).toBe(409);
+    await patchEnabled(plugin.id,true);
+    const enabled=await detail();
+    expect((await upgrade({...update,revision:enabled.revision,code:pluginCode({id:"updatable",version:"2.0.0"})})).status).toBe(409);
+    expect((await jsonOf(await api("/api/hpp/"+plugin.id))).code).toBe(code);
   });
 });

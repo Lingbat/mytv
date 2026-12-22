@@ -976,6 +976,15 @@ const RUNTIME_RESERVED_BINDINGS = new Set([
   "true", "try", "typeof", "var", "void", "while", "with", "yield",
 ]);
 
+function isLineBreakFree(text: string): boolean {
+  return !/[\r\n\u2028\u2029]/.test(text);
+}
+
+function isForbiddenBindingName(name: string): boolean {
+  return RUNTIME_RESERVED_BINDINGS.has(name)
+    || name === "meta" || name === "eval" || name === "Function" || name === "arguments";
+}
+
 function validateStaticRegexLiteral(raw: string): void {
   const lastSlash = raw.lastIndexOf("/");
   if (lastSlash <= 0) throw new StaticParseError("invalid regex literal");
@@ -996,18 +1005,22 @@ function isStaticInitializerToken(token: ScannedToken): boolean {
  *
  * Accepted shape is deliberately narrow and evaluation-free at module load:
  *   [immutable static const declarations]
+ *   [named top-level helper function declarations]
+ *   [const helper = ... block-body arrow declarations]
  *   export const meta = { ...literal fields... };
  *   [immutable static const declarations]
  *   export default [async] function [name](...) { ... }
  * or a block-body arrow factory:
  *   export default [async] (hg) => { ... }
  *
- * Every additional top-level declaration must be a `const` initialized only by
- * a literal, array/object of literals, or regex literal. Arbitrary expressions,
- * calls, imports, mutable bindings, extra exports, computed/getter/method/spread
- * metadata, duplicate keys, prototype keys, or references to the module `meta`
- * binding from the plugin function are rejected. Strings, templates and regex
- * literals are scanned as text and never evaluated by the Worker.
+ * Every additional top-level declaration must be a `const` initialized by a
+ * literal, array/object of literals, regex literal, or a block-body arrow
+ * helper, or a statically named ordinary helper function declaration.
+ * Arbitrary expressions, calls, imports, mutable bindings, extra exports,
+ * generators, expression-body arrows, computed/getter/method/spread metadata,
+ * duplicate keys, prototype keys, or references to the module `meta` binding
+ * from helpers or the plugin function are rejected. Strings, templates and
+ * regex literals are scanned as text and never evaluated by the Worker.
  */
 export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
   if (typeof input !== "string") {
@@ -1057,6 +1070,89 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
     };
 
     const declared = new Set<string>();
+    const assertAvailableBinding = (name: string, message: string): void => {
+      if (isForbiddenBindingName(name) || declared.has(name)) {
+        throw new StaticParseError(message);
+      }
+    };
+    const assertArrowParameter = (name: string): void => {
+      if (isForbiddenBindingName(name)) {
+        throw new StaticParseError("invalid arrow helper parameter");
+      }
+    };
+    const scanBlockArrowAfterEquals = (arrowStart: ScannedToken): void => {
+      const arrowEnd = readToken();
+      if (!arrowEnd || arrowEnd.kind !== "punct" || arrowEnd.value !== ">"
+        || arrowEnd.start !== arrowStart.start + 1) {
+        throw new StaticParseError("block-body arrow helper must use an adjacent =>");
+      }
+      scanner.enableModuleExpressionChecks();
+      expectPunct("{");
+      scanFunctionBody(scanner);
+    };
+    const scanBlockArrowTail = (parameterEnd: number): void => {
+      const arrowStart = readToken();
+      if (!arrowStart || arrowStart.kind !== "punct" || arrowStart.value !== "=") {
+        throw new StaticParseError("block-body arrow helper must use =>");
+      }
+      if (!isLineBreakFree(input.slice(parameterEnd, arrowStart.start))) {
+        throw new StaticParseError("arrow helper must not contain a line break before =>");
+      }
+      scanBlockArrowAfterEquals(arrowStart);
+    };
+    const parseBlockArrowHelper = (initializer: ScannedToken): number => {
+      if (initializer.kind === "word" && initializer.value === "async") {
+        const afterAsync = readToken();
+        if (!afterAsync) throw new StaticParseError("unterminated async arrow helper");
+        const asyncEnd = initializer.start + initializer.value.length;
+        if (!isLineBreakFree(input.slice(asyncEnd, afterAsync.start))) {
+          throw new StaticParseError("async arrow helper must not contain a line break after async");
+        }
+        if (afterAsync.kind === "punct" && afterAsync.value === "=") {
+          // `async => { ... }` is a synchronous single-parameter arrow whose
+          // parameter is literally named `async`.
+          scanBlockArrowAfterEquals(afterAsync);
+          return scanner.pos;
+        }
+        if (afterAsync.kind === "word") {
+          assertArrowParameter(afterAsync.value);
+          scanBlockArrowTail(afterAsync.start + afterAsync.value.length);
+          return scanner.pos;
+        }
+        if (afterAsync.kind === "punct" && afterAsync.value === "(") {
+          scanner.enableModuleExpressionChecks();
+          scanFunctionParameters(scanner);
+          scanBlockArrowTail(scanner.pos);
+          return scanner.pos;
+        }
+        throw new StaticParseError("async arrow helper must be a simple block-body arrow");
+      }
+      if (initializer.kind === "word") {
+        assertArrowParameter(initializer.value);
+        scanBlockArrowTail(initializer.start + initializer.value.length);
+        return scanner.pos;
+      }
+      if (initializer.kind === "punct" && initializer.value === "(") {
+        scanner.enableModuleExpressionChecks();
+        scanFunctionParameters(scanner);
+        scanBlockArrowTail(scanner.pos);
+        return scanner.pos;
+      }
+      throw new StaticParseError("top-level constant initializer is not static or a block-body arrow helper");
+    };
+    const parseNamedHelperFunction = (): void => {
+      const nameToken = readToken();
+      if (!nameToken || nameToken.kind !== "word") {
+        throw new StaticParseError("named top-level helper function must have a static name");
+      }
+      assertAvailableBinding(nameToken.value, "invalid or duplicate top-level helper function binding");
+      declared.add(nameToken.value);
+      expectPunct("(");
+      scanner.enableModuleExpressionChecks();
+      scanFunctionParameters(scanner);
+      expectPunct("{");
+      scanFunctionBody(scanner);
+    };
     let parsedMeta: Map<string, LiteralValue> | undefined;
     let sawDefault = false;
 
@@ -1067,11 +1163,10 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
 
       if (token.kind === "word" && token.value === "const") {
         const nameToken = readToken();
-        if (!nameToken || nameToken.kind !== "word" || RUNTIME_RESERVED_BINDINGS.has(nameToken.value)
-          || nameToken.value === "meta" || nameToken.value === "eval" || nameToken.value === "Function"
-          || declared.has(nameToken.value)) {
+        if (!nameToken || nameToken.kind !== "word") {
           throw new StaticParseError("invalid or duplicate top-level static constant binding");
         }
+        assertAvailableBinding(nameToken.value, "invalid or duplicate top-level static constant binding");
         declared.add(nameToken.value);
         expectPunct("=");
         const initializer = readToken();
@@ -1083,10 +1178,31 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
         } else if (isStaticInitializerToken(initializer)) {
           end = new StaticLiteralParser(input, initializer.start).parseStaticExpression();
           scanner.seek(end);
+        } else if (initializer.kind === "word" || initializer.kind === "punct" && initializer.value === "(") {
+          end = parseBlockArrowHelper(initializer);
         } else {
           throw new StaticParseError("top-level constant initializer is not static");
         }
         finishStatement(end);
+        continue;
+      }
+
+      if (token.kind === "word" && token.value === "function") {
+        parseNamedHelperFunction();
+        finishStatement(scanner.pos);
+        continue;
+      }
+
+      if (token.kind === "word" && token.value === "async") {
+        const next = readToken();
+        if (!next || next.kind !== "word" || next.value !== "function") {
+          throw new StaticParseError("unexpected top-level statement");
+        }
+        if (!isLineBreakFree(input.slice(token.start + token.value.length, next.start))) {
+          throw new StaticParseError("async helper function must not contain a line break after async");
+        }
+        parseNamedHelperFunction();
+        finishStatement(scanner.pos);
         continue;
       }
 
@@ -1115,9 +1231,8 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
               throw new StaticParseError("generator default export is not supported");
             }
             if (tokenAfterDefault?.kind === "word") {
-              if (tokenAfterDefault.value === "meta" || tokenAfterDefault.value === "eval" || tokenAfterDefault.value === "Function") {
-                throw new StaticParseError("reserved default function name");
-              }
+              assertAvailableBinding(tokenAfterDefault.value, "reserved or duplicate default function name");
+              declared.add(tokenAfterDefault.value);
               tokenAfterDefault = readToken();
             }
             if (!tokenAfterDefault || tokenAfterDefault.kind !== "punct" || tokenAfterDefault.value !== "(") {
@@ -1164,7 +1279,7 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
   } catch (error) {
     if (error instanceof HttpError) throw error;
     if (error instanceof StaticParseError) {
-      throw invalidMeta("HPP 模块结构不符合受限声明契约：仅允许静态常量、字面量 meta 与默认函数或块体箭头工厂，禁止副作用和动态访问");
+      throw invalidMeta("HPP 模块结构不符合受限声明契约：仅允许静态常量、静态辅助函数、字面量 meta 与默认函数或块体箭头工厂，禁止副作用和动态访问");
     }
     throw error;
   }

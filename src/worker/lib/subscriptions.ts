@@ -1,3 +1,4 @@
+import { inspectHppCompatibility } from "./hpp-compatibility";
 import type { Env } from "../env";
 import { auditStatement, writeAudit } from "./audit";
 import { base64UrlToBytes, bytesToBase64Url } from "./crypto";
@@ -777,10 +778,11 @@ async function checkHppEntry(
         message: `插件版本由 ${expectedVersion} 变为 ${meta.version}；未执行插件`,
       };
     }
+    const check = inspectHppCompatibility(fetched.text);
     return {
       name,
-      status: "ok",
-      message: `只读静态检查通过：${meta.name} ${meta.version}；未执行插件`,
+      status: !check.admitted ? "failed" : check.warnings.length ? "warning" : "ok",
+      message: [check.reason,...check.warnings,"未执行插件"].join(" "),
     };
   } catch (error) {
     return { name, status: "failed", message: safeErrorMessage(error) };

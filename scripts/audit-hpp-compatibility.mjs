@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Static HPP compatibility inventory for MyTV 0.9.1.
+ * Static HPP compatibility inventory for MyTV 0.9.5.
  *
  * This script never evaluates, imports, or executes plugin source. It:
  *   1. reads the local preview manifest;
@@ -28,9 +28,10 @@ const FETCH_TIMEOUT_MS = 20_000;
 const FETCH_RETRIES = 3;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 
-// MyTV 0.9.1 host surface. endpoint.current is always null and endpoint.url()
+// MyTV 0.9.5 host surface. endpoint.current is always null and endpoint.url()
 // throws UNSUPPORTED until an endpoint is selected; log.* is intentionally a no-op.
 const SUPPORTED_HG_APIS = new Set([
+  "hg.codec", "hg.codec.utf8Encode", "hg.codec.utf8Decode", "hg.codec.base64Encode", "hg.codec.base64Decode", "hg.codec.hexEncode", "hg.codec.hexDecode",
   "hg.http",
   "hg.html",
   "hg.log",
@@ -703,7 +704,7 @@ function analyzeModuleStructure(tokens, depth) {
       const name = tokens[i + 2]?.kind === "word" ? tokens[i + 2].value : "";
       const brace = findNextTopLevelBrace(tokens, depth, i + 2);
       const end = brace >= 0 ? findBlockEnd(tokens, brace) : i + 1;
-      statements.push({ kind: "blocked", label: `async function${name ? ` ${name}` : ""}`, allowed: false });
+      statements.push({ kind: "helper", label: `async function ${name}`, allowed: Boolean(name) });
       i = end;
       continue;
     }
@@ -711,7 +712,7 @@ function analyzeModuleStructure(tokens, depth) {
       const name = tokens[i + 1]?.kind === "word" ? tokens[i + 1].value : "";
       const brace = findNextTopLevelBrace(tokens, depth, i + 1);
       const end = brace >= 0 ? findBlockEnd(tokens, brace) : i + 1;
-      statements.push({ kind: "blocked", label: `${t.value}${name ? ` ${name}` : ""}`, allowed: false });
+      statements.push({ kind: "declaration", label: `${t.value} ${name}`, allowed: t.value === "function" && Boolean(name) });
       i = end;
       continue;
     }
@@ -919,7 +920,7 @@ function classifyAdmission({ sourceBytes, runtimeError, moduleInfo, meta, defaul
     if (typeof meta.version !== "string" || !SEMVER3_PATTERN.test(meta.version)) reasons.push("version-not-semver3");
     if (typeof meta.name !== "string" || !meta.name.trim() || [...meta.name].length > 160) reasons.push("name-invalid");
   }
-  // The bundled 0.9.1 parser is authoritative. If our lightweight structural
+  // The bundled 0.9.5 parser is authoritative. If our lightweight structural
   // classifier missed an edge case, retain an explicit fallback reason.
   if (!reasons.length) {
     if (message.includes("模块结构")) reasons.push("module-contract-other");
@@ -1031,7 +1032,7 @@ async function main() {
     let runtimeError = null;
     let admitted = false;
     try {
-      parsers.readHppRuntimeMeta(source);
+      if(parsers.readHppRuntimeMeta(source).mature!==false)throw new Error("mature must be false");
       admitted = true;
     } catch (error) {
       runtimeError = {
@@ -1222,7 +1223,7 @@ async function main() {
     if (row.sourceMeta?.allowInsecureHttp === true) extras.push("allowInsecureHttp");
     return extras.length ? `${base}（${extras.join("; ")}）` : base;
   };
-  console.log("| # | id（清单状态） | 版本/字节 | 实际模块结构 | 0.9.1 准入 | S/D/P 与声明 | 实际宿主 API（另均用 http.fetch） | 运行期阻塞 | 许可 |");
+  console.log("| # | id（清单状态） | 版本/字节 | 实际模块结构 | 0.9.5 准入 | S/D/P 与声明 | 实际宿主 API（另均用 http.fetch） | 运行期阻塞 | 许可 |");
   console.log("|---:|---|---|---|---|---|---|---|---|");
   for (const row of rows) {
     const state = row.manifestEnabled ? "普通/启用" : "普通/停用";

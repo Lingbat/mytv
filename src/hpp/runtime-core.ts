@@ -3,8 +3,9 @@
  *
  * Plugin source is evaluated only inside QuickJS. The host-side JavaScript in
  * this file never evaluates plugin code. The guest receives a small, audited
- * host surface: `hg.http.fetch`, parse-only `hg.html` nodes, read-only
- * `hg.endpoint`, no-op `hg.log`, and `hg.PluginError`.
+ * host surface: `hg.http.fetch`, parse-only `hg.html` nodes, bounded
+ * `hg.codec` byte/text conversions, read-only `hg.endpoint`, no-op `hg.log`,
+ * and `hg.PluginError`.
  *
  * Unified `hg.http` contract (kept in sync with `public/assets/hpp-client.js`
  * and the backend `/api/hpp/:installationId/http` proxy):
@@ -66,6 +67,7 @@ export const HPP_LIMITS = Object.freeze({
   maxOutputBytes: 1024 * 1024,
   maxHttpResponseBytes: 2 * 1024 * 1024,
   maxHttpRequestBytes: 256 * 1024,
+  maxCodecBytes: 1024 * 1024,
   maxHttpRequests: 12,
   maxHttpHeaders: 16,
   maxHttpHeaderNameLength: 64,
@@ -1283,7 +1285,7 @@ function toAbortError(): Error {
  * implements PluginError, and provides a bounded parse-only HTML/CSS query
  * subset. It performs no network or host I/O and never executes page scripts.
  */
-const HOST_API_SOURCE = String.raw`(function () {
+const HOST_API_SOURCE = String.raw`(function (maxCodecBytes) {
   "use strict";
   var BaseError = Error;
   var create = Object.create;
@@ -1306,6 +1308,10 @@ const HOST_API_SOURCE = String.raw`(function () {
   var parseIntFn = Number.parseInt;
   var isFiniteFn = Number.isFinite;
   var fromCodePoint = String.fromCodePoint;
+  var fromCharCode = String.fromCharCode;
+  var Uint8ArrayCtor = Uint8Array;
+  var ArrayBufferCtor = ArrayBuffer;
+  var arrayBufferIsView = ArrayBuffer.isView;
   var MAX_HTML_CHARS = 2 * 1024 * 1024;
   var MAX_HTML_DEPTH = 512;
   var MAX_SELECTOR_CHARS = 1024;
@@ -1363,6 +1369,319 @@ const HOST_API_SOURCE = String.raw`(function () {
     return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
       || (code >= 48 && code <= 57) || code === 45 || code === 95 || code >= 128;
   }
+
+  /* Bounded pure-JS codec helpers. They stay entirely inside QuickJS, never
+   * touch host I/O, and capture their own intrinsics before plugin code runs. */
+  var MAX_CODEC_BYTES = maxCodecBytes;
+  var MAX_CODEC_TEXT_CHARS = maxCodecBytes * 2 + 16;
+  var BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var HEX_ALPHABET = "0123456789abcdef";
+  var BASE64_VALUES = [];
+  var HEX_VALUES = [];
+  for (var codecIndex = 0; codecIndex < 128; codecIndex++) {
+    BASE64_VALUES[codecIndex] = -1;
+    HEX_VALUES[codecIndex] = -1;
+  }
+  for (var b64Index = 0; b64Index < BASE64_ALPHABET.length; b64Index++) {
+    BASE64_VALUES[charCode(BASE64_ALPHABET, b64Index)] = b64Index;
+  }
+  for (var hexDecimal = 0; hexDecimal < 10; hexDecimal++) HEX_VALUES[48 + hexDecimal] = hexDecimal;
+  for (var hexLetter = 0; hexLetter < 6; hexLetter++) {
+    HEX_VALUES[97 + hexLetter] = 10 + hexLetter;
+    HEX_VALUES[65 + hexLetter] = 10 + hexLetter;
+  }
+
+  function failCodecLimit(message) {
+    throw new PluginError("LIMIT_EXCEEDED", message);
+  }
+  function isCodecWhitespace(code) {
+    return code === 9 || code === 10 || code === 11 || code === 12 || code === 13 || code === 32;
+  }
+  function codecBytes(value, method) {
+    var bytes;
+    if (value instanceof ArrayBufferCtor) {
+      bytes = new Uint8ArrayCtor(value);
+    } else if (arrayBufferIsView(value)) {
+      bytes = new Uint8ArrayCtor(value.buffer, value.byteOffset, value.byteLength);
+    } else {
+      fail("hg.codec." + method + " expects an ArrayBuffer or typed array");
+    }
+    if (bytes.byteLength > MAX_CODEC_BYTES) {
+      failCodecLimit("hg.codec." + method + " input exceeds " + MAX_CODEC_BYTES + " bytes");
+    }
+    return bytes;
+  }
+  function utf8EncodedLength(text) {
+    var count = 0;
+    for (var i = 0; i < text.length; i++) {
+      var c = charCode(text, i);
+      if (c < 0x80) {
+        count += 1;
+      } else if (c < 0x800) {
+        count += 2;
+      } else if (c >= 0xd800 && c <= 0xdbff) {
+        if (i + 1 < text.length) {
+          var next = charCode(text, i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            count += 4;
+            i++;
+            continue;
+          }
+        }
+        count += 3;
+      } else {
+        count += 3;
+      }
+    }
+    return count;
+  }
+  function utf8Encode(text) {
+    if (typeof text !== "string") fail("hg.codec.utf8Encode expects a string");
+    if (text.length > MAX_CODEC_BYTES) {
+      failCodecLimit("hg.codec.utf8Encode input exceeds " + MAX_CODEC_BYTES + " bytes");
+    }
+    var length = utf8EncodedLength(text);
+    if (length > MAX_CODEC_BYTES) {
+      failCodecLimit("hg.codec.utf8Encode input exceeds " + MAX_CODEC_BYTES + " bytes");
+    }
+    var out = new Uint8ArrayCtor(length);
+    var offset = 0;
+    for (var i = 0; i < text.length; i++) {
+      var c = charCode(text, i);
+      if (c < 0x80) {
+        out[offset++] = c;
+        continue;
+      }
+      if (c < 0x800) {
+        out[offset++] = 0xc0 | (c >> 6);
+        out[offset++] = 0x80 | (c & 0x3f);
+        continue;
+      }
+      var cp = c;
+      if (c >= 0xd800 && c <= 0xdbff) {
+        if (i + 1 < text.length) {
+          var next = charCode(text, i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            cp = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00);
+            i++;
+          } else {
+            cp = 0xfffd;
+          }
+        } else {
+          cp = 0xfffd;
+        }
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        cp = 0xfffd;
+      }
+      if (cp <= 0xffff) {
+        out[offset++] = 0xe0 | (cp >> 12);
+        out[offset++] = 0x80 | ((cp >> 6) & 0x3f);
+        out[offset++] = 0x80 | (cp & 0x3f);
+      } else {
+        out[offset++] = 0xf0 | (cp >> 18);
+        out[offset++] = 0x80 | ((cp >> 12) & 0x3f);
+        out[offset++] = 0x80 | ((cp >> 6) & 0x3f);
+        out[offset++] = 0x80 | (cp & 0x3f);
+      }
+    }
+    return out;
+  }
+  function isUtf8Continuation(byte) {
+    return byte >= 0x80 && byte <= 0xbf;
+  }
+  function utf8Decode(value) {
+    var bytes = codecBytes(value, "utf8Decode");
+    var length = bytes.byteLength;
+    var chunks = [];
+    var chunk = "";
+    var i = 0;
+    while (i < length) {
+      var b0 = bytes[i++];
+      var cp;
+      if (b0 < 0x80) {
+        cp = b0;
+      } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+        if (i >= length) fail("hg.codec.utf8Decode received invalid UTF-8");
+        var b1 = bytes[i++];
+        if (!isUtf8Continuation(b1)) fail("hg.codec.utf8Decode received invalid UTF-8");
+        cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+      } else if (b0 >= 0xe0 && b0 <= 0xef) {
+        if (i + 1 >= length) fail("hg.codec.utf8Decode received invalid UTF-8");
+        var b1_3 = bytes[i++];
+        var b2_3 = bytes[i++];
+        if (b0 === 0xe0) {
+          if (b1_3 < 0xa0 || b1_3 > 0xbf) fail("hg.codec.utf8Decode received invalid UTF-8");
+        } else if (b0 === 0xed) {
+          if (b1_3 < 0x80 || b1_3 > 0x9f) fail("hg.codec.utf8Decode received invalid UTF-8");
+        } else if (!isUtf8Continuation(b1_3)) {
+          fail("hg.codec.utf8Decode received invalid UTF-8");
+        }
+        if (!isUtf8Continuation(b2_3)) fail("hg.codec.utf8Decode received invalid UTF-8");
+        cp = ((b0 & 0x0f) << 12) | ((b1_3 & 0x3f) << 6) | (b2_3 & 0x3f);
+      } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+        if (i + 2 >= length) fail("hg.codec.utf8Decode received invalid UTF-8");
+        var b1_4 = bytes[i++];
+        var b2_4 = bytes[i++];
+        var b3_4 = bytes[i++];
+        if (b0 === 0xf0) {
+          if (b1_4 < 0x90 || b1_4 > 0xbf) fail("hg.codec.utf8Decode received invalid UTF-8");
+        } else if (b0 === 0xf4) {
+          if (b1_4 < 0x80 || b1_4 > 0x8f) fail("hg.codec.utf8Decode received invalid UTF-8");
+        } else if (!isUtf8Continuation(b1_4)) {
+          fail("hg.codec.utf8Decode received invalid UTF-8");
+        }
+        if (!isUtf8Continuation(b2_4) || !isUtf8Continuation(b3_4)) {
+          fail("hg.codec.utf8Decode received invalid UTF-8");
+        }
+        cp = ((b0 & 0x07) << 18) | ((b1_4 & 0x3f) << 12) | ((b2_4 & 0x3f) << 6) | (b3_4 & 0x3f);
+      } else {
+        fail("hg.codec.utf8Decode received invalid UTF-8");
+      }
+      if (cp <= 0xffff) {
+        chunk += fromCharCode(cp);
+      } else {
+        var surrogate = cp - 0x10000;
+        chunk += fromCharCode(0xd800 + (surrogate >> 10), 0xdc00 + (surrogate & 0x3ff));
+      }
+      if (chunk.length >= 8192) {
+        push(chunks, chunk);
+        chunk = "";
+      }
+    }
+    if (chunk.length > 0) push(chunks, chunk);
+    return arrayJoin.call(chunks, "");
+  }
+  function base64Encode(value) {
+    var bytes = codecBytes(value, "base64Encode");
+    var length = bytes.byteLength;
+    var chunks = [];
+    var chunk = "";
+    for (var i = 0; i < length; i += 3) {
+      var a = bytes[i];
+      var hasB = i + 1 < length;
+      var hasC = i + 2 < length;
+      var b = hasB ? bytes[i + 1] : 0;
+      var c = hasC ? bytes[i + 2] : 0;
+      chunk += BASE64_ALPHABET[a >> 2];
+      chunk += BASE64_ALPHABET[((a & 3) << 4) | (b >> 4)];
+      chunk += hasB ? BASE64_ALPHABET[((b & 15) << 2) | (c >> 6)] : "=";
+      chunk += hasC ? BASE64_ALPHABET[c & 63] : "=";
+      if (chunk.length >= 8192) {
+        push(chunks, chunk);
+        chunk = "";
+      }
+    }
+    if (chunk.length > 0) push(chunks, chunk);
+    return arrayJoin.call(chunks, "");
+  }
+  function base64Decode(text) {
+    if (typeof text !== "string") fail("hg.codec.base64Decode expects a string");
+    if (text.length > MAX_CODEC_TEXT_CHARS) {
+      failCodecLimit("hg.codec.base64Decode input exceeds the encoded size limit");
+    }
+    var meaningful = 0;
+    var padCount = 0;
+    var seenPadding = false;
+    for (var i = 0; i < text.length; i++) {
+      var code = charCode(text, i);
+      if (isCodecWhitespace(code)) continue;
+      if (code === 61) {
+        seenPadding = true;
+        padCount++;
+        if (padCount > 2) fail("hg.codec.base64Decode received invalid base64");
+        meaningful++;
+        continue;
+      }
+      if (seenPadding) fail("hg.codec.base64Decode received invalid base64");
+      if (code >= 128 || BASE64_VALUES[code] < 0) fail("hg.codec.base64Decode received invalid base64");
+      meaningful++;
+    }
+    if (meaningful === 0) return new Uint8ArrayCtor(0);
+    var remainder = meaningful % 4;
+    if (remainder === 1) fail("hg.codec.base64Decode received invalid base64");
+    if (padCount > 0 && remainder !== 0) fail("hg.codec.base64Decode received invalid base64");
+    var fullGroups = (meaningful - remainder) / 4;
+    var decodedLength;
+    if (remainder === 0) decodedLength = fullGroups * 3 - padCount;
+    else if (remainder === 2) decodedLength = fullGroups * 3 + 1;
+    else decodedLength = fullGroups * 3 + 2;
+    if (decodedLength > MAX_CODEC_BYTES) {
+      failCodecLimit("hg.codec.base64Decode output exceeds " + MAX_CODEC_BYTES + " bytes");
+    }
+    var out = new Uint8ArrayCtor(decodedLength);
+    var value0 = 0;
+    var value1 = 0;
+    var value2 = 0;
+    var value3 = 0;
+    var sextets = 0;
+    var outOffset = 0;
+    for (var j = 0; j < text.length; j++) {
+      var nextCode = charCode(text, j);
+      if (isCodecWhitespace(nextCode)) continue;
+      if (nextCode === 61) break;
+      var nextValue = BASE64_VALUES[nextCode];
+      if (sextets === 0) value0 = nextValue;
+      else if (sextets === 1) value1 = nextValue;
+      else if (sextets === 2) value2 = nextValue;
+      else value3 = nextValue;
+      sextets++;
+      if (sextets === 4) {
+        out[outOffset++] = (value0 << 2) | (value1 >> 4);
+        out[outOffset++] = ((value1 & 15) << 4) | (value2 >> 2);
+        out[outOffset++] = ((value2 & 3) << 6) | value3;
+        sextets = 0;
+      }
+    }
+    if (sextets === 2) {
+      out[outOffset++] = (value0 << 2) | (value1 >> 4);
+    } else if (sextets === 3) {
+      out[outOffset++] = (value0 << 2) | (value1 >> 4);
+      out[outOffset++] = ((value1 & 15) << 4) | (value2 >> 2);
+    }
+    if (outOffset !== decodedLength) fail("hg.codec.base64Decode received invalid base64");
+    return out;
+  }
+  function hexEncode(value) {
+    var bytes = codecBytes(value, "hexEncode");
+    var chunks = [];
+    var chunk = "";
+    for (var i = 0; i < bytes.byteLength; i++) {
+      var byte = bytes[i];
+      chunk += HEX_ALPHABET[byte >> 4];
+      chunk += HEX_ALPHABET[byte & 15];
+      if (chunk.length >= 8192) {
+        push(chunks, chunk);
+        chunk = "";
+      }
+    }
+    if (chunk.length > 0) push(chunks, chunk);
+    return arrayJoin.call(chunks, "");
+  }
+  function hexDecode(text) {
+    if (typeof text !== "string") fail("hg.codec.hexDecode expects a string");
+    if (text.length > MAX_CODEC_BYTES * 2) {
+      failCodecLimit("hg.codec.hexDecode input exceeds " + (MAX_CODEC_BYTES * 2) + " characters");
+    }
+    if (text.length % 2 !== 0) fail("hg.codec.hexDecode received invalid hex");
+    var out = new Uint8ArrayCtor(text.length / 2);
+    for (var i = 0; i < text.length; i += 2) {
+      var hiCode = charCode(text, i);
+      var loCode = charCode(text, i + 1);
+      var hi = hiCode < 128 ? HEX_VALUES[hiCode] : -1;
+      var lo = loCode < 128 ? HEX_VALUES[loCode] : -1;
+      if (hi < 0 || lo < 0) fail("hg.codec.hexDecode received invalid hex");
+      out[i / 2] = (hi << 4) | lo;
+    }
+    return out;
+  }
+  var codec = objectFreeze({
+    utf8Encode: utf8Encode,
+    utf8Decode: utf8Decode,
+    base64Encode: base64Encode,
+    base64Decode: base64Decode,
+    hexEncode: hexEncode,
+    hexDecode: hexDecode
+  });
 
   var VOID_TAGS = create(null);
   var voidTags = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
@@ -2063,9 +2382,10 @@ const HOST_API_SOURCE = String.raw`(function () {
   return {
     PluginError: PluginError,
     parseHtml: parseHtml,
+    codec: codec,
     endpoint: objectFreeze({ current: null, url: unsupportedEndpointUrl })
   };
-})()
+})
 `;
 
 const GUARD_SOURCE = String.raw`(function () {
@@ -2759,6 +3079,17 @@ class HppExecution {
 
   private allowInsecureHttp = false;
 
+  private buildHostApi(): QuickJSHandle {
+    const factory = this.evalGuest(HOST_API_SOURCE, "hpp-host-api.js", "global");
+    const maxCodecBytes = this.track(this.context.newNumber(this.limits.maxCodecBytes));
+    const result = this.context.callFunction(factory, this.context.undefined, maxCodecBytes);
+    if ("error" in result) {
+      const errorHandle = this.track(result.error!);
+      throw this.guestError(errorHandle);
+    }
+    return this.track(result.value);
+  }
+
   private buildHg(): QuickJSHandle {
     if (!this.hostApiHandle) throw runtimeError("hpp_internal_error", "missing host API handle");
     const hg = this.track(this.context.newObject());
@@ -2769,6 +3100,7 @@ class HppExecution {
     const html = this.track(this.context.newObject());
     const parseHtml = this.track(this.context.getProp(this.hostApiHandle, "parseHtml"));
     this.context.defineProp(html, "parse", { value: parseHtml, enumerable: true, configurable: false });
+    const codec = this.track(this.context.getProp(this.hostApiHandle, "codec"));
     const pluginError = this.track(this.context.getProp(this.hostApiHandle, "PluginError"));
     const endpoint = this.track(this.context.getProp(this.hostApiHandle, "endpoint"));
     const log = this.track(this.context.newObject());
@@ -2779,6 +3111,7 @@ class HppExecution {
 
     this.context.defineProp(hg, "http", { value: http, enumerable: true, configurable: false });
     this.context.defineProp(hg, "html", { value: html, enumerable: true, configurable: false });
+    this.context.defineProp(hg, "codec", { value: codec, enumerable: true, configurable: false });
     this.context.defineProp(hg, "endpoint", { value: endpoint, enumerable: true, configurable: false });
     this.context.defineProp(hg, "log", { value: log, enumerable: true, configurable: false });
     this.context.defineProp(hg, "PluginError", { value: pluginError, enumerable: true, configurable: false });
@@ -2829,7 +3162,7 @@ class HppExecution {
     try {
       this.guardHandle = this.evalGuest(GUARD_SOURCE, "hpp-guard.js", "global");
       this.inspectHandle = this.evalGuest(INSPECT_PLUGIN_SOURCE, "hpp-plugin-inspect.js", "global");
-      this.hostApiHandle = this.evalGuest(HOST_API_SOURCE, "hpp-host-api.js", "global");
+      this.hostApiHandle = this.buildHostApi();
 
       const moduleNs = this.evalGuest(code, "hpp-plugin.js", "module");
       const moduleState = this.inspectPromise(moduleNs);

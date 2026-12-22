@@ -333,6 +333,149 @@ export default hg => ({
       .rejects.toMatchObject({ code: "hpp_plugin_error", message: expect.stringContaining("INVALID_ARGUMENT") });
   });
 
+  it("provides bounded UTF-8, Base64, and hex codecs inside QuickJS", async () => {
+    const text = "中文 café e\u0301 日本語 한국어 العربية 🚀";
+    const wrappedBase64 = Buffer.from("你好，HPP", "utf8").toString("base64").replace(/=+$/, "");
+    const wrapped = `${wrappedBase64.slice(0, 4)}\n ${wrappedBase64.slice(4)}`;
+    const expectedBase64 = Buffer.from(text, "utf8").toString("base64");
+    const expectedHex = Buffer.from(text, "utf8").toString("hex");
+    const source = asyncSearchPlugin(`
+      const text = ${JSON.stringify(text)};
+      const bytes = hg.codec.utf8Encode(text);
+      const encoded = hg.codec.base64Encode(bytes);
+      const hex = hg.codec.hexEncode(bytes);
+      const wrapped = hg.codec.base64Decode(${JSON.stringify(wrapped)});
+      const unpadded = hg.codec.base64Decode("5L2g5aW9");
+      const slice = new Uint8Array([120, 0xe4, 0xbd, 0xa0, 0xe5, 0xa5, 0xbd, 121]).subarray(1, 7);
+      const okBuffer = hg.codec.utf8Encode("ok").buffer;
+      return {
+        items: [
+          { id: "encoded", title: encoded + "|" + hex },
+          {
+            id: "roundtrip",
+            title: hg.codec.utf8Decode(bytes) + "|" + hg.codec.utf8Decode(hg.codec.base64Decode(encoded)) + "|" + hg.codec.utf8Decode(hg.codec.hexDecode(hex.toUpperCase()))
+          },
+          { id: "unpadded", title: hg.codec.utf8Decode(wrapped) + "|" + hg.codec.utf8Decode(unpadded) },
+          { id: "views", title: hg.codec.utf8Decode(slice) + "|" + hg.codec.base64Encode(okBuffer) + "|" + hg.codec.hexEncode(new Uint8Array([0, 15, 16, 255])) },
+          { id: "bytes", title: Array.from(hg.codec.base64Decode("AAEC/w==")).join(",") + "|" + hg.codec.utf8Decode(bytes.subarray(0, 3)) },
+          {
+            id: "empty",
+            title: [
+              hg.codec.utf8Encode("").length === 0,
+              hg.codec.utf8Decode(new Uint8Array(0)) === "",
+              hg.codec.base64Encode(new Uint8Array(0)) === "",
+              hg.codec.base64Decode("").length === 0,
+              hg.codec.hexEncode(new Uint8Array(0)) === "",
+              hg.codec.hexDecode("").length === 0
+            ].join(",")
+          },
+          { id: "surrogate", title: hg.codec.hexEncode(hg.codec.utf8Encode("\\ud800")) },
+          { id: "frozen", title: [Object.isFrozen(hg.codec), Object.keys(hg.codec).sort().join(","), typeof hg.codec.utf8Encode].join("|") }
+        ]
+      };
+    `);
+    await expect(runHpp(source, "search.search", { query: "x" })).resolves.toEqual({
+      items: [
+        { id: "encoded", title: `${expectedBase64}|${expectedHex}` },
+        { id: "roundtrip", title: `${text}|${text}|${text}` },
+        { id: "unpadded", title: "你好，HPP|你好" },
+        { id: "views", title: "你好|b2s=|000f10ff" },
+        { id: "bytes", title: "0,1,2,255|中" },
+        { id: "empty", title: "true,true,true,true,true,true" },
+        { id: "surrogate", title: "efbfbd" },
+        { id: "frozen", title: "true|base64Decode,base64Encode,hexDecode,hexEncode,utf8Decode,utf8Encode|function" },
+      ],
+    });
+  });
+
+  it("reports codec argument and encoding failures as catchable PluginErrors", async () => {
+    const source = asyncSearchPlugin(`
+      function capture(fn) {
+        try {
+          fn();
+          return "ok";
+        } catch (error) {
+          return error && error.name === "PluginError" ? error.code : "unexpected";
+        }
+      }
+      const results = [
+        capture(() => hg.codec.utf8Encode(123)),
+        capture(() => hg.codec.utf8Decode("abc")),
+        capture(() => hg.codec.utf8Decode(new Uint8Array([0xff]))),
+        capture(() => hg.codec.utf8Decode(new Uint8Array([0xc0, 0x80]))),
+        capture(() => hg.codec.utf8Decode(new Uint8Array([0xed, 0xa0, 0x80]))),
+        capture(() => hg.codec.utf8Decode(new Uint8Array([0xf4, 0x90, 0x80, 0x80]))),
+        capture(() => hg.codec.utf8Decode(new Uint8Array([0xe2, 0x82]))),
+        capture(() => hg.codec.base64Decode(12)),
+        capture(() => hg.codec.base64Decode("A")),
+        capture(() => hg.codec.base64Decode("AA=A")),
+        capture(() => hg.codec.base64Decode("A===")),
+        capture(() => hg.codec.base64Decode("****")),
+        capture(() => hg.codec.hexDecode(12)),
+        capture(() => hg.codec.hexDecode("abc")),
+        capture(() => hg.codec.hexDecode("0g")),
+        capture(() => hg.codec.base64Encode("text")),
+        capture(() => hg.codec.hexEncode([1, 2])),
+        capture(() => hg.codec.base64Decode("AA==AA=="))
+      ];
+      return {
+        items: results.map((value, index) => ({ id: "err-" + index, title: value })).concat([
+          { id: "after", title: hg.codec.utf8Decode(hg.codec.base64Decode("T0s=")) }
+        ])
+      };
+    `);
+    const result = await runHpp(source, "search.search", { query: "x" });
+    const items = (result as { items: Array<{ id: string; title: string }> }).items;
+    expect(items.slice(0, -1).map((item) => item.title)).toEqual(Array(18).fill("INVALID_ARGUMENT"));
+    expect(items[items.length - 1]).toEqual({ id: "after", title: "OK" });
+
+    const uncaught = asyncSearchPlugin(`
+      hg.codec.hexDecode("zz");
+      return { items: [] };
+    `);
+    await expect(runHpp(uncaught, "search.search", { query: "x" }))
+      .rejects.toMatchObject({ code: "hpp_plugin_error", message: expect.stringContaining("INVALID_ARGUMENT") });
+  });
+
+  it("enforces maxCodecBytes before allocation and keeps exact-boundary operations usable", async () => {
+    const source = asyncSearchPlugin(`
+      function capture(fn) {
+        try {
+          fn();
+          return "ok";
+        } catch (error) {
+          return error && error.name === "PluginError" ? error.code : "unexpected";
+        }
+      }
+      const exact = hg.codec.utf8Encode("12345678");
+      return {
+        items: [
+          { id: "exact", title: hg.codec.utf8Decode(exact) + "|" + hg.codec.hexEncode(exact) },
+          { id: "utf8-encode", title: capture(() => hg.codec.utf8Encode("123456789")) },
+          { id: "utf8-encode-bytes", title: capture(() => hg.codec.utf8Encode("ééééé")) },
+          { id: "utf8-decode", title: capture(() => hg.codec.utf8Decode(new Uint8Array(9))) },
+          { id: "base64-encode", title: capture(() => hg.codec.base64Encode(new Uint8Array(9))) },
+          { id: "base64-decode", title: capture(() => hg.codec.base64Decode("MTIzNDU2Nzg5")) },
+          { id: "hex-encode", title: capture(() => hg.codec.hexEncode(new Uint8Array(9))) },
+          { id: "hex-decode", title: capture(() => hg.codec.hexDecode("313233343536373839")) }
+        ]
+      };
+    `);
+    await expect(runHpp(source, "search.search", { query: "x" }, undefined, { limits: { maxCodecBytes: 8 } }))
+      .resolves.toEqual({
+        items: [
+          { id: "exact", title: "12345678|3132333435363738" },
+          { id: "utf8-encode", title: "LIMIT_EXCEEDED" },
+          { id: "utf8-encode-bytes", title: "LIMIT_EXCEEDED" },
+          { id: "utf8-decode", title: "LIMIT_EXCEEDED" },
+          { id: "base64-encode", title: "LIMIT_EXCEEDED" },
+          { id: "base64-decode", title: "LIMIT_EXCEEDED" },
+          { id: "hex-encode", title: "LIMIT_EXCEEDED" },
+          { id: "hex-decode", title: "LIMIT_EXCEEDED" },
+        ],
+      });
+  });
+
   it("maps PluginError codes, keeps endpoint reads read-only, and validates compatible HTTP hints", async () => {
     const pluginError = `${META}
 export default hg => ({

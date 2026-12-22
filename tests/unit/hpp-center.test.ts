@@ -560,6 +560,304 @@ window.__hppExecuted = true;`;
     expect(byRole(root, "admin-list").textContent).toContain("保留的插件");
     expect(byAction(root, "toggle")).toHaveLength(1);
   });
+
+  it("配置按钮读取详情，对比原始与生效值，清空显示名恢复原名且不改动主机和启用状态", async () => {
+    let detail: any = {
+      ...adminPlugin({ id: "p1", name: "自定义显示名", enabled: true, apiHost: "api.old.example", mediaHost: "media.old.example" }),
+      originalName: "原始插件名",
+      displayName: "自定义显示名",
+      revision: 4,
+    };
+    let listed = [{ ...detail }];
+    const configureBodies: any[] = [];
+    const apiRequest = vi.fn(async (path: string, options?: any) => {
+      if (path === "/api/admin/hpp" && !options) return { plugins: listed };
+      if (path === "/api/admin/hpp/p1" && !options) return { plugin: detail };
+      if (path === "/api/admin/hpp/p1" && options?.method === "PATCH" && options.body?.action === "configure") {
+        configureBodies.push(options.body);
+        detail = {
+          ...detail,
+          name: options.body.displayName || detail.originalName,
+          apiHost: options.body.apiHost,
+          mediaHost: options.body.mediaHost,
+          revision: detail.revision + 1,
+        };
+        delete detail.displayName;
+        listed = [{ ...detail }];
+        return { plugin: detail };
+      }
+      throw new Error("unexpected " + path + " " + JSON.stringify(options));
+    });
+    const root = createRoot();
+    mountHppAdmin(root, { h: fakeH, apiRequest });
+    await settle();
+
+    const configure = oneByAction(root, "configure");
+    expect(configure.getAttribute("aria-expanded")).toBe("false");
+    configure.dispatchEvent(new Event("click"));
+    await settle(8);
+
+    expect(apiRequest).toHaveBeenCalledWith("/api/admin/hpp/p1");
+    expect(byRole(root, "config-compare").textContent).toContain("原始名称原始插件名");
+    expect(byRole(root, "config-compare").textContent).toContain("当前生效名称自定义显示名");
+    expect(byRole(root, "config-compare").textContent).toContain("api.old.example");
+    const displayName = byField(root, "config-display-name");
+    expect(displayName.value).toBe("自定义显示名");
+    expect(displayName.focused).toBe(true);
+    expect(byField(root, "config-api-host").value).toBe("api.old.example");
+    expect(byField(root, "config-media-host").value).toBe("media.old.example");
+
+    oneByAction(root, "configure-reset-name").dispatchEvent(new Event("click"));
+    expect(displayName.value).toBe("");
+    expect(byRole(root, "config-name-preview").textContent).toContain("原始插件名");
+    const save = oneByAction(root, "configure-save");
+    expect(save.disabled).toBe(false);
+    save.dispatchEvent(new Event("click"));
+    await settle(8);
+
+    expect(configureBodies).toEqual([{
+      action: "configure",
+      revision: 4,
+      displayName: "",
+      apiHost: "api.old.example",
+      mediaHost: "media.old.example",
+      confirmedHosts: false,
+    }]);
+    expect(configureBodies[0]).not.toHaveProperty("id");
+    expect(configureBodies[0]).not.toHaveProperty("code");
+    expect(configureBodies[0]).not.toHaveProperty("protocol");
+    expect(configureBodies[0]).not.toHaveProperty("version");
+    expect(configureBodies[0]).not.toHaveProperty("enabled");
+    expect(byRole(root, "admin-list").textContent).toContain("原始插件名");
+    expect(byRole(root, "admin-list").textContent).not.toContain("自定义显示名");
+    expect(byRole(root, "config-feedback").textContent).toContain("已保存");
+    expect(oneByAction(root, "configure-save").disabled).toBe(true);
+  });
+
+  it("主机变更必须先停用并显式确认，保存保持停用且修改主机会重置确认", async () => {
+    let listed = [adminPlugin({ enabled: true, apiHost: "api.old.example", mediaHost: "media.old.example" })];
+    let detail: any = {
+      ...listed[0],
+      originalName: "演示插件",
+      displayName: "",
+      revision: 2,
+    };
+    const configureBodies: any[] = [];
+    const apiRequest = vi.fn(async (path: string, options?: any) => {
+      if (path === "/api/admin/hpp" && !options) return { plugins: listed };
+      if (path === "/api/admin/hpp/p1" && !options) return { plugin: detail };
+      if (path === "/api/admin/hpp/p1" && options?.method === "PATCH" && typeof options.body?.enabled === "boolean") {
+        detail = { ...detail, enabled: options.body.enabled, revision: detail.revision + 1 };
+        listed = [{ ...detail }];
+        return { plugin: listed[0] };
+      }
+      if (path === "/api/admin/hpp/p1" && options?.method === "PATCH" && options.body?.action === "configure") {
+        configureBodies.push(options.body);
+        detail = {
+          ...detail,
+          apiHost: options.body.apiHost,
+          mediaHost: options.body.mediaHost,
+          enabled: false,
+          revision: detail.revision + 1,
+        };
+        listed = [{ ...detail }];
+        return { plugin: detail };
+      }
+      throw new Error("unexpected " + path + " " + JSON.stringify(options));
+    });
+    const root = createRoot();
+    mountHppAdmin(root, { h: fakeH, apiRequest });
+    await settle();
+
+    oneByAction(root, "configure").dispatchEvent(new Event("click"));
+    await settle(8);
+
+    const apiHost = byField(root, "config-api-host");
+    const mediaHost = byField(root, "config-media-host");
+    apiHost.value = "api.new.example";
+    apiHost.dispatchEvent(new Event("input"));
+    expect(byRole(root, "config-host-notice").hidden).toBe(false);
+    expect(byRole(root, "config-host-notice").textContent).toContain("先停用");
+    expect(byRole(root, "config-confirm-row").hidden).toBe(false);
+    const confirm = byField(root, "config-confirmed-hosts");
+    expect(confirm.disabled).toBe(true);
+    expect(oneByAction(root, "configure-save").disabled).toBe(true);
+    oneByAction(root, "configure-save").dispatchEvent(new Event("click"));
+    await settle();
+    expect(configureBodies).toHaveLength(0);
+    expect(byRole(root, "config-error").textContent).toContain("先停用");
+
+    oneByAction(root, "configure-cancel").dispatchEvent(new Event("click"));
+    oneByAction(root, "toggle").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(byRole(root, "admin-list").textContent).toContain("已停用");
+    expect(byRole(root, "admin-list").textContent).not.toContain("已启用");
+
+    oneByAction(root, "configure").dispatchEvent(new Event("click"));
+    await settle(8);
+    const apiHost2 = byField(root, "config-api-host");
+    const mediaHost2 = byField(root, "config-media-host");
+    apiHost2.value = "api.new.example";
+    apiHost2.dispatchEvent(new Event("input"));
+    mediaHost2.value = "media.new.example";
+    mediaHost2.dispatchEvent(new Event("input"));
+    const confirm2 = byField(root, "config-confirmed-hosts");
+    expect(confirm2.disabled).toBe(false);
+    expect(oneByAction(root, "configure-save").disabled).toBe(true);
+    confirm2.checked = true;
+    confirm2.dispatchEvent(new Event("change"));
+    expect(oneByAction(root, "configure-save").disabled).toBe(false);
+    mediaHost2.value = "media.newer.example";
+    mediaHost2.dispatchEvent(new Event("input"));
+    expect(confirm2.checked).toBe(false);
+    expect(oneByAction(root, "configure-save").disabled).toBe(true);
+    mediaHost2.value = "media.new.example";
+    mediaHost2.dispatchEvent(new Event("input"));
+    confirm2.checked = true;
+    confirm2.dispatchEvent(new Event("change"));
+    oneByAction(root, "configure-save").dispatchEvent(new Event("click"));
+    await settle(8);
+
+    expect(configureBodies).toEqual([{
+      action: "configure",
+      revision: 3,
+      displayName: "",
+      apiHost: "api.new.example",
+      mediaHost: "media.new.example",
+      confirmedHosts: true,
+    }]);
+    expect(configureBodies[0]).not.toHaveProperty("enabled");
+    expect(byRole(root, "config-feedback").textContent).toContain("保持停用");
+    expect(byRole(root, "admin-list").textContent).toContain("已停用");
+
+    const apiHostAfterSave = byField(root, "config-api-host");
+    apiHostAfterSave.value = "https://bad.example/path";
+    apiHostAfterSave.dispatchEvent(new Event("input"));
+    const confirmAfterSave = byField(root, "config-confirmed-hosts");
+    confirmAfterSave.checked = true;
+    confirmAfterSave.dispatchEvent(new Event("change"));
+    oneByAction(root, "configure-save").dispatchEvent(new Event("click"));
+    await settle();
+    expect(byRole(root, "config-error").textContent).toContain("不含协议、路径、端口或通配符");
+    expect(configureBodies).toHaveLength(1);
+  });
+
+  it("配置请求防串源与重复提交，保存冲突保留草稿，Esc 关闭并恢复焦点", async () => {
+    const first = deferred<any>();
+    const second = deferred<any>();
+    const saveGate = deferred<any>();
+    const listed = [
+      adminPlugin({ id: "p1", name: "插件甲", enabled: false }),
+      adminPlugin({ id: "p2", name: "插件乙", enabled: false, apiHost: "api.p2.example" }),
+    ];
+    const apiRequest = vi.fn(async (path: string, options?: any) => {
+      if (path === "/api/admin/hpp" && !options) return { plugins: listed };
+      if (path === "/api/admin/hpp/p1" && !options) return first.promise;
+      if (path === "/api/admin/hpp/p2" && !options) return second.promise;
+      if (path === "/api/admin/hpp/p2" && options?.method === "PATCH") return saveGate.promise;
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    mountHppAdmin(root, { h: fakeH, apiRequest });
+    await settle();
+
+    const configureButton = (id: string) => findAll(root, (node) =>
+      node.getAttribute("data-hpp-action") === "configure" && node.getAttribute("data-plugin-id") === id
+    )[0];
+    const p1Button = configureButton("p1");
+    p1Button.dispatchEvent(new Event("click"));
+    p1Button.dispatchEvent(new Event("click"));
+    await settle();
+    expect(apiRequest.mock.calls.filter(([path, opts]) => path === "/api/admin/hpp/p1" && !opts)).toHaveLength(1);
+
+    const escapeLoading = new Event("keydown");
+    Object.defineProperty(escapeLoading, "key", { value: "Escape" });
+    byRole(root, "config-panel").dispatchEvent(escapeLoading);
+    await settle();
+    expect(byAction(root, "configure")).toHaveLength(2);
+
+    configureButton("p2").dispatchEvent(new Event("click"));
+    await settle();
+    first.resolve({
+      plugin: {
+        ...listed[0],
+        originalName: "甲原名",
+        revision: 1,
+      },
+    });
+    await settle();
+    expect(root.textContent).not.toContain("配置“插件甲”");
+    second.resolve({
+      plugin: {
+        ...listed[1],
+        originalName: "乙原名",
+        displayName: "",
+        revision: 7,
+      },
+    });
+    await settle(8);
+    expect(root.textContent).toContain("配置“插件乙”");
+    expect(root.textContent).not.toContain("配置“插件甲”");
+
+    const displayName = byField(root, "config-display-name");
+    displayName.value = "乙新名";
+    displayName.dispatchEvent(new Event("input"));
+    const save = oneByAction(root, "configure-save");
+    save.dispatchEvent(new Event("click"));
+    save.dispatchEvent(new Event("click"));
+    await settle();
+    expect(apiRequest.mock.calls.filter(([path, opts]) => path === "/api/admin/hpp/p2" && opts?.method === "PATCH")).toHaveLength(1);
+    saveGate.reject({ status: 409, message: "修订号已变化" });
+    await settle(8);
+    expect(byRole(root, "config-error").textContent).toContain("修订号已变化");
+    expect(byRole(root, "config-error").textContent).toContain("重新打开设置");
+    expect(byField(root, "config-display-name").value).toBe("乙新名");
+    expect(byField(root, "config-display-name").disabled).toBe(false);
+
+    const escapePanel = new Event("keydown");
+    Object.defineProperty(escapePanel, "key", { value: "Escape" });
+    byRole(root, "config-panel").dispatchEvent(escapePanel);
+    await settle();
+    expect(() => byRole(root, "config-panel")).toThrow();
+    expect(configureButton("p2").focused).toBe(true);
+  });
+
+  it("配置详情加载失败显示错误并可重新加载", async () => {
+    let detailFails = true;
+    const plugin = adminPlugin({ id: "p1", name: "演示插件", enabled: false });
+    const detail = { ...plugin, originalName: "演示插件", displayName: "", revision: 3 };
+    const apiRequest = vi.fn(async (path: string, options?: any) => {
+      if (path === "/api/admin/hpp" && !options) return { plugins: [plugin] };
+      if (path === "/api/admin/hpp/p1" && !options) {
+        if (detailFails) throw new Error("配置详情暂不可用");
+        return { plugin: detail };
+      }
+      throw new Error("unexpected " + path);
+    });
+    const root = createRoot();
+    mountHppAdmin(root, { h: fakeH, apiRequest });
+    await settle();
+    oneByAction(root, "configure").dispatchEvent(new Event("click"));
+    await settle();
+    expect(byRole(root, "config-error").textContent).toContain("配置详情暂不可用");
+    detailFails = false;
+    oneByAction(root, "configure-retry").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(byField(root, "config-display-name")).toBeTruthy();
+    expect(apiRequest.mock.calls.filter(([path, opts]) => path === "/api/admin/hpp/p1" && !opts)).toHaveLength(2);
+  });
+
+  it("配置面板样式支持键盘焦点与窄屏堆叠", () => {
+    const css = readFileSync("public/assets/hpp-center.css", "utf8");
+    const marker = css.indexOf("/* ------------------------- HPP plugin configuration");
+    expect(marker).toBeGreaterThanOrEqual(0);
+    const configCss = css.slice(marker);
+    expect(configCss).toMatch(/\.hpp-admin-config:focus-visible\s*\{[^}]*outline:/s);
+    expect(configCss).toContain("@media (max-width: 760px)");
+    expect(configCss).toContain("@media (max-width: 520px)");
+    expect(configCss).toContain(".hpp-config-compare {\n    grid-template-columns: 1fr;");
+    expect(configCss).toContain(".hpp-admin-config .hpp-config-host-grid {\n    grid-template-columns: 1fr;");
+  });
 });
 
 describe("HPP 用户插件中心", () => {
@@ -2678,4 +2976,37 @@ describe("HPP 聚合结果打开与历史恢复", () => {
     expect(root2.textContent).toContain("详情不可用");
     cleanup2();
   });
+});
+
+it("管理员预览更新会对比版本和别名，必须重新勾选确认，提交不修改主机", async () => {
+  const root=createRoot();
+  const installed=adminPlugin({originalName:"原名",name:"自选片单",revision:4});
+  const meta={id:"demo.general",name:"新版片名",version:"1.3.0",protocol:1,mature:false};
+  const code="export const meta="+JSON.stringify(meta)+"; export default function(){return {}}";
+  const apiRequest=vi.fn(async(path:string,options?:any)=>{
+    if(path==="/api/admin/hpp")return {plugins:[installed]};
+    if(path==="/api/admin/hpp/p1")return {plugin:installed};
+    if(path.endsWith("/preview"))return {code,compatibility:{admitted:true,meta,reason:"静态校验通过",warnings:["可能使用受限请求头"]}};
+    if(path.endsWith("/upgrade"))return {plugin:{...installed,version:meta.version}};
+    throw new Error("unexpected");
+  });
+  const cleanup=mountHppAdmin(root,{h:fakeH,apiRequest});
+  await settle();
+  byField(root,"url").value="https://example.com/next.js";
+  byField(root,"confirmed-general").checked=true;
+  oneByAction(root,"preview").dispatchEvent(new Event("click"));
+  await settle(12);
+  expect(root.textContent).toContain("1.2.3 → 预览版本 1.3.0");
+  expect(root.textContent).toContain("更新后显示：自选片单");
+  expect(root.textContent).toContain("可能使用受限请求头");
+  expect(byField(root,"media-host").disabled).toBe(true);
+  expect(oneByAction(root,"install").disabled).toBe(true);
+  byField(root,"confirmed-general").checked=true;
+  byField(root,"confirmed-general").dispatchEvent(new Event("change"));
+  oneByAction(root,"install").dispatchEvent(new Event("click"));
+  await settle();
+  expect(apiRequest).toHaveBeenCalledWith("/api/admin/hpp/p1/upgrade",{
+    method:"POST",body:{revision:4,confirmedGeneral:true,code},
+  });
+  cleanup();
 });

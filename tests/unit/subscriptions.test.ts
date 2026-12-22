@@ -534,7 +534,7 @@ describe("批量健康检测与删除", () => {
         },
         {
           name: "HPP Demo",
-          status: "ok",
+          status: "failed",
           message: expect.stringContaining("未执行插件"),
         },
       ],

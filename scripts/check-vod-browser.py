@@ -7,7 +7,7 @@ root = Path(__file__).resolve().parents[1] / "public"
 plugin = dict(id="12345678-1234-4234-8234-123456789abc", name="测试插件",
               version="1.0", pluginId="mytv.sample", enabled=True)
 films = dict(id="12345678-1234-4234-8234-123456789abd", name="Blender 开放电影",
-             version="1.0.0", pluginId="open-films", enabled=True, mediaHost="video.blender.org")
+             version="1.0.1", pluginId="open-films", enabled=True, mediaHost="video.blender.org")
 grants = []
 errors = []
 fixtures = {

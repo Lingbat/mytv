@@ -714,6 +714,15 @@ export function mountHppAdmin(root, options = {}) {
   let actionBusy = false;
   let plugins = [];
   let previewState = null;
+  let configSeq = 0;
+  let configLoading = false;
+  let configSaving = false;
+  let configPluginId = '';
+  let configDetail = null;
+  let configError = '';
+  let configNotice = '';
+  let activeConfig = null;
+  const configTriggers = new Map();
 
   const alive = () => !disposed && root.isConnected !== false;
 
@@ -795,12 +804,15 @@ export function mountHppAdmin(root, options = {}) {
     h('span', {}, '仅安装明确声明为普通、非成人协议插件'));
   const installHint = h('p', { class: 'field-hint', 'data-hpp-role': 'install-hint' },
     '请先预览并勾选确认；提交时只会发送插件代码、主机声明和确认标记。');
+  const aliasInput=h('input',{type:'text',maxlength:'160',id:'hpp-install-name',
+    'data-hpp-field':'display-name',placeholder:'留空沿用插件原名',autocomplete:'off'});
   const installForm = h('form', {
     class: 'hpp-install-form',
     'data-hpp-action': 'install-form',
     novalidate: true,
     autocomplete: 'off',
   },
+  h('div',{class:'field'},h('label',{for:'hpp-install-name'},'MyTV 显示名称（可选）'),aliasInput),
   h('div', { class: 'form-grid-2 hpp-host-grid' },
     h('div', { class: 'field' },
       h('label', { for: 'hpp-api-host' }, 'API 主机（可留空）'),
@@ -819,6 +831,7 @@ export function mountHppAdmin(root, options = {}) {
     staticMeta, installForm, installError);
   setHidden(installSection, true);
 
+  const configMount = h('div', { class: 'hpp-admin-config-mount' });
   const listEl = h('div', { class: 'hpp-admin-list', 'data-hpp-role': 'admin-list', 'aria-live': 'polite' },
     h('p', { class: 'field-hint' }, '正在加载 HPP 插件…'));
   const refreshBtn = h('button', {
@@ -832,17 +845,17 @@ export function mountHppAdmin(root, options = {}) {
       h('div', {},
         h('h3', { class: 'card-title' }, 'HPP 插件中心'),
         h('p', { class: 'section-sub' },
-          '安装、启停和卸载单个 HPP 插件。管理端只做静态识别；插件代码仅在隔离运行器中执行，宿主不执行或回退执行。')),
+          '可自定义名称和授权主机。预览同一插件的新版文件可比较版本并更新，预览不会执行脚本。')),
       h('span', { class: 'badge badge-muted' }, '隔离运行时')),
     feedback,
     h('section', { class: 'hpp-subsection', 'aria-label': '预览并安装 HPP 插件' },
-      h('h4', { class: 'hpp-subtitle' }, '预览并安装'),
+      h('h4', { class: 'hpp-subtitle' }, '预览、安装或更新'),
       previewForm, previewError, installSection),
     h('section', { class: 'hpp-subsection', 'aria-label': '已安装 HPP 插件' },
       h('div', { class: 'hpp-list-head' },
         h('h4', { class: 'hpp-subtitle' }, '已安装插件'),
         refreshBtn),
-      listError, listEl));
+      listError, configMount, listEl));
 
   root.replaceChildren(container);
 
@@ -858,21 +871,33 @@ export function mountHppAdmin(root, options = {}) {
     if (previewState.meta.missing.length) return 'meta 缺少完整声明：' + previewState.meta.missing.join('、') + '。';
     if (previewState.meta.meta.mature === true) return '静态 meta 标记为成人协议，不能在此安装。';
     if (previewState.meta.meta.mature !== false) return '仅支持静态声明 mature: false 的普通插件。';
+    if(previewState.compatibility?.admitted===false)return previewState.compatibility.reason;
+    const old=previewState.previous;
+    if(old){
+      if(old.enabled)return '更新前请先停用插件，然后重新预览。';
+      const parts=String(previewState.meta.meta.version).split('.');
+      const prior=old.version.split('.');
+      const index=parts.findIndex((v,i)=>v!==prior[i]);
+      if(index<0||parts[index].length<prior[index].length||
+        (parts[index].length===prior[index].length&&parts[index]<prior[index]))return '已安装相同或更新的版本。需要改名称或主机时请使用「配置」。';
+    }
     if (!confirmInput.checked) return '必须勾选“仅安装明确声明为普通、非成人协议插件”。';
     return '';
   }
 
   function updateInstallControls() {
-    const blocked = installBusy || Boolean(installBlockReason());
+    const blocked = installBusy || previewBusy || Boolean(installBlockReason());
     installBtn.disabled = blocked;
-    installBtn.textContent = installBusy ? '安装中…' : '安装插件';
+    const upgrade=Boolean(previewState?.previous);
+    installBtn.textContent = installBusy ? '正在保存…' : (upgrade?'确认更新并保持停用':'安装插件');
+    aliasInput.disabled=installBusy||upgrade;
     urlInput.disabled = installBusy;
-    apiHostInput.disabled = installBusy;
-    mediaHostInput.disabled = installBusy;
+    apiHostInput.disabled = installBusy||upgrade;
+    mediaHostInput.disabled = installBusy||upgrade;
     confirmInput.disabled = installBusy;
     installHint.textContent = installBusy
-      ? '正在安装并刷新插件列表…'
-      : (installBlockReason() || '确认无误后安装；动作完成后会重新拉取列表。');
+      ? '正在保存并刷新插件列表…'
+      : (installBlockReason() || (upgrade?'确认替换后需手动重新启用。':'确认无误后安装，默认停用。'));
     updatePreviewControls();
   }
 
@@ -915,23 +940,664 @@ export function mountHppAdmin(root, options = {}) {
       metaContent.append(h('p', { class: 'hpp-warning', role: 'note' },
         '未找到可静态识别的 meta 声明（仅扫描文本，未执行插件）。'));
     }
+    const check=previewState.compatibility;
+    if(check){
+      metaContent.append(h('p',{class:check.admitted?'field-hint':'hpp-warning','data-hpp-role':'compatibility'},check.reason));
+      for(const warning of check.warnings||[])metaContent.append(h('p',{class:'hpp-warning'},warning));
+    }
+    const old=previewState.previous;
+    if(old){
+      metaContent.append(h('div',{class:'hpp-upgrade-diff'},
+        h('strong',{},'已安装版本 '+old.version+' → 预览版本 '+meta.version),
+        h('p',{},'上游名称：'+old.originalName+' → '+meta.name),
+        h('p',{},'更新后显示：'+(old.name===old.originalName?meta.name:old.name)),
+        h('p',{},'保留安装编号和已授权主机，替换原代码，不保留旧版副本。更新后需重新启用并确认聚合搜索授权。')));
+    }
     setHidden(staticMeta, false);
     setHidden(installSection, false);
     setHidden(installForm, false);
     updateInstallControls();
   }
 
+  function normalizeRevision(value) {
+    const number = typeof value === 'number'
+      ? value
+      : (typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : NaN);
+    return Number.isSafeInteger(number) && number >= 0 ? number : null;
+  }
+
+  function normalizeAdminPlugin(raw, fallback = {}) {
+    if (!isObject(raw)) return null;
+    const id = raw.id === null || raw.id === undefined
+      ? (fallback.id === null || fallback.id === undefined ? '' : String(fallback.id))
+      : String(raw.id);
+    const pluginId = raw.pluginId === null || raw.pluginId === undefined
+      ? (fallback.pluginId === null || fallback.pluginId === undefined ? '' : String(fallback.pluginId))
+      : String(raw.pluginId);
+    const name = typeof raw.name === 'string' ? raw.name : (typeof fallback.name === 'string' ? fallback.name : '');
+    const version = typeof raw.version === 'string' || typeof raw.version === 'number'
+      ? String(raw.version)
+      : (typeof fallback.version === 'string' || typeof fallback.version === 'number' ? String(fallback.version) : '');
+    const originalName = typeof raw.originalName === 'string'
+      ? raw.originalName
+      : (typeof fallback.originalName === 'string' ? fallback.originalName : name);
+    let displayName = '';
+    if (typeof raw.displayName === 'string') displayName = raw.displayName;
+    else if (name !== originalName) displayName = name;
+    const revision = normalizeRevision(raw.revision);
+    if (!id || revision === null) return null;
+    return {
+      id,
+      pluginId,
+      name,
+      version,
+      enabled: raw.enabled === true,
+      apiHost: typeof raw.apiHost === 'string' ? raw.apiHost : (typeof fallback.apiHost === 'string' ? fallback.apiHost : ''),
+      mediaHost: typeof raw.mediaHost === 'string' ? raw.mediaHost : (typeof fallback.mediaHost === 'string' ? fallback.mediaHost : ''),
+      originalName,
+      displayName,
+      revision,
+    };
+  }
+
+  function findPlugin(id) {
+    return plugins.find((plugin) => plugin.id === id) || null;
+  }
+
+  function upsertPluginFromDetail(detail) {
+    const index = plugins.findIndex((plugin) => plugin.id === detail.id);
+    const summary = {
+      id: detail.id,
+      pluginId: detail.pluginId,
+      name: detail.name,
+      version: detail.version,
+      enabled: detail.enabled,
+      apiHost: detail.apiHost,
+      mediaHost: detail.mediaHost,
+      originalName: detail.originalName,
+      revision: detail.revision,
+    };
+    if (index >= 0) plugins[index] = { ...plugins[index], ...summary };
+    else plugins.push(summary);
+  }
+
+  function controlsLocked() {
+    return actionBusy || listBusy || configLoading || configSaving;
+  }
+
+  function validateDisplayName(value) {
+    const raw = String(value ?? '').trim();
+    if (/[\u0000-\u001f\u007f]/.test(raw)) {
+      return { ok: false, message: '显示名称不能包含控制字符或换行。' };
+    }
+    if (raw.length > 160) {
+      return { ok: false, message: '显示名称不能超过 160 个字符。' };
+    }
+    return { ok: true, value: raw };
+  }
+
+  function configHasHostChange(detail, controls = activeConfig) {
+    if (!detail || !controls) return false;
+    const savedApi = String(detail.apiHost || '').trim().toLowerCase();
+    const savedMedia = String(detail.mediaHost || '').trim().toLowerCase();
+    const draftApi = String(controls.apiHostInput.value ?? '').trim().toLowerCase();
+    const draftMedia = String(controls.mediaHostInput.value ?? '').trim().toLowerCase();
+    return draftApi !== savedApi || draftMedia !== savedMedia;
+  }
+
+  function configHasChanges(detail, controls = activeConfig) {
+    if (!detail || !controls) return false;
+    const savedName = String(detail.displayName ?? '').trim();
+    const draftName = String(controls.displayNameInput.value ?? '').trim();
+    return draftName !== savedName || configHasHostChange(detail, controls);
+  }
+
+  function setConfigError(message) {
+    configError = message || '';
+    if (activeConfig && activeConfig.errorNode) {
+      setMessageNode(activeConfig.errorNode, configError);
+    }
+  }
+
+  function focusConfigTrigger(id) {
+    const trigger = configTriggers.get(id);
+    if (trigger && typeof trigger.focus === 'function') trigger.focus();
+  }
+
+  function onConfigKeydown(event) {
+    if (!event || event.key !== 'Escape') return;
+    if (configSaving) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    closeConfiguration({ restoreFocus: true });
+  }
+
+  function renderConfigLoading(plugin) {
+    const name = textValue(plugin.name, 120) || '未命名 HPP 插件';
+    const cancelBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      'data-hpp-action': 'configure-cancel',
+    }, '取消');
+    const panel = h('section', {
+      id: 'hpp-admin-plugin-config',
+      class: 'hpp-admin-config hpp-config-state',
+      'data-hpp-role': 'config-panel',
+      'aria-labelledby': 'hpp-config-title',
+      tabindex: '-1',
+    },
+    h('div', { class: 'hpp-config-head' },
+      h('div', {},
+        h('h4', { class: 'hpp-subtitle hpp-config-title', id: 'hpp-config-title' }, '配置“' + name + '”'),
+        h('p', { class: 'field-hint' }, '正在读取最新配置、原始名称与修订号…'))),
+    h('div', { class: 'form-actions hpp-actions hpp-config-actions' }, cancelBtn));
+    cancelBtn.addEventListener('click', () => closeConfiguration({ restoreFocus: true }));
+    panel.addEventListener('keydown', onConfigKeydown);
+    activeConfig = null;
+    configMount.replaceChildren(panel);
+  }
+
+  function renderConfigError() {
+    const plugin = findPlugin(configPluginId);
+    const name = textValue((plugin && plugin.name) || '该插件', 120);
+    const retryBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-primary btn-sm',
+      'data-hpp-action': 'configure-retry',
+    }, '重新加载');
+    const cancelBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm',
+      'data-hpp-action': 'configure-cancel',
+    }, '关闭');
+    const errorNode = h('p', {
+      class: 'form-error hpp-error',
+      role: 'alert',
+      'data-hpp-role': 'config-error',
+    }, configError || '加载插件配置失败，请稍后重试。');
+    const panel = h('section', {
+      id: 'hpp-admin-plugin-config',
+      class: 'hpp-admin-config hpp-config-state',
+      'data-hpp-role': 'config-panel',
+      'aria-labelledby': 'hpp-config-title',
+      tabindex: '-1',
+    },
+    h('div', { class: 'hpp-config-head' },
+      h('h4', { class: 'hpp-subtitle hpp-config-title', id: 'hpp-config-title' }, '配置“' + name + '”')),
+    errorNode,
+    h('div', { class: 'form-actions hpp-actions hpp-config-actions' }, retryBtn, cancelBtn));
+    retryBtn.addEventListener('click', () => {
+      const current = findPlugin(configPluginId);
+      if (current) void openConfiguration(current);
+    });
+    cancelBtn.addEventListener('click', () => closeConfiguration({ restoreFocus: true }));
+    panel.addEventListener('keydown', onConfigKeydown);
+    activeConfig = null;
+    configMount.replaceChildren(panel);
+  }
+
+  function renderConfigPanel(focusMode = '') {
+    const detail = configDetail;
+    if (!detail) return;
+    const original = detail.originalName || detail.name || '未命名 HPP 插件';
+    const effective = detail.name || original;
+    const originalDisplay = textValue(original, 160);
+    const effectiveDisplay = textValue(effective, 160);
+    const displayNameInput = h('input', {
+      id: 'hpp-config-display-name',
+      type: 'text',
+      maxlength: '160',
+      placeholder: '留空恢复原始名称：' + originalDisplay,
+      autocomplete: 'off',
+      'aria-describedby': 'hpp-config-name-hint hpp-config-name-preview',
+      'data-hpp-field': 'config-display-name',
+    });
+    displayNameInput.value = detail.displayName || '';
+    const resetNameBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm hpp-config-reset-name',
+      'data-hpp-action': 'configure-reset-name',
+      'aria-label': '还原原始名称 ' + originalDisplay,
+    }, '还原原名');
+    const namePreview = h('p', {
+      class: 'field-hint hpp-config-preview',
+      id: 'hpp-config-name-preview',
+      'data-hpp-role': 'config-name-preview',
+      'aria-live': 'polite',
+    });
+    const apiHostInput = h('input', {
+      id: 'hpp-config-api-host',
+      type: 'text',
+      inputmode: 'url',
+      maxlength: '253',
+      placeholder: 'api.example.com（可留空）',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'data-hpp-field': 'config-api-host',
+    });
+    apiHostInput.value = detail.apiHost || '';
+    const mediaHostInput = h('input', {
+      id: 'hpp-config-media-host',
+      type: 'text',
+      inputmode: 'url',
+      maxlength: '253',
+      placeholder: 'media.example.com（可留空）',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'data-hpp-field': 'config-media-host',
+    });
+    mediaHostInput.value = detail.mediaHost || '';
+    const confirmHosts = h('input', {
+      type: 'checkbox',
+      'data-hpp-field': 'config-confirmed-hosts',
+      'aria-label': '确认主机变更并保持插件停用',
+    });
+    confirmHosts.checked = false;
+    const confirmHostsRow = h('div', {
+      class: 'hpp-confirm-row hpp-config-confirm-row',
+      'data-hpp-role': 'config-confirm-row',
+    },
+    h('label', { class: 'hpp-confirm' },
+      confirmHosts,
+      h('span', {}, '我已核对上述主机变更，确认保存后插件保持停用，需手动重新启用。')));
+    const hostNotice = h('p', {
+      class: 'hpp-warning hpp-config-host-notice',
+      role: 'note',
+      'data-hpp-role': 'config-host-notice',
+    });
+    const note = h('p', { class: 'hpp-config-note' },
+      '显示名称留空并保存会恢复原始名称。主机只接受精确 HTTPS 域名，不会增加默认网络授权；修改任一主机必须先停用插件并明确确认，保存后继续保持停用。插件 ID、代码、协议、分级与版本在这里不可修改。');
+    const errorNode = h('p', {
+      class: 'form-error hpp-error',
+      role: 'alert',
+      'data-hpp-role': 'config-error',
+    });
+    setMessageNode(errorNode, configError);
+    const feedbackNode = h('p', {
+      class: 'feedback hpp-feedback is-success',
+      role: 'status',
+      'data-hpp-role': 'config-feedback',
+    });
+    setMessageNode(feedbackNode, configNotice);
+    const saveHint = h('p', {
+      class: 'field-hint hpp-config-save-hint',
+      id: 'hpp-config-save-hint',
+      'data-hpp-role': 'config-save-hint',
+    });
+    const resetNameHint = h('p', { class: 'field-hint', id: 'hpp-config-name-hint' },
+      '可自定义显示名称；留空或点击“还原原名”后保存，即恢复原始名称“' + originalDisplay + '”。');
+    const saveBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      'data-hpp-action': 'configure-save',
+      'aria-describedby': 'hpp-config-save-hint',
+    }, '保存配置');
+    const cancelBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-ghost',
+      'data-hpp-action': 'configure-cancel',
+    }, '取消');
+
+    const compare = h('dl', {
+      class: 'hpp-config-compare',
+      'data-hpp-role': 'config-compare',
+    },
+    h('div', { class: 'hpp-config-compare-row' },
+      h('dt', {}, '原始名称'),
+      h('dd', {}, originalDisplay)),
+    h('div', { class: 'hpp-config-compare-row' },
+      h('dt', {}, '当前生效名称'),
+      h('dd', {}, effectiveDisplay)),
+    h('div', { class: 'hpp-config-compare-row' },
+      h('dt', {}, '当前生效 API 主机'),
+      h('dd', {}, textValue(detail.apiHost, 253) || '未设置')),
+    h('div', { class: 'hpp-config-compare-row' },
+      h('dt', {}, '当前生效媒体主机'),
+      h('dd', {}, textValue(detail.mediaHost, 253) || '未设置')));
+
+    const form = h('form', {
+      class: 'hpp-config-form',
+      'data-hpp-action': 'configure-form',
+      novalidate: true,
+      autocomplete: 'off',
+    },
+    h('div', { class: 'hpp-config-name-row' },
+      h('div', { class: 'field' },
+        h('label', { for: 'hpp-config-display-name' }, '显示名称'),
+        displayNameInput,
+        resetNameHint,
+        namePreview),
+      resetNameBtn),
+    h('div', { class: 'form-grid-2 hpp-host-grid hpp-config-host-grid' },
+      h('div', { class: 'field' },
+        h('label', { for: 'hpp-config-api-host' }, 'API 主机（可留空）'),
+        apiHostInput,
+        h('p', { class: 'field-hint' }, '只填写精确 HTTPS 主机名，不含协议、路径、端口或通配符。')),
+      h('div', { class: 'field' },
+        h('label', { for: 'hpp-config-media-host' }, '媒体主机（可留空）'),
+        mediaHostInput,
+        h('p', { class: 'field-hint' }, '只填写精确 HTTPS 主机名，不含协议、路径、端口或通配符。'))),
+    hostNotice,
+    confirmHostsRow,
+    errorNode,
+    h('div', { class: 'form-actions hpp-actions hpp-config-actions' },
+      saveBtn, cancelBtn, saveHint));
+
+    const panel = h('section', {
+      id: 'hpp-admin-plugin-config',
+      class: 'hpp-admin-config',
+      'data-hpp-role': 'config-panel',
+      'aria-labelledby': 'hpp-config-title',
+      tabindex: '-1',
+    },
+    h('div', { class: 'hpp-config-head' },
+      h('div', {},
+        h('h4', { class: 'hpp-subtitle hpp-config-title', id: 'hpp-config-title' }, '配置“' + textValue(effective, 120) + '”'),
+        h('p', { class: 'field-hint' }, '原始名称与当前生效值对比如下；保存时会携带当前修订号以防覆盖其他修改。')),
+      h('span', { class: 'badge ' + (detail.enabled ? 'is-on' : 'is-off') },
+        detail.enabled ? '已启用' : '已停用')),
+    compare,
+    note,
+    feedbackNode,
+    form);
+
+    activeConfig = {
+      panel,
+      displayNameInput,
+      apiHostInput,
+      mediaHostInput,
+      confirmHosts,
+      confirmHostsRow,
+      hostNotice,
+      namePreview,
+      errorNode,
+      feedbackNode,
+      saveHint,
+      resetNameBtn,
+      saveBtn,
+      cancelBtn,
+    };
+
+    displayNameInput.addEventListener('input', () => {
+      setConfigError('');
+      updateConfigControls();
+    });
+    apiHostInput.addEventListener('input', () => {
+      confirmHosts.checked = false;
+      setConfigError('');
+      updateConfigControls();
+    });
+    mediaHostInput.addEventListener('input', () => {
+      confirmHosts.checked = false;
+      setConfigError('');
+      updateConfigControls();
+    });
+    confirmHosts.addEventListener('change', () => {
+      setConfigError('');
+      updateConfigControls();
+    });
+    resetNameBtn.addEventListener('click', () => {
+      if (resetNameBtn.disabled || configSaving) return;
+      displayNameInput.value = '';
+      setConfigError('');
+      updateConfigControls();
+      if (typeof displayNameInput.focus === 'function') displayNameInput.focus();
+    });
+    cancelBtn.addEventListener('click', () => closeConfiguration({ restoreFocus: true }));
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void submitConfiguration();
+    });
+    saveBtn.addEventListener('click', () => { void submitConfiguration(); });
+    panel.addEventListener('keydown', onConfigKeydown);
+    configMount.replaceChildren(panel);
+    updateConfigControls();
+    if (focusMode === 'field' && typeof displayNameInput.focus === 'function') displayNameInput.focus();
+    if (focusMode === 'panel' && typeof panel.focus === 'function') {
+      panel.focus();
+      if (typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function updateConfigControls() {
+    if (!activeConfig || !configDetail) return;
+    const c = activeConfig;
+    const detail = configDetail;
+    const saving = configSaving;
+    const original = detail.originalName || detail.name || '未命名 HPP 插件';
+    const draftName = String(c.displayNameInput.value ?? '').trim();
+    const nameAfterSave = draftName || original;
+    c.namePreview.textContent = draftName
+      ? '保存后生效名称：' + textValue(nameAfterSave, 160) + '（原始名称仍为“' + textValue(original, 160) + '”）'
+      : '保存后生效名称：' + textValue(original, 160) + '（已还原原始名称）';
+
+    const hostChanged = configHasHostChange(detail, c);
+    const hasChanges = configHasChanges(detail, c);
+    const savedApi = String(detail.apiHost || '').trim();
+    const savedMedia = String(detail.mediaHost || '').trim();
+    const draftApi = String(c.apiHostInput.value ?? '').trim();
+    const draftMedia = String(c.mediaHostInput.value ?? '').trim();
+    const hostParts = [];
+    if (draftApi.toLowerCase() !== savedApi.toLowerCase()) {
+      hostParts.push('API 主机：' + (textValue(savedApi, 253) || '未设置') + ' → ' + (textValue(draftApi, 253) || '未设置'));
+    }
+    if (draftMedia.toLowerCase() !== savedMedia.toLowerCase()) {
+      hostParts.push('媒体主机：' + (textValue(savedMedia, 253) || '未设置') + ' → ' + (textValue(draftMedia, 253) || '未设置'));
+    }
+    if (hostChanged && detail.enabled) {
+      c.hostNotice.textContent = '主机已变更（' + hostParts.join('；') + '）。当前插件处于启用状态，必须先停用：请先关闭设置并在列表点击“停用”，再回来修改主机并确认；保存后仍保持停用。';
+    } else if (hostChanged) {
+      c.hostNotice.textContent = '主机变更说明（' + hostParts.join('；') + '）：这会改变插件可访问的精确 HTTPS 主机范围，不会增加默认网络授权。请核对后勾选确认；保存后插件继续保持停用。';
+    } else {
+      c.hostNotice.textContent = '';
+    }
+    setHidden(c.hostNotice, !hostChanged);
+    setHidden(c.confirmHostsRow, !hostChanged);
+    if (!hostChanged) c.confirmHosts.checked = false;
+    if (hostChanged && detail.enabled) c.confirmHosts.checked = false;
+
+    c.displayNameInput.disabled = saving;
+    c.apiHostInput.disabled = saving;
+    c.mediaHostInput.disabled = saving;
+    c.confirmHosts.disabled = saving || detail.enabled;
+    c.resetNameBtn.disabled = saving || !String(c.displayNameInput.value ?? '').trim();
+    c.cancelBtn.disabled = saving;
+
+    let saveDisabled = saving || !hasChanges;
+    if (hostChanged && detail.enabled) saveDisabled = true;
+    if (hostChanged && !c.confirmHosts.checked) saveDisabled = true;
+    c.saveBtn.disabled = saveDisabled;
+    c.saveBtn.textContent = saving ? '保存中…' : '保存配置';
+    if (saving) c.saveHint.textContent = '正在保存配置并校验修订号…';
+    else if (!hasChanges) c.saveHint.textContent = '当前没有待保存的修改。';
+    else if (hostChanged && detail.enabled) c.saveHint.textContent = '主机已变更：请先停用插件后再保存，保存后继续保持停用。';
+    else if (hostChanged && !c.confirmHosts.checked) c.saveHint.textContent = '请先勾选主机变更确认项。';
+    else c.saveHint.textContent = '保存时只提交显示名称、主机、确认标记和当前修订号。';
+  }
+
+  async function openConfiguration(plugin) {
+    if (!plugin || !plugin.id || controlsLocked()) return;
+    const seq = ++configSeq;
+    configLoading = true;
+    configSaving = false;
+    configPluginId = plugin.id;
+    configDetail = null;
+    configError = '';
+    configNotice = '';
+    activeConfig = null;
+    setMessageNode(listError, '');
+    setFeedback(feedback, '');
+    renderConfigLoading(plugin);
+    renderAdminList();
+    try {
+      const data = await apiRequest('/api/admin/hpp/' + encodeURIComponent(plugin.id));
+      if (!alive() || seq !== configSeq) return;
+      const detail = normalizeAdminPlugin(data && data.plugin);
+      if (!detail || detail.id !== plugin.id) {
+        throw new Error('插件配置响应格式无效或与所选插件不一致。');
+      }
+      configDetail = detail;
+      configLoading = false;
+      upsertPluginFromDetail(detail);
+      renderAdminList();
+      renderConfigPanel('field');
+    } catch (error) {
+      if (!alive() || seq !== configSeq) return;
+      configLoading = false;
+      configError = errorMessage(error, '加载插件配置失败，请稍后重试。');
+      renderConfigError();
+      renderAdminList();
+    } finally {
+      if (alive() && seq === configSeq && configLoading) {
+        configLoading = false;
+        renderAdminList();
+      }
+    }
+  }
+
+  function closeConfiguration({ restoreFocus = true } = {}) {
+    if (configSaving) return;
+    const previousId = configPluginId;
+    configSeq += 1;
+    configLoading = false;
+    configPluginId = '';
+    configDetail = null;
+    configError = '';
+    configNotice = '';
+    activeConfig = null;
+    configMount.replaceChildren();
+    renderAdminList();
+    if (restoreFocus && previousId) focusConfigTrigger(previousId);
+  }
+
+  function isConflictError(error) {
+    if (!error || typeof error !== 'object') return false;
+    const status = Number(error.status);
+    const code = String(error.code || '');
+    return status === 409 || /conflict|revision|stale/i.test(code);
+  }
+
+  async function submitConfiguration() {
+    if (configSaving || configLoading || !configDetail || !activeConfig) return;
+    if (actionBusy || listBusy) return;
+    const seq = configSeq;
+    const detail = configDetail;
+    const c = activeConfig;
+    const checkedName = validateDisplayName(c.displayNameInput.value);
+    const checkedApi = validateHost(c.apiHostInput.value, 'API 主机');
+    const checkedMedia = validateHost(c.mediaHostInput.value, '媒体主机');
+    if (!checkedName.ok) {
+      setConfigError(checkedName.message);
+      updateConfigControls();
+      return;
+    }
+    if (!checkedApi.ok) {
+      setConfigError(checkedApi.message);
+      updateConfigControls();
+      return;
+    }
+    if (!checkedMedia.ok) {
+      setConfigError(checkedMedia.message);
+      updateConfigControls();
+      return;
+    }
+    const hostChanged = checkedApi.value !== String(detail.apiHost || '').trim().toLowerCase()
+      || checkedMedia.value !== String(detail.mediaHost || '').trim().toLowerCase();
+    const hasChanges = checkedName.value !== String(detail.displayName ?? '').trim() || hostChanged;
+    if (!hasChanges) {
+      setConfigError('当前没有待保存的修改。');
+      updateConfigControls();
+      return;
+    }
+    if (hostChanged && detail.enabled) {
+      setConfigError('修改主机前请先停用该插件；保存后仍保持停用。');
+      updateConfigControls();
+      return;
+    }
+    if (hostChanged && !c.confirmHosts.checked) {
+      setConfigError('请先勾选主机变更确认项。');
+      updateConfigControls();
+      return;
+    }
+
+    setConfigError('');
+    configNotice = '';
+    setMessageNode(c.feedbackNode, '');
+    configSaving = true;
+    updateConfigControls();
+    renderAdminList();
+    let saved = false;
+    try {
+      const data = await apiRequest('/api/admin/hpp/' + encodeURIComponent(detail.id), {
+        method: 'PATCH',
+        body: {
+          action: 'configure',
+          revision: detail.revision,
+          displayName: checkedName.value,
+          apiHost: checkedApi.value,
+          mediaHost: checkedMedia.value,
+          confirmedHosts: hostChanged,
+        },
+      });
+      if (!alive() || seq !== configSeq) return;
+      const updated = normalizeAdminPlugin(data && data.plugin, detail);
+      if (!updated || updated.id !== detail.id) {
+        throw new Error('插件配置保存响应格式无效或与所选插件不一致。');
+      }
+      configDetail = updated;
+      upsertPluginFromDetail(updated);
+      saved = true;
+      configSaving = false;
+      const label = textValue(updated.name, 120) || 'HPP 插件';
+      configNotice = hostChanged
+        ? '已保存“' + label + '”的主机配置，插件保持停用；请核对后手动重新启用。'
+        : '已保存“' + label + '”的配置。';
+      setFeedback(feedback, configNotice, 'success');
+      renderAdminList();
+      renderConfigPanel('panel');
+    } catch (error) {
+      if (!alive() || seq !== configSeq) return;
+      configSaving = false;
+      let message = errorMessage(error, '保存插件配置失败，当前草稿已保留。');
+      if (isConflictError(error)) {
+        message += ' 配置可能已在其他页面更新，请关闭并重新打开设置获取最新修订号。';
+      }
+      setConfigError(message);
+      updateConfigControls();
+      renderAdminList();
+    } finally {
+      if (alive() && seq === configSeq && !saved && configSaving) {
+        configSaving = false;
+        updateConfigControls();
+        renderAdminList();
+      }
+    }
+  }
+
   function renderAdminList() {
+    configTriggers.clear();
+    const locked = controlsLocked();
     if (!plugins.length) {
       listEl.replaceChildren(h('p', { class: 'field-hint' },
         listBusy ? '正在加载 HPP 插件…' : '尚未安装 HPP 插件。'));
-      refreshBtn.disabled = listBusy || actionBusy;
+      refreshBtn.disabled = locked;
       refreshBtn.textContent = listBusy ? '刷新中…' : '刷新列表';
       return;
     }
     const rows = plugins.map((plugin) => {
       const name = textValue(plugin.name, 120) || '未命名 HPP 插件';
       const enabled = plugin.enabled === true;
+      const configOpen = configPluginId === plugin.id;
+      const detailForRow = configDetail && configDetail.id === plugin.id ? configDetail : null;
+      const originalName = (detailForRow && detailForRow.originalName) || plugin.originalName || '';
+      const configure = h('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-xs hpp-config-trigger' + (configOpen ? ' is-open' : ''),
+        'data-hpp-action': 'configure',
+        'data-plugin-id': String(plugin.id),
+        'aria-label': '配置 ' + name,
+        'aria-expanded': configOpen ? 'true' : 'false',
+        'aria-controls': 'hpp-admin-plugin-config',
+      }, configOpen ? '收起配置' : '配置');
       const toggle = h('button', {
         type: 'button',
         class: 'btn btn-soft btn-xs',
@@ -944,23 +1610,38 @@ export function mountHppAdmin(root, options = {}) {
         'data-hpp-action': 'delete',
         'aria-label': '卸载 ' + name,
       }, '卸载');
-      toggle.disabled = actionBusy || listBusy;
-      remove.disabled = actionBusy || listBusy;
+      configure.disabled = locked;
+      toggle.disabled = locked;
+      remove.disabled = locked;
+      configure.addEventListener('click', () => {
+        if (configure.disabled || controlsLocked()) return;
+        if (configOpen && (configDetail || configError)) {
+          closeConfiguration({ restoreFocus: true });
+        } else if (configOpen && configLoading) {
+          return;
+        } else {
+          void openConfiguration(plugin);
+        }
+      });
       toggle.addEventListener('click', () => {
-        if (toggle.disabled || actionBusy || listBusy) return;
+        if (toggle.disabled || controlsLocked()) return;
         void togglePlugin(plugin, toggle);
       });
       remove.addEventListener('click', () => {
-        if (remove.disabled || actionBusy || listBusy) return;
+        if (remove.disabled || controlsLocked()) return;
         void removePlugin(plugin, remove);
       });
+      if (!configTriggers.has(plugin.id)) configTriggers.set(plugin.id, configure);
 
       const metaParts = [];
       if (plugin.pluginId) metaParts.push('插件 ID：' + textValue(plugin.pluginId, 120));
       if (plugin.version) metaParts.push('版本：' + textValue(plugin.version, 80));
+      if (originalName && textValue(originalName, 120) !== name) {
+        metaParts.push('原始名称：' + textValue(originalName, 120));
+      }
 
       return h('article', {
-        class: 'hpp-admin-item' + (enabled ? ' is-enabled' : ''),
+        class: 'hpp-admin-item' + (enabled ? ' is-enabled' : '') + (configOpen ? ' is-configuring' : ''),
         'data-plugin-id': String(plugin.id),
       },
       h('div', { class: 'hpp-admin-item-main' },
@@ -972,15 +1653,16 @@ export function mountHppAdmin(root, options = {}) {
           'API 主机：' + (textValue(plugin.apiHost, 253) || '未设置'),
           ' · 媒体主机：' + (textValue(plugin.mediaHost, 253) || '未设置')),
       ),
-      h('div', { class: 'hpp-admin-item-actions' }, toggle, remove));
+      h('div', { class: 'hpp-admin-item-actions' }, configure, toggle, remove));
     });
     listEl.replaceChildren(...rows);
-    refreshBtn.disabled = listBusy || actionBusy;
+    refreshBtn.disabled = locked;
     refreshBtn.textContent = listBusy ? '刷新中…' : '刷新列表';
   }
 
   async function loadPlugins() {
-    if (listBusy) return false;
+    if (listBusy || configSaving) return false;
+    if (configPluginId) closeConfiguration({ restoreFocus: false });
     const seq = ++listSeq;
     listBusy = true;
     setMessageNode(listError, '');
@@ -999,6 +1681,8 @@ export function mountHppAdmin(root, options = {}) {
         enabled: plugin.enabled === true,
         apiHost: typeof plugin.apiHost === 'string' ? plugin.apiHost : '',
         mediaHost: typeof plugin.mediaHost === 'string' ? plugin.mediaHost : '',
+        originalName: typeof plugin.originalName === 'string' ? plugin.originalName : '',
+        revision: normalizeRevision(plugin.revision),
       })).filter((plugin) => plugin.id);
       renderAdminList();
       return true;
@@ -1017,7 +1701,8 @@ export function mountHppAdmin(root, options = {}) {
   }
 
   async function togglePlugin(plugin, trigger) {
-    if (actionBusy || listBusy || !plugin || !plugin.id) return;
+    if (controlsLocked() || !plugin || !plugin.id) return;
+    if (configPluginId) closeConfiguration({ restoreFocus: false });
     actionBusy = true;
     if (trigger) trigger.disabled = true;
     setMessageNode(listError, '');
@@ -1028,7 +1713,7 @@ export function mountHppAdmin(root, options = {}) {
     try {
       await apiRequest('/api/admin/hpp/' + encodeURIComponent(plugin.id), {
         method: 'PATCH',
-        body: { enabled },
+        body: { enabled, ...(Number.isSafeInteger(plugin.revision)?{revision:plugin.revision}:{}) },
       });
       if (!alive()) return;
       await loadPlugins();
@@ -1052,7 +1737,7 @@ export function mountHppAdmin(root, options = {}) {
   }
 
   async function removePlugin(plugin, trigger) {
-    if (actionBusy || listBusy || !plugin || !plugin.id) return;
+    if (controlsLocked() || !plugin || !plugin.id) return;
     const name = textValue(plugin.name, 120) || '该插件';
     const confirmFn = canConfirm();
     if (!confirmFn) {
@@ -1062,6 +1747,7 @@ export function mountHppAdmin(root, options = {}) {
     if (!confirmFn('确认卸载 HPP 插件“' + name + '”吗？卸载后会移除配置并从插件中心消失。')) {
       return;
     }
+    if (configPluginId) closeConfiguration({ restoreFocus: false });
     actionBusy = true;
     if (trigger) trigger.disabled = true;
     setMessageNode(listError, '');
@@ -1094,6 +1780,8 @@ export function mountHppAdmin(root, options = {}) {
       return;
     }
     const seq = ++previewSeq;
+    confirmInput.checked=false;
+    aliasInput.value=apiHostInput.value=mediaHostInput.value='';
     previewBusy = true;
     previewState = null;
     setHidden(installSection, true);
@@ -1114,11 +1802,30 @@ export function mountHppAdmin(root, options = {}) {
         throw new Error('插件代码超过 256 KiB 限制，无法安装。');
       }
       const meta = readStaticMeta(code);
+      const compatibility=data.compatibility;
+      if(compatibility?.admitted&&compatibility.meta){
+        meta.meta={...meta.meta,...compatibility.meta};
+        meta.found=true;
+        meta.missing=[];
+      }
       if ((urlInput.dataset?.expectedId && meta.meta?.id !== urlInput.dataset.expectedId) ||
           (urlInput.dataset?.expectedVersion && meta.meta?.version !== urlInput.dataset.expectedVersion)) {
         throw new Error('插件文件与订阅声明的 ID 或版本不一致，请先刷新订阅。');
       }
-      previewState = { code, meta, tooLarge: false };
+      let previous=null;
+      if(compatibility?.admitted){
+        const existing=plugins.find(p=>p.pluginId===meta.meta.id);
+        if(existing){
+          const detail=await apiRequest('/api/admin/hpp/'+encodeURIComponent(existing.id));
+          if(!alive()||seq!==previewSeq)return;
+          previous=normalizeAdminPlugin(detail?.plugin);
+          if(!previous||previous.pluginId!==meta.meta.id)throw new Error('无法核对已安装版本，请刷新后重试。');
+          aliasInput.value=previous.displayName;
+          apiHostInput.value=previous.apiHost;
+          mediaHostInput.value=previous.mediaHost;
+        }
+      }
+      previewState = { code, meta, tooLarge: false, compatibility, previous };
       renderPreviewState();
     } catch (error) {
       if (alive() && seq === previewSeq) {
@@ -1160,12 +1867,17 @@ export function mountHppAdmin(root, options = {}) {
       updateInstallControls();
       return;
     }
+    const localName=validateDisplayName(aliasInput.value||'');
+    if(!localName.ok){
+      setMessageNode(installError, localName.message);
+      return;
+    }
     const apiHost = validateHost(apiHostInput.value, 'API 主机');
     if (!apiHost.ok) {
       setMessageNode(installError, apiHost.message);
       return;
     }
-    const mediaHost = validateHost(mediaHostInput.value, '媒体主机', { required: true });
+    const mediaHost = validateHost(mediaHostInput.value, '媒体主机', { required: !previewState.previous });
     if (!mediaHost.ok) {
       setMessageNode(installError, mediaHost.message);
       return;
@@ -1180,12 +1892,17 @@ export function mountHppAdmin(root, options = {}) {
       mediaHost: mediaHost.value,
       confirmedGeneral: true,
     };
-    const installedLabel = (previewState.meta.meta && textValue(previewState.meta.meta.name, 120)) || 'HPP 插件';
+    const previous=previewState.previous;
+    if(!previous && aliasInput.value?.trim())body.displayName=aliasInput.value.trim();
+    const installedLabel = aliasInput.value?.trim() || (previewState.meta.meta && textValue(previewState.meta.meta.name, 120)) || 'HPP 插件';
     installBusy = true;
     setMessageNode(installError, '');
     updateInstallControls();
     try {
-      await apiRequest('/api/admin/hpp', { method: 'POST', body });
+      if(previous){
+        await apiRequest('/api/admin/hpp/'+encodeURIComponent(previous.id)+'/upgrade',
+          {method:'POST',body:{revision:previous.revision,code:body.code,confirmedGeneral:true}});
+      }else await apiRequest('/api/admin/hpp', { method: 'POST', body });
       if (!alive()) return;
       previewSeq += 1;
       previewBusy = false;
@@ -1200,7 +1917,7 @@ export function mountHppAdmin(root, options = {}) {
       setHidden(installForm, true);
       await loadPlugins();
       if (alive()) {
-        setFeedback(feedback, '已安装“' + installedLabel + '”，插件列表已刷新。', 'success');
+        setFeedback(feedback, (previous?'已更新并停用“':'已安装“') + installedLabel + '”，插件列表已刷新。', 'success');
       }
     } catch (error) {
       if (alive()) {
@@ -1219,7 +1936,7 @@ export function mountHppAdmin(root, options = {}) {
   installBtn.addEventListener('click', () => { void submitInstall(); });
 
   refreshBtn.addEventListener('click', () => {
-    if (listBusy || actionBusy) return;
+    if (controlsLocked()) return;
     void loadPlugins();
   });
 
@@ -1232,6 +1949,10 @@ export function mountHppAdmin(root, options = {}) {
     disposed = true;
     previewSeq += 1;
     listSeq += 1;
+    configSeq += 1;
+    configLoading = false;
+    configSaving = false;
+    activeConfig = null;
     if (typeof root.replaceChildren === 'function') root.replaceChildren();
   };
 }
@@ -1683,6 +2404,11 @@ export async function searchHppSource(source, options = {}) {
       }
     }
     throwIfAborted(signal);
+    if (typeof settings.allowed==='function' && (!probe?.meta ||
+        probe.meta.id!==currentPlugin.pluginId || probe.meta.version!==currentPlugin.version ||
+        probe.meta.mature!==false || !settings.allowed())) {
+      throw hppAdapterError('hpp_consent_changed','运行文件与已授权版本不一致，请刷新并重新确认。');
+    }
     if (isObject(probe) && isObject(probe.meta) && probe.meta.mature === true) {
       throw hppAdapterError('hpp_source_not_general', '仅普通 HPP 来源允许跨源聚合。');
     }

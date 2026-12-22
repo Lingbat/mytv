@@ -52,7 +52,14 @@ export interface HppPluginRecord extends HppPluginSummary {
   code: string;
 }
 
+/** 管理员详情：额外返回代码中的原始名称与乐观锁 revision，不回传代码。 */
+export interface HppAdminPlugin extends HppPluginSummary {
+  originalName: string;
+  revision: number;
+}
+
 export interface HppInstallInput {
+  displayName?: unknown;
   code: unknown;
   apiHost: unknown;
   mediaHost: unknown;
@@ -64,6 +71,14 @@ export interface ValidatedHppInstall {
   code: string;
   apiHost: string;
   mediaHost: string;
+}
+
+export interface HppConfigureInput {
+  revision: unknown;
+  displayName: unknown;
+  apiHost: unknown;
+  mediaHost: unknown;
+  confirmedHosts: unknown;
 }
 
 /** Returned media checker always performs fail-closed DNS validation and must be awaited. */
@@ -81,9 +96,20 @@ type HppPluginRow = {
   updated_at?: number;
 };
 
+type HppAdminPluginRow = HppPluginRow & {
+  code: string;
+  updated_at: number;
+  revision: number;
+};
+
 const LIST_COLUMNS = "id, plugin_id, name, version, api_host, media_host, enabled";
 const FULL_COLUMNS = `${LIST_COLUMNS}, code, updated_at`;
+const ADMIN_DETAIL_SELECT = `SELECT ${FULL_COLUMNS},
+  (SELECT COUNT(*) FROM audit_log
+    WHERE target_type = 'hpp_plugin' AND target_id = hpp_plugins.id) AS revision
+  FROM hpp_plugins WHERE id = ? LIMIT 1`;
 const HPP_MISSING_TABLE = /no such table:[\s\S]*\b(?:hpp_plugins|hpp_rate_limits|audit_log)\b/i;
+const HPP_DISPLAY_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 const PUBLIC_SUFFIXES = new Set([
   "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
@@ -283,6 +309,39 @@ function pickSummary(plugin: HppPluginSummary): HppPluginSummary {
   };
 }
 
+function toAdminPlugin(row: HppAdminPluginRow): HppAdminPlugin {
+  const originalName = readHppRuntimeMeta(row.code).name;
+  return {
+    ...toSummary(row),
+    originalName,
+    revision: Number(row.revision),
+  };
+}
+
+function normalizeHppDisplayName(value: unknown): string | null {
+  if (typeof value !== "string") {
+    throw new HttpError(400, "invalid_hpp_display_name", "displayName 必须为字符串");
+  }
+  if (HPP_DISPLAY_CONTROL_CHARS.test(value)) {
+    throw new HttpError(400, "invalid_hpp_display_name", "displayName 不能包含控制字符");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if ([...trimmed].length > MAX_HPP_PLUGIN_NAME_CHARS) {
+    throw new HttpError(400, "invalid_hpp_display_name", `displayName 最多 ${MAX_HPP_PLUGIN_NAME_CHARS} 个字符`);
+  }
+  return trimmed;
+}
+
+async function readAdminPluginRow(env: Env, id: string): Promise<HppAdminPluginRow | null> {
+  try {
+    return await env.DB.prepare(ADMIN_DETAIL_SELECT).bind(id).first<HppAdminPluginRow>();
+  } catch (error) {
+    if (isMissingHppTable(error)) return null;
+    throw error;
+  }
+}
+
 function auditValues(
   actorId: string | null,
   action: string,
@@ -336,9 +395,16 @@ function prepareConditionalAudit(
 export async function listHppPlugins(env: Env): Promise<HppPluginSummary[]> {
   try {
     const result = await env.DB.prepare(
-      `SELECT ${LIST_COLUMNS} FROM hpp_plugins ORDER BY created_at ASC, id ASC`,
-    ).all<HppPluginRow>();
-    return (result.results ?? []).map(toSummary);
+      `SELECT ${LIST_COLUMNS},
+         (SELECT count(*) FROM audit_log WHERE target_type='hpp_plugin' AND target_id=hpp_plugins.id) AS revision,
+         (SELECT json_extract(detail,'$.originalName') FROM audit_log
+           WHERE target_type='hpp_plugin' AND target_id=hpp_plugins.id
+             AND action IN ('hpp.install','hpp.configure','hpp.upgrade') AND json_valid(detail)
+           ORDER BY rowid DESC LIMIT 1) AS originalName
+         FROM hpp_plugins ORDER BY created_at ASC, id ASC`,
+    ).all<HppPluginRow & {revision:number;originalName:string|null}>();
+    return (result.results ?? []).map(row=>({...toSummary(row),revision:row.revision,
+      originalName:row.originalName||row.name}));
   } catch (error) {
     if (isMissingHppTable(error)) return [];
     throw error;
@@ -369,6 +435,12 @@ export async function getHppPlugin(env: Env, id: string): Promise<HppPluginRecor
     if (isMissingHppTable(error)) return null;
     throw error;
   }
+}
+
+/** 管理员详情：不返回代码，原始名称从当前版本代码的 meta 声明读取。 */
+export async function getAdminHppPlugin(env: Env, id: string): Promise<HppAdminPlugin | null> {
+  const row = await readAdminPluginRow(env, id);
+  return row ? toAdminPlugin(row) : null;
 }
 
 /** 每次调用都直接查询 D1，只返回仍处于启用状态的插件（含代码）。 */
@@ -448,7 +520,7 @@ export async function installHppPlugin(
   const summary: HppPluginSummary = {
     id,
     pluginId,
-    name: validated.meta.name,
+    name: normalizeHppDisplayName(input.displayName ?? "") ?? validated.meta.name,
     version: validated.meta.version,
     enabled: false,
     apiHost: validated.apiHost,
@@ -463,7 +535,7 @@ export async function installHppPlugin(
     ).bind(
       id,
       pluginId,
-      validated.meta.name,
+      summary.name,
       validated.meta.version,
       validated.apiHost,
       validated.mediaHost,
@@ -473,6 +545,7 @@ export async function installHppPlugin(
       now,
     );
     const audit = prepareAudit(env, actorId, "hpp.install", id, {
+      originalName: validated.meta.name,
       pluginId: summary.pluginId,
       version: summary.version,
       apiHost: summary.apiHost,
@@ -512,9 +585,12 @@ export async function setHppPluginEnabled(
   id: string,
   enabled: boolean,
   actorId: string | null = null,
+  revision?:number,
 ): Promise<HppPluginSummary | null> {
-  const current = await getHppPlugin(env, id);
+  const current = await getAdminHppPlugin(env, id);
   if (!current) return null;
+  const conflict = () => new HttpError(409,"hpp_configure_conflict","插件配置已更新，请刷新列表核对后再操作");
+  if(revision !== undefined && revision !== current.revision)throw conflict();
   const now = Date.now();
 
   try {
@@ -528,50 +604,158 @@ export async function setHppPluginEnabled(
       return pickSummary(current);
     }
 
-    let audit: D1PreparedStatement;
-    let update: D1PreparedStatement;
-    if (enabled) {
-      audit = prepareConditionalAudit(
-        env,
-        actorId,
-        "hpp.update",
-        id,
-        { pluginId: current.pluginId, enabled: true },
-        now,
-        `EXISTS (SELECT 1 FROM hpp_plugins WHERE id = ? AND enabled = 0)
-         AND (SELECT COUNT(*) FROM hpp_plugins WHERE enabled = 1) < ?`,
-        [id, MAX_ENABLED_HPP_PLUGINS],
-      );
-      update = env.DB.prepare(
-        `UPDATE hpp_plugins
-            SET enabled = 1, updated_at = ?
-          WHERE id = ? AND enabled = 0
-            AND (SELECT COUNT(*) FROM hpp_plugins WHERE enabled = 1) < ?`,
-      ).bind(now, id, MAX_ENABLED_HPP_PLUGINS);
-    } else {
-      audit = prepareConditionalAudit(
-        env,
-        actorId,
-        "hpp.update",
-        id,
-        { pluginId: current.pluginId, enabled: false },
-        now,
-        "EXISTS (SELECT 1 FROM hpp_plugins WHERE id = ? AND enabled = 1)",
-        [id],
-      );
-      update = env.DB.prepare(
-        "UPDATE hpp_plugins SET enabled = 0, updated_at = ? WHERE id = ? AND enabled = 1",
-      ).bind(now, id);
-    }
-
-    const results = await env.DB.batch([audit, update]);
-    if ((results[1]?.meta.changes ?? 0) === 0) {
-      const latest = await getHppPlugin(env, id);
-      if (!latest) return null;
-      if (latest.enabled === enabled) return pickSummary(latest);
-      throw new HttpError(409, "hpp_enabled_limit", `最多同时启用 ${MAX_ENABLED_HPP_PLUGINS} 个 HPP 插件`);
+    const capacity = enabled ? ' AND (SELECT COUNT(*) FROM hpp_plugins WHERE enabled = 1) < ?' : '';
+    const state = enabled ? 1 : 0;
+    const update=env.DB.prepare(`UPDATE hpp_plugins SET enabled=?,updated_at=?
+      WHERE id=? AND enabled=? AND (SELECT count(*) FROM audit_log
+        WHERE target_type='hpp_plugin' AND target_id=?)=?${capacity}`)
+      .bind(state,now,id,1-state,id,current.revision,...(enabled?[MAX_ENABLED_HPP_PLUGINS]:[]));
+    const audit=prepareConditionalAudit(env,actorId,"hpp.update",id,{pluginId:current.pluginId,enabled},now,
+      `EXISTS (SELECT 1 FROM hpp_plugins WHERE id=? AND enabled=? AND updated_at=?)
+       AND (SELECT count(*) FROM audit_log WHERE target_type='hpp_plugin' AND target_id=?)=?`,
+      [id,state,now,id,current.revision]);
+    const results=await env.DB.batch([update,audit]);
+    if(results.some(r=>r.meta.changes!==1)){
+      const latest=await getAdminHppPlugin(env,id);
+      if(!latest)return null;
+      if(latest.revision!==current.revision||!enabled)throw conflict();
+      throw new HttpError(409,"hpp_enabled_limit",`最多同时启用 ${MAX_ENABLED_HPP_PLUGINS} 个 HPP 插件`);
     }
     return { ...pickSummary(current), enabled };
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw storageUnavailable();
+  }
+}
+
+/**
+ * 管理员配置显示名与精确主机范围。`revision` 使用该插件现有审计记录数作为
+ * 无迁移乐观锁；更新、条件审计和主机变更前的停用检查在同一 D1 batch 提交。
+ * 修改任一主机前插件必须已停用且显式确认，保存后仍保持停用；仅改显示名不会
+ * 改变启停状态。代码、协议、分级、版本和标识均不在可更新字段内。
+ */
+export async function configureHppPlugin(
+  env: Env,
+  id: string,
+  input: HppConfigureInput,
+  actorId: string | null = null,
+): Promise<HppAdminPlugin | null> {
+  if (
+    typeof input.revision !== "number"
+    || !Number.isSafeInteger(input.revision)
+    || input.revision < 0
+  ) {
+    throw new HttpError(400, "invalid_hpp_revision", "revision 必须为非负整数");
+  }
+  if (typeof input.confirmedHosts !== "boolean") {
+    throw new HttpError(400, "invalid_hpp_confirmed_hosts", "confirmedHosts 必须为布尔值");
+  }
+  const customName = normalizeHppDisplayName(input.displayName);
+  const nextApiHost = normalizeHppHost(input.apiHost, "apiHost");
+  const nextMediaHost = normalizeHppHost(input.mediaHost, "mediaHost");
+
+  const current = await readAdminPluginRow(env, id);
+  if (!current) return null;
+  const expectedRevision = input.revision;
+  if (expectedRevision !== Number(current.revision)) {
+    throw new HttpError(409, "hpp_configure_conflict", "插件状态已变化，请刷新后重试");
+  }
+  const originalName = readHppRuntimeMeta(current.code).name;
+  const nextName = customName ?? originalName;
+  const hostChanged = nextApiHost !== current.api_host || nextMediaHost !== current.media_host;
+  if (hostChanged && Number(current.enabled) === 1) {
+    throw new HttpError(409, "hpp_plugin_enabled", "修改主机前必须先停用插件");
+  }
+  if (hostChanged && input.confirmedHosts !== true) {
+    throw new HttpError(400, "hpp_host_confirmation_required", "修改主机前必须显式确认新的主机范围");
+  }
+
+  const currentEnabled = Number(current.enabled) === 1 ? 1 : 0;
+  const nextEnabled = hostChanged ? 0 : currentEnabled;
+  const now = Date.now();
+  const newUpdatedAt = Math.max(now, Number(current.updated_at) + 1);
+  const changedFields: string[] = [];
+  if (nextName !== current.name) changedFields.push("displayName");
+  if (nextApiHost !== current.api_host) changedFields.push("apiHost");
+  if (nextMediaHost !== current.media_host) changedFields.push("mediaHost");
+
+  try {
+    const update = env.DB.prepare(
+      `UPDATE hpp_plugins
+          SET name = ?, api_host = ?, media_host = ?, enabled = ?, updated_at = ?
+        WHERE id = ? AND updated_at = ? AND enabled = ?
+          AND (SELECT COUNT(*) FROM audit_log
+                WHERE target_type = 'hpp_plugin' AND target_id = hpp_plugins.id) = ?`,
+    ).bind(
+      nextName,
+      nextApiHost,
+      nextMediaHost,
+      nextEnabled,
+      newUpdatedAt,
+      id,
+      Number(current.updated_at),
+      currentEnabled,
+      expectedRevision,
+    );
+    const audit = prepareConditionalAudit(
+      env,
+      actorId,
+      "hpp.configure",
+      id,
+      {
+        pluginId: current.plugin_id,
+        originalName,
+        revision: expectedRevision,
+        hostChanged,
+        confirmedHosts: input.confirmedHosts === true,
+        changedFields,
+        enabled: nextEnabled === 1,
+        before: {
+          name: current.name,
+          apiHost: current.api_host,
+          mediaHost: current.media_host,
+          enabled: currentEnabled === 1,
+        },
+        after: {
+          name: nextName,
+          apiHost: nextApiHost,
+          mediaHost: nextMediaHost,
+          enabled: nextEnabled === 1,
+        },
+      },
+      now,
+      `EXISTS (
+         SELECT 1 FROM hpp_plugins
+          WHERE id = ? AND updated_at = ? AND name = ? AND api_host = ? AND media_host = ? AND enabled = ?
+       )
+       AND (SELECT COUNT(*) FROM audit_log
+              WHERE target_type = 'hpp_plugin' AND target_id = ?) = ?`,
+      [
+        id,
+        newUpdatedAt,
+        nextName,
+        nextApiHost,
+        nextMediaHost,
+        nextEnabled,
+        id,
+        expectedRevision,
+      ],
+    );
+
+    const results = await env.DB.batch([update, audit]);
+    if (
+      (results[0]?.meta.changes ?? 0) !== 1
+      || (results[1]?.meta.changes ?? 0) !== 1
+    ) {
+      const latest = await readAdminPluginRow(env, id);
+      if (!latest) return null;
+      if (hostChanged && Number(latest.enabled) === 1) {
+        throw new HttpError(409, "hpp_plugin_enabled", "修改主机前必须先停用插件");
+      }
+      throw new HttpError(409, "hpp_configure_conflict", "插件状态已变化，请刷新后重试");
+    }
+    const updated = await readAdminPluginRow(env, id);
+    return updated ? toAdminPlugin(updated) : null;
   } catch (error) {
     if (error instanceof HttpError) throw error;
     throw storageUnavailable();
@@ -626,4 +810,43 @@ export async function hppMediaPolicy(
   const mediaHost = plugin.mediaHost.toLowerCase();
   return (url: URL, signal?: AbortSignal) =>
     isHppPublicDestination(url, mediaHost, { signal });
+}
+
+/** Upgrade only an explicitly stopped installation. Host permissions cannot
+ * be changed here. The original code and the metadata are replaced together. */
+export async function upgradeHppPlugin(
+  env: Env, id: string, body: Record<string,unknown>, actorId: string,
+): Promise<HppAdminPlugin> {
+  const row = await readAdminPluginRow(env,id);
+  if (!row) throw hppNotFound();
+  const stale = () => new HttpError(409,"hpp_upgrade_conflict","插件状态已变化，请重新预览。");
+  if (row.enabled) throw new HttpError(409,"hpp_plugin_enabled","请先停用插件，再重新预览并更新。");
+  if (body.revision !== Number(row.revision)) throw stale();
+  const {meta,code} = validateHppInstallInput({
+    code:body.code, confirmedGeneral:body.confirmedGeneral, apiHost:row.api_host, mediaHost:row.media_host,
+  });
+  if (meta.id !== row.plugin_id) throw new HttpError(422,"hpp_identity_changed","更新文件的插件 ID 与已安装插件不一致。");
+  const before=row.version.split(".");
+  const after=meta.version.split(".");
+  const i=before.findIndex((part,n)=>part!==after[n]);
+  if (i<0 || BigInt(after[i])<=BigInt(before[i])) {
+    throw new HttpError(409,"hpp_version_not_newer","仅支持更新到更高版本。");
+  }
+  const oldName=readHppRuntimeMeta(row.code).name;
+  const name=row.name===oldName?meta.name:row.name;
+  const now=Math.max(Date.now(),Number(row.updated_at)+1);
+  const condition=`EXISTS (SELECT 1 FROM hpp_plugins WHERE id=? AND enabled=0 AND updated_at=? AND version=?)
+    AND (SELECT COUNT(*) FROM audit_log WHERE target_type='hpp_plugin' AND target_id=?)=?`;
+  const audit=prepareConditionalAudit(env,actorId,"hpp.upgrade",id,
+    {pluginId:meta.id,originalName:meta.name,from:row.version,to:meta.version},now,condition,
+    [id,now,meta.version,id,body.revision]);
+  const change=env.DB.prepare(`UPDATE hpp_plugins SET code=?,name=?,version=?,updated_at=?
+    WHERE id=? AND enabled=0 AND updated_at=? AND version=? AND
+    (SELECT COUNT(*) FROM audit_log WHERE target_type='hpp_plugin' AND target_id=?)=?`)
+    .bind(code,name,meta.version,now,id,row.updated_at,row.version,id,Number(row.revision));
+  const result=await env.DB.batch([change,audit]).catch(()=>{throw storageUnavailable();});
+  if(result.some(r=>r.meta.changes!==1))throw stale();
+  const updated=await getAdminHppPlugin(env,id);
+  if(!updated)throw hppNotFound();
+  return updated;
 }
