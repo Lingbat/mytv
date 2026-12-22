@@ -1,3 +1,6 @@
+import {sha256Hex} from "./crypto";
+import {reviewedRuntimeSource} from "./hpp-compatibility";
+import {readHppReviewMeta} from "./hpp-meta";
 import type { Env } from "../env";
 import { HttpError } from "./http";
 import {
@@ -60,6 +63,7 @@ export interface HppAdminPlugin extends HppPluginSummary {
 
 export interface HppInstallInput {
   displayName?: unknown;
+  reviewedRating?: unknown;
   code: unknown;
   apiHost: unknown;
   mediaHost: unknown;
@@ -245,7 +249,7 @@ export function validateHppInstallInput(input: HppInstallInput): ValidatedHppIns
   if (new TextEncoder().encode(input.code).byteLength > MAX_HPP_CODE_BYTES) {
     throw new HttpError(413, "hpp_code_too_large", "HPP 插件代码超过 256 KiB 限制");
   }
-  const meta = readHppRuntimeMeta(input.code);
+  const meta = readHppRuntimeMeta(input.reviewedRating === "general" ? reviewedRuntimeSource(input.code) : input.code);
   if (meta.mature !== false) {
     throw new HttpError(422, "hpp_plugin_not_general", "仅允许安装明确声明 mature: false 的普通（非成人）HPP 插件");
   }
@@ -310,7 +314,7 @@ function pickSummary(plugin: HppPluginSummary): HppPluginSummary {
 }
 
 function toAdminPlugin(row: HppAdminPluginRow): HppAdminPlugin {
-  const originalName = readHppRuntimeMeta(row.code).name;
+  const originalName = readHppReviewMeta(row.code).name;
   return {
     ...toSummary(row),
     originalName,
@@ -396,15 +400,18 @@ export async function listHppPlugins(env: Env): Promise<HppPluginSummary[]> {
   try {
     const result = await env.DB.prepare(
       `SELECT ${LIST_COLUMNS},
+         (SELECT json_extract(detail,'$.reviewedRating') FROM audit_log
+           WHERE target_type='hpp_plugin' AND target_id=hpp_plugins.id AND json_valid(detail)
+             AND action IN ('hpp.install','hpp.upgrade') ORDER BY rowid DESC LIMIT 1) AS reviewedRating,
          (SELECT count(*) FROM audit_log WHERE target_type='hpp_plugin' AND target_id=hpp_plugins.id) AS revision,
          (SELECT json_extract(detail,'$.originalName') FROM audit_log
            WHERE target_type='hpp_plugin' AND target_id=hpp_plugins.id
              AND action IN ('hpp.install','hpp.configure','hpp.upgrade') AND json_valid(detail)
            ORDER BY rowid DESC LIMIT 1) AS originalName
          FROM hpp_plugins ORDER BY created_at ASC, id ASC`,
-    ).all<HppPluginRow & {revision:number;originalName:string|null}>();
+    ).all<HppPluginRow & {revision:number;originalName:string|null;reviewedRating:string|null}>();
     return (result.results ?? []).map(row=>({...toSummary(row),revision:row.revision,
-      originalName:row.originalName||row.name}));
+      ...(row.reviewedRating==="general"?{reviewedRating:"general"}:{}),originalName:row.originalName||row.name}));
   } catch (error) {
     if (isMissingHppTable(error)) return [];
     throw error;
@@ -545,6 +552,7 @@ export async function installHppPlugin(
       now,
     );
     const audit = prepareAudit(env, actorId, "hpp.install", id, {
+      ...(input.reviewedRating==="general"?{reviewedRating:"general",reviewedSource:await sha256Hex(validated.code)}:{}),
       originalName: validated.meta.name,
       pluginId: summary.pluginId,
       version: summary.version,
@@ -660,7 +668,7 @@ export async function configureHppPlugin(
   if (expectedRevision !== Number(current.revision)) {
     throw new HttpError(409, "hpp_configure_conflict", "插件状态已变化，请刷新后重试");
   }
-  const originalName = readHppRuntimeMeta(current.code).name;
+  const originalName = readHppReviewMeta(current.code).name;
   const nextName = customName ?? originalName;
   const hostChanged = nextApiHost !== current.api_host || nextMediaHost !== current.media_host;
   if (hostChanged && Number(current.enabled) === 1) {
@@ -823,7 +831,7 @@ export async function upgradeHppPlugin(
   if (row.enabled) throw new HttpError(409,"hpp_plugin_enabled","请先停用插件，再重新预览并更新。");
   if (body.revision !== Number(row.revision)) throw stale();
   const {meta,code} = validateHppInstallInput({
-    code:body.code, confirmedGeneral:body.confirmedGeneral, apiHost:row.api_host, mediaHost:row.media_host,
+    code:body.code, confirmedGeneral:body.confirmedGeneral, reviewedRating:body.reviewedRating, apiHost:row.api_host, mediaHost:row.media_host,
   });
   if (meta.id !== row.plugin_id) throw new HttpError(422,"hpp_identity_changed","更新文件的插件 ID 与已安装插件不一致。");
   const before=row.version.split(".");
@@ -832,13 +840,14 @@ export async function upgradeHppPlugin(
   if (i<0 || BigInt(after[i])<=BigInt(before[i])) {
     throw new HttpError(409,"hpp_version_not_newer","仅支持更新到更高版本。");
   }
-  const oldName=readHppRuntimeMeta(row.code).name;
+  const oldName=readHppReviewMeta(row.code).name;
   const name=row.name===oldName?meta.name:row.name;
   const now=Math.max(Date.now(),Number(row.updated_at)+1);
   const condition=`EXISTS (SELECT 1 FROM hpp_plugins WHERE id=? AND enabled=0 AND updated_at=? AND version=?)
     AND (SELECT COUNT(*) FROM audit_log WHERE target_type='hpp_plugin' AND target_id=?)=?`;
   const audit=prepareConditionalAudit(env,actorId,"hpp.upgrade",id,
-    {pluginId:meta.id,originalName:meta.name,from:row.version,to:meta.version},now,condition,
+    {pluginId:meta.id,originalName:meta.name,from:row.version,to:meta.version,
+     ...(body.reviewedRating==="general"?{reviewedRating:"general",reviewedSource:await sha256Hex(code)}:{})},now,condition,
     [id,now,meta.version,id,body.revision]);
   const change=env.DB.prepare(`UPDATE hpp_plugins SET code=?,name=?,version=?,updated_at=?
     WHERE id=? AND enabled=0 AND updated_at=? AND version=? AND
@@ -849,4 +858,19 @@ export async function upgradeHppPlugin(
   const updated=await getAdminHppPlugin(env,id);
   if(!updated)throw hppNotFound();
   return updated;
+}
+
+// No authorization is inferred from an absent field. Match the latest
+// installation/upgrade record to the exact source and installation.
+export async function runtimeSourceFor(env:Env,plugin:HppPluginRecord):Promise<string>{
+  const meta=readHppReviewMeta(plugin.code);
+  if(meta.id!==plugin.pluginId || meta.version!==plugin.version || meta.mature===true)throw hppNotFound();
+  if(meta.mature===false)return plugin.code;
+  const audit=await env.DB.prepare(
+    "SELECT detail FROM audit_log WHERE target_type='hpp_plugin' AND target_id=? AND action IN ('hpp.install','hpp.upgrade') AND actor_id IS NOT NULL ORDER BY rowid DESC LIMIT 1"
+  ).bind(plugin.id).first<{detail:string}>();
+  if(!audit)throw hppNotFound();
+  const proof=JSON.parse(audit.detail);
+  if(proof.reviewedRating!=="general" || proof.reviewedSource!==await sha256Hex(plugin.code))throw hppNotFound();
+  return reviewedRuntimeSource(plugin.code);
 }

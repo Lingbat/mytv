@@ -178,7 +178,9 @@ def check_browser(engine):
         page.evaluate("window.dispatchEvent(new CustomEvent('mytv:remote',{detail:{action:'navigateBack'}}))")
         page.locator("#hpp-vod-player").wait_for(state="hidden")
         print("PASS back/forward through plugin playback, detail and list, remote back")
-        print("PASS decoded 320px video across segment boundary")
+        baseline=page.evaluate("async()=> (await import('/assets/playback-baseline.js')).getPlaybackBaseline()")
+        assert baseline["byKind"]["hpp"]["startup"]["successes"]>=1,baseline
+        print("PASS decoded 320px video across segment boundary and local HPP startup metrics")
         picker.click()
         page.get_by_role("button", name="普通测试", exact=True).click()
         assert page.locator("#hpp-vod-panel").is_hidden()

@@ -30,6 +30,18 @@
  *     rejected in requests and stripped from responses. The page's own
  *     cookie/CSRF handling stays inside `apiRequest` and only reaches the fixed
  *     same-origin proxy endpoint.
+ *   - `settings` is an optional page-owned map of primitive local overrides
+ *     for plugin-declared settings. The client validates shape/bounds and
+ *     rejects credential-shaped keys or values, freezes a snapshot, and only
+ *     includes it in the `runHpp` message when provided. The Worker/runtime
+ *     still decides which declared, type/range-valid values a plugin can read.
+ *   - `hg.storage` is an optional, instance-local in-memory JSON store bridged
+ *     per operation from the Worker. It is shared only across runs of the same
+ *     `createHppClient` instance, isolated between clients/accounts/installs,
+ *     cleared on dispose, capped at 64 KiB + 256 keys, rejects credential-like
+ *     keys/values and never touches persistent browser storage or the network.
+ *     Failed, canceled, timed-out or stale runs roll back their tentative
+ *     writes without overwriting newer concurrent writes.
  * ========================================================================== */
 
 export const HPP_CLIENT_DEFAULT_TIMEOUT_MS = 10_000;
@@ -38,6 +50,10 @@ export const HPP_CLIENT_DEFAULT_MAX_CONCURRENT = 2;
 export const HPP_CLIENT_MAX_CONCURRENT_LIMIT = 16;
 export const HPP_CLIENT_DEFAULT_MAX_QUEUE = 8;
 export const HPP_CLIENT_MAX_QUEUE_LIMIT = 64;
+export const HPP_CLIENT_STORAGE_LIMITS = Object.freeze({
+  maxBytes: 64 * 1024,
+  maxKeys: 256,
+});
 export const HPP_CLIENT_ALLOWED_METHODS = Object.freeze(['GET', 'HEAD', 'POST']);
 export const HPP_CLIENT_ALLOWED_REQUEST_HEADERS = Object.freeze(['accept', 'content-type']);
 export const HPP_CLIENT_ALLOWED_RESPONSE_HEADERS = Object.freeze([
@@ -66,6 +82,45 @@ const MAX_HEADERS = 16;
 const MAX_HEADER_NAME_LENGTH = 64;
 const MAX_HEADER_VALUE_LENGTH = 1024;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
+const MAX_SETTINGS_KEYS = 100;
+const MAX_SETTING_KEY_CHARS = 64;
+const MAX_SETTING_VALUE_CHARS = 4096;
+const MAX_SETTING_VALUE_BYTES = 8192;
+const MAX_STORAGE_KEY_BYTES = 256;
+const MAX_STORAGE_VALUE_BYTES = 64 * 1024;
+const MAX_STORAGE_VALUE_DEPTH = 16;
+const MAX_STORAGE_VALUE_NODES = 4096;
+const MAX_STORAGE_VALUE_KEYS = 512;
+const MAX_STORAGE_OPS_PER_RUN = 256;
+const SETTING_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const SETTING_RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SETTING_SENSITIVE_KEY_TOKENS = new Set([
+  'auth', 'authorization', 'proxyauthorization', 'bearer', 'cookie', 'cookies', 'setcookie',
+  'csrf', 'xsrf', 'csrftoken', 'xsrftoken', 'password', 'passwd', 'passcode', 'pass', 'pwd',
+  'secret', 'secrets', 'token', 'tokens', 'credential', 'credentials', 'apikey', 'apikeys',
+  'authkey', 'accesskey', 'secretkey', 'privatekey', 'clientsecret', 'session', 'sessionid',
+  'sign', 'signature', 'sig', 'pin', 'otp', 'totp',
+]);
+const SETTING_SENSITIVE_KEY_PAIRS = new Set([
+  'api:key', 'api:keys', 'api:token', 'access:key', 'access:token', 'refresh:token', 'id:token',
+  'auth:key', 'auth:token', 'private:key', 'secret:key', 'client:secret', 'session:key', 'session:id',
+  'bearer:token',
+]);
+const SETTING_SENSITIVE_VALUE_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
+  /\bBasic\s+(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{8,}/,
+  /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /^\s*(?:authorization|cookie|set-cookie|proxy-authorization|x-api-key)\s*:/i,
+  /(?:^|[?&;\s])(?:cookie|authorization|proxy-authorization|password|passwd|pwd|token|access_token|refresh_token|id_token|api_?key|apikey|secret|client_secret|session|sessionid|signature|sig|auth)=/i,
+];
+const STORAGE_SENSITIVE_VALUE_PATTERNS = [
+  ...SETTING_SENSITIVE_VALUE_PATTERNS,
+  /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
+  /\b(?:x-api-key|api-key|apikey)\s*[:=]\s*[A-Za-z0-9._~+/=-]{6,}/i,
+];
+const STORAGE_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const HARD_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_BASE64_LENGTH = Math.ceil(HARD_MAX_RESPONSE_BYTES / 3) * 4;
 const encoder = new TextEncoder();
@@ -104,6 +159,262 @@ function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function settingKeyWords(key) {
+  return key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isSensitiveSettingKey(key) {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const words = settingKeyWords(key);
+  for (const word of words) {
+    if (SETTING_SENSITIVE_KEY_TOKENS.has(word)) return true;
+  }
+  for (let index = 0; index + 1 < words.length; index += 1) {
+    if (SETTING_SENSITIVE_KEY_PAIRS.has(words[index] + ':' + words[index + 1])) return true;
+  }
+  return false;
+}
+
+function looksLikeCredentialValue(value) {
+  for (const pattern of SETTING_SENSITIVE_VALUE_PATTERNS) {
+    if (pattern.test(value)) return true;
+  }
+  return false;
+}
+
+function normalizeClientSettings(value) {
+  if (!isPlainObject(value)) throw new TypeError('createHppClient: settings must be a plain object');
+  const entries = Object.entries(value);
+  if (entries.length > MAX_SETTINGS_KEYS) {
+    throw new TypeError(`createHppClient: settings must not contain more than ${MAX_SETTINGS_KEYS} keys`);
+  }
+  const out = Object.create(null);
+  for (const [key, raw] of entries) {
+    if (typeof key !== 'string' || key.length === 0 || key.length > MAX_SETTING_KEY_CHARS
+      || !SETTING_KEY_RE.test(key) || SETTING_RESERVED_KEYS.has(key)) {
+      throw new TypeError('createHppClient: settings contains an invalid key');
+    }
+    if (isSensitiveSettingKey(key)) {
+      throw new TypeError('createHppClient: settings must not include credentials');
+    }
+    if (typeof raw === 'string') {
+      if (raw.length > MAX_SETTING_VALUE_BYTES
+        || Array.from(raw).length > MAX_SETTING_VALUE_CHARS
+        || byteLength(raw) > MAX_SETTING_VALUE_BYTES) {
+        throw new TypeError('createHppClient: settings value is too long');
+      }
+      if (/[\r\n\0]/.test(raw)) {
+        throw new TypeError('createHppClient: settings values must not contain control characters');
+      }
+      if (looksLikeCredentialValue(raw)) {
+        throw new TypeError('createHppClient: settings values must not contain credentials');
+      }
+      out[key] = raw;
+    } else if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) throw new TypeError('createHppClient: number settings must be finite');
+      out[key] = raw;
+    } else if (typeof raw === 'boolean') {
+      out[key] = raw;
+    } else {
+      throw new TypeError('createHppClient: settings values must be strings, finite numbers, or booleans');
+    }
+  }
+  return Object.freeze(out);
+}
+
+function storageFailure(code, message) {
+  const error = new Error(message);
+  error.name = 'HppStorageError';
+  error.code = code;
+  return error;
+}
+
+function storageErrorInfo(error) {
+  if (error && typeof error.code === 'string' && ERROR_CODE_RE.test(error.code) && error.code.startsWith('hpp_storage_')) {
+    const message = typeof error.message === 'string' && error.message ? error.message : 'storage request failed';
+    return { code: error.code, message: message.slice(0, 300) };
+  }
+  return { code: 'hpp_storage_failed', message: 'storage request failed' };
+}
+
+function validateStorageKey(key) {
+  if (typeof key !== 'string' || key.length === 0) {
+    throw storageFailure('hpp_storage_invalid_key', 'storage key must be a non-empty string');
+  }
+  if (byteLength(key) > MAX_STORAGE_KEY_BYTES || STORAGE_CONTROL_CHARS.test(key)) {
+    throw storageFailure('hpp_storage_invalid_key', 'storage key is too long or contains control characters');
+  }
+  if (SETTING_RESERVED_KEYS.has(key)) {
+    throw storageFailure('hpp_storage_invalid_key', 'storage key is reserved');
+  }
+  if (isSensitiveSettingKey(key)) {
+    throw storageFailure('hpp_storage_credentials_not_allowed', 'storage keys must not reference credentials');
+  }
+  return key;
+}
+
+function validateStoragePrefix(prefix) {
+  if (prefix === undefined) return '';
+  if (typeof prefix !== 'string') {
+    throw storageFailure('hpp_storage_invalid_prefix', 'storage prefix must be a string');
+  }
+  if (byteLength(prefix) > MAX_STORAGE_KEY_BYTES || STORAGE_CONTROL_CHARS.test(prefix)) {
+    throw storageFailure('hpp_storage_invalid_prefix', 'storage prefix is too long or contains control characters');
+  }
+  return prefix;
+}
+
+function looksLikeStorageCredentialValue(value) {
+  for (const pattern of STORAGE_SENSITIVE_VALUE_PATTERNS) {
+    if (pattern.test(value)) return true;
+  }
+  return false;
+}
+
+function cloneStorageJsonValue(value, field = 'storage value', depth = 0, budget = { nodes: 0 }, seen = new Set()) {
+  budget.nodes += 1;
+  if (budget.nodes > MAX_STORAGE_VALUE_NODES) {
+    throw storageFailure('hpp_storage_too_large', `${field} has too many nodes`);
+  }
+  if (depth > MAX_STORAGE_VALUE_DEPTH) {
+    throw storageFailure('hpp_storage_too_large', `${field} is nested too deeply`);
+  }
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw storageFailure('hpp_storage_invalid_value', `${field} contains a non-finite number`);
+    return value;
+  }
+  if (typeof value === 'string') {
+    if (byteLength(value) > MAX_STORAGE_VALUE_BYTES) {
+      throw storageFailure('hpp_storage_too_large', `${field} string exceeds the storage limit`);
+    }
+    if (looksLikeStorageCredentialValue(value)) {
+      throw storageFailure('hpp_storage_credentials_not_allowed', `${field} must not contain credentials`);
+    }
+    return value;
+  }
+  if (typeof value !== 'object' || value === undefined) {
+    throw storageFailure('hpp_storage_invalid_value', `${field} must contain only JSON values`);
+  }
+  if (seen.has(value)) throw storageFailure('hpp_storage_invalid_value', `${field} contains a cycle`);
+  seen.add(value);
+  try {
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw storageFailure('hpp_storage_invalid_value', `${field} must not contain symbol keys`);
+    }
+    if (Array.isArray(value)) {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Array.prototype && proto !== null) {
+        throw storageFailure('hpp_storage_invalid_value', `${field} must be a plain array`);
+      }
+      if (value.length > MAX_STORAGE_VALUE_KEYS) {
+        throw storageFailure('hpp_storage_too_large', `${field} array is too long`);
+      }
+      if (Object.getOwnPropertyNames(value).length !== value.length + 1) {
+        throw storageFailure('hpp_storage_invalid_value', `${field} must be a dense plain array`);
+      }
+      const out = [];
+      for (let index = 0; index < value.length; index += 1) {
+        const desc = Object.getOwnPropertyDescriptor(value, String(index));
+        if (!desc || !desc.enumerable || desc.get || desc.set || !('value' in desc)) {
+          throw storageFailure('hpp_storage_invalid_value', `${field} must be a dense plain array`);
+        }
+        out.push(cloneStorageJsonValue(desc.value, `${field}[${index}]`, depth + 1, budget, seen));
+      }
+      return out;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw storageFailure('hpp_storage_invalid_value', `${field} must be a plain object`);
+    }
+    const names = Object.getOwnPropertyNames(value);
+    if (names.length > MAX_STORAGE_VALUE_KEYS) {
+      throw storageFailure('hpp_storage_too_large', `${field} object has too many keys`);
+    }
+    const out = {};
+    for (const name of names) {
+      const desc = Object.getOwnPropertyDescriptor(value, name);
+      if (!desc || !desc.enumerable || desc.get || desc.set || !('value' in desc)) {
+        throw storageFailure('hpp_storage_invalid_value', `${field} must contain only plain JSON properties`);
+      }
+      if (byteLength(name) > MAX_STORAGE_KEY_BYTES || STORAGE_CONTROL_CHARS.test(name)) {
+        throw storageFailure('hpp_storage_invalid_value', `${field} contains an invalid property name`);
+      }
+      if (SETTING_RESERVED_KEYS.has(name)) {
+        throw storageFailure('hpp_storage_invalid_value', `${field} contains a reserved property name`);
+      }
+      if (isSensitiveSettingKey(name)) {
+        throw storageFailure('hpp_storage_credentials_not_allowed', `${field} must not contain credential fields`);
+      }
+      Object.defineProperty(out, name, {
+        value: cloneStorageJsonValue(desc.value, `${field}.${name}`, depth + 1, budget, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function normalizeStorageTtlSec(ttlSec) {
+  if (ttlSec === undefined) return undefined;
+  if (typeof ttlSec !== 'number' || !Number.isFinite(ttlSec) || ttlSec < 0) {
+    throw storageFailure('hpp_storage_invalid_options', 'storage ttlSec must be a finite non-negative number');
+  }
+  const expiresAt = Date.now() + ttlSec * 1000;
+  if (!Number.isFinite(expiresAt) || expiresAt > Number.MAX_SAFE_INTEGER) {
+    throw storageFailure('hpp_storage_invalid_options', 'storage ttlSec is too large');
+  }
+  return ttlSec;
+}
+
+function normalizeStorageWireRequest(raw) {
+  if (!isPlainObject(raw)) throw storageFailure('hpp_storage_invalid_request', 'storage request must be a plain object');
+  const op = raw.op;
+  const allowedKeys = op === 'set'
+    ? new Set(['op', 'key', 'value', 'ttlSec'])
+    : op === 'get' || op === 'delete'
+      ? new Set(['op', 'key'])
+      : op === 'keys'
+        ? new Set(['op', 'prefix'])
+        : op === 'clear'
+          ? new Set(['op'])
+          : undefined;
+  if (!allowedKeys) throw storageFailure('hpp_storage_invalid_request', 'unsupported storage operation');
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) throw storageFailure('hpp_storage_invalid_request', `unexpected storage field: ${key}`);
+  }
+  if (op === 'get' || op === 'delete') {
+    return { op, key: validateStorageKey(raw.key) };
+  }
+  if (op === 'keys') {
+    return { op, prefix: validateStoragePrefix(raw.prefix) };
+  }
+  if (op === 'clear') return { op };
+  const key = validateStorageKey(raw.key);
+  if (raw.value === undefined) throw storageFailure('hpp_storage_invalid_value', 'storage value must be JSON');
+  const value = cloneStorageJsonValue(raw.value);
+  const serialized = JSON.stringify(value);
+  const serializedBytes = byteLength(serialized);
+  if (serializedBytes > MAX_STORAGE_VALUE_BYTES) {
+    throw storageFailure('hpp_storage_too_large', 'storage value exceeds the per-entry byte limit');
+  }
+  const bytes = byteLength(key) + serializedBytes;
+  if (bytes > HPP_CLIENT_STORAGE_LIMITS.maxBytes) {
+    throw storageFailure('hpp_storage_limit_exceeded', 'storage entry exceeds the 64 KiB limit');
+  }
+  const ttlSec = normalizeStorageTtlSec(raw.ttlSec);
+  return ttlSec === undefined ? { op: 'set', key, value, bytes } : { op: 'set', key, value, bytes, ttlSec };
 }
 
 function safeStatusText(value) {
@@ -437,6 +748,7 @@ function normalizeNonNegativeInt(value, fallback, limit, name) {
  *   allowInsecureHttp?: boolean,
  *   maxConcurrent?: number,
  *   maxQueue?: number,
+ *   settings?: Record<string, string | number | boolean>,
  * }} options
  *
  * `apiRequest` MUST be the page's authenticated same-origin request helper; it
@@ -446,6 +758,11 @@ function normalizeNonNegativeInt(value, fallback, limit, name) {
  * hostname for this installation; pass `''` to deny every plugin HTTP call.
  * `allowInsecureHttp` must only be `true` when the backend policy permits it
  * for this installation.
+ *
+ * `settings` is optional primitive local overrides for the plugin's own
+ * `meta.settings` declarations. It is validated and frozen here, then sent
+ * only inside the `runHpp` Worker message; the runtime re-validates it against
+ * the plugin declarations and never exposes undeclared keys or credentials.
  */
 export function createHppClient(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -471,6 +788,7 @@ export function createHppClient(options = {}) {
   const maxConcurrent = normalizePositiveInt(options.maxConcurrent, HPP_CLIENT_DEFAULT_MAX_CONCURRENT, HPP_CLIENT_MAX_CONCURRENT_LIMIT, 'maxConcurrent');
   const maxQueue = normalizeNonNegativeInt(options.maxQueue, HPP_CLIENT_DEFAULT_MAX_QUEUE, HPP_CLIENT_MAX_QUEUE_LIMIT, 'maxQueue');
   const normalizedHost = normalizeAllowedApiHost(allowedApiHost);
+  const clientSettings = options.settings === undefined ? undefined : normalizeClientSettings(options.settings);
   const installationId = validatePluginId(pluginId);
   const proxyEndpoint = `/api/hpp/${encodeURIComponent(installationId)}/http`;
   const policy = Object.freeze({ allowedApiHost: normalizedHost, allowInsecureHttp });
@@ -486,6 +804,134 @@ export function createHppClient(options = {}) {
   let nextId = 0;
   let disposed = false;
   let pumping = false;
+
+  // Instance-local in-memory storage. There is deliberately no reference to
+  // localStorage/sessionStorage/IndexedDB/caches/network here: dispose drops
+  // the Map, and distinct createHppClient instances never share it.
+  //
+  // Each run records an ordered pending-op log (set/delete/clear). Reads use
+  // the committed snapshot plus this run's own ops. Operations are applied to
+  // the shared committed snapshot only when the run succeeds, so a failed,
+  // timed-out or cancelled run can never leak or resurrect a tentative write;
+  // concurrent successful runs merge op-by-op against the latest snapshot.
+  const storageEntries = new Map();
+
+  const purgeExpiredStorage = (now) => {
+    for (const [key, item] of Array.from(storageEntries.entries())) {
+      if (item.expiresAt !== null && item.expiresAt <= now) storageEntries.delete(key);
+    }
+  };
+
+  const applyStorageOpToView = (view, operation, now) => {
+    if (operation.op === 'clear') {
+      view.clear();
+      return;
+    }
+    if (operation.op === 'delete') {
+      view.delete(operation.key);
+      return;
+    }
+    if (operation.op === 'set') {
+      if (operation.expiresAt !== null && operation.expiresAt <= now) {
+        view.delete(operation.key);
+      } else {
+        view.set(operation.key, {
+          value: operation.value,
+          bytes: operation.bytes,
+          expiresAt: operation.expiresAt,
+        });
+      }
+    }
+  };
+
+  const buildStorageView = (entry, now, extraOperation = null) => {
+    purgeExpiredStorage(now);
+    const view = new Map(storageEntries);
+    for (const operation of entry.storageOps) applyStorageOpToView(view, operation, now);
+    if (extraOperation) applyStorageOpToView(view, extraOperation, now);
+    return view;
+  };
+
+  const storageViewBytes = (view) => {
+    let bytes = 0;
+    for (const item of view.values()) bytes += item.bytes;
+    return bytes;
+  };
+
+  const commitStorage = (entry) => {
+    if (entry.storageFinalized) return null;
+    entry.storageFinalized = true;
+    const now = Date.now();
+    purgeExpiredStorage(now);
+    const candidate = new Map(storageEntries);
+    for (const operation of entry.storageOps) applyStorageOpToView(candidate, operation, now);
+    for (const [key, item] of Array.from(candidate.entries())) {
+      if (item.expiresAt !== null && item.expiresAt <= now) candidate.delete(key);
+    }
+    const bytes = storageViewBytes(candidate);
+    if (candidate.size > HPP_CLIENT_STORAGE_LIMITS.maxKeys || bytes > HPP_CLIENT_STORAGE_LIMITS.maxBytes) {
+      entry.storageOps.length = 0;
+      return new HppClientError(
+        'hpp_storage_limit_exceeded',
+        'concurrent storage commits would exceed the in-memory limits',
+      );
+    }
+    storageEntries.clear();
+    for (const [key, item] of candidate.entries()) storageEntries.set(key, item);
+    entry.storageOps.length = 0;
+    return null;
+  };
+
+  const rollbackStorage = (entry) => {
+    if (entry.storageFinalized) return;
+    entry.storageFinalized = true;
+    entry.storageOps.length = 0;
+  };
+
+  const executeStorageRequest = (entry, request) => {
+    const now = Date.now();
+    if (request.op === 'get') {
+      const item = buildStorageView(entry, now).get(request.key);
+      if (!item) return undefined;
+      return cloneStorageJsonValue(item.value);
+    }
+    if (request.op === 'keys') {
+      const keys = [];
+      for (const key of buildStorageView(entry, now).keys()) {
+        if (key.startsWith(request.prefix)) keys.push(key);
+      }
+      keys.sort();
+      return keys;
+    }
+    if (request.op === 'set') {
+      const expiresAt = request.ttlSec === undefined ? null : now + request.ttlSec * 1000;
+      const operation = {
+        op: 'set',
+        key: request.key,
+        value: request.value,
+        bytes: request.bytes,
+        expiresAt,
+      };
+      const view = buildStorageView(entry, now, operation);
+      if (view.size > HPP_CLIENT_STORAGE_LIMITS.maxKeys) {
+        throw storageFailure('hpp_storage_limit_exceeded', `storage supports at most ${HPP_CLIENT_STORAGE_LIMITS.maxKeys} keys`);
+      }
+      if (storageViewBytes(view) > HPP_CLIENT_STORAGE_LIMITS.maxBytes) {
+        throw storageFailure('hpp_storage_limit_exceeded', 'storage exceeds the 64 KiB limit');
+      }
+      entry.storageOps.push(operation);
+      return undefined;
+    }
+    if (request.op === 'delete') {
+      entry.storageOps.push({ op: 'delete', key: request.key });
+      return undefined;
+    }
+    if (request.op === 'clear') {
+      entry.storageOps.push({ op: 'clear' });
+      return undefined;
+    }
+    throw storageFailure('hpp_storage_invalid_request', 'unsupported storage operation');
+  };
 
   const pump = () => {
     if (pumping || disposed) return;
@@ -503,6 +949,17 @@ export function createHppClient(options = {}) {
 
   const settle = (entry, ok, value) => {
     if (entry.finished) return;
+    if (!entry.storageFinalized) {
+      if (ok) {
+        const storageCommitError = commitStorage(entry);
+        if (storageCommitError) {
+          ok = false;
+          value = storageCommitError;
+        }
+      } else {
+        rollbackStorage(entry);
+      }
+    }
     entry.finished = true;
     if (entry.timer !== null) {
       clearTimeout(entry.timer);
@@ -566,6 +1023,21 @@ export function createHppClient(options = {}) {
         });
       } catch {
         settle(entry, false, new HppClientError('hpp_worker_error', 'failed to return HTTP result to HPP worker'));
+      }
+    };
+
+    const postStorageError = (storageId, code, message) => {
+      if (entry.finished) return;
+      try {
+        worker.postMessage({
+          type: 'hpp-storage-result',
+          id: entry.id,
+          storageId,
+          ok: false,
+          error: { code: sanitizeErrorCode(code, 'hpp_storage_failed'), message: String(message || 'storage request failed').slice(0, 300) },
+        });
+      } catch {
+        settle(entry, false, new HppClientError('hpp_worker_error', 'failed to return storage result to HPP worker'));
       }
     };
 
@@ -643,6 +1115,33 @@ export function createHppClient(options = {}) {
         if (pending) pending.cancel();
         return;
       }
+      if (message.type === 'hpp-storage-request') {
+        const storageId = message.storageId;
+        if (!Number.isSafeInteger(storageId) || storageId < 1
+          || entry.storageSeen.has(storageId) || entry.storageSeen.size >= MAX_STORAGE_OPS_PER_RUN) {
+          postStorageError(storageId, 'hpp_storage_invalid_request', 'invalid or duplicate storage request');
+          return;
+        }
+        entry.storageSeen.add(storageId);
+        try {
+          const request = normalizeStorageWireRequest(message.request);
+          const result = executeStorageRequest(entry, request);
+          worker.postMessage({
+            type: 'hpp-storage-result',
+            id: entry.id,
+            storageId,
+            ok: true,
+            result,
+          });
+        } catch (error) {
+          const info = storageErrorInfo(error);
+          postStorageError(storageId, info.code, info.message);
+        }
+        return;
+      }
+      if (message.type === 'hpp-storage-cancel') {
+        return;
+      }
       if (message.type === 'hpp-result') {
         if (message.ok === true) {
           settle(entry, true, message.result);
@@ -657,7 +1156,16 @@ export function createHppClient(options = {}) {
     worker.onmessageerror = () => settle(entry, false, new HppClientError('hpp_worker_error', 'HPP worker message could not be decoded'));
 
     try {
-      worker.postMessage({ type: 'runHpp', id: entry.id, code: entry.code, method: entry.method, params: entry.params });
+      const message = {
+        type: 'runHpp',
+        id: entry.id,
+        code: entry.code,
+        method: entry.method,
+        params: entry.params,
+        storage: true,
+      };
+      if (clientSettings !== undefined) message.settings = clientSettings;
+      worker.postMessage(message);
     } catch {
       settle(entry, false, new HppClientError('hpp_worker_error', 'failed to send HPP request to worker'));
     }
@@ -689,6 +1197,9 @@ export function createHppClient(options = {}) {
       worker: null,
       timer: null,
       pending: new Map(),
+      storageOps: [],
+      storageFinalized: false,
+      storageSeen: new Set(),
       abortSignal: null,
       onAbort: null,
       resolve: null,
@@ -718,6 +1229,7 @@ export function createHppClient(options = {}) {
     for (const entry of Array.from(active.values())) {
       settle(entry, false, new HppClientError('hpp_aborted', 'HPP client terminated'));
     }
+    storageEntries.clear();
   };
 
   return {

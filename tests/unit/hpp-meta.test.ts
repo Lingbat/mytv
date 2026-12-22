@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { probeHpp, runHpp } from "../../src/hpp/runtime-core";
 import { HttpError } from "../../src/worker/lib/http";
-import { readHppMeta, readHppRuntimeMeta } from "../../src/worker/lib/hpp-meta";
+import { readHppMeta, readHppReviewMeta, readHppRuntimeMeta } from "../../src/worker/lib/hpp-meta";
 
 describe("readHppMeta", () => {
   it("reads the real HGhub plugin header and returns only the agreed safe fields", () => {
@@ -279,7 +279,6 @@ export default async hg => {
     ["function call initializer", 'const SITE = buildSite();'],
     ["identifier initializer", 'const SITE = baseUrl;'],
     ["binary expression initializer", 'const SITE = base + "/api";'],
-    ["expression-body arrow initializer", 'const helper = (value) => value;'],
     ["mutable binding", 'let SITE = "https://example.test";'],
     ["dynamic template", 'const SITE = `https://${host}/api`;'],
     ["duplicate constant", 'const SITE = "a"; const SITE = "b";'],
@@ -296,14 +295,15 @@ export default async hg => {
   });
 
   it.each([
-    ["expression arrow", 'export default (hg) => hg;'],
-    ["async expression arrow", 'export default async hg => makePlugin(hg);'],
-  ])("rejects arrow factories without an audited block body: %s", (_label, factory) => {
+    ["expression arrow", 'export default (hg) => ({ search: { search() { return { items: [] }; } } });'],
+    ["single-parameter expression arrow", 'export default hg => ({ search: { search() { return { items: [] }; } } });'],
+    ["async expression arrow", 'export default async hg => ({ search: { search() { return { items: [] }; } } });'],
+  ])("accepts expression-body arrow factories without top-level evaluation: %s", (_label, factory) => {
     const moduleSource = `export const meta = {
       id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false
     };
     ${factory}`;
-    expect(() => readHppRuntimeMeta(moduleSource)).toThrow(HttpError);
+    expect(readHppRuntimeMeta(moduleSource)).toMatchObject({ id: "demo", mature: false });
   });
 
   it.each([
@@ -353,7 +353,7 @@ export default async hg => {
     ["export alias", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export { meta };'],
     ["import statement", 'import x from "./x.js"; export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default function(hg) {}'],
     ["default object", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default { run() {} };'],
-    ["default arrow", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default (hg) => hg;'],
+    ["wrapped default arrow call", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default (hg => ({ run() {} }))();'],
     ["top-level default call", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false }; export default buildPlugin();'],
     ["missing default", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false };'],
     ["same-line missing boundary", 'export const meta = { id: "demo", name: "Demo", version: "1.0.0", protocol: 1, mature: false } export default function(hg) {}'],
@@ -393,6 +393,14 @@ describe("readHppRuntimeMeta top-level helper declarations", () => {
     ["async parenthesized block arrow", "const helper = async (value) => { return value; };"],
     ["async single-parameter block arrow", "const helper = async value => { return value; };"],
     ["destructured parameter helper", "function helper({ value } = {}) { return value; }"],
+    ["parenthesized expression arrow", "const helper = (value) => value.trim();"],
+    ["single-parameter expression arrow", "const helper = value => value.trim();"],
+    ["async expression arrow", "const helper = async (value) => await fetchValue(value);"],
+    ["object expression arrow", "const helper = (value) => ({ value, meta: value.meta });"],
+    ["multiline expression arrow", "const helper = value => value\n  .trim()\n  .toLowerCase();"],
+    ["comparison expression arrow", "const helper = (value) => value !== \"\";"],
+    ["regex expression arrow", "const helper = value => /^demo/.test(value);"],
+    ["template expression arrow", "const helper = value => `item:${value}`;"],
   ])("accepts static helper declaration: %s", (_label, declaration) => {
     for (const source of [
       `${declaration}\n${meta}\n${factory}`,
@@ -429,10 +437,10 @@ describe("readHppRuntimeMeta top-level helper declarations", () => {
     ["Function declaration name", "function Function() { return 1; }"],
     ["arguments declaration name", "function arguments() { return 1; }"],
     ["function expression initializer", "const helper = function (value) { return value; };"],
-    ["expression arrow initializer", "const helper = (value) => value + 1;"],
-    ["async expression arrow initializer", "const helper = async (value) => build(value);"],
-    ["object arrow expression", "const helper = (value) => ({ value });"],
     ["arrow call initializer", "const helper = (() => { return 1; })();"],
+    ["expression arrow call initializer", "const helper = ((value) => value)(1);"],
+    ["top-level helper invocation", "const helper = value => value; helper(\"x\");"],
+    ["top-level comma in arrow expression", "const helper = value => value, other = 1;"],
     ["line break after async", "const helper = async\n(value) => { return value; };"],
     ["line break before arrow", "const helper = (value)\n=> { return value; };"],
     ["line break between async and function", "async\nfunction helper() { return 1; }"],
@@ -478,7 +486,19 @@ export default function helper(hg) { return hg; }`;
   });
 
   it.each([
+    ["meta reference", "const helper = value => meta;"],
+    ["meta mutation", "const helper = value => (meta.mature = true);"],
+    ["direct eval", "const helper = value => eval(\"1\");"],
+    ["Function constructor", "const helper = value => new Function(\"return 1\")();"],
+    ["dynamic import", "const helper = value => import(\"x\");"],
+    ["template meta reference", "const helper = value => `${meta.mature}`;"],
+  ])("rejects forbidden expression in expression-body helper: %s", (_label, declaration) => {
+    expect(() => readHppRuntimeMeta(`${meta}\n${declaration}\n${factory}`)).toThrow(HttpError);
+  });
+
+  it.each([
     ["meta single parameter", "const helper = meta => { return meta; };"],
+    ["meta expression single parameter", "const helper = meta => meta.trim();"],
     ["eval parenthesized parameter", "const helper = (eval) => { return eval; };"],
     ["Function default parameter", "const helper = (value = Function) => { return value; };"],
     ["meta named function parameter", "function helper(meta) { return meta; }"],
@@ -527,5 +547,143 @@ export default async function demo(hg) {
       next: null,
       total: 1,
     });
+  });
+});
+
+describe("expression-body arrows through QuickJS", () => {
+  it("admits and runs self-written expression helpers and an expression default factory without top-level evaluation", async () => {
+    const source = `export const meta = {
+  id: "demo.expression",
+  name: "Demo Expression",
+  version: "1.0.0",
+  protocol: 1,
+  mature: false
+};
+const untouched = value => (() => { throw new Error("expression helper ran at module load"); })();
+const normalize = (value) => String(value ?? "").trim().toLowerCase();
+const formatItem = value => ({ id: "item:" + normalize(value), title: normalize(value) });
+const makePlugin = hg => ({
+  search: {
+    search(params) {
+      return { items: [formatItem(params.query)], next: null, total: 1 };
+    },
+  },
+});
+export default async hg => makePlugin(hg);`;
+    expect(readHppRuntimeMeta(source)).toEqual({
+      id: "demo.expression",
+      name: "Demo Expression",
+      version: "1.0.0",
+      protocol: 1,
+      mature: false,
+    });
+    expect(readHppReviewMeta(source)).toMatchObject({ id: "demo.expression", mature: false });
+
+    const probe = await probeHpp(source);
+    expect(probe.meta).toMatchObject({ id: "demo.expression", protocol: 1, mature: false });
+    await expect(runHpp(source, "search.search", { query: "  Demo  " })).resolves.toEqual({
+      items: [{ id: "item:demo", title: "demo" }],
+      next: null,
+      total: 1,
+    });
+  });
+});
+
+describe("readHppReviewMeta strict review admission", () => {
+  const reviewSource = (
+    fields = 'id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: 1',
+    factory = "export default function(hg) { return {}; }",
+  ) => `export const meta = { ${fields} };\n${factory}`;
+
+  it("allows omitted mature and returns an absolute safe insertion offset after the meta opening brace", () => {
+    const source = `// 😀 unicode prefix\nconst PREFIX = "ok";\nexport const meta = {/* leading */ id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: 1 };\nexport default function(hg) { return {}; }`;
+    const open = source.indexOf("{", source.indexOf("export const meta"));
+    const result = readHppReviewMeta(source);
+    expect(result).toEqual({
+      id: "demo.review",
+      name: "Review Demo",
+      version: "1.2.3",
+      protocol: 1,
+      metaInsertOffset: open + 1,
+    });
+    expect(result).not.toHaveProperty("mature");
+    expect(source[result.metaInsertOffset - 1]).toBe("{");
+
+    // Caller-side sample only: prove the reported offset is safe for insertion.
+    const withMature = `${source.slice(0, result.metaInsertOffset)} mature: false,${source.slice(result.metaInsertOffset)}`;
+    expect(readHppRuntimeMeta(withMature)).toMatchObject({ id: "demo.review", mature: false });
+  });
+
+  it.each([true, false])("returns an explicit boolean mature flag unchanged and still reports the offset", mature => {
+    const source = reviewSource(`id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: 1, mature: ${mature}`);
+    const open = source.indexOf("{");
+    expect(readHppReviewMeta(source)).toEqual({
+      id: "demo.review",
+      name: "Review Demo",
+      version: "1.2.3",
+      protocol: 1,
+      mature,
+      metaInsertOffset: open + 1,
+    });
+  });
+
+  it("keeps runtime admission strict about an explicit mature boolean", () => {
+    const missingMature = reviewSource();
+    expect(readHppReviewMeta(missingMature)).not.toHaveProperty("mature");
+    expect(() => readHppRuntimeMeta(missingMature)).toThrow(HttpError);
+    try {
+      readHppRuntimeMeta(missingMature);
+    } catch (error) {
+      expect(error).toMatchObject({ status: 422, code: "invalid_hpp_meta" });
+    }
+  });
+
+  it.each([
+    ["missing id", 'name: "Review Demo", version: "1.2.3", protocol: 1'],
+    ["uppercase id", 'id: "Demo", name: "Review Demo", version: "1.2.3", protocol: 1'],
+    ["empty name", 'id: "demo.review", name: "", version: "1.2.3", protocol: 1'],
+    ["trimmed name", 'id: "demo.review", name: " Review Demo ", version: "1.2.3", protocol: 1'],
+    ["two-part version", 'id: "demo.review", name: "Review Demo", version: "1.2", protocol: 1'],
+    ["missing protocol", 'id: "demo.review", name: "Review Demo", version: "1.2.3"'],
+    ["protocol string", 'id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: "1"'],
+    ["string mature", 'id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: 1, mature: "false"'],
+    ["numeric mature", 'id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: 1, mature: 0'],
+  ])("rejects invalid review metadata field: %s", (_label, fields) => {
+    expect(() => readHppReviewMeta(reviewSource(fields))).toThrow(HttpError);
+  });
+
+  it.each([
+    ["extra top-level statement", 'globalThis.injected = true;'],
+    ["import statement", 'import x from "./x.js";'],
+    ["top-level call initializer", 'const SITE = buildSite();'],
+    ["IIFE helper initializer", 'const helper = (() => ({ value: 1 }))();'],
+    ["comma in expression helper", 'const helper = value => value, other = 1;'],
+    ["dynamic meta reference in factory", 'export default hg => meta;'],
+    ["dynamic meta reference in expression helper", 'const helper = value => meta.mature;'],
+    ["dynamic import in expression helper", 'const helper = value => import("x");'],
+    ["extra statement after expression factory", 'export default hg => ({}) ; globalThis.injected = true;'],
+    ["extra newline statement after expression factory", 'export default hg => ({})\nglobalThis.injected = true;'],
+    ["ASI unary statement after expression factory", 'export default hg => ({})\n!globalThis.injected;'],
+  ])("shares strict module rejection with runtime admission: %s", (_label, tail) => {
+    const fields = 'id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: 1, mature: false';
+    const source = tail.startsWith("export default")
+      ? `export const meta = { ${fields} };\n${tail}`
+      : `export const meta = { ${fields} };\n${tail}\nexport default hg => ({});`;
+    expect(() => readHppReviewMeta(source)).toThrow(HttpError);
+    expect(() => readHppRuntimeMeta(source)).toThrow(HttpError);
+  });
+
+  it("uses the same strict 256 KiB module byte bound as runtime admission", () => {
+    const source = `//${"x".repeat(256 * 1024)}\nexport const meta = { id: "demo.review", name: "Review Demo", version: "1.2.3", protocol: 1 };\nexport default hg => ({});`;
+    expect(() => readHppReviewMeta(source)).toThrow(HttpError);
+    try {
+      readHppReviewMeta(source);
+    } catch (error) {
+      expect(error).toMatchObject({ status: 413, code: "hpp_code_too_large" });
+    }
+  });
+
+  it("rejects non-string input with the same validation error", () => {
+    expect(() => readHppReviewMeta(123 as unknown as string)).toThrow(HttpError);
   });
 });

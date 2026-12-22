@@ -778,10 +778,11 @@ async function checkHppEntry(
         message: `插件版本由 ${expectedVersion} 变为 ${meta.version}；未执行插件`,
       };
     }
+    if(expected.mature===true)return {name,status:"failed",message:"清单标记成人内容，不能作为普通插件安装。"};
     const check = inspectHppCompatibility(fetched.text);
     return {
       name,
-      status: !check.admitted ? "failed" : check.warnings.length ? "warning" : "ok",
+      status: check.reviewRequired ? "warning" : !check.admitted ? "failed" : check.warnings.length ? "warning" : "ok",
       message: [check.reason,...check.warnings,"未执行插件"].join(" "),
     };
   } catch (error) {

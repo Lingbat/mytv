@@ -117,6 +117,7 @@ with sync_playwright() as engine:
     page.locator('.vprivate-episodes button').first.click()
     page.wait_for_function("document.querySelector('.vprivate video')?.currentTime>1.25")
     assert page.evaluate("!navigator.mediaSession?.metadata")
+    assert page.evaluate("async()=> (await import('/assets/playback-baseline.js')).getPlaybackBaseline().startup.attempts") == 0
     assert not any(post.get('action','').startswith('record') for post in space_posts)
     page.locator('.vprivate-incognito-btn').click()
     assert page.locator('.vprivate-incognito-btn').get_attribute('aria-pressed') == 'true'

@@ -18,6 +18,16 @@ export type HppRuntimeMeta = {
   mature: boolean;
 };
 
+/** Review metadata allows an omitted mature flag and reports where to add one safely. */
+export type HppReviewMeta = {
+  id: string;
+  name: string;
+  version: string;
+  protocol: 1;
+  mature?: boolean;
+  metaInsertOffset: number;
+};
+
 export const MAX_HPP_RUNTIME_CODE_BYTES = 256 * 1024;
 export const MAX_HPP_PLUGIN_ID_CHARS = 64;
 export const MAX_HPP_PLUGIN_NAME_CHARS = 160;
@@ -68,7 +78,7 @@ class JavaScriptScanner {
   constructor(private readonly text: string) {}
 
   /** Return the next significant token while safely skipping non-code regions. */
-  next(): { kind: "word" | "punct" | "string" | "template" | "number" | "regex"; value: string; start: number } | null {
+  next(): { kind: "word" | "punct" | "string" | "template" | "number" | "regex"; value: string; start: number; end: number } | null {
     this.skipTrivia();
     if (this.pos >= this.text.length) return null;
 
@@ -79,13 +89,13 @@ class JavaScriptScanner {
       this.skipQuoted(ch);
       this.pendingControlParen = false;
       this.setRegexContext(false, "<string>");
-      return { kind: "string", value: "", start };
+      return { kind: "string", value: "", start, end: this.pos };
     }
     if (ch === "`") {
       this.skipTemplate();
       this.pendingControlParen = false;
       this.setRegexContext(false, "<template>");
-      return { kind: "template", value: this.text.slice(start, this.pos), start };
+      return { kind: "template", value: this.text.slice(start, this.pos), start, end: this.pos };
     }
     if (isIdentifierStart(this.text.charCodeAt(this.pos))) {
       this.pos++;
@@ -96,25 +106,25 @@ class JavaScriptScanner {
         ["await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield"].includes(value),
         value,
       );
-      return { kind: "word", value, start };
+      return { kind: "word", value, start, end: this.pos };
     }
     if (ch >= "0" && ch <= "9") {
       this.skipNumber();
       this.pendingControlParen = false;
       this.setRegexContext(false, "<number>");
-      return { kind: "number", value: this.text.slice(start, this.pos), start };
+      return { kind: "number", value: this.text.slice(start, this.pos), start, end: this.pos };
     }
     if (ch === "/") {
       if (this.canStartRegex) {
         this.skipRegex();
         this.pendingControlParen = false;
         this.setRegexContext(false, "<regex>");
-        return { kind: "regex", value: "", start };
+        return { kind: "regex", value: "", start, end: this.pos };
       }
       this.pos++;
       this.pendingControlParen = false;
       this.setRegexContext(true, "/");
-      return { kind: "punct", value: "/", start };
+      return { kind: "punct", value: "/", start, end: this.pos };
     }
 
     this.pos++;
@@ -131,7 +141,7 @@ class JavaScriptScanner {
       this.pendingControlParen = false;
       this.setRegexContext(ch !== "]" && ch !== "}", ch);
     }
-    return { kind: "punct", value: ch, start };
+    return { kind: "punct", value: ch, start, end: this.pos };
   }
 
   /** Check identifiers/escapes inside `${...}` in plugin function bodies. */
@@ -968,6 +978,27 @@ function scanFunctionBody(scanner: JavaScriptScanner): void {
   }
 }
 
+function canEndArrowExpression(token: ScannedToken): boolean {
+  if (token.kind === "string" || token.kind === "template" || token.kind === "number" || token.kind === "regex") {
+    return true;
+  }
+  if (token.kind === "word") {
+    return ![
+      "async", "await", "case", "class", "delete", "do", "else", "function", "in",
+      "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield",
+    ].includes(token.value);
+  }
+  return token.kind === "punct" && [")", "]", "}"].includes(token.value);
+}
+
+function continuesArrowExpression(token: ScannedToken): boolean {
+  if (token.kind === "template") return true; // tagged template
+  if (token.kind === "word") return token.value === "in" || token.value === "instanceof";
+  if (token.kind !== "punct") return false;
+  return [".", "(", "[", "?", ":", "+", "-", "*", "/", "%", "=", "<", ">", "&", "|", "^"]
+    .includes(token.value);
+}
+
 const RUNTIME_RESERVED_BINDINGS = new Set([
   "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
   "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
@@ -1001,28 +1032,30 @@ function isStaticInitializerToken(token: ScannedToken): boolean {
 }
 
 /**
- * Strict install/runtime admission for an HPP module.
+ * Strict install/review/runtime admission for an HPP module.
  *
  * Accepted shape is deliberately narrow and evaluation-free at module load:
  *   [immutable static const declarations]
  *   [named top-level helper function declarations]
- *   [const helper = ... block-body arrow declarations]
+ *   [const helper = ... block/expression-body arrow declarations]
  *   export const meta = { ...literal fields... };
  *   [immutable static const declarations]
  *   export default [async] function [name](...) { ... }
- * or a block-body arrow factory:
+ * or a block/expression-body arrow factory:
  *   export default [async] (hg) => { ... }
+ *   export default [async] (hg) => ({ ... })
  *
  * Every additional top-level declaration must be a `const` initialized by a
- * literal, array/object of literals, regex literal, or a block-body arrow
- * helper, or a statically named ordinary helper function declaration.
- * Arbitrary expressions, calls, imports, mutable bindings, extra exports,
- * generators, expression-body arrows, computed/getter/method/spread metadata,
- * duplicate keys, prototype keys, or references to the module `meta` binding
- * from helpers or the plugin function are rejected. Strings, templates and
- * regex literals are scanned as text and never evaluated by the Worker.
+ * literal, array/object of literals, regex literal, or a block/expression-body
+ * arrow helper, or a statically named ordinary helper function declaration.
+ * Arrow bodies are function bodies and are never evaluated during admission.
+ * Arbitrary top-level expressions, calls, imports, mutable bindings, extra
+ * exports, generators, computed/getter/method/spread metadata, duplicate keys,
+ * prototype keys, or references to the module `meta` binding from helpers or
+ * the plugin function are rejected. Strings, templates and regex literals are
+ * scanned as text and never evaluated by the Worker.
  */
-export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
+function readHppStrictMeta(input: string, requireMature: boolean): HppReviewMeta {
   if (typeof input !== "string") {
     throw invalidMeta("HPP 插件代码必须为文本");
   }
@@ -1034,6 +1067,7 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
   }
 
   let fields: Map<string, LiteralValue>;
+  let metaInsertOffset: number | undefined;
   try {
     const scanner = new JavaScriptScanner(input);
     let buffered: ScannedToken | null | undefined;
@@ -1080,27 +1114,91 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
         throw new StaticParseError("invalid arrow helper parameter");
       }
     };
-    const scanBlockArrowAfterEquals = (arrowStart: ScannedToken): void => {
+    const scanArrowExpressionBody = (first: ScannedToken): number => {
+      const stack: string[] = [];
+      let previous = ">";
+      let previousPrevious = "";
+      let lastToken: ScannedToken | null = null;
+      let token: ScannedToken | null = first;
+      while (token) {
+        if (!lastToken && token.kind === "punct" && [";", ",", ")", "]", "}"].includes(token.value)) {
+          throw new StaticParseError("arrow expression body must start with an expression");
+        }
+        const lineBreakBefore = lastToken !== null
+          && /[\r\n\u2028\u2029]/.test(input.slice(lastToken.end, token.start));
+        if (stack.length === 0 && lastToken) {
+          if (token.kind === "punct" && token.value === ";") {
+            scanner.seek(token.start);
+            return lastToken.end;
+          }
+          if (token.kind === "punct" && token.value === ",") {
+            throw new StaticParseError("arrow expression body must not use a top-level comma operator");
+          }
+          const continues = continuesArrowExpression(token)
+            || token.kind === "punct" && token.value === "!"
+              && input[token.end] === "=";
+          if (canEndArrowExpression(lastToken) && !continues) {
+            if (lineBreakBefore) {
+              scanner.seek(token.start);
+              return lastToken.end;
+            }
+            throw new StaticParseError("arrow expression body must contain one expression");
+          }
+        }
+
+        const memberAccess = previous === "." && previousPrevious !== ".";
+        let following: ScannedToken | null | undefined;
+        if (token.kind === "word" && token.value === "meta" && !memberAccess) {
+          following = readToken();
+          buffered = following;
+        }
+        rejectForbiddenFunctionToken(token, previous, memberAccess, following);
+
+        if (token.kind === "punct") {
+          if (["(", "[", "{"].includes(token.value)) {
+            stack.push(token.value);
+          } else if ([")", "]", "}"].includes(token.value)) {
+            const expected = token.value === ")" ? "(" : token.value === "]" ? "[" : "{";
+            if (stack.pop() !== expected) {
+              throw new StaticParseError("unbalanced arrow expression body");
+            }
+          }
+        }
+        previousPrevious = previous;
+        previous = token.value;
+        lastToken = token;
+        token = readToken();
+      }
+      if (stack.length > 0) throw new StaticParseError("unterminated arrow expression body");
+      if (!lastToken) throw new StaticParseError("missing arrow expression body");
+      return lastToken.end;
+    };
+    const scanArrowBodyAfterEquals = (arrowStart: ScannedToken): number => {
       const arrowEnd = readToken();
       if (!arrowEnd || arrowEnd.kind !== "punct" || arrowEnd.value !== ">"
         || arrowEnd.start !== arrowStart.start + 1) {
-        throw new StaticParseError("block-body arrow helper must use an adjacent =>");
+        throw new StaticParseError("arrow helper must use an adjacent =>");
       }
       scanner.enableModuleExpressionChecks();
-      expectPunct("{");
-      scanFunctionBody(scanner);
+      const firstBodyToken = readToken();
+      if (!firstBodyToken) throw new StaticParseError("unterminated arrow helper");
+      if (firstBodyToken.kind === "punct" && firstBodyToken.value === "{") {
+        scanFunctionBody(scanner);
+        return scanner.pos;
+      }
+      return scanArrowExpressionBody(firstBodyToken);
     };
-    const scanBlockArrowTail = (parameterEnd: number): void => {
+    const scanArrowTail = (parameterEnd: number): number => {
       const arrowStart = readToken();
       if (!arrowStart || arrowStart.kind !== "punct" || arrowStart.value !== "=") {
-        throw new StaticParseError("block-body arrow helper must use =>");
+        throw new StaticParseError("arrow helper must use =>");
       }
       if (!isLineBreakFree(input.slice(parameterEnd, arrowStart.start))) {
         throw new StaticParseError("arrow helper must not contain a line break before =>");
       }
-      scanBlockArrowAfterEquals(arrowStart);
+      return scanArrowBodyAfterEquals(arrowStart);
     };
-    const parseBlockArrowHelper = (initializer: ScannedToken): number => {
+    const parseArrowHelper = (initializer: ScannedToken): number => {
       if (initializer.kind === "word" && initializer.value === "async") {
         const afterAsync = readToken();
         if (!afterAsync) throw new StaticParseError("unterminated async arrow helper");
@@ -1109,36 +1207,31 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
           throw new StaticParseError("async arrow helper must not contain a line break after async");
         }
         if (afterAsync.kind === "punct" && afterAsync.value === "=") {
-          // `async => { ... }` is a synchronous single-parameter arrow whose
+          // `async => ...` is a synchronous single-parameter arrow whose
           // parameter is literally named `async`.
-          scanBlockArrowAfterEquals(afterAsync);
-          return scanner.pos;
+          return scanArrowBodyAfterEquals(afterAsync);
         }
         if (afterAsync.kind === "word") {
           assertArrowParameter(afterAsync.value);
-          scanBlockArrowTail(afterAsync.start + afterAsync.value.length);
-          return scanner.pos;
+          return scanArrowTail(afterAsync.end);
         }
         if (afterAsync.kind === "punct" && afterAsync.value === "(") {
           scanner.enableModuleExpressionChecks();
           scanFunctionParameters(scanner);
-          scanBlockArrowTail(scanner.pos);
-          return scanner.pos;
+          return scanArrowTail(scanner.pos);
         }
-        throw new StaticParseError("async arrow helper must be a simple block-body arrow");
+        throw new StaticParseError("async arrow helper must be a simple arrow function");
       }
       if (initializer.kind === "word") {
         assertArrowParameter(initializer.value);
-        scanBlockArrowTail(initializer.start + initializer.value.length);
-        return scanner.pos;
+        return scanArrowTail(initializer.end);
       }
       if (initializer.kind === "punct" && initializer.value === "(") {
         scanner.enableModuleExpressionChecks();
         scanFunctionParameters(scanner);
-        scanBlockArrowTail(scanner.pos);
-        return scanner.pos;
+        return scanArrowTail(scanner.pos);
       }
-      throw new StaticParseError("top-level constant initializer is not static or a block-body arrow helper");
+      throw new StaticParseError("top-level constant initializer is not static or an arrow helper");
     };
     const parseNamedHelperFunction = (): void => {
       const nameToken = readToken();
@@ -1173,13 +1266,13 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
         if (!initializer) throw new StaticParseError("missing static constant initializer");
         let end: number;
         if (initializer.kind === "regex") {
-          validateStaticRegexLiteral(input.slice(initializer.start, scanner.pos));
-          end = scanner.pos;
+          validateStaticRegexLiteral(input.slice(initializer.start, initializer.end));
+          end = initializer.end;
         } else if (isStaticInitializerToken(initializer)) {
           end = new StaticLiteralParser(input, initializer.start).parseStaticExpression();
           scanner.seek(end);
         } else if (initializer.kind === "word" || initializer.kind === "punct" && initializer.value === "(") {
-          end = parseBlockArrowHelper(initializer);
+          end = parseArrowHelper(initializer);
         } else {
           throw new StaticParseError("top-level constant initializer is not static");
         }
@@ -1215,6 +1308,7 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
           const open = expectPunct("{");
           const parsed = new StaticLiteralParser(input, open.start).parseStrictRoot();
           parsedMeta = parsed.value;
+          metaInsertOffset = open.start + 1;
           scanner.seek(parsed.end);
           finishStatement(parsed.end);
           continue;
@@ -1222,10 +1316,17 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
         if (kind?.kind === "word" && kind.value === "default") {
           if (sawDefault) throw new StaticParseError("duplicate default export");
           let tokenAfterDefault = readToken();
-          if (tokenAfterDefault?.kind === "word" && tokenAfterDefault.value === "async") {
-            tokenAfterDefault = readToken();
+          if (!tokenAfterDefault) throw new StaticParseError("missing default export");
+          if (tokenAfterDefault.kind === "word" && tokenAfterDefault.value === "async") {
+            const afterAsync = readToken();
+            if (!afterAsync) throw new StaticParseError("unterminated async default export");
+            if (!isLineBreakFree(input.slice(tokenAfterDefault.end, afterAsync.start))) {
+              throw new StaticParseError("async default export must not contain a line break after async");
+            }
+            tokenAfterDefault = afterAsync;
           }
-          if (tokenAfterDefault?.kind === "word" && tokenAfterDefault.value === "function") {
+          let end: number;
+          if (tokenAfterDefault.kind === "word" && tokenAfterDefault.value === "function") {
             tokenAfterDefault = readToken();
             if (tokenAfterDefault?.kind === "punct" && tokenAfterDefault.value === "*") {
               throw new StaticParseError("generator default export is not supported");
@@ -1242,28 +1343,23 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
             scanFunctionParameters(scanner);
             requireTopPunct(scanner, "{");
             scanFunctionBody(scanner);
-          } else if (tokenAfterDefault?.kind === "word") {
+            end = scanner.pos;
+          } else if (tokenAfterDefault.kind === "word") {
             if (RUNTIME_RESERVED_BINDINGS.has(tokenAfterDefault.value)) {
               throw new StaticParseError("invalid arrow factory parameter");
             }
             rejectForbiddenFunctionToken(tokenAfterDefault, "(", false, null);
             scanner.enableModuleExpressionChecks();
-            expectPunct("=");
-            expectPunct(">");
-            requireTopPunct(scanner, "{");
-            scanFunctionBody(scanner);
-          } else if (tokenAfterDefault?.kind === "punct" && tokenAfterDefault.value === "(") {
+            end = scanArrowTail(tokenAfterDefault.end);
+          } else if (tokenAfterDefault.kind === "punct" && tokenAfterDefault.value === "(") {
             scanner.enableModuleExpressionChecks();
             scanFunctionParameters(scanner);
-            expectPunct("=");
-            expectPunct(">");
-            requireTopPunct(scanner, "{");
-            scanFunctionBody(scanner);
+            end = scanArrowTail(scanner.pos);
           } else {
-            throw new StaticParseError("default export must be a function declaration or block-body arrow factory");
+            throw new StaticParseError("default export must be a function declaration or arrow factory");
           }
           sawDefault = true;
-          finishStatement(scanner.pos);
+          finishStatement(end);
           continue;
         }
         throw new StaticParseError("only meta and default exports are allowed");
@@ -1272,14 +1368,16 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
       throw new StaticParseError("unexpected top-level statement");
     }
 
-    if (!parsedMeta || !sawDefault) {
+    const resolvedMetaInsertOffset = metaInsertOffset;
+    if (!parsedMeta || !sawDefault || resolvedMetaInsertOffset === undefined) {
       throw new StaticParseError("missing meta or default export");
     }
     fields = parsedMeta;
+    metaInsertOffset = resolvedMetaInsertOffset;
   } catch (error) {
     if (error instanceof HttpError) throw error;
     if (error instanceof StaticParseError) {
-      throw invalidMeta("HPP 模块结构不符合受限声明契约：仅允许静态常量、静态辅助函数、字面量 meta 与默认函数或块体箭头工厂，禁止副作用和动态访问");
+      throw invalidMeta("HPP 模块结构不符合受限声明契约：仅允许静态常量、静态辅助函数、字面量 meta 与默认函数或箭头工厂，禁止副作用和动态访问");
     }
     throw error;
   }
@@ -1309,10 +1407,38 @@ export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
   if (fields.get("protocol") !== 1) {
     throw invalidMeta("HPP meta.protocol 必须严格等于 1");
   }
-  const mature = fields.get("mature");
-  if (!fields.has("mature") || typeof mature !== "boolean") {
+
+  const result: HppReviewMeta = { id, name, version, protocol: 1, metaInsertOffset };
+  if (fields.has("mature")) {
+    const mature = fields.get("mature");
+    if (typeof mature !== "boolean") {
+      throw invalidMeta("HPP meta.mature 必须是布尔值");
+    }
+    result.mature = mature;
+  } else if (requireMature) {
     throw invalidMeta("HPP meta.mature 必须是布尔值");
   }
+  return result;
+}
 
-  return { id, name, version, protocol: 1, mature };
+/** Strict runtime metadata: mature is mandatory and must be an explicit boolean. */
+export function readHppRuntimeMeta(input: string): HppRuntimeMeta {
+  const meta = readHppStrictMeta(input, true);
+  return {
+    id: meta.id,
+    name: meta.name,
+    version: meta.version,
+    protocol: meta.protocol,
+    mature: meta.mature as boolean,
+  };
+}
+
+/**
+ * Review metadata uses the same strict module and field rules as runtime
+ * admission, except that an omitted mature flag is returned unset together
+ * with an absolute safe insertion offset immediately after meta's `{`.
+ * This function never edits or inserts into the source.
+ */
+export function readHppReviewMeta(input: string): HppReviewMeta {
+  return readHppStrictMeta(input, false);
 }

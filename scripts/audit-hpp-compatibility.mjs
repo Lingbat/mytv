@@ -31,6 +31,8 @@ const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 // MyTV 0.9.5 host surface. endpoint.current is always null and endpoint.url()
 // throws UNSUPPORTED until an endpoint is selected; log.* is intentionally a no-op.
 const SUPPORTED_HG_APIS = new Set([
+  "hg.settings", "hg.settings.get", "hg.settings.getAll",
+  "hg.storage", "hg.storage.set", "hg.storage.get", "hg.storage.delete", "hg.storage.keys", "hg.storage.clear",
   "hg.codec", "hg.codec.utf8Encode", "hg.codec.utf8Decode", "hg.codec.base64Encode", "hg.codec.base64Decode", "hg.codec.hexEncode", "hg.codec.hexDecode",
   "hg.http",
   "hg.html",

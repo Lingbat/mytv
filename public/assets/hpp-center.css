@@ -1443,3 +1443,14 @@
 }
 .hpp-upgrade-diff p { margin:0; font-size:13px; color:var(--text-muted) }
 .hpp-admin [data-hpp-role="compatibility"] { overflow-wrap:anywhere }
+
+.hpp-admin #hpp-review-rating,.hpp-options :is(select,input:not([type=checkbox])) {
+  width:100%; min-width:0; color:var(--text); background:var(--surface);
+  padding:9px 12px; border-radius:10px; border:1px solid var(--border-strong);
+}
+.hpp-options { margin-top:8px; max-width:100%; overflow-wrap:anywhere }
+.hpp-options-summary { cursor:pointer; display:flex; gap:10px; align-items:center }
+.hpp-options-body { display:grid; gap:12px; padding:12px 0 0; min-width:0 }
+.hpp-options-body label { display:block; font-weight:600 }
+.hpp-options-body input[type=checkbox] { accent-color:var(--accent) }
+.hpp-options-actions { flex-wrap:wrap }

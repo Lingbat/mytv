@@ -1,3 +1,4 @@
+import {observePlayback} from './playback-baseline.js';
 import {createAggregateView} from './aggregate-view.js';
 import {FAVORITE_SOURCES} from './aggregate-settings.js';
 import {createVodPicker,createCategoryPicker} from './vod-picker.js';
@@ -3026,6 +3027,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     stepHistory.push();
     return pending;
   }
+  catalog.invalidateResults=()=>{aggregate.stop(true);invalidateCandidates();paintNav();};
+  catalog.uid=uid;
   catalog.setPlugins=picker.setPlugins;
   catalog.setQuery=value=>{if(catalog.active&&!privateView?.isActive())search.value=value;};
   let listingController=new AbortController();
@@ -4182,7 +4185,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       if(enriched?.workId)data={...data,workId:enriched.workId,externalIds:enriched.externalIds,ratings:enriched.ratings};
       paintStar();paintFollow();
     }).catch(()=>{});
-    detachPlayer=enhancePlayer(video,{live:false,getHls:()=>player,timerState});
+    const endMeasurement=observePlayback(video,'vod');
+    const detachEnhanced=enhancePlayer(video,{live:false,getHls:()=>player,timerState});
+    detachPlayer=()=>{endMeasurement();detachEnhanced?.()};
     changeEpisode=step=>{
       const target=Number(video.dataset.episode??Math.max(0,idx))+step;
       if(target>=0&&target<v.episodes.length)play(target,0);

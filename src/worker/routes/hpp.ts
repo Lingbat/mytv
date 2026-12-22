@@ -20,7 +20,7 @@ import {
   getAdminHppPlugin,
   getEnabledHppPlugin,
   hppNotFound,
-  installHppPlugin,
+  installHppPlugin, runtimeSourceFor,
   listEnabledHppPlugins,
   listHppPlugins,
   setHppPluginEnabled,
@@ -236,6 +236,7 @@ async function handleAdminInstall(
     {
       code: body.code,
       displayName: body.displayName,
+      reviewedRating:body.reviewedRating,
       apiHost: body.apiHost,
       mediaHost: body.mediaHost,
       confirmedGeneral: body.confirmedGeneral,
@@ -928,7 +929,7 @@ export async function hppRoutes(
       assertSameOrigin(request);
       if (!validInstallId(match.id)) throw hppNotFound();
       const body = asRecord(await readJson<unknown>(request, INSTALL_BODY_LIMIT));
-      rejectUnexpectedFields(body,new Set(["revision","code","confirmedGeneral"]));
+      rejectUnexpectedFields(body,new Set(["revision","code","confirmedGeneral","reviewedRating"]));
       return json({plugin:await upgradeHppPlugin(env,match.id,body,auth.user.id)});
     }
     case "admin-item": {
@@ -956,7 +957,7 @@ export async function hppRoutes(
       if (!validInstallId(match.id)) throw hppNotFound();
       const plugin = await getEnabledHppPlugin(env, match.id);
       if (!plugin) throw hppNotFound();
-      return json({ code: plugin.code });
+      return json({ code: await runtimeSourceFor(env,plugin) });
     }
     case "user-http": {
       requireMethod(request, ["POST"]);

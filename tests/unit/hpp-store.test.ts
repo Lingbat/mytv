@@ -2033,3 +2033,39 @@ describe("0.9.5 插件更新与本地覆盖", () => {
     expect((await jsonOf(await api("/api/hpp/"+plugin.id))).code).toBe(code);
   });
 });
+
+describe("0.9.5.x 分级待审核与运行副本",()=>{
+  it("未分级默认不安装，管理员确认绑定本版本原文，升级仍须重新复核",async()=>{
+    const code=pluginCode({id:"review.me",mature:null});
+    const input={code,apiHost:"",mediaHost:"media.example",confirmedGeneral:true};
+    const post=(data:Json)=>api("/api/admin/hpp",{body:data});
+    expect((await post(input)).status).toBe(422);
+    expect((await post({...input,reviewedRating:"mixed"})).status).toBe(422);
+    expect((await post({...input,reviewedRating:"general",confirmedGeneral:false})).status).toBe(400);
+    expect((await post({...input,reviewedRating:"general",code:pluginCode({mature:true})})).status).toBe(422);
+    expect((await post({...input,reviewedRating:"general",code:code+"\nsideEffect()"})).status).toBe(422);
+    const created=await post({...input,reviewedRating:"general"});
+    expect(created.status).toBe(201);
+    const {plugin}=await jsonOf(created);
+    expect(plugin.enabled).toBe(false);
+    const id=plugin.id;
+    const source=()=>db.prepare("SELECT code FROM hpp_plugins WHERE id=?").get(id);
+    expect(source()).toEqual({code});
+    const admin="/api/admin/hpp/"+id;
+    expect((await jsonOf(await api(admin))).plugin.originalName).toBe("Demo Plugin");
+    expect((await patchEnabled(id,true)).status).toBe(200);
+    const runtime=await jsonOf(await api("/api/hpp/"+id,{token:USER_TOKEN}));
+    expect(runtime.code).toContain("mature:false,");
+    expect(source()).toEqual({code});
+    await patchEnabled(id,false);
+    const next={code:pluginCode({id:"review.me",mature:null,version:"1.1.0"}),confirmedGeneral:true,
+      revision:(await jsonOf(await api(admin))).plugin.revision};
+    expect((await api(admin+"/upgrade",{body:next})).status).toBe(422);
+    expect((await api(admin+"/upgrade",{body:{...next,reviewedRating:"general"}})).status).toBe(200);
+    expect(source()).toEqual({code:next.code});
+    await patchEnabled(id,true);
+    expect((await api("/api/hpp/"+id,{token:USER_TOKEN})).status).toBe(200);
+    db.prepare("UPDATE hpp_plugins SET code=code||' ' WHERE id=?").run(id);
+    expect((await api("/api/hpp/"+id,{token:USER_TOKEN})).status).toBe(404);
+  });
+});

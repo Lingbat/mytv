@@ -4,8 +4,10 @@
  * Plugin source is evaluated only inside QuickJS. The host-side JavaScript in
  * this file never evaluates plugin code. The guest receives a small, audited
  * host surface: `hg.http.fetch`, parse-only `hg.html` nodes, bounded
- * `hg.codec` byte/text conversions, read-only `hg.endpoint`, no-op `hg.log`,
- * and `hg.PluginError`.
+ * `hg.codec` byte/text conversions, read-only `hg.endpoint`, read-only
+ * `hg.settings.get/getAll` resolved from plugin-declared non-credential
+ * settings, optional async `hg.storage` when the host provides a scoped
+ * in-memory bridge, no-op `hg.log`, and `hg.PluginError`.
  *
  * Unified `hg.http` contract (kept in sync with `public/assets/hpp-client.js`
  * and the backend `/api/hpp/:installationId/http` proxy):
@@ -94,7 +96,56 @@ export const HPP_LIMITS = Object.freeze({
 });
 
 export type HppRuntimeLimits = { -readonly [K in keyof typeof HPP_LIMITS]: number };
-export type HppRunOptions = { limits?: Partial<HppRuntimeLimits> };
+export type HppSettingType = "text" | "switch" | "number" | "select";
+export type HppSettingValue = string | number | boolean;
+export type HppSettingOption = { value: string; label: string };
+export type HppSetting = {
+  key: string;
+  type: HppSettingType;
+  label: string;
+  description?: string;
+  placeholder?: string;
+  default?: HppSettingValue;
+  min?: number;
+  max?: number;
+  options?: HppSettingOption[];
+};
+
+export type HppStorageSetOptions = { ttlSec?: number };
+
+export type HppStorageRequest =
+  | { op: "get"; key: string }
+  | { op: "set"; key: string; value: unknown; ttlSec?: number }
+  | { op: "keys"; prefix: string }
+  | { op: "delete"; key: string }
+  | { op: "clear" };
+
+/**
+ * Host-owned storage bridge for `hg.storage`. The runtime validates every
+ * request and response, while the host decides the actual backing scope. The
+ * browser client uses a single closure-local in-memory Map per client
+ * instance; no persistence or network transport is implied.
+ */
+export type HppStorageHandler = (
+  request: HppStorageRequest,
+  context: { signal: AbortSignal },
+) => Promise<unknown> | unknown;
+
+export type HppRunOptions = {
+  limits?: Partial<HppRuntimeLimits>;
+  /**
+   * Local overrides for settings a plugin declares in `meta.settings`.
+   * Only declared, non-credential keys with a type/range valid value are
+   * applied; other keys are ignored and invalid values fall back to the
+   * declared default. Malformed or credential-bearing input is rejected.
+   */
+  settings?: Record<string, HppSettingValue>;
+  /**
+   * Optional host bridge for `hg.storage`. When omitted, the `storage`
+   * property is not exposed on `hg` (preserving the legacy host surface).
+   */
+  storage?: HppStorageHandler;
+};
 
 export type HppMethod = "probe" | "search.search" | "media.getDetail" | "media.resolvePlayback";
 
@@ -143,7 +194,7 @@ export type HppMeta = {
   allowInsecureHttp?: boolean;
   linkDomains?: string[];
   mature?: boolean;
-  settings?: Array<Record<string, unknown>>;
+  settings?: HppSetting[];
 };
 
 export type HppCapabilities = {
@@ -179,6 +230,104 @@ const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const HPP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const HPP_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Plugin settings are a deliberately small, non-sensitive surface: only
+ * primitives declared in `meta.settings` can cross into `hg.settings`, and
+ * credential-shaped keys/types/values are refused instead of being stored.
+ */
+export const HPP_SETTINGS_LIMITS = Object.freeze({
+  maxSettings: 100,
+  maxKeyChars: 64,
+  maxValueChars: 4096,
+  maxValueBytes: 8192,
+  maxOptions: 100,
+});
+
+/**
+ * Per-client in-memory `hg.storage` limits. `maxBytes` counts UTF-8 key bytes
+ * plus the compact JSON encoding of each value; `maxKeys` bounds live entries.
+ */
+export const HPP_STORAGE_LIMITS = Object.freeze({
+  maxBytes: 64 * 1024,
+  maxKeys: 256,
+  maxKeyBytes: 256,
+  maxValueBytes: 64 * 1024,
+  maxValueDepth: 16,
+  maxValueNodes: 4096,
+  maxValueKeys: 512,
+  maxOperationBytes: 72 * 1024,
+  maxOpsPerRun: 256,
+});
+const SETTING_TYPES = Object.freeze(["text", "switch", "number", "select"] as const);
+const SETTING_TYPE_SET = new Set<string>(SETTING_TYPES);
+const SETTING_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const SETTING_RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const SETTING_SENSITIVE_KEY_TOKENS = new Set([
+  "auth",
+  "authorization",
+  "proxyauthorization",
+  "bearer",
+  "cookie",
+  "cookies",
+  "setcookie",
+  "csrf",
+  "xsrf",
+  "csrftoken",
+  "xsrftoken",
+  "password",
+  "passwd",
+  "passcode",
+  "pass",
+  "pwd",
+  "secret",
+  "secrets",
+  "token",
+  "tokens",
+  "credential",
+  "credentials",
+  "apikey",
+  "apikeys",
+  "authkey",
+  "accesskey",
+  "secretkey",
+  "privatekey",
+  "clientsecret",
+  "session",
+  "sessionid",
+  "sign",
+  "signature",
+  "sig",
+  "pin",
+  "otp",
+  "totp",
+]);
+const SETTING_SENSITIVE_KEY_PAIRS = new Set([
+  "api:key",
+  "api:keys",
+  "api:token",
+  "access:key",
+  "access:token",
+  "refresh:token",
+  "id:token",
+  "auth:key",
+  "auth:token",
+  "private:key",
+  "secret:key",
+  "client:secret",
+  "session:key",
+  "session:id",
+  "bearer:token",
+]);
+const SETTING_SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
+  /\bBasic\s+(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{8,}/,
+  /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /^\s*(?:authorization|cookie|set-cookie|proxy-authorization|x-api-key)\s*:/i,
+  /(?:^|[?&;\s])(?:cookie|authorization|proxy-authorization|password|passwd|pwd|token|access_token|refresh_token|id_token|api_?key|apikey|secret|client_secret|session|sessionid|signature|sig|auth)=/i,
+];
 
 const MEDIA_TYPES = new Set(["movie", "series", "anime", "variety", "documentary", "short", "live", "other"]);
 const MEDIA_STATUSES = new Set(["ongoing", "finished", "upcoming"]);
@@ -743,44 +892,419 @@ function validatePlaybackInfo(value: unknown, allowInsecure: boolean): Record<st
   return out;
 }
 
-function validateSetting(value: unknown, field: string): Record<string, unknown> {
-  const raw = requiredRecord(value, field);
-  if (typeof raw.key !== "string" || raw.key.length === 0 || raw.key.length > 64) {
+function settingKeyWords(key: string): string[] {
+  return key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isSensitiveSettingKey(key: string): boolean {
+  if (typeof key !== "string" || key.length === 0) return false;
+  const words = settingKeyWords(key);
+  for (const word of words) {
+    if (SETTING_SENSITIVE_KEY_TOKENS.has(word)) return true;
+  }
+  for (let index = 0; index + 1 < words.length; index++) {
+    if (SETTING_SENSITIVE_KEY_PAIRS.has(`${words[index]}:${words[index + 1]}`)) return true;
+  }
+  return false;
+}
+
+function looksLikeCredentialValue(value: string): boolean {
+  for (const pattern of SETTING_SENSITIVE_VALUE_PATTERNS) {
+    if (pattern.test(value)) return true;
+  }
+  return false;
+}
+
+const STORAGE_SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
+  ...SETTING_SENSITIVE_VALUE_PATTERNS,
+  /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
+  /\b(?:x-api-key|api-key|apikey)\s*[:=]\s*[A-Za-z0-9._~+/=-]{6,}/i,
+];
+const STORAGE_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+function looksLikeStorageCredential(value: string): boolean {
+  for (const pattern of STORAGE_SENSITIVE_VALUE_PATTERNS) {
+    if (pattern.test(value)) return true;
+  }
+  return false;
+}
+
+function validateStorageKey(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw runtimeError("hpp_storage_invalid_key", `${field} must be a non-empty string`);
+  }
+  if (utf8Length(value) > HPP_STORAGE_LIMITS.maxKeyBytes || STORAGE_CONTROL_CHARS.test(value)) {
+    throw runtimeError("hpp_storage_invalid_key", `${field} is too long or contains control characters`);
+  }
+  if (SETTING_RESERVED_KEYS.has(value)) {
+    throw runtimeError("hpp_storage_invalid_key", `${field} is reserved`);
+  }
+  if (isSensitiveSettingKey(value)) {
+    throw runtimeError("hpp_storage_credentials_not_allowed", `${field} must not reference credentials`);
+  }
+  return value;
+}
+
+function validateStoragePrefix(value: unknown): string {
+  if (value === undefined) return "";
+  if (typeof value !== "string") {
+    throw runtimeError("hpp_storage_invalid_prefix", "storage prefix must be a string");
+  }
+  if (utf8Length(value) > HPP_STORAGE_LIMITS.maxKeyBytes || STORAGE_CONTROL_CHARS.test(value)) {
+    throw runtimeError("hpp_storage_invalid_prefix", "storage prefix is too long or contains control characters");
+  }
+  return value;
+}
+
+type StorageJsonBudget = { nodes: number };
+
+function cloneStorageJsonValue(
+  value: unknown,
+  field: string,
+  depth = 0,
+  budget: StorageJsonBudget = { nodes: 0 },
+  seen = new Set<unknown>(),
+): unknown {
+  budget.nodes += 1;
+  if (budget.nodes > HPP_STORAGE_LIMITS.maxValueNodes) {
+    throw runtimeError("hpp_storage_too_large", `${field} has too many nodes`);
+  }
+  if (depth > HPP_STORAGE_LIMITS.maxValueDepth) {
+    throw runtimeError("hpp_storage_too_large", `${field} is nested too deeply`);
+  }
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw runtimeError("hpp_storage_invalid_value", `${field} contains a non-finite number`);
+    return value;
+  }
+  if (typeof value === "string") {
+    if (utf8Length(value) > HPP_STORAGE_LIMITS.maxValueBytes) {
+      throw runtimeError("hpp_storage_too_large", `${field} string exceeds the storage limit`);
+    }
+    if (looksLikeStorageCredential(value)) {
+      throw runtimeError("hpp_storage_credentials_not_allowed", `${field} must not contain credentials`);
+    }
+    return value;
+  }
+  if (typeof value !== "object" || value === undefined) {
+    throw runtimeError("hpp_storage_invalid_value", `${field} must contain only JSON values`);
+  }
+  if (seen.has(value)) throw runtimeError("hpp_storage_invalid_value", `${field} contains a cycle`);
+  seen.add(value);
+  try {
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw runtimeError("hpp_storage_invalid_value", `${field} must not contain symbol keys`);
+    }
+    if (Array.isArray(value)) {
+      const proto = Object.getPrototypeOf(value) as unknown;
+      if (proto !== Array.prototype && proto !== null) {
+        throw runtimeError("hpp_storage_invalid_value", `${field} must be a plain array`);
+      }
+      if (value.length > HPP_STORAGE_LIMITS.maxValueKeys) {
+        throw runtimeError("hpp_storage_too_large", `${field} array is too long`);
+      }
+      if (Object.getOwnPropertyNames(value).length !== value.length + 1) {
+        throw runtimeError("hpp_storage_invalid_value", `${field} must be a dense plain array`);
+      }
+      const out: unknown[] = [];
+      for (let index = 0; index < value.length; index++) {
+        const desc = Object.getOwnPropertyDescriptor(value, String(index));
+        if (!desc || !desc.enumerable || desc.get || desc.set || !("value" in desc)) {
+          throw runtimeError("hpp_storage_invalid_value", `${field} must be a dense plain array`);
+        }
+        out.push(cloneStorageJsonValue(desc.value, `${field}[${index}]`, depth + 1, budget, seen));
+      }
+      return out;
+    }
+    const proto = Object.getPrototypeOf(value) as unknown;
+    if (proto !== Object.prototype && proto !== null) {
+      throw runtimeError("hpp_storage_invalid_value", `${field} must be a plain object`);
+    }
+    const names = Object.getOwnPropertyNames(value);
+    if (names.length > HPP_STORAGE_LIMITS.maxValueKeys) {
+      throw runtimeError("hpp_storage_too_large", `${field} object has too many keys`);
+    }
+    const out: Record<string, unknown> = {};
+    for (const name of names) {
+      const desc = Object.getOwnPropertyDescriptor(value, name);
+      if (!desc || !desc.enumerable || desc.get || desc.set || !("value" in desc)) {
+        throw runtimeError("hpp_storage_invalid_value", `${field} must contain only plain JSON properties`);
+      }
+      if (utf8Length(name) > HPP_STORAGE_LIMITS.maxKeyBytes || STORAGE_CONTROL_CHARS.test(name)) {
+        throw runtimeError("hpp_storage_invalid_value", `${field} contains an invalid property name`);
+      }
+      if (SETTING_RESERVED_KEYS.has(name)) {
+        throw runtimeError("hpp_storage_invalid_value", `${field} contains a reserved property name`);
+      }
+      if (isSensitiveSettingKey(name)) {
+        throw runtimeError("hpp_storage_credentials_not_allowed", `${field} must not contain credential fields`);
+      }
+      Object.defineProperty(out, name, {
+        value: cloneStorageJsonValue(desc.value, `${field}.${name}`, depth + 1, budget, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function normalizeStorageTtl(options: unknown): number | undefined {
+  if (options === undefined) return undefined;
+  if (!isRecord(options)) throw runtimeError("hpp_storage_invalid_options", "storage options must be a plain object");
+  const proto = Object.getPrototypeOf(options) as unknown;
+  if (proto !== Object.prototype && proto !== null) {
+    throw runtimeError("hpp_storage_invalid_options", "storage options must be a plain object");
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== "ttlSec") throw runtimeError("hpp_storage_invalid_options", `unknown storage option: ${key}`);
+  }
+  const ttlSec = options.ttlSec;
+  if (ttlSec === undefined) return undefined;
+  if (typeof ttlSec !== "number" || !Number.isFinite(ttlSec) || ttlSec < 0) {
+    throw runtimeError("hpp_storage_invalid_options", "storage ttlSec must be a finite non-negative number");
+  }
+  const expiresAt = Date.now() + ttlSec * 1000;
+  if (!Number.isFinite(expiresAt) || expiresAt > Number.MAX_SAFE_INTEGER) {
+    throw runtimeError("hpp_storage_invalid_options", "storage ttlSec is too large");
+  }
+  return ttlSec;
+}
+
+function normalizeStorageOperation(input: unknown): HppStorageRequest {
+  if (!isRecord(input)) throw runtimeError("hpp_storage_invalid_request", "storage operation must be an object");
+  const op = input.op;
+  const allowedKeys = op === "set"
+    ? new Set(["op", "key", "value", "options"])
+    : op === "get" || op === "delete"
+      ? new Set(["op", "key"])
+      : op === "keys"
+        ? new Set(["op", "prefix"])
+        : op === "clear"
+          ? new Set(["op"])
+          : undefined;
+  if (!allowedKeys) throw runtimeError("hpp_storage_invalid_request", "unsupported storage operation");
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.has(key)) throw runtimeError("hpp_storage_invalid_request", `unexpected storage field: ${key}`);
+  }
+  if (op === "get" || op === "delete") {
+    return { op, key: validateStorageKey(input.key, "storage key") };
+  }
+  if (op === "keys") {
+    return { op, prefix: validateStoragePrefix(input.prefix) };
+  }
+  if (op === "clear") return { op };
+  const key = validateStorageKey(input.key, "storage key");
+  if (input.value === undefined) throw runtimeError("hpp_storage_invalid_value", "storage value must be JSON");
+  const value = cloneStorageJsonValue(input.value, "storage value");
+  const serialized = JSON.stringify(value);
+  if (utf8Length(serialized) > HPP_STORAGE_LIMITS.maxValueBytes) {
+    throw runtimeError("hpp_storage_too_large", "storage value exceeds the per-entry byte limit");
+  }
+  if (utf8Length(key) + utf8Length(serialized) > HPP_STORAGE_LIMITS.maxBytes) {
+    throw runtimeError("hpp_storage_limit_exceeded", "storage entry exceeds the 64 KiB limit");
+  }
+  const ttlSec = normalizeStorageTtl(input.options);
+  return ttlSec === undefined ? { op: "set", key, value } : { op: "set", key, value, ttlSec };
+}
+
+function normalizeStorageGetResult(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  const cloned = cloneStorageJsonValue(value, "storage value");
+  if (utf8Length(JSON.stringify(cloned)) > HPP_STORAGE_LIMITS.maxValueBytes) {
+    throw runtimeError("hpp_storage_too_large", "storage value exceeds the byte limit");
+  }
+  return cloned;
+}
+
+function normalizeStorageKeysResult(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > HPP_STORAGE_LIMITS.maxKeys) {
+    throw runtimeError("hpp_storage_invalid_value", "storage keys response is invalid");
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const key = validateStorageKey(item, "storage key");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  out.sort();
+  return out;
+}
+
+function validateSettingTextValue(value: unknown, field: string, code: string): string {
+  if (typeof value !== "string") throw runtimeError(code, `${field} must be a string`);
+  if (value.length > HPP_SETTINGS_LIMITS.maxValueBytes
+    || Array.from(value).length > HPP_SETTINGS_LIMITS.maxValueChars
+    || utf8Length(value) > HPP_SETTINGS_LIMITS.maxValueBytes) {
+    throw runtimeError(code, `${field} is too long`);
+  }
+  if (/[\r\n\0]/.test(value)) throw runtimeError(code, `${field} contains forbidden control characters`);
+  if (looksLikeCredentialValue(value)) throw runtimeError(code, `${field} must not contain credentials`);
+  return value;
+}
+
+function validateSetting(value: unknown, field: string): HppSetting {
+  if (!isRecord(value)) throw runtimeError("hpp_invalid_meta", `${field} must be an object`);
+  const raw = value;
+  const key = raw.key;
+  if (typeof key !== "string" || key.length === 0 || key.length > HPP_SETTINGS_LIMITS.maxKeyChars
+    || !SETTING_KEY_RE.test(key) || SETTING_RESERVED_KEYS.has(key)) {
     throw runtimeError("hpp_invalid_meta", `${field}.key is invalid`);
   }
-  if (typeof raw.type !== "string" || !["text", "password", "switch", "number", "select"].includes(raw.type)) {
+  if (isSensitiveSettingKey(key)) {
+    throw runtimeError("hpp_invalid_meta", `${field}.key must not request credentials`);
+  }
+  if (raw.type === "password") {
+    throw runtimeError("hpp_invalid_meta", `${field}.type must not request credentials`);
+  }
+  if (typeof raw.type !== "string" || !SETTING_TYPE_SET.has(raw.type)) {
     throw runtimeError("hpp_invalid_meta", `${field}.type is invalid`);
   }
+  const type = raw.type as HppSettingType;
   if (typeof raw.label !== "string" || Array.from(raw.label).length > 200) {
     throw runtimeError("hpp_invalid_meta", `${field}.label is invalid`);
   }
-  const out: Record<string, unknown> = { key: raw.key, type: raw.type, label: metaText(raw.label, 200, `${field}.label`) };
+  const out: HppSetting = { key, type, label: metaText(raw.label, 200, `${field}.label`) };
   if (raw.description !== undefined) out.description = metaText(raw.description, 5000, `${field}.description`);
   if (raw.placeholder !== undefined) out.placeholder = metaText(raw.placeholder, 200, `${field}.placeholder`);
-  if (raw.default !== undefined) {
-    if (!["string", "number", "boolean"].includes(typeof raw.default)) {
-      throw runtimeError("hpp_invalid_meta", `${field}.default is invalid`);
-    }
-    if (typeof raw.default === "number" && !Number.isFinite(raw.default)) throw runtimeError("hpp_invalid_meta", `${field}.default is invalid`);
-    out.default = raw.default;
+  const hasMin = raw.min !== undefined;
+  const hasMax = raw.max !== undefined;
+  if ((hasMin || hasMax) && type !== "number") {
+    throw runtimeError("hpp_invalid_meta", `${field}.min/max are only allowed for number settings`);
   }
-  for (const key of ["min", "max"]) {
-    if (raw[key] !== undefined) out[key] = metaNumber(raw[key], `${field}.${key}`);
+  if (hasMin) out.min = metaNumber(raw.min, `${field}.min`);
+  if (hasMax) out.max = metaNumber(raw.max, `${field}.max`);
+  if (out.min !== undefined && out.max !== undefined && out.min > out.max) {
+    throw runtimeError("hpp_invalid_meta", `${field}.min must not exceed ${field}.max`);
   }
   if (raw.options !== undefined) {
-    if (!Array.isArray(raw.options) || raw.options.length > 100) throw runtimeError("hpp_invalid_meta", `${field}.options is invalid`);
+    if (type !== "select") {
+      throw runtimeError("hpp_invalid_meta", `${field}.options are only allowed for select settings`);
+    }
+    if (!Array.isArray(raw.options) || raw.options.length === 0 || raw.options.length > HPP_SETTINGS_LIMITS.maxOptions) {
+      throw runtimeError("hpp_invalid_meta", `${field}.options is invalid`);
+    }
+    const seen = new Set<string>();
     out.options = raw.options.map((option, index) => {
-      const entry = requiredRecord(option, `${field}.options[${index}]`);
-      if (typeof entry.value !== "string" || entry.value.length > 200) {
-        throw runtimeError("hpp_invalid_meta", `${field}.options[${index}].value is invalid`);
+      const optionField = `${field}.options[${index}]`;
+      if (!isRecord(option)) throw runtimeError("hpp_invalid_meta", `${optionField} must be an object`);
+      if (typeof option.value !== "string" || option.value.length === 0 || option.value.length > 200 || /[\r\n\0]/.test(option.value)) {
+        throw runtimeError("hpp_invalid_meta", `${optionField}.value is invalid`);
       }
-      return {
-        value: entry.value,
-        label: metaText(entry.label, 200, `${field}.options[${index}].label`),
-      };
+      if (looksLikeCredentialValue(option.value)) {
+        throw runtimeError("hpp_invalid_meta", `${optionField}.value must not contain credentials`);
+      }
+      if (seen.has(option.value)) throw runtimeError("hpp_invalid_meta", `${field}.options contains duplicate values`);
+      seen.add(option.value);
+      return { value: option.value, label: metaText(option.label, 200, `${optionField}.label`) };
     });
   }
+  if (type === "select" && (!out.options || out.options.length === 0)) {
+    throw runtimeError("hpp_invalid_meta", `${field}.options is required for select settings`);
+  }
+  if (raw.default !== undefined) {
+    if (type === "text") {
+      out.default = validateSettingTextValue(raw.default, `${field}.default`, "hpp_invalid_meta");
+    } else if (type === "switch") {
+      if (typeof raw.default !== "boolean") throw runtimeError("hpp_invalid_meta", `${field}.default must be boolean`);
+      out.default = raw.default;
+    } else if (type === "number") {
+      if (typeof raw.default !== "number" || !Number.isFinite(raw.default)) {
+        throw runtimeError("hpp_invalid_meta", `${field}.default must be a finite number`);
+      }
+      if (out.min !== undefined && raw.default < out.min) {
+        throw runtimeError("hpp_invalid_meta", `${field}.default is below ${field}.min`);
+      }
+      if (out.max !== undefined && raw.default > out.max) {
+        throw runtimeError("hpp_invalid_meta", `${field}.default is above ${field}.max`);
+      }
+      out.default = raw.default;
+    } else {
+      if (typeof raw.default !== "string" || !out.options!.some(option => option.value === raw.default)) {
+        throw runtimeError("hpp_invalid_meta", `${field}.default must be one of options`);
+      }
+      out.default = raw.default;
+    }
+  }
   return out;
+}
+
+function normalizeSettingOverrides(input: unknown): Map<string, HppSettingValue> {
+  const out = new Map<string, HppSettingValue>();
+  if (input === undefined) return out;
+  if (!isRecord(input)) throw runtimeError("hpp_invalid_settings", "settings must be a plain object");
+  const proto = Object.getPrototypeOf(input) as unknown;
+  if (proto !== Object.prototype && proto !== null) {
+    throw runtimeError("hpp_invalid_settings", "settings must be a plain object");
+  }
+  const entries = Object.entries(input);
+  if (entries.length > HPP_SETTINGS_LIMITS.maxSettings) {
+    throw runtimeError("hpp_invalid_settings", "too many settings overrides");
+  }
+  for (const [key, raw] of entries) {
+    if (raw === undefined) continue;
+    if (key.length > HPP_SETTINGS_LIMITS.maxKeyChars || !SETTING_KEY_RE.test(key) || SETTING_RESERVED_KEYS.has(key)) {
+      throw runtimeError("hpp_invalid_settings", "setting key is invalid");
+    }
+    if (isSensitiveSettingKey(key)) {
+      throw runtimeError("hpp_invalid_settings", "settings must not contain credentials");
+    }
+    if (typeof raw === "string") {
+      out.set(key, validateSettingTextValue(raw, "setting value", "hpp_invalid_settings"));
+    } else if (typeof raw === "number") {
+      if (!Number.isFinite(raw)) throw runtimeError("hpp_invalid_settings", "number settings must be finite");
+      out.set(key, raw);
+    } else if (typeof raw === "boolean") {
+      out.set(key, raw);
+    } else {
+      throw runtimeError("hpp_invalid_settings", "setting values must be strings, finite numbers, or booleans");
+    }
+  }
+  return out;
+}
+
+function settingAcceptsValue(setting: HppSetting, value: HppSettingValue): boolean {
+  if (setting.type === "text") return typeof value === "string";
+  if (setting.type === "switch") return typeof value === "boolean";
+  if (setting.type === "number") {
+    if (typeof value !== "number" || !Number.isFinite(value)) return false;
+    if (setting.min !== undefined && value < setting.min) return false;
+    if (setting.max !== undefined && value > setting.max) return false;
+    return true;
+  }
+  return typeof value === "string" && (setting.options ?? []).some(option => option.value === value);
+}
+
+/**
+ * Resolve the only settings a plugin may read: keys declared in its own
+ * `meta.settings`, with a valid local override (when supplied) or the declared
+ * default. Undeclared overrides and type/range mismatches never reach the guest.
+ */
+function resolveSettings(
+  declarations: HppSetting[] | undefined,
+  overrides: Map<string, HppSettingValue>,
+): Record<string, HppSettingValue> {
+  const resolved: Record<string, HppSettingValue> = Object.create(null);
+  if (!declarations) return resolved;
+  for (const setting of declarations) {
+    const override = overrides.get(setting.key);
+    if (override !== undefined && settingAcceptsValue(setting, override)) {
+      resolved[setting.key] = override;
+      continue;
+    }
+    if (setting.default !== undefined) resolved[setting.key] = setting.default;
+  }
+  return resolved;
 }
 
 function metaNumber(value: unknown, field: string): number {
@@ -893,8 +1417,18 @@ function validateMeta(value: unknown): HppMeta {
     meta.linkDomains = value.linkDomains.map((entry, index) => metaText(entry, 253, `meta.linkDomains[${index}]`, false));
   }
   if (value.settings !== undefined) {
-    if (!Array.isArray(value.settings) || value.settings.length > 100) throw runtimeError("hpp_invalid_meta", "meta.settings is invalid");
-    meta.settings = value.settings.map((entry, index) => validateSetting(entry, `meta.settings[${index}]`));
+    if (!Array.isArray(value.settings) || value.settings.length > HPP_SETTINGS_LIMITS.maxSettings) {
+      throw runtimeError("hpp_invalid_meta", "meta.settings is invalid");
+    }
+    const seenSettingKeys = new Set<string>();
+    meta.settings = value.settings.map((entry, index) => {
+      const setting = validateSetting(entry, `meta.settings[${index}]`);
+      if (seenSettingKeys.has(setting.key)) {
+        throw runtimeError("hpp_invalid_meta", `meta.settings[${index}].key is duplicated`);
+      }
+      seenSettingKeys.add(setting.key);
+      return setting;
+    });
   }
   return meta;
 }
@@ -1264,6 +1798,22 @@ function describeHostError(error: unknown): HppRuntimeError {
   return runtimeError("hpp_http_failed", "HTTP request failed");
 }
 
+function describeStorageHostError(error: unknown): HppRuntimeError {
+  if (error instanceof HppRuntimeError) return error;
+  if (error instanceof Error && error.name === "AbortError") {
+    return runtimeError("hpp_storage_aborted", "HPP storage request was aborted");
+  }
+  if (error && typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && /^hpp_storage_[a-z0-9_]+$/.test(code)) {
+      const rawMessage = (error as { message?: unknown }).message;
+      const message = typeof rawMessage === "string" && rawMessage ? rawMessage.slice(0, 500) : "HPP storage request failed";
+      return runtimeError(code, message);
+    }
+  }
+  return runtimeError("hpp_storage_bridge_error", "HPP storage bridge failed");
+}
+
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return typeof value === "object" && value !== null && typeof (value as { then?: unknown }).then === "function";
 }
@@ -1285,7 +1835,7 @@ function toAbortError(): Error {
  * implements PluginError, and provides a bounded parse-only HTML/CSS query
  * subset. It performs no network or host I/O and never executes page scripts.
  */
-const HOST_API_SOURCE = String.raw`(function (maxCodecBytes) {
+const HOST_API_SOURCE = String.raw`(function (maxCodecBytes, storageBridge) {
   "use strict";
   var BaseError = Error;
   var create = Object.create;
@@ -2379,11 +2929,64 @@ const HOST_API_SOURCE = String.raw`(function (maxCodecBytes) {
   function unsupportedEndpointUrl() {
     throw new PluginError("UNSUPPORTED", "当前没有已选择的站点线路");
   }
+  function createSettings(snapshot) {
+    var values = create(null);
+    if (snapshot && typeof snapshot === "object") {
+      for (var key in snapshot) {
+        if (hasOwn.call(snapshot, key)) values[key] = snapshot[key];
+      }
+    }
+    function get(key) {
+      if (typeof key !== "string") return undefined;
+      if (!hasOwn.call(values, key)) return undefined;
+      return values[key];
+    }
+    function getAll() {
+      var out = {};
+      for (var name in values) {
+        if (hasOwn.call(values, name)) {
+          defineProperty(out, name, { value: values[name], enumerable: true, writable: true, configurable: true });
+        }
+      }
+      return out;
+    }
+    return objectFreeze({ get: get, getAll: getAll });
+  }
+  function createStorage(bridge) {
+    if (typeof bridge !== "function") {
+      throw new PluginError("STORAGE_UNAVAILABLE", "hg.storage is unavailable");
+    }
+    function invoke(operation) {
+      return bridge(operation);
+    }
+    function get(key) {
+      return invoke({ op: "get", key: key });
+    }
+    function set(key, value, options) {
+      var operation = { op: "set", key: key, value: value };
+      if (options !== undefined) operation.options = options;
+      return invoke(operation);
+    }
+    function keys(prefix) {
+      var operation = { op: "keys" };
+      if (prefix !== undefined) operation.prefix = prefix;
+      return invoke(operation);
+    }
+    function remove(key) {
+      return invoke({ op: "delete", key: key });
+    }
+    function clear() {
+      return invoke({ op: "clear" });
+    }
+    return objectFreeze({ get: get, set: set, keys: keys, delete: remove, clear: clear });
+  }
   return {
     PluginError: PluginError,
     parseHtml: parseHtml,
     codec: codec,
-    endpoint: objectFreeze({ current: null, url: unsupportedEndpointUrl })
+    endpoint: objectFreeze({ current: null, url: unsupportedEndpointUrl }),
+    createSettings: createSettings,
+    createStorage: createStorage
   };
 })
 `;
@@ -2568,6 +3171,9 @@ class HppExecution {
   private readonly runtime: QuickJSRuntime;
   private readonly limits: HppRuntimeLimits;
   private readonly httpHandler: HppHttpHandler | undefined;
+  private readonly storageHandler: HppStorageHandler | undefined;
+  private readonly settingOverrides: Map<string, HppSettingValue>;
+  private resolvedSettings: Record<string, HppSettingValue> = Object.create(null);
   private readonly deadline: number;
   private readonly handles = new Set<QuickJSHandle>();
   private readonly disposables = new Set<TrackedDisposable>();
@@ -2589,10 +3195,21 @@ class HppExecution {
   private guardHandle: QuickJSHandle | undefined;
   private inspectHandle: QuickJSHandle | undefined;
   private hostApiHandle: QuickJSHandle | undefined;
+  private settingsHandle: QuickJSHandle | undefined;
+  private storageBridgeHandle: QuickJSHandle | undefined;
+  private storageCount = 0;
 
-  constructor(module: QuickJSWASMModule, limits: HppRuntimeLimits, http: HppHttpHandler | undefined) {
+  constructor(
+    module: QuickJSWASMModule,
+    limits: HppRuntimeLimits,
+    http: HppHttpHandler | undefined,
+    storage: HppStorageHandler | undefined,
+    settingOverrides: Map<string, HppSettingValue>,
+  ) {
     this.limits = limits;
     this.httpHandler = http;
+    this.storageHandler = storage;
+    this.settingOverrides = settingOverrides;
     this.deadline = Date.now() + limits.maxRunTimeMs;
     this.runtime = module.newRuntime();
     this.runtime.setMemoryLimit(limits.memoryLimitBytes);
@@ -2818,6 +3435,8 @@ class HppExecution {
     }
     const httpMatch = /^HPP_HTTP:([a-z0-9_]+):([\s\S]*)$/.exec(message);
     if (httpMatch) return runtimeError(httpMatch[1], httpMatch[2].slice(0, 500));
+    const storageMatch = /^HPP_STORAGE:([a-z0-9_]+):([\s\S]*)$/.exec(message);
+    if (storageMatch) return runtimeError(storageMatch[1], storageMatch[2].slice(0, 500));
     const guardMatch = /^HPP_GUARD:([A-Z_]+):([\s\S]*)$/.exec(message);
     if (guardMatch) return runtimeError("hpp_invalid_value", `${guardMatch[1]}: ${guardMatch[2]}`.slice(0, 500));
     return runtimeError("hpp_execution_error", `Plugin threw ${name}: ${message || "(no message)"}`.slice(0, 600));
@@ -2997,6 +3616,82 @@ class HppExecution {
     }
   }
 
+  private toGuestStorageValue(
+    value: unknown,
+    budget: { nodes: number },
+    depth: number,
+    scope: QuickJSHandle[],
+  ): QuickJSHandle {
+    budget.nodes += 1;
+    if (budget.nodes > HPP_STORAGE_LIMITS.maxValueNodes || depth > HPP_STORAGE_LIMITS.maxValueDepth) {
+      throw runtimeError("hpp_storage_too_large", "storage value structure is too large");
+    }
+    const own = (handle: QuickJSHandle): QuickJSHandle => {
+      scope.push(handle);
+      return handle;
+    };
+    if (value === null || value === undefined) return this.context.null;
+    if (typeof value === "string") return own(this.context.newString(value));
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) throw runtimeError("hpp_storage_invalid_value", "storage value contains a non-finite number");
+      return own(this.context.newNumber(value));
+    }
+    if (typeof value === "boolean") return value ? this.context.true : this.context.false;
+    if (Array.isArray(value)) {
+      const array = own(this.context.newArray());
+      for (let index = 0; index < value.length; index++) {
+        const item = this.toGuestStorageValue(value[index], budget, depth + 1, scope);
+        this.context.setProp(array, index, item);
+      }
+      return array;
+    }
+    if (isRecord(value)) {
+      const object = own(this.context.newObject());
+      for (const [key, entry] of Object.entries(value)) {
+        if (entry === undefined) continue;
+        const item = this.toGuestStorageValue(entry, budget, depth + 1, scope);
+        this.context.setProp(object, key, item);
+      }
+      return object;
+    }
+    throw runtimeError("hpp_storage_invalid_value", "storage response contains a non-JSON value");
+  }
+
+  private resolveStorageDeferred(deferred: QuickJSDeferredPromise, response: unknown): void {
+    if (this.closing || this.disposed || !this.context.alive) return;
+    if (response === undefined) {
+      if (deferred.alive) deferred.resolve(this.context.undefined);
+      return;
+    }
+    const scope: QuickJSHandle[] = [];
+    try {
+      const guestValue = this.toGuestStorageValue(response, { nodes: 0 }, 0, scope);
+      if (deferred.alive) deferred.resolve(guestValue);
+    } finally {
+      for (let index = scope.length - 1; index >= 0; index--) {
+        const handle = scope[index];
+        if (!handle.alive) continue;
+        try { handle.dispose(); } catch { /* best effort */ }
+      }
+    }
+  }
+
+  private rejectStorageDeferred(deferred: QuickJSDeferredPromise, error: HppRuntimeError): void {
+    if (this.closing || this.disposed || !this.context.alive) return;
+    const message = `HPP_STORAGE:${error.code}:${error.message}`;
+    let errorHandle: QuickJSHandle | undefined;
+    try {
+      errorHandle = this.context.newError({ name: "HppStorageError", message });
+      if (deferred.alive) deferred.reject(errorHandle);
+    } catch {
+      // The runtime may be interrupted concurrently; cleanup will dispose it.
+    } finally {
+      if (errorHandle && errorHandle.alive) {
+        try { errorHandle.dispose(); } catch { /* best effort */ }
+      }
+    }
+  }
+
   private disposeDeferred(deferred: QuickJSDeferredPromise): void {
     this.deferreds.delete(deferred);
     if (!deferred.alive) return;
@@ -3077,12 +3772,86 @@ class HppExecution {
     };
   }
 
+  private createStorageBridgeFunction(): VmFunctionImplementation<QuickJSHandle> {
+    return (operationHandle) => {
+      const deferred = this.trackDeferred(this.context.newPromise());
+      const retainedOperation = this.track(operationHandle.dup());
+
+      // Never call back into QuickJS while it is invoking this host function.
+      void Promise.resolve().then(async () => {
+        if (this.closing || this.disposed || this.timedOut || this.fatalError) {
+          this.disposeDeferred(deferred);
+          this.wake();
+          return;
+        }
+        let controller: AbortController | undefined;
+        try {
+          this.storageCount += 1;
+          if (this.storageCount > HPP_STORAGE_LIMITS.maxOpsPerRun) {
+            throw runtimeError("hpp_storage_budget_exceeded", "HPP storage operation budget exceeded");
+          }
+          if (!this.storageHandler) throw runtimeError("hpp_storage_unavailable", "hg.storage is unavailable");
+          const rawOperation = this.snapshotGuestValue(retainedOperation, {
+            maxDepth: HPP_STORAGE_LIMITS.maxValueDepth + 2,
+            maxNodes: HPP_STORAGE_LIMITS.maxValueNodes + 32,
+            maxStringChars: HPP_STORAGE_LIMITS.maxOperationBytes,
+            maxBytes: HPP_STORAGE_LIMITS.maxOperationBytes,
+            maxKeys: HPP_STORAGE_LIMITS.maxValueKeys + 16,
+            invalidCode: "hpp_storage_invalid_value",
+            limitCode: "hpp_storage_too_large",
+          });
+          const request = normalizeStorageOperation(rawOperation);
+          controller = new AbortController();
+          this.controllers.add(controller);
+          const activeController = controller;
+          const rawResult = await Promise.resolve().then(() => this.storageHandler!(request, { signal: activeController.signal }));
+          if (this.closing || this.disposed || this.timedOut || this.fatalError || activeController.signal.aborted) return;
+          let result: unknown;
+          if (request.op === "get") {
+            result = normalizeStorageGetResult(rawResult);
+          } else if (request.op === "keys") {
+            result = normalizeStorageKeysResult(rawResult);
+          } else {
+            result = undefined;
+          }
+          this.resolveStorageDeferred(deferred, result);
+        } catch (error) {
+          const failure = describeStorageHostError(error);
+          if (!this.closing && !this.timedOut && !this.fatalError) this.rejectStorageDeferred(deferred, failure);
+        } finally {
+          if (controller) this.controllers.delete(controller);
+          this.disposeDeferred(deferred);
+          this.wake();
+        }
+      });
+
+      return deferred.handle;
+    };
+  }
+
   private allowInsecureHttp = false;
 
   private buildHostApi(): QuickJSHandle {
     const factory = this.evalGuest(HOST_API_SOURCE, "hpp-host-api.js", "global");
     const maxCodecBytes = this.track(this.context.newNumber(this.limits.maxCodecBytes));
-    const result = this.context.callFunction(factory, this.context.undefined, maxCodecBytes);
+    if (this.storageHandler) {
+      this.storageBridgeHandle = this.track(this.context.newFunction("storageBridge", this.createStorageBridgeFunction()));
+    }
+    const result = this.storageBridgeHandle
+      ? this.context.callFunction(factory, this.context.undefined, maxCodecBytes, this.storageBridgeHandle)
+      : this.context.callFunction(factory, this.context.undefined, maxCodecBytes, this.context.undefined);
+    if ("error" in result) {
+      const errorHandle = this.track(result.error!);
+      throw this.guestError(errorHandle);
+    }
+    return this.track(result.value);
+  }
+
+  private buildSettings(): QuickJSHandle {
+    if (!this.hostApiHandle) throw runtimeError("hpp_internal_error", "missing host API handle");
+    const createSettings = this.track(this.context.getProp(this.hostApiHandle, "createSettings"));
+    const settingsSnapshot = this.track(this.toGuestValue(this.resolvedSettings));
+    const result = this.context.callFunction(createSettings, this.context.undefined, settingsSnapshot);
     if ("error" in result) {
       const errorHandle = this.track(result.error!);
       throw this.guestError(errorHandle);
@@ -3103,6 +3872,8 @@ class HppExecution {
     const codec = this.track(this.context.getProp(this.hostApiHandle, "codec"));
     const pluginError = this.track(this.context.getProp(this.hostApiHandle, "PluginError"));
     const endpoint = this.track(this.context.getProp(this.hostApiHandle, "endpoint"));
+    if (!this.settingsHandle) throw runtimeError("hpp_internal_error", "missing settings handle");
+    const settings = this.settingsHandle;
     const log = this.track(this.context.newObject());
     const noop = this.track(this.context.newFunction("noop", () => this.context.undefined));
     for (const level of ["debug", "info", "warn", "error"]) {
@@ -3113,6 +3884,18 @@ class HppExecution {
     this.context.defineProp(hg, "html", { value: html, enumerable: true, configurable: false });
     this.context.defineProp(hg, "codec", { value: codec, enumerable: true, configurable: false });
     this.context.defineProp(hg, "endpoint", { value: endpoint, enumerable: true, configurable: false });
+    this.context.defineProp(hg, "settings", { value: settings, enumerable: true, configurable: false });
+    if (this.storageHandler) {
+      if (!this.storageBridgeHandle) throw runtimeError("hpp_internal_error", "missing storage bridge handle");
+      const createStorage = this.track(this.context.getProp(this.hostApiHandle, "createStorage"));
+      const storageResult = this.context.callFunction(createStorage, this.context.undefined, this.storageBridgeHandle);
+      if ("error" in storageResult) {
+        const errorHandle = this.track(storageResult.error!);
+        throw this.guestError(errorHandle);
+      }
+      const storage = this.track(storageResult.value);
+      this.context.defineProp(hg, "storage", { value: storage, enumerable: true, configurable: false });
+    }
     this.context.defineProp(hg, "log", { value: log, enumerable: true, configurable: false });
     this.context.defineProp(hg, "PluginError", { value: pluginError, enumerable: true, configurable: false });
     return hg;
@@ -3162,6 +3945,7 @@ class HppExecution {
     try {
       this.guardHandle = this.evalGuest(GUARD_SOURCE, "hpp-guard.js", "global");
       this.inspectHandle = this.evalGuest(INSPECT_PLUGIN_SOURCE, "hpp-plugin-inspect.js", "global");
+      // Capture audited host intrinsics before any plugin module code runs.
       this.hostApiHandle = this.buildHostApi();
 
       const moduleNs = this.evalGuest(code, "hpp-plugin.js", "module");
@@ -3198,6 +3982,8 @@ class HppExecution {
       });
       const meta = validateMeta(metaRaw);
       this.allowInsecureHttp = meta.allowInsecureHttp === true;
+      this.resolvedSettings = resolveSettings(meta.settings, this.settingOverrides);
+      this.settingsHandle = this.buildSettings();
 
       const hg = this.buildHg();
       const factoryResult = this.context.callFunction(factoryHandle, this.context.undefined, hg);
@@ -3358,8 +4144,13 @@ export async function runHpp(
   if (http !== undefined && typeof http !== "function") {
     throw runtimeError("hpp_invalid_options", "http must be a function when provided");
   }
+  const storage = options?.storage;
+  if (storage !== undefined && typeof storage !== "function") {
+    throw runtimeError("hpp_invalid_options", "storage must be a function when provided");
+  }
+  const settingOverrides = normalizeSettingOverrides(options?.settings);
   const module = await getQuickJsModule();
-  const execution = new HppExecution(module, limits, http);
+  const execution = new HppExecution(module, limits, http, storage, settingOverrides);
   return execution.execute(code, checkedMethod, normalizedParams);
 }
 

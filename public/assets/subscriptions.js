@@ -712,7 +712,7 @@ export function mountSubscriptions(root, options = {}) {
           '已填入直播表单“' + entry.name + '”，请预览并手动确认保存。',
           '填入直播表单失败');
       }));
-    } else if (entry.kind === 'hpp' && fillPlugin) {
+    } else if (entry.kind === 'hpp' && entry.mature !== true && fillPlugin) {
       rowChildren.push(createButton(
         h,
         '填入插件表单',

@@ -4,11 +4,14 @@ import vm from "node:vm";
 import { readHppRuntimeMeta } from "../../src/worker/lib/hpp-meta";
 import {
   HPP_HTTP_ALLOWED_REQUEST_HEADERS,
+  HPP_STORAGE_LIMITS,
   HppRuntimeError,
   probeHpp,
   runHpp,
   type HppHttpHandler,
   type HppHttpRequest,
+  type HppStorageHandler,
+  type HppStorageRequest,
 } from "../../src/hpp/runtime-core";
 
 /** Force GC inside test workers without requiring a special Node CLI flag. */
@@ -910,5 +913,496 @@ export default hg => ({
       limits: { maxRunHttpResponseBytes: 2 * 1024 * 1024, maxHttpResponseBytes: 2 * 1024 * 1024, maxRunTimeMs: 8000 },
     })).rejects.toMatchObject({ code: "hpp_response_budget_exceeded" });
     expect(byteCalls).toBe(3);
+  });
+
+  describe("HPP settings", () => {
+    const SETTINGS_META = `export const meta = {
+  id: "demo",
+  name: "Demo",
+  version: "1.2.3",
+  protocol: 1,
+  settings: [
+    { key: "mirror", type: "text", label: "镜像地址", description: "可选线路", placeholder: "https://mirror.example.test", default: "auto" },
+    { key: "pageSize", type: "number", label: "每页数量", default: 20, min: 1, max: 50 },
+    { key: "enabled", type: "switch", label: "启用", default: true },
+    { key: "quality", type: "select", label: "画质", default: "balanced", options: [{ value: "balanced", label: "均衡" }, { value: "high", label: "高" }] },
+    { key: "timeoutMs", type: "number", label: "超时", default: 500, min: 10, max: 1000 },
+    { key: "note", type: "text", label: "备注" },
+  ],
+};`;
+
+    const settingsPlugin = `${SETTINGS_META}
+export default function (hg) {
+  return {
+    search: {
+      search() {
+        const all = hg.settings.getAll();
+        all.mirror = "mutated";
+        return {
+          items: [{
+            id: "s1",
+            title: [
+              String(hg.settings.get("mirror")),
+              String(hg.settings.get("pageSize")),
+              String(hg.settings.get("enabled")),
+              String(hg.settings.get("quality")),
+              String(hg.settings.get("timeoutMs")),
+              String(hg.settings.get("note")),
+              String(hg.settings.get("missing")),
+              String(hg.settings.get(123)),
+              String(Object.isFrozen(hg.settings)),
+              Object.keys(hg.settings.getAll()).sort().join(","),
+            ].join("|"),
+          }],
+        };
+      },
+    },
+  };
+}`;
+
+    const metaWithSettings = (settingsSource: string) => `export const meta = {
+  id: "demo", name: "Demo", version: "1.2.3", protocol: 1,
+  settings: ${settingsSource},
+};
+export default function (hg) {
+  return { search: { search() { return { items: [] }; } } };
+}`;
+
+    it("returns declared meta.settings from probe and resolves defaults plus valid local overrides", async () => {
+      const probe = await probeHpp(settingsPlugin);
+      expect(probe).toEqual({
+        meta: {
+          id: "demo",
+          name: "Demo",
+          version: "1.2.3",
+          protocol: 1,
+          settings: [
+            { key: "mirror", type: "text", label: "镜像地址", description: "可选线路", placeholder: "https://mirror.example.test", default: "auto" },
+            { key: "pageSize", type: "number", label: "每页数量", default: 20, min: 1, max: 50 },
+            { key: "enabled", type: "switch", label: "启用", default: true },
+            { key: "quality", type: "select", label: "画质", default: "balanced", options: [{ value: "balanced", label: "均衡" }, { value: "high", label: "高" }] },
+            { key: "timeoutMs", type: "number", label: "超时", default: 500, min: 10, max: 1000 },
+            { key: "note", type: "text", label: "备注" },
+          ],
+        },
+        capabilities: {
+          search: { search: true },
+          media: { getDetail: false, resolvePlayback: false },
+        },
+      });
+
+      const defaults = await runHpp(settingsPlugin, "search.search", { query: "x" });
+      expect((defaults as any).items[0].title).toBe(
+        "auto|20|true|balanced|500|undefined|undefined|undefined|true|enabled,mirror,pageSize,quality,timeoutMs",
+      );
+
+      const overridden = await runHpp(settingsPlugin, "search.search", { query: "x" }, undefined, {
+        settings: {
+          mirror: "https://mirror2.example.test",
+          pageSize: 35,
+          enabled: false,
+          quality: "high",
+          timeoutMs: 15,
+          note: "local note",
+          ghost: "undeclared value",
+        },
+      });
+      expect((overridden as any).items[0].title).toBe(
+        "https://mirror2.example.test|35|false|high|15|local note|undefined|undefined|true|enabled,mirror,note,pageSize,quality,timeoutMs",
+      );
+
+      const invalidOverrides = await runHpp(settingsPlugin, "search.search", { query: "x" }, undefined, {
+        settings: { mirror: 42, pageSize: 999, enabled: "yes", quality: "ultra", timeoutMs: -5, note: "kept" },
+      });
+      expect((invalidOverrides as any).items[0].title).toBe(
+        "auto|20|true|balanced|500|kept|undefined|undefined|true|enabled,mirror,note,pageSize,quality,timeoutMs",
+      );
+
+      // Overrides are per run and never leak into a later run.
+      const again = await runHpp(settingsPlugin, "search.search", { query: "x" });
+      expect((again as any).items[0].title).toContain("auto|20|true|balanced|500|undefined");
+    });
+
+    it("preserves falsy declared defaults for text, number, and switch settings", async () => {
+      const source = `${metaWithSettings(JSON.stringify([
+        { key: "empty", type: "text", label: "空", default: "" },
+        { key: "zero", type: "number", label: "零", default: 0, min: -5, max: 5 },
+        { key: "off", type: "switch", label: "关", default: false },
+      ])).replace(
+        'return { search: { search() { return { items: [] }; } } };',
+        'return { search: { search() { return { items: [{ id: "f1", title: [String(hg.settings.get("empty")), String(hg.settings.get("zero")), String(hg.settings.get("off"))].join("|") }] }; } } };',
+      )}`;
+      const result = await runHpp(source, "search.search", { query: "x" });
+      expect((result as any).items[0].title).toBe("|0|false");
+    });
+
+    it("rejects credential-bearing or malformed meta.settings declarations", async () => {
+      const badSettings: unknown[] = [
+        [{ key: "password", type: "password", label: "密码" }],
+        [{ key: "cookie", type: "text", label: "Cookie" }],
+        [{ key: "apiKey", type: "text", label: "API Key" }],
+        [{ key: "access_token", type: "text", label: "Token" }],
+        [{ key: "authorization", type: "text", label: "Auth" }],
+        [{ key: "signature", type: "text", label: "Signature" }],
+        [{ key: "1bad", type: "text", label: "bad key" }],
+        [{ key: "__proto__", type: "text", label: "reserved" }],
+        [{ key: "constructor", type: "text", label: "reserved" }],
+        [{ key: "mirror", type: "text", label: "a" }, { key: "mirror", type: "number", label: "b" }],
+        [{ key: "enabled", type: "switch", label: "x", default: "yes" }],
+        [{ key: "count", type: "number", label: "x", default: 5, min: 10, max: 1 }],
+        [{ key: "count", type: "number", label: "x", default: 99, max: 10 }],
+        [{ key: "count", type: "number", label: "x", default: Number.POSITIVE_INFINITY }],
+        [{ key: "quality", type: "select", label: "x", default: "missing", options: [{ value: "a", label: "A" }] }],
+        [{ key: "quality", type: "select", label: "x", options: [] }],
+        [{ key: "quality", type: "select", label: "x", options: [{ value: "a", label: "A" }, { value: "a", label: "B" }] }],
+        [{ key: "mirror", type: "text", label: "x", min: 1 }],
+        [{ key: "mirror", type: "text", label: "x", options: [{ value: "a", label: "A" }] }],
+        [{ key: "mirror", type: "text", label: "x", default: 5 }],
+        [{ key: "mirror", type: "text", label: "x", default: "Bearer abcdef123456" }],
+        [{ key: "mirror", type: "text", label: "x", default: "https://api.example.test/?token=abc" }],
+        [{ key: "mirror", type: "text", label: "x", placeholder: "x", description: "x", default: "line1\nline2" }],
+        "not-an-array",
+        { key: "mirror", type: "text", label: "x" },
+      ];
+      for (const settings of badSettings) {
+        const source = metaWithSettings(typeof settings === "string" ? JSON.stringify(settings) : JSON.stringify(settings));
+        await expect(probeHpp(source)).rejects.toMatchObject({ code: "hpp_invalid_meta" });
+      }
+    });
+
+    it("rejects sensitive, malformed, or oversized injected settings before running the plugin", async () => {
+      const tooMany = Object.fromEntries(Array.from({ length: 101 }, (_, index) => [`key${index}`, "value"]));
+      const protoKey = JSON.parse('{"__proto__":"x"}') as Record<string, string>;
+      const badSettings: unknown[] = [
+        null,
+        [],
+        "mirror",
+        42,
+        { token: "abc" },
+        { cookie: "a=b" },
+        { apiKey: "abc" },
+        { access_token: "abc" },
+        { authorization: "Bearer abcdef123456" },
+        { password: "secret" },
+        { mirror: "Bearer abcdef123456" },
+        { mirror: "https://api.example.test/?token=abc" },
+        { mirror: "Cookie: a=b" },
+        { mirror: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk" },
+        { mirror: "-----BEGIN RSA PRIVATE KEY-----" },
+        { mirror: "line1\nline2" },
+        { mirror: "a".repeat(4097) },
+        { mirror: { nested: true } },
+        { mirror: Number.NaN },
+        { "bad key": "x" },
+        { constructor: "x" },
+        { "__proto__": "x" },
+        tooMany,
+      ];
+      // JSON.parse keeps "__proto__" as an own enumerable key for the runtime check.
+      badSettings[badSettings.length - 2] = protoKey;
+      for (const settings of badSettings) {
+        await expect(runHpp(settingsPlugin, "search.search", { query: "x" }, undefined, {
+          settings: settings as Record<string, string | number | boolean>,
+        })).rejects.toMatchObject({ code: "hpp_invalid_settings" });
+      }
+      const withReservedKey = Object.defineProperty({}, "constructor", { value: "x", enumerable: true });
+      await expect(runHpp(settingsPlugin, "search.search", { query: "x" }, undefined, {
+        settings: withReservedKey as Record<string, string>,
+      })).rejects.toMatchObject({ code: "hpp_invalid_settings" });
+    });
+
+    it("runs a self-written settings-aware plugin against controlled mock HTTP for success, failure, and timeout without real network", async () => {
+      const source = `${SETTINGS_META}
+export default function (hg) {
+  return {
+    search: {
+      async search(params, ctx) {
+        const mirror = hg.settings.get("mirror");
+        const base = mirror === "auto" ? "https://api.example.test" : mirror;
+        const size = hg.settings.get("pageSize");
+        const quality = hg.settings.get("quality");
+        const timeoutMs = hg.settings.get("timeoutMs");
+        const url = base + "/search?q=" + encodeURIComponent(params.query) + "&size=" + size + "&quality=" + quality;
+        try {
+          const res = await hg.http.fetch({ url, responseType: "json", timeoutMs, signal: ctx.signal });
+          return {
+            items: (res.data.items || []).map(item => ({ id: String(item.id), title: String(item.title) + "@" + quality })),
+            total: res.data.total,
+          };
+        } catch (error) {
+          const code = String(error && error.message || error).split(":")[1] || "unknown";
+          return { items: [{ id: "fallback", title: "fallback:" + code }] };
+        }
+      },
+    },
+  };
+}`;
+      const originalFetch = globalThis.fetch;
+      const realNetworkCalls: unknown[] = [];
+      (globalThis as unknown as { fetch: (...args: unknown[]) => never }).fetch = (...args: unknown[]) => {
+        realNetworkCalls.push(args);
+        throw new Error("real network is forbidden in this test");
+      };
+      try {
+        const seen: HppHttpRequest[] = [];
+        const http: HppHttpHandler = async (request) => {
+          seen.push(request);
+          if (request.url.includes("q=fail")) return { status: 503, body: "{}" };
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ items: [{ id: 7, title: "命中" }], total: 1 }),
+          };
+        };
+
+        const success = await runHpp(source, "search.search", { query: "space 歌剧" }, http, {
+          settings: { mirror: "https://mirror.example.test", pageSize: 35, quality: "high", timeoutMs: 250 },
+        });
+        expect(success).toEqual({ items: [{ id: "7", title: "命中@high" }], total: 1 });
+        expect(seen).toHaveLength(1);
+        expect(seen[0]).toMatchObject({
+          url: "https://mirror.example.test/search?q=space%20%E6%AD%8C%E5%89%A7&size=35&quality=high",
+          method: "GET",
+          responseType: "json",
+          timeoutMs: 250,
+        });
+
+        const failure = await runHpp(source, "search.search", { query: "fail" }, http);
+        expect(failure).toEqual({ items: [{ id: "fallback", title: "fallback:hpp_http_status_not_allowed" }] });
+        expect(seen).toHaveLength(2);
+
+        let aborted = false;
+        const slowHttp: HppHttpHandler = (_request, { signal }) => new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            aborted = true;
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            reject(error);
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+        const started = Date.now();
+        const timeout = await runHpp(source, "search.search", { query: "slow" }, slowHttp, {
+          settings: { timeoutMs: 15 },
+        });
+        expect(timeout).toEqual({ items: [{ id: "fallback", title: "fallback:hpp_http_timeout" }] });
+        expect(aborted).toBe(true);
+        expect(Date.now() - started).toBeLessThan(800);
+        expect(realNetworkCalls).toHaveLength(0);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+  });
+
+  describe("HPP storage", () => {
+    type StoredEntry = { value: unknown; expiresAt: number | null };
+
+    function createStorageHarness() {
+      const entries = new Map<string, StoredEntry>();
+      const calls: HppStorageRequest[] = [];
+      const handler: HppStorageHandler = async (request) => {
+        calls.push(request);
+        const now = Date.now();
+        for (const [key, item] of Array.from(entries.entries())) {
+          if (item.expiresAt !== null && item.expiresAt <= now) entries.delete(key);
+        }
+        if (request.op === "get") return entries.get(request.key)?.value;
+        if (request.op === "keys") {
+          return Array.from(entries.keys()).filter(key => key.startsWith(request.prefix)).sort();
+        }
+        if (request.op === "set") {
+          const cloned = JSON.parse(JSON.stringify(request.value)) as unknown;
+          entries.set(request.key, {
+            value: cloned,
+            expiresAt: request.ttlSec === undefined ? null : now + request.ttlSec * 1000,
+          });
+          return undefined;
+        }
+        if (request.op === "delete") {
+          entries.delete(request.key);
+          return undefined;
+        }
+        entries.clear();
+        return undefined;
+      };
+      return { entries, calls, handler };
+    }
+
+    it("is optional, exposes frozen async storage methods, and bridges get/set/keys/delete/clear with TTL", async () => {
+      const harness = createStorageHarness();
+      const source = asyncSearchPlugin(`
+        const missing = await hg.storage.get("missing");
+        const setResult = await hg.storage.set("cache:a", { title: "你好", nested: [1, true, null] });
+        const setResult2 = await hg.storage.set("other", "v", { ttlSec: 12 });
+        const setResult3 = await hg.storage.set("expired", "gone", { ttlSec: 0 });
+        const cached = await hg.storage.get("cache:a");
+        cached.title = "mutated";
+        const cachedAgain = await hg.storage.get("cache:a");
+        const expired = await hg.storage.get("expired");
+        const keysBefore = await hg.storage.keys("");
+        const cacheKeys = await hg.storage.keys("cache:");
+        const deleteResult = await hg.storage.delete("other");
+        const afterDelete = await hg.storage.get("other");
+        const keysAfterDelete = await hg.storage.keys();
+        const clearResult = await hg.storage.clear();
+        const keysAfterClear = await hg.storage.keys("");
+        return {
+          items: [{
+            id: "s1",
+            title: [
+              typeof missing,
+              Object.isFrozen(hg.storage),
+              Object.keys(hg.storage).sort().join(","),
+              setResult === undefined && setResult2 === undefined && setResult3 === undefined,
+              cachedAgain.title,
+              cachedAgain.nested.join(","),
+              typeof expired,
+              keysBefore.join(","),
+              cacheKeys.join(","),
+              deleteResult === undefined,
+              typeof afterDelete,
+              keysAfterDelete.join(","),
+              clearResult === undefined,
+              keysAfterClear.length,
+            ].join("|"),
+          }],
+        };
+      `);
+
+      const result = await runHpp(source, "search.search", { query: "x" }, undefined, { storage: harness.handler }) as any;
+      expect(result.items[0].title).toBe(
+        "undefined|true|clear,delete,get,keys,set|true|你好|1,true,|undefined|cache:a,other|cache:a|true|undefined|cache:a|true|0",
+      );
+      expect(harness.calls.find(call => call.op === "set" && call.key === "other")).toMatchObject({ ttlSec: 12 });
+      expect(harness.calls.find(call => call.op === "set" && call.key === "expired")).toMatchObject({ ttlSec: 0 });
+
+      const absent = await runHpp(
+        asyncSearchPlugin(`return { items: [{ id: "plain", title: typeof hg.storage }] };`),
+        "search.search",
+        { query: "x" },
+      ) as any;
+      expect(absent.items[0].title).toBe("undefined");
+      await expect(runHpp(source, "search.search", { query: "x" }, undefined, { storage: "bad" as never }))
+        .rejects.toMatchObject({ code: "hpp_invalid_options" });
+      expect(HPP_STORAGE_LIMITS.maxBytes).toBe(64 * 1024);
+      expect(HPP_STORAGE_LIMITS.maxKeys).toBe(256);
+    });
+
+    it("rejects credential-bearing, invalid, non-JSON and oversized operations before calling the host", async () => {
+      const harness = createStorageHarness();
+      const source = asyncSearchPlugin(`
+        const cases = {
+          token: () => hg.storage.set("token", "x"),
+          cookie: () => hg.storage.set("cache", { cookie: "sid=1" }),
+          nestedKey: () => hg.storage.set("cache", { headers: { Authorization: "Bearer abcdefgh12345678" } }),
+          bearer: () => hg.storage.set("cache", "Bearer abcdefgh12345678"),
+          queryToken: () => hg.storage.set("cache", "https://api.example.test/?access_token=secret"),
+          urlCreds: () => hg.storage.set("cache", "https://user:pass@example.test/x"),
+          proto: () => hg.storage.set("__proto__", "x"),
+          badKey: () => hg.storage.get(123),
+          badPrefix: () => hg.storage.keys(123),
+          undef: () => hg.storage.set("cache", undefined),
+          nan: () => hg.storage.set("cache", NaN),
+          cycle: () => { const x = {}; x.self = x; return hg.storage.set("cache", x); },
+          fn: () => hg.storage.set("cache", function () {}),
+          ttl: () => hg.storage.set("cache", "x", { ttlSec: -1 }),
+          option: () => hg.storage.set("cache", "x", { other: 1 }),
+          big: () => hg.storage.set("cache", "x".repeat(${HPP_STORAGE_LIMITS.maxValueBytes + 1})),
+        };
+        try {
+          await cases[params.query]();
+          return { items: [{ id: "ok", title: "ok" }] };
+        } catch (error) {
+          return { items: [{ id: "err", title: String(error && error.message || error) }] };
+        }
+      `);
+
+      const expected: Record<string, string> = {
+        token: "hpp_storage_credentials_not_allowed",
+        cookie: "hpp_storage_credentials_not_allowed",
+        nestedKey: "hpp_storage_credentials_not_allowed",
+        bearer: "hpp_storage_credentials_not_allowed",
+        queryToken: "hpp_storage_credentials_not_allowed",
+        urlCreds: "hpp_storage_credentials_not_allowed",
+        proto: "hpp_storage_invalid_key",
+        badKey: "hpp_storage_invalid_key",
+        badPrefix: "hpp_storage_invalid_prefix",
+        undef: "hpp_storage_invalid_value",
+        nan: "hpp_storage_invalid_value",
+        cycle: "hpp_storage_invalid_value",
+        fn: "hpp_storage_invalid_value",
+        ttl: "hpp_storage_invalid_options",
+        option: "hpp_storage_invalid_options",
+        big: "hpp_storage_too_large",
+      };
+      for (const [name, code] of Object.entries(expected)) {
+        const result = await runHpp(source, "search.search", { query: name }, undefined, { storage: harness.handler }) as any;
+        expect(result.items[0], name).toMatchObject({ id: "err" });
+        expect(result.items[0].title, name).toContain(code);
+      }
+      expect(harness.calls).toHaveLength(0);
+    });
+
+    it("propagates host failures, enforces the per-run operation budget, and aborts in-flight storage on timeout", async () => {
+      const rejecting: HppStorageHandler = async (request) => {
+        if (request.op === "get") {
+          const error = new Error("store is full") as Error & { code: string };
+          error.code = "hpp_storage_limit_exceeded";
+          throw error;
+        }
+        return undefined;
+      };
+      const caught = await runHpp(
+        asyncSearchPlugin(`
+          try { await hg.storage.get("x"); return { items: [{ id: "ok", title: "ok" }] }; }
+          catch (error) { return { items: [{ id: "err", title: String(error && error.message || error) }] }; }
+        `),
+        "search.search",
+        { query: "x" },
+        undefined,
+        { storage: rejecting },
+      ) as any;
+      expect(caught.items[0].title).toContain("hpp_storage_limit_exceeded");
+
+      const budget = await runHpp(
+        asyncSearchPlugin(`
+          let code = "none";
+          for (let i = 0; i < 260; i += 1) {
+            try { await hg.storage.get("x"); }
+            catch (error) { code = String(error && error.message || error); break; }
+          }
+          return { items: [{ id: "budget", title: code }] };
+        `),
+        "search.search",
+        { query: "x" },
+        undefined,
+        { storage: async () => undefined },
+      ) as any;
+      expect(budget.items[0].title).toContain("hpp_storage_budget_exceeded");
+
+      let aborted = false;
+      const slow: HppStorageHandler = (_request, { signal }) => new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          aborted = true;
+          const error = Object.assign(new Error("aborted"), { name: "AbortError" });
+          reject(error);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      });
+      await expect(runHpp(
+        asyncSearchPlugin(`await hg.storage.get("slow"); return { items: [] };`),
+        "search.search",
+        { query: "x" },
+        undefined,
+        { storage: slow, limits: { maxRunTimeMs: 40 } },
+      )).rejects.toMatchObject({ code: "hpp_timeout" });
+      expect(aborted).toBe(true);
+    });
   });
 });

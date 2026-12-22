@@ -156,7 +156,7 @@ export function createAggregateView({uid,h,api,poster,open,choose,advance}) {
       if(source.kind==='hpp'){
         const {searchHppSource}=await import('./hpp-center.js');
         if(!allowed())throw Error('来源授权已变化');
-        const data=await searchHppSource(source,{...params,apiRequest:api,allowed});
+        const data=await searchHppSource(source,{...params,apiRequest:api,allowed,uid});
         const list=data.list.filter(item=>typeof item.id==='string'&&item.id.trim());
         if(data.list.length&&!list.length)throw Error('没有可打开的条目');
         return {...data,list};

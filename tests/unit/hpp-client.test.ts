@@ -40,21 +40,25 @@ type ClientOptions = {
   fetch?: unknown;
   transport?: unknown;
   trustedTransport?: unknown;
+  settings?: unknown;
 };
 type ClientModule = {
   createHppClient(options: ClientOptions): Client;
   HppClientError: new (code: string, message: string) => Error & { code: string };
   HPP_CLIENT_ALLOWED_REQUEST_HEADERS: readonly string[];
+  HPP_CLIENT_STORAGE_LIMITS: Readonly<{ maxBytes: number; maxKeys: number }>;
 };
 
 let createHppClient: ClientModule["createHppClient"];
 let HPP_CLIENT_ALLOWED_REQUEST_HEADERS: readonly string[];
+let HPP_CLIENT_STORAGE_LIMITS: ClientModule["HPP_CLIENT_STORAGE_LIMITS"];
 
 beforeAll(async () => {
   const clientUrl = pathToFileURL(path.join(PROJECT_ROOT, "public", "assets", "hpp-client.js")).href;
   const mod = (await import(/* @vite-ignore */ clientUrl)) as ClientModule;
   createHppClient = mod.createHppClient;
   HPP_CLIENT_ALLOWED_REQUEST_HEADERS = mod.HPP_CLIENT_ALLOWED_REQUEST_HEADERS;
+  HPP_CLIENT_STORAGE_LIMITS = mod.HPP_CLIENT_STORAGE_LIMITS;
 });
 
 const flush = (ms = 0): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -126,9 +130,44 @@ class FakeWorker {
   get httpResults(): any[] {
     return this.posted.filter((message) => message && message.type === "hpp-http-result");
   }
+  emitStorageRequest(request: unknown, storageId = 1): void {
+    this.emit({ type: "hpp-storage-request", id: this.run.id, storageId, request });
+  }
+  get storageResults(): any[] {
+    return this.posted.filter((message) => message && message.type === "hpp-storage-result");
+  }
   result(result: unknown): void {
     this.emit({ type: "hpp-result", id: this.run.id, ok: true, result });
   }
+  fail(code: string, message: string): void {
+    this.emit({ type: "hpp-result", id: this.run.id, ok: false, error: { code, message } });
+  }
+}
+
+function startFakeStorageRun(client: Client, options?: RunOptions): { promise: Promise<any>; worker: FakeWorker } {
+  const promise = client.search(VALID_PLUGIN, { query: "x" }, options);
+  const worker = FakeWorker.instances[FakeWorker.instances.length - 1];
+  return { promise, worker };
+}
+
+function emitStorage(worker: FakeWorker, request: unknown, storageId = 1): any {
+  const before = worker.storageResults.length;
+  worker.emitStorageRequest(request, storageId);
+  const added = worker.storageResults.slice(before);
+  return added[added.length - 1];
+}
+
+async function runFakeStorageOps(client: Client, requests: unknown[]): Promise<any[]> {
+  const { promise, worker } = startFakeStorageRun(client);
+  const responses = requests.map((request, index) => emitStorage(worker, request, index + 1));
+  worker.result({ items: [] });
+  await promise;
+  return responses;
+}
+
+async function readFakeStorage(client: Client, request: unknown): Promise<any> {
+  const response = await runFakeStorageOps(client, [request]);
+  return response[0];
 }
 
 /**
@@ -550,6 +589,426 @@ describe("HPP browser client credential and host isolation", () => {
     expect(worker.onmessage).toBeNull();
     expect(() => worker.onmessage?.({ data: { type: "hpp-result", id: worker.run.id, ok: true, result: {} } })).not.toThrow();
   });
+
+  it("forwards frozen, validated settings only when provided", async () => {
+    installGlobalWorker(FakeWorker);
+    const { apiRequest } = createApiRequest(() => ({ status: 200, data: "" }));
+    const plain = createHppClient({ workerUrl: WORKER_URL, pluginId: PLUGIN_ID, apiRequest, allowedApiHost: API_HOST });
+    const plainRun = plain.probe(VALID_PLUGIN);
+    const plainWorker = FakeWorker.instances[0];
+    expect(Object.prototype.hasOwnProperty.call(plainWorker.run, "settings")).toBe(false);
+    plainWorker.result({ meta: {}, capabilities: {} });
+    await plainRun;
+    plain.dispose();
+
+    const input: Record<string, string | number | boolean> = {
+      mirror: "https://mirror.example.test",
+      pageSize: 35,
+      enabled: false,
+      empty: "",
+    };
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+      settings: input,
+    });
+    input.mirror = "https://mutated.example.test";
+    input.extra = "late";
+    const pending = client.search(VALID_PLUGIN, { query: "x" });
+    const worker = FakeWorker.instances[1];
+    expect({ ...worker.run.settings }).toEqual({
+      mirror: "https://mirror.example.test",
+      pageSize: 35,
+      enabled: false,
+      empty: "",
+    });
+    expect(Object.isFrozen(worker.run.settings)).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(worker.run.settings, "extra")).toBe(false);
+    worker.result({ items: [] });
+    await expect(pending).resolves.toEqual({ items: [] });
+    client.dispose();
+  });
+
+  it("rejects credential-bearing or malformed settings at creation", () => {
+    installGlobalWorker(FakeWorker);
+    const { apiRequest } = createApiRequest(() => ({ status: 200, data: "" }));
+    const base = { workerUrl: WORKER_URL, pluginId: PLUGIN_ID, apiRequest, allowedApiHost: API_HOST };
+    const tooMany = Object.fromEntries(Array.from({ length: 101 }, (_, index) => [`key${index}`, "value"]));
+    const badSettings: unknown[] = [
+      null,
+      [],
+      "mirror",
+      42,
+      { token: "abc" },
+      { cookie: "a=b" },
+      { apiKey: "abc" },
+      { api_key: "abc" },
+      { access_token: "abc" },
+      { authorization: "Bearer abcdef123456" },
+      { password: "secret" },
+      { mirror: "Bearer abcdef123456" },
+      { mirror: "https://api.example.test/?token=abc" },
+      { mirror: "Cookie: a=b" },
+      { mirror: "line1\nline2" },
+      { mirror: "a".repeat(4097) },
+      { mirror: { nested: true } },
+      { mirror: undefined },
+      { mirror: Number.NaN },
+      { "bad key": "x" },
+      JSON.parse('{"__proto__":"x"}'),
+      Object.defineProperty({}, "constructor", { value: "x", enumerable: true }),
+      tooMany,
+    ];
+    for (const settings of badSettings) {
+      expect(() => createHppClient({ ...base, settings })).toThrow(TypeError);
+    }
+    expect(() => createHppClient({ ...base, settings: {} })).not.toThrow();
+    expect(() => createHppClient({
+      ...base,
+      settings: { mirror: "https://mirror.example.test", pageSize: 35, enabled: false },
+    })).not.toThrow();
+  });
+});
+
+
+describe("HPP client storage isolation and transactions", () => {
+  it("keeps hg.storage instance-local, advertises the capability flag, and never uses the network", async () => {
+    installGlobalWorker(FakeWorker);
+    const { apiRequest, calls } = createApiRequest(() => {
+      throw new Error("hg.storage must never call apiRequest");
+    });
+    const base = { workerUrl: WORKER_URL, pluginId: PLUGIN_ID, apiRequest, allowedApiHost: API_HOST };
+    const first = createHppClient(base);
+    const second = createHppClient(base);
+
+    const firstRun = startFakeStorageRun(first);
+    expect(firstRun.worker.run.storage).toBe(true);
+    const setResult = emitStorage(firstRun.worker, { op: "set", key: "cache:item", value: { n: 1 } }, 1);
+    expect(setResult).toMatchObject({ ok: true });
+    expect(setResult.result).toBeUndefined();
+    firstRun.worker.result({ items: [] });
+    await expect(firstRun.promise).resolves.toEqual({ items: [] });
+
+    const secondRun = startFakeStorageRun(second);
+    const isolated = emitStorage(secondRun.worker, { op: "get", key: "cache:item" }, 1);
+    expect(isolated).toMatchObject({ ok: true });
+    expect(isolated.result).toBeUndefined();
+    secondRun.worker.result({ items: [] });
+    await expect(secondRun.promise).resolves.toEqual({ items: [] });
+
+    const firstRead = await readFakeStorage(first, { op: "get", key: "cache:item" });
+    expect(firstRead).toMatchObject({ ok: true, result: { n: 1 } });
+    expect(calls).toHaveLength(0);
+
+    first.dispose();
+    await expect(first.search(VALID_PLUGIN, { query: "x" })).rejects.toMatchObject({ code: "hpp_client_disposed" });
+    expect(second).toBeTruthy();
+    second.dispose();
+  });
+
+  it("defensively rejects credentials, malformed JSON and unknown fields from a Worker", async () => {
+    installGlobalWorker(FakeWorker);
+    const { apiRequest, calls } = createApiRequest(() => {
+      throw new Error("hg.storage must never call apiRequest");
+    });
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+    });
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const symbolKeyed: Record<PropertyKey, unknown> = {};
+    symbolKeyed[Symbol("secretish")] = 1;
+    const sparse: unknown[] = [];
+    sparse[2] = 1;
+    const accessor = {};
+    Object.defineProperty(accessor, "value", { enumerable: true, get: () => "x" });
+    const cases: Array<[unknown, string]> = [
+      [{ op: "set", key: "token", value: "x" }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cookie", value: "x" }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: { authorization: "Bearer abcdefgh12345678" } }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: { headers: { Cookie: "sid=1" } } }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: { nested: { apiKey: "abc" } } }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: "Bearer abcdefgh12345678" }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: "eyJabcdef.abcdef.abcdef" }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: "sk-1234567890abcdef" }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: "https://user:pass@example.test/x" }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "cache", value: "https://api.example.test/?access_token=secret" }, "hpp_storage_credentials_not_allowed"],
+      [{ op: "set", key: "__proto__", value: "x" }, "hpp_storage_invalid_key"],
+      [{ op: "set", key: "bad key\n", value: "x" }, "hpp_storage_invalid_key"],
+      [{ op: "set", key: 42, value: "x" }, "hpp_storage_invalid_key"],
+      [{ op: "get", key: "" }, "hpp_storage_invalid_key"],
+      [{ op: "keys", prefix: 12 }, "hpp_storage_invalid_prefix"],
+      [{ op: "set", key: "cache", value: undefined }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: Number.NaN }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: () => 1 }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: new Date() }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: cyclic }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: symbolKeyed }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: sparse }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: accessor }, "hpp_storage_invalid_value"],
+      [{ op: "set", key: "cache", value: "x", ttlSec: -1 }, "hpp_storage_invalid_options"],
+      [{ op: "set", key: "cache", value: "x", ttlSec: Number.POSITIVE_INFINITY }, "hpp_storage_invalid_options"],
+      [{ op: "set", key: "cache", value: "x", extra: true }, "hpp_storage_invalid_request"],
+      [{ op: "unknown" }, "hpp_storage_invalid_request"],
+      [null, "hpp_storage_invalid_request"],
+    ];
+    const { promise, worker } = startFakeStorageRun(client);
+    cases.forEach(([request], index) => {
+      const response = emitStorage(worker, request, index + 1);
+      expect(response, `case ${index}`).toMatchObject({
+        ok: false,
+        error: { code: cases[index][1] },
+      });
+    });
+    const valid = emitStorage(worker, { op: "set", key: "cache:ok", value: { text: "正常", list: [1, true, null] } }, cases.length + 1);
+    expect(valid).toMatchObject({ ok: true });
+    worker.result({ items: [] });
+    await expect(promise).resolves.toEqual({ items: [] });
+
+    const read = await readFakeStorage(client, { op: "get", key: "cache:ok" });
+    expect(read).toMatchObject({ ok: true, result: { text: "正常", list: [1, true, null] } });
+    expect(await readFakeStorage(client, { op: "get", key: "cache" })).toMatchObject({ ok: true, result: undefined });
+    expect(calls).toHaveLength(0);
+    client.dispose();
+  });
+
+  it("bridges get/set/keys/delete/clear with prefix ordering and TTL across runs", async () => {
+    installGlobalWorker(FakeWorker);
+    const { apiRequest } = createApiRequest(() => ({ status: 200, data: "" }));
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+    });
+
+    const initial = await runFakeStorageOps(client, [
+      { op: "set", key: "b:1", value: 1 },
+      { op: "set", key: "a:1", value: 2 },
+      { op: "set", key: "ttl:zero", value: "gone", ttlSec: 0 },
+      { op: "set", key: "ttl:short", value: "soon", ttlSec: 0.015 },
+      { op: "set", key: "x:1", value: [1, true, null] },
+      { op: "keys", prefix: "" },
+      { op: "keys", prefix: "a:" },
+    ]);
+    expect(initial[5]).toMatchObject({ ok: true });
+    expect(initial[5].result).not.toContain("ttl:zero");
+    expect(initial[5].result).toEqual(["a:1", "b:1", "ttl:short", "x:1"]);
+    expect(initial[6]).toMatchObject({ ok: true, result: ["a:1"] });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(await readFakeStorage(client, { op: "get", key: "ttl:zero" })).toMatchObject({ ok: true, result: undefined });
+    expect(await readFakeStorage(client, { op: "get", key: "ttl:short" })).toMatchObject({ ok: true, result: undefined });
+    expect(await readFakeStorage(client, { op: "get", key: "a:1" })).toMatchObject({ ok: true, result: 2 });
+    expect(await readFakeStorage(client, { op: "keys", prefix: "" })).toMatchObject({ ok: true, result: ["a:1", "b:1", "x:1"] });
+
+    const mutations = await runFakeStorageOps(client, [
+      { op: "delete", key: "b:1" },
+      { op: "get", key: "b:1" },
+      { op: "clear" },
+      { op: "keys" },
+    ]);
+    expect(mutations[0]).toMatchObject({ ok: true, result: undefined });
+    expect(mutations[1]).toMatchObject({ ok: true, result: undefined });
+    expect(mutations[2]).toMatchObject({ ok: true, result: undefined });
+    expect(mutations[3]).toMatchObject({ ok: true, result: [] });
+    client.dispose();
+  });
+
+  it("enforces the 64 KiB aggregate limit and the 256-key limit without leaking rejected writes", async () => {
+    installGlobalWorker(FakeWorker);
+    const { apiRequest } = createApiRequest(() => ({ status: 200, data: "" }));
+    const base = { workerUrl: WORKER_URL, pluginId: PLUGIN_ID, apiRequest, allowedApiHost: API_HOST };
+
+    const bytesClient = createHppClient(base);
+    const byteOps = await runFakeStorageOps(bytesClient, [
+      { op: "set", key: "big", value: "x".repeat(40000) },
+      { op: "set", key: "more", value: "y".repeat(30000) },
+      { op: "set", key: "big", value: "z".repeat(50000) },
+      { op: "set", key: "huge", value: "h".repeat(HPP_CLIENT_STORAGE_LIMITS.maxBytes + 1) },
+    ]);
+    expect(byteOps[0]).toMatchObject({ ok: true });
+    expect(byteOps[1]).toMatchObject({ ok: false, error: { code: "hpp_storage_limit_exceeded" } });
+    expect(byteOps[2]).toMatchObject({ ok: true });
+    expect(byteOps[3]).toMatchObject({ ok: false, error: { code: "hpp_storage_too_large" } });
+    const big = await readFakeStorage(bytesClient, { op: "get", key: "big" });
+    expect(big).toMatchObject({ ok: true });
+    expect(big.result).toHaveLength(50000);
+    expect(await readFakeStorage(bytesClient, { op: "get", key: "more" })).toMatchObject({ ok: true, result: undefined });
+    expect(await readFakeStorage(bytesClient, { op: "get", key: "huge" })).toMatchObject({ ok: true, result: undefined });
+    bytesClient.dispose();
+
+    const keysClient = createHppClient(base);
+    const keyRun = startFakeStorageRun(keysClient);
+    for (let index = 0; index < HPP_CLIENT_STORAGE_LIMITS.maxKeys; index += 1) {
+      const response = emitStorage(keyRun.worker, { op: "set", key: `k:${index}`, value: index }, index + 1);
+      expect(response, `key ${index}`).toMatchObject({ ok: true });
+    }
+    keyRun.worker.result({ items: [] });
+    await expect(keyRun.promise).resolves.toEqual({ items: [] });
+
+    const overflow = await readFakeStorage(keysClient, { op: "set", key: "overflow", value: 1 });
+    expect(overflow).toMatchObject({ ok: false, error: { code: "hpp_storage_limit_exceeded" } });
+    expect(await readFakeStorage(keysClient, { op: "get", key: "overflow" })).toMatchObject({ ok: true, result: undefined });
+    expect(HPP_CLIENT_STORAGE_LIMITS).toEqual({ maxBytes: 65536, maxKeys: 256 });
+
+    // A full store can be atomically replaced by one successful clear+set run.
+    const replaced = await runFakeStorageOps(keysClient, [
+      { op: "clear" },
+      { op: "set", key: "fresh", value: 1 },
+      { op: "keys" },
+    ]);
+    expect(replaced[0]).toMatchObject({ ok: true, result: undefined });
+    expect(replaced[1]).toMatchObject({ ok: true, result: undefined });
+    expect(replaced[2]).toMatchObject({ ok: true, result: ["fresh"] });
+    expect(await readFakeStorage(keysClient, { op: "get", key: "fresh" })).toMatchObject({ ok: true, result: 1 });
+    keysClient.dispose();
+
+    // Two individually valid concurrent commits are rechecked against the
+    // latest committed snapshot; the overflowing commit rejects and leaves the
+    // already committed write intact.
+    const mergeClient = createHppClient(base);
+    const largeA = startFakeStorageRun(mergeClient);
+    const largeB = startFakeStorageRun(mergeClient);
+    expect(emitStorage(largeA.worker, { op: "set", key: "a", value: "a".repeat(40000) }, 1)).toMatchObject({ ok: true });
+    expect(emitStorage(largeB.worker, { op: "set", key: "b", value: "b".repeat(30000) }, 1)).toMatchObject({ ok: true });
+    largeB.worker.result({ items: [] });
+    await expect(largeB.promise).resolves.toEqual({ items: [] });
+    largeA.worker.result({ items: [] });
+    await expect(largeA.promise).rejects.toMatchObject({ code: "hpp_storage_limit_exceeded" });
+    const mergedA = await readFakeStorage(mergeClient, { op: "get", key: "a" });
+    const mergedB = await readFakeStorage(mergeClient, { op: "get", key: "b" });
+    expect(mergedA).toMatchObject({ ok: true, result: undefined });
+    expect(mergedB).toMatchObject({ ok: true });
+    expect(mergedB.result).toHaveLength(30000);
+    mergeClient.dispose();
+
+    // A failing clear keeps its rollback capacity reserved so concurrent writes
+    // can never push the combined store past 64 KiB on rollback.
+    const rollbackClient = createHppClient(base);
+    await runFakeStorageOps(rollbackClient, [{ op: "set", key: "large", value: "x".repeat(40000) }]);
+    const clearing = startFakeStorageRun(rollbackClient);
+    expect(emitStorage(clearing.worker, { op: "clear" }, 1)).toMatchObject({ ok: true });
+    const competing = startFakeStorageRun(rollbackClient);
+    const blocked = emitStorage(competing.worker, { op: "set", key: "other", value: "y".repeat(30000) }, 1);
+    expect(blocked).toMatchObject({ ok: false, error: { code: "hpp_storage_limit_exceeded" } });
+    competing.worker.result({ items: [] });
+    await expect(competing.promise).resolves.toEqual({ items: [] });
+    clearing.worker.fail("hpp_execution_error", "clear failed");
+    await expect(clearing.promise).rejects.toMatchObject({ code: "hpp_execution_error" });
+    const restored = await readFakeStorage(rollbackClient, { op: "get", key: "large" });
+    expect(restored).toMatchObject({ ok: true });
+    expect(restored.result).toHaveLength(40000);
+    rollbackClient.dispose();
+  });
+
+  it("rolls back failed, aborted, timed-out and stale runs while preserving concurrent writes", async () => {
+    installGlobalWorker(FakeWorker);
+    const { apiRequest, calls } = createApiRequest(() => {
+      throw new Error("hg.storage must never call apiRequest");
+    });
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+      maxConcurrent: 2,
+    });
+
+    // Timeout rolls back and disables the old handler.
+    const timed = startFakeStorageRun(client, { timeoutMs: 20 });
+    expect(emitStorage(timed.worker, { op: "set", key: "tmp", value: 1 }, 1)).toMatchObject({ ok: true });
+    const staleHandler = timed.worker.onmessage;
+    await expect(timed.promise).rejects.toMatchObject({ code: "hpp_timeout" });
+    expect(timed.worker.onmessage).toBeNull();
+    expect(() => staleHandler?.({
+      data: { type: "hpp-storage-request", id: timed.worker.run.id, storageId: 2, request: { op: "set", key: "stale", value: 1 } },
+    })).not.toThrow();
+    expect(await readFakeStorage(client, { op: "get", key: "tmp" })).toMatchObject({ ok: true, result: undefined });
+    expect(await readFakeStorage(client, { op: "get", key: "stale" })).toMatchObject({ ok: true, result: undefined });
+
+    // Abort rolls back tentative writes.
+    const aborted = new AbortController();
+    const abortedRun = startFakeStorageRun(client, { signal: aborted.signal });
+    expect(emitStorage(abortedRun.worker, { op: "set", key: "aborted", value: 1 }, 1)).toMatchObject({ ok: true });
+    aborted.abort();
+    await expect(abortedRun.promise).rejects.toMatchObject({ code: "hpp_aborted" });
+    expect(await readFakeStorage(client, { op: "get", key: "aborted" })).toMatchObject({ ok: true, result: undefined });
+
+    // Wrong run ids are ignored and duplicate storageIds fail without writing.
+    const duplicate = startFakeStorageRun(client);
+    duplicate.worker.emit({
+      type: "hpp-storage-request",
+      id: duplicate.worker.run.id + 1,
+      storageId: 1,
+      request: { op: "set", key: "wrong", value: 1 },
+    });
+    expect(duplicate.worker.storageResults).toHaveLength(0);
+    expect(emitStorage(duplicate.worker, { op: "set", key: "dup", value: 1 }, 1)).toMatchObject({ ok: true });
+    expect(emitStorage(duplicate.worker, { op: "set", key: "dup:two", value: 2 }, 1)).toMatchObject({
+      ok: false,
+      error: { code: "hpp_storage_invalid_request" },
+    });
+    duplicate.worker.fail("hpp_execution_error", "boom");
+    await expect(duplicate.promise).rejects.toMatchObject({ code: "hpp_execution_error" });
+    expect(await readFakeStorage(client, { op: "get", key: "wrong" })).toMatchObject({ ok: true, result: undefined });
+    expect(await readFakeStorage(client, { op: "get", key: "dup" })).toMatchObject({ ok: true, result: undefined });
+    expect(await readFakeStorage(client, { op: "get", key: "dup:two" })).toMatchObject({ ok: true, result: undefined });
+
+    // Concurrent distinct keys: one failing run must not delete the committed other key.
+    const runA = startFakeStorageRun(client);
+    const runB = startFakeStorageRun(client);
+    expect(emitStorage(runA.worker, { op: "set", key: "a", value: 1 }, 1)).toMatchObject({ ok: true });
+    expect(emitStorage(runB.worker, { op: "set", key: "b", value: 2 }, 1)).toMatchObject({ ok: true });
+    runB.worker.result({ items: [] });
+    await expect(runB.promise).resolves.toEqual({ items: [] });
+    runA.worker.fail("hpp_execution_error", "fail A");
+    await expect(runA.promise).rejects.toMatchObject({ code: "hpp_execution_error" });
+    expect(await readFakeStorage(client, { op: "get", key: "a" })).toMatchObject({ ok: true, result: undefined });
+    expect(await readFakeStorage(client, { op: "get", key: "b" })).toMatchObject({ ok: true, result: 2 });
+
+    // Newer write to the same key survives rollback of an older failed run.
+    const runC = startFakeStorageRun(client);
+    const runD = startFakeStorageRun(client);
+    expect(emitStorage(runC.worker, { op: "set", key: "shared", value: "C" }, 1)).toMatchObject({ ok: true });
+    expect(emitStorage(runD.worker, { op: "set", key: "shared", value: "D" }, 1)).toMatchObject({ ok: true });
+    runD.worker.result({ items: [] });
+    await expect(runD.promise).resolves.toEqual({ items: [] });
+    runC.worker.fail("hpp_execution_error", "fail C");
+    await expect(runC.promise).rejects.toMatchObject({ code: "hpp_execution_error" });
+    expect(await readFakeStorage(client, { op: "get", key: "shared" })).toMatchObject({ ok: true, result: "D" });
+
+    // Two overlapping failed creates must not resurrect each other's uncommitted value.
+    const failFirst = startFakeStorageRun(client);
+    const failSecond = startFakeStorageRun(client);
+    expect(emitStorage(failFirst.worker, { op: "set", key: "ghost", value: 1 }, 1)).toMatchObject({ ok: true });
+    expect(emitStorage(failSecond.worker, { op: "set", key: "ghost", value: 2 }, 1)).toMatchObject({ ok: true });
+    failFirst.worker.fail("hpp_execution_error", "fail first");
+    await expect(failFirst.promise).rejects.toMatchObject({ code: "hpp_execution_error" });
+    failSecond.worker.fail("hpp_execution_error", "fail second");
+    await expect(failSecond.promise).rejects.toMatchObject({ code: "hpp_execution_error" });
+    expect(await readFakeStorage(client, { op: "get", key: "ghost" })).toMatchObject({ ok: true, result: undefined });
+
+    // Clearing in a failing run restores prior values and keeps concurrent additions.
+    await runFakeStorageOps(client, [{ op: "set", key: "keep", value: "old" }]);
+    const clearRun = startFakeStorageRun(client);
+    const concurrentRun = startFakeStorageRun(client);
+    expect(emitStorage(clearRun.worker, { op: "clear" }, 1)).toMatchObject({ ok: true });
+    expect(emitStorage(concurrentRun.worker, { op: "set", key: "concurrent", value: "kept" }, 1)).toMatchObject({ ok: true });
+    concurrentRun.worker.result({ items: [] });
+    await expect(concurrentRun.promise).resolves.toEqual({ items: [] });
+    clearRun.worker.fail("hpp_execution_error", "fail clear");
+    await expect(clearRun.promise).rejects.toMatchObject({ code: "hpp_execution_error" });
+    expect(await readFakeStorage(client, { op: "get", key: "keep" })).toMatchObject({ ok: true, result: "old" });
+    expect(await readFakeStorage(client, { op: "get", key: "concurrent" })).toMatchObject({ ok: true, result: "kept" });
+    expect(calls).toHaveLength(0);
+    client.dispose();
+  });
 });
 
 describe("HPP built Worker end-to-end", () => {
@@ -586,7 +1045,7 @@ describe("HPP built Worker end-to-end", () => {
     `);
     const result = await client.search(source, { query: "x" });
     expect(result).toEqual({
-      items: [{ id: "m1", title: "undefined|undefined|undefined|undefined|undefined|PluginError+codec+endpoint+html+http+log", tags: ["1"] }],
+      items: [{ id: "m1", title: "undefined|undefined|undefined|undefined|undefined|PluginError+codec+endpoint+html+http+log+settings+storage", tags: ["1"] }],
     });
     expect(calls).toHaveLength(1);
     expect(calls[0].path).toBe(PROXY_PATH);
@@ -926,5 +1385,264 @@ describe("HPP built Worker end-to-end", () => {
     await expect(client.search(source, { query: "x" })).rejects.toMatchObject({ code: "hpp_response_budget_exceeded" });
     expect(proxyCalls).toBe(3);
     client.dispose();
+  });
+
+  it("injects declared settings through the real built Worker for success, failure, and timeout without real network", async () => {
+    installGlobalWorker(BuiltWorkerHarness);
+    const calls: ApiCall[] = [];
+    let timeoutSignal: AbortSignal | undefined;
+    const apiRequest: ClientOptions["apiRequest"] = async (requestPath, options) => {
+      calls.push({ path: requestPath, options });
+      if (requestPath !== PROXY_PATH) throw new Error(`unexpected proxy path: ${requestPath}`);
+      const url = String(options.body.url);
+      if (url.includes("q=fail")) return { status: 502, headers: {}, data: {} };
+      if (url.includes("q=timeout")) {
+        timeoutSignal = (options as unknown as { signal?: AbortSignal }).signal;
+        return new Promise(() => {});
+      }
+      return { status: 200, headers: { "content-type": "application/json" }, data: { title: "通过设置命中" } };
+    };
+    const source = `export const meta = {
+  id: "demo",
+  name: "Demo",
+  version: "1.2.3",
+  protocol: 1,
+  settings: [
+    { key: "mirror", type: "text", label: "站点", default: "https://api.example.test" },
+    { key: "pageSize", type: "number", label: "数量", default: 20, min: 1, max: 50 },
+    { key: "enabled", type: "switch", label: "开关", default: true },
+    { key: "label", type: "select", label: "线路", default: "a", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] },
+  ],
+};
+export default function (hg) {
+  return {
+    search: {
+      async search(params, ctx) {
+        const mirror = hg.settings.get("mirror");
+        const pageSize = hg.settings.get("pageSize");
+        const enabled = hg.settings.get("enabled");
+        const label = hg.settings.get("label");
+        const timeoutMs = params.query === "timeout" ? 20 : 500;
+        try {
+          const res = await hg.http.fetch({
+            url: mirror + "/search?q=" + encodeURIComponent(params.query) + "&size=" + pageSize + "&on=" + enabled + "&label=" + label,
+            responseType: "json",
+            timeoutMs,
+            signal: ctx.signal,
+          });
+          return { items: [{ id: "m1", title: res.data.title + "|" + Object.keys(hg.settings.getAll()).sort().join(",") }] };
+        } catch (error) {
+          const code = String(error && error.message || error).split(":")[1] || "unknown";
+          return { items: [{ id: "fallback", title: "fallback:" + code }] };
+        }
+      },
+    },
+  };
+}`;
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+      settings: { mirror: "https://api.example.test", pageSize: 35, enabled: false, label: "b", undeclared: "ignored" },
+    });
+    try {
+      const probe = await client.probe(source);
+      expect(probe.meta.settings).toEqual([
+        { key: "mirror", type: "text", label: "站点", default: "https://api.example.test" },
+        { key: "pageSize", type: "number", label: "数量", default: 20, min: 1, max: 50 },
+        { key: "enabled", type: "switch", label: "开关", default: true },
+        { key: "label", type: "select", label: "线路", default: "a", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] },
+      ]);
+      expect(calls).toHaveLength(0);
+
+      const success = await client.search(source, { query: "space" });
+      expect(success).toEqual({ items: [{ id: "m1", title: "通过设置命中|enabled,label,mirror,pageSize" }] });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].path).toBe(PROXY_PATH);
+      expect(calls[0].options.method).toBe("POST");
+      expect(calls[0].options.body.url).toBe("https://api.example.test/search?q=space&size=35&on=false&label=b");
+      expect(Object.keys(calls[0].options.body).sort()).toEqual(["body", "headers", "method", "responseType", "url"]);
+      expect(JSON.stringify(calls[0].options.body)).not.toContain("undeclared");
+
+      const failure = await client.search(source, { query: "fail" });
+      expect(failure).toEqual({ items: [{ id: "fallback", title: "fallback:hpp_http_status_not_allowed" }] });
+      expect(calls).toHaveLength(2);
+
+      const timeout = await client.search(source, { query: "timeout" });
+      expect(timeout).toEqual({ items: [{ id: "fallback", title: "fallback:hpp_http_timeout" }] });
+      expect(calls).toHaveLength(3);
+      expect(timeoutSignal).toBeInstanceOf(AbortSignal);
+      expect(timeoutSignal?.aborted).toBe(true);
+    } finally {
+      client.dispose();
+    }
+
+    // A crafted page->Worker message still cannot inject credential keys: the runtime rejects it.
+    const worker = new BuiltWorkerHarness(WORKER_URL);
+    const messages: any[] = [];
+    worker.onmessage = (event) => {
+      messages.push(event.data);
+    };
+    worker.postMessage({ type: "runHpp", id: 1, code: source, method: "search.search", params: { query: "x" }, settings: { token: "abc" } });
+    await waitUntil(() => messages.some((message) => message.type === "hpp-result" && message.id === 1));
+    expect(messages.find((message) => message.type === "hpp-result" && message.id === 1)).toMatchObject({
+      ok: false,
+      error: { code: "hpp_invalid_settings" },
+    });
+    worker.terminate();
+  });
+
+  it("runs the compiled Worker self-write hg.storage sample across runs, TTL, failures and clear", async () => {
+    installGlobalWorker(BuiltWorkerHarness);
+    const { apiRequest, calls } = createApiRequest(() => {
+      throw new Error("hg.storage must never call apiRequest");
+    });
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+    });
+    const writer = asyncSearchPlugin(`
+      const missing = await hg.storage.get("sample:missing");
+      const before = await hg.storage.get("sample:count");
+      const next = (typeof before === "number" ? before : 0) + 1;
+      await hg.storage.set("sample:count", next, { ttlSec: 60 });
+      await hg.storage.set("sample:obj", { title: "缓存", nested: [1, true, null] });
+      await hg.storage.set("sample:zero", "gone", { ttlSec: 0 });
+      return { items: [{ id: "w", title: [typeof missing, next, Object.keys(hg.storage).sort().join(","), Object.isFrozen(hg.storage)].join("|") }] };
+    `);
+    const reader = asyncSearchPlugin(`
+      const count = await hg.storage.get("sample:count");
+      const obj = await hg.storage.get("sample:obj");
+      const zero = await hg.storage.get("sample:zero");
+      const keys = await hg.storage.keys("sample:");
+      return { items: [{ id: "r", title: [count, obj.title, obj.nested.join(","), typeof zero, keys.join(",")].join("|") }] };
+    `);
+    try {
+      const first = await client.search(writer, { query: "1" });
+      expect(first.items[0].title).toBe("undefined|1|clear,delete,get,keys,set|true");
+      const second = await client.search(writer, { query: "2" });
+      expect(second.items[0].title).toBe("undefined|2|clear,delete,get,keys,set|true");
+      const read = await client.search(reader, { query: "1" });
+      expect(read.items[0].title).toBe("2|缓存|1,true,|undefined|sample:count,sample:obj");
+
+      const failing = asyncSearchPlugin(`
+        await hg.storage.set("sample:rollback", { hidden: true });
+        throw new Error("boom");
+      `);
+      await expect(client.search(failing, { query: "x" })).rejects.toMatchObject({ code: "hpp_execution_error" });
+      const afterFailure = await client.search(asyncSearchPlugin(`
+        const value = await hg.storage.get("sample:rollback");
+        return { items: [{ id: "f", title: typeof value }] };
+      `), { query: "x" });
+      expect(afterFailure.items[0].title).toBe("undefined");
+
+      const mutate = asyncSearchPlugin(`
+        await hg.storage.delete("sample:count");
+        const afterDelete = await hg.storage.keys("sample:");
+        await hg.storage.set("sample:ttl", "soon", { ttlSec: 0.02 });
+        return { items: [{ id: "m", title: afterDelete.join(",") }] };
+      `);
+      expect((await client.search(mutate, { query: "x" })).items[0].title).toBe("sample:obj");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const afterTtl = await client.search(asyncSearchPlugin(`
+        const value = await hg.storage.get("sample:ttl");
+        return { items: [{ id: "t", title: typeof value }] };
+      `), { query: "x" });
+      expect(afterTtl.items[0].title).toBe("undefined");
+
+      await client.search(asyncSearchPlugin(`
+        await hg.storage.clear();
+        return { items: [] };
+      `), { query: "x" });
+      const afterClear = await client.search(asyncSearchPlugin(`
+        const keys = await hg.storage.keys();
+        return { items: [{ id: "c", title: "count:" + keys.length }] };
+      `), { query: "x" });
+      expect(afterClear.items[0].title).toBe("count:0");
+      expect(calls).toHaveLength(0);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("preserves concurrent compiled Worker storage writes and enforces runtime credential/size validation", async () => {
+    installGlobalWorker(BuiltWorkerHarness);
+    const { apiRequest, calls } = createApiRequest(() => {
+      throw new Error("hg.storage must never call apiRequest");
+    });
+    const client = createHppClient({
+      workerUrl: WORKER_URL,
+      pluginId: PLUGIN_ID,
+      apiRequest,
+      allowedApiHost: API_HOST,
+      maxConcurrent: 2,
+    });
+    const concurrent = asyncSearchPlugin(`
+      const key = "sample:" + params.query;
+      const before = await hg.storage.get(key);
+      const value = String(params.query) + ":" + typeof before;
+      await hg.storage.set(key, value);
+      return { items: [{ id: params.query, title: String(await hg.storage.get(key)) }] };
+    `);
+    try {
+      const results = await Promise.all([
+        client.search(concurrent, { query: "a" }),
+        client.search(concurrent, { query: "b" }),
+      ]);
+      expect(results[0].items[0].title).toBe("a:undefined");
+      expect(results[1].items[0].title).toBe("b:undefined");
+      const keys = await client.search(asyncSearchPlugin(`
+        const all = await hg.storage.keys("sample:");
+        return { items: [{ id: "k", title: all.join(",") }] };
+      `), { query: "x" });
+      expect(keys.items[0].title).toBe("sample:a,sample:b");
+
+      const invalid = await client.search(asyncSearchPlugin(`
+        try {
+          await hg.storage.set("token", "x");
+          return { items: [{ id: "bad", title: "accepted" }] };
+        } catch (error) {
+          return { items: [{ id: "err", title: String(error && error.message || error) }] };
+        }
+      `), { query: "x" });
+      expect(invalid.items[0].title).toContain("hpp_storage_credentials_not_allowed");
+
+      const oversized = await client.search(asyncSearchPlugin(`
+        try {
+          await hg.storage.set("big", "x".repeat(66000));
+          return { items: [{ id: "bad", title: "accepted" }] };
+        } catch (error) {
+          return { items: [{ id: "err", title: String(error && error.message || error) }] };
+        }
+      `), { query: "x" });
+      expect(oversized.items[0].title).toContain("hpp_storage_too_large");
+      expect(calls).toHaveLength(0);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("keeps the compiled Worker compatible with legacy runHpp messages that omit storage", async () => {
+    installGlobalWorker(BuiltWorkerHarness);
+    const worker = new BuiltWorkerHarness(WORKER_URL);
+    const messages: any[] = [];
+    worker.onmessage = (event) => {
+      messages.push(event.data);
+    };
+    const source = asyncSearchPlugin(`
+      return { items: [{ id: "legacy", title: typeof hg.storage + "|" + Object.keys(hg).sort().join("+") }] };
+    `);
+    worker.postMessage({ type: "runHpp", id: 41, code: source, method: "search.search", params: { query: "x" } });
+    await waitUntil(() => messages.some((message) => message.type === "hpp-result" && message.id === 41));
+    expect(messages.find((message) => message.type === "hpp-result" && message.id === 41)).toMatchObject({
+      ok: true,
+      result: {
+        items: [{ id: "legacy", title: "undefined|PluginError+codec+endpoint+html+http+log+settings" }],
+      },
+    });
+    worker.terminate();
   });
 });

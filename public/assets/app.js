@@ -1,3 +1,4 @@
+import {observePlayback,resetPlaybackBaseline} from './playback-baseline.js';
 import {enhancePlayer} from './player.js';
 import {mountEpg} from './epg.js';
 import {createRemote} from "./remote.js";
@@ -344,6 +345,7 @@ function loadHppCenterModule() {
 }
 
 function clearAuth() {
+  resetPlaybackBaseline();
   resetSourceMemory();
   if (stepHistory) stepHistory.reset();
   remoteControl?.dispose(); remoteControl=null; startReminders(null);
@@ -1089,7 +1091,7 @@ function createHppVodPlayer(root, h) {
   let leaseId = null;
   let pluginId = '';
   let flushProgress = null;
-  let cancelBufferWatch = null;
+  let cancelBufferWatch = null, endHppMeasurement=null;
   const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
 
   function cleanLabel(value, max = 100) {
@@ -1112,6 +1114,7 @@ function createHppVodPlayer(root, h) {
   }
 
   function clearMedia() {
+    endHppMeasurement?.();endHppMeasurement=null;
     cancelBufferWatch?.();
     cancelBufferWatch = null;
     const flush = flushProgress;
@@ -1163,6 +1166,7 @@ function createHppVodPlayer(root, h) {
       'aria-label': 'HPP 受控播放器',
     });
     video = element;
+    if(typeof observePlayback==='function')endHppMeasurement=observePlayback(element,'hpp');
 
     let endedHandled = false;
     let timer = null;
@@ -1547,6 +1551,7 @@ function isObjectLike(value) {
 
 function createPlaybackController(options) {
   const video = options.video;
+  const endLiveMeasurement=typeof observePlayback==='function'?observePlayback(video,'live'):null;
   const elements = options.elements;
   const getSourceName = typeof options.getSourceName === 'function' ? options.getSourceName : () => '';
   const onActiveChannel = typeof options.onActiveChannel === 'function' ? options.onActiveChannel : null;
@@ -2320,6 +2325,7 @@ function createPlaybackController(options) {
 
   function dispose() {
     if (disposed) return;
+    endLiveMeasurement?.();
     disposed = true;
     gen += 1;
     attempt += 1;

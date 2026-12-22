@@ -1,3 +1,4 @@
+import {readOptions,renderOptions} from './hpp-options.js';
 /*
  * MyTV HPP plugin center UI.
  *
@@ -806,12 +807,20 @@ export function mountHppAdmin(root, options = {}) {
     '请先预览并勾选确认；提交时只会发送插件代码、主机声明和确认标记。');
   const aliasInput=h('input',{type:'text',maxlength:'160',id:'hpp-install-name',
     'data-hpp-field':'display-name',placeholder:'留空沿用插件原名',autocomplete:'off'});
+  const rating=h('select',{'data-hpp-field':'review-rating',id:'hpp-review-rating'},
+    h('option',{value:''},'未分级 · 待审核'),h('option',{value:'general'},'已复核为普通内容'),
+    h('option',{value:'mixed'},'混合内容 · 不启用'),h('option',{value:'adult'},'成人内容 · 不启用'));
+  const reviewPanel=h('div',{class:'hpp-upgrade-diff',hidden:true},
+    h('label',{for:'hpp-review-rating'},'MyTV 本地分级（本版本）'),rating,
+    h('p',{},'请核查内容和使用授权。保存订阅可留待复核，未审核不能安装。仅生成运行副本，保留上游原文。'));
+  rating.addEventListener('change',()=>{confirmInput.checked=false;updateInstallControls()});
   const installForm = h('form', {
     class: 'hpp-install-form',
     'data-hpp-action': 'install-form',
     novalidate: true,
     autocomplete: 'off',
   },
+  reviewPanel,
   h('div',{class:'field'},h('label',{for:'hpp-install-name'},'MyTV 显示名称（可选）'),aliasInput),
   h('div', { class: 'form-grid-2 hpp-host-grid' },
     h('div', { class: 'field' },
@@ -840,6 +849,32 @@ export function mountHppAdmin(root, options = {}) {
     'data-hpp-action': 'admin-refresh',
   }, '刷新列表');
 
+  const labOutput=h('div',{role:'status','data-hpp-role':'lab-output'});
+  let labRun=null;
+  const labButton=h('button',{type:'button',class:'btn btn-soft btn-sm','data-hpp-action':'host-lab'},'运行本机自检');
+  labButton.addEventListener('click',async()=>{
+    if(labRun){labRun.abort();return;}
+    const run=labRun=new AbortController();
+    labButton.textContent='停止自检';
+    labOutput.replaceChildren();
+    const rows=new Map();
+    let stage='加载自检模块';
+    try{
+      const {runHostLab}=await import('./hpp-lab.js');
+      await runHostLab(run.signal,(label,result)=>{
+        if(!alive()||run.signal.aborted)return;
+        stage=label;
+        if(!rows.has(label)){const row=h('p',{class:'field-hint'});rows.set(label,row);labOutput.append(row);}
+        rows.get(label).textContent=label+' · '+result;
+      });
+      if(alive()&&!run.signal.aborted)labOutput.append(h('p',{},'本机自检通过。未访问真实上游或播放视频。'));
+    }catch{
+      if(alive()&&!run.signal.aborted)labOutput.append(h('p',{class:'form-error'},stage+'失败，请检查浏览器是否支持 Worker 和 WASM。'));
+    }finally{
+      if(alive()&&run.signal.aborted)labOutput.replaceChildren(h('p',{},'已停止自检。'));
+      labRun=null;labButton.textContent='运行本机自检';
+    }
+  });
   const container = h('div', { class: 'hpp-center hpp-admin' },
     h('div', { class: 'card-head hpp-card-head' },
       h('div', {},
@@ -855,7 +890,9 @@ export function mountHppAdmin(root, options = {}) {
       h('div', { class: 'hpp-list-head' },
         h('h4', { class: 'hpp-subtitle' }, '已安装插件'),
         refreshBtn),
-      listError, configMount, listEl));
+      listError, configMount, listEl),
+    h('details',{class:'hpp-safe-details'},h('summary',{},'兼容性实验室 · 本机自检'),
+      h('p',{class:'field-hint'},'仅运行 MyTV 自带的模拟样本，检查当前浏览器的宿主能力，不执行已安装插件。'),labButton,labOutput));
 
   root.replaceChildren(container);
 
@@ -870,8 +907,10 @@ export function mountHppAdmin(root, options = {}) {
     if (!previewState.meta.found) return '未找到可静态识别的 meta 声明。';
     if (previewState.meta.missing.length) return 'meta 缺少完整声明：' + previewState.meta.missing.join('、') + '。';
     if (previewState.meta.meta.mature === true) return '静态 meta 标记为成人协议，不能在此安装。';
-    if (previewState.meta.meta.mature !== false) return '仅支持静态声明 mature: false 的普通插件。';
-    if(previewState.compatibility?.admitted===false)return previewState.compatibility.reason;
+    const reviewing=previewState.compatibility?.reviewRequired===true&&previewState.meta.meta.mature===undefined;
+    if(reviewing&&rating.value!=='general')return '需要管理员逐项复核为普通内容后再次确认。';
+    if (!reviewing && previewState.meta.meta.mature !== false) return '仅支持静态声明 mature: false 的普通插件。';
+    if(!reviewing&&previewState.compatibility?.admitted===false)return previewState.compatibility.reason;
     const old=previewState.previous;
     if(old){
       if(old.enabled)return '更新前请先停用插件，然后重新预览。';
@@ -894,7 +933,9 @@ export function mountHppAdmin(root, options = {}) {
     urlInput.disabled = installBusy;
     apiHostInput.disabled = installBusy||upgrade;
     mediaHostInput.disabled = installBusy||upgrade;
-    confirmInput.disabled = installBusy;
+    rating.disabled=installBusy;
+    reviewPanel.hidden=!previewState?.compatibility?.reviewRequired;
+    confirmInput.disabled = installBusy || (!reviewPanel.hidden && rating.value!=='general');
     installHint.textContent = installBusy
       ? '正在保存并刷新插件列表…'
       : (installBlockReason() || (upgrade?'确认替换后需手动重新启用。':'确认无误后安装，默认停用。'));
@@ -1635,6 +1676,7 @@ export function mountHppAdmin(root, options = {}) {
 
       const metaParts = [];
       if (plugin.pluginId) metaParts.push('插件 ID：' + textValue(plugin.pluginId, 120));
+      if(plugin.reviewedRating==='general')metaParts.push('管理员已复核为普通内容');
       if (plugin.version) metaParts.push('版本：' + textValue(plugin.version, 80));
       if (originalName && textValue(originalName, 120) !== name) {
         metaParts.push('原始名称：' + textValue(originalName, 120));
@@ -1683,6 +1725,7 @@ export function mountHppAdmin(root, options = {}) {
         mediaHost: typeof plugin.mediaHost === 'string' ? plugin.mediaHost : '',
         originalName: typeof plugin.originalName === 'string' ? plugin.originalName : '',
         revision: normalizeRevision(plugin.revision),
+        reviewedRating: plugin.reviewedRating,
       })).filter((plugin) => plugin.id);
       renderAdminList();
       return true;
@@ -1780,7 +1823,7 @@ export function mountHppAdmin(root, options = {}) {
       return;
     }
     const seq = ++previewSeq;
-    confirmInput.checked=false;
+    confirmInput.checked=false;rating.value='';
     aliasInput.value=apiHostInput.value=mediaHostInput.value='';
     previewBusy = true;
     previewState = null;
@@ -1803,7 +1846,7 @@ export function mountHppAdmin(root, options = {}) {
       }
       const meta = readStaticMeta(code);
       const compatibility=data.compatibility;
-      if(compatibility?.admitted&&compatibility.meta){
+      if((compatibility?.admitted||compatibility?.reviewRequired)&&compatibility.meta){
         meta.meta={...meta.meta,...compatibility.meta};
         meta.found=true;
         meta.missing=[];
@@ -1813,7 +1856,7 @@ export function mountHppAdmin(root, options = {}) {
         throw new Error('插件文件与订阅声明的 ID 或版本不一致，请先刷新订阅。');
       }
       let previous=null;
-      if(compatibility?.admitted){
+      if(compatibility?.admitted||compatibility?.reviewRequired){
         const existing=plugins.find(p=>p.pluginId===meta.meta.id);
         if(existing){
           const detail=await apiRequest('/api/admin/hpp/'+encodeURIComponent(existing.id));
@@ -1893,6 +1936,8 @@ export function mountHppAdmin(root, options = {}) {
       confirmedGeneral: true,
     };
     const previous=previewState.previous;
+    const review=previewState.compatibility?.reviewRequired?{reviewedRating:rating.value}:{};
+    Object.assign(body,review);
     if(!previous && aliasInput.value?.trim())body.displayName=aliasInput.value.trim();
     const installedLabel = aliasInput.value?.trim() || (previewState.meta.meta && textValue(previewState.meta.meta.name, 120)) || 'HPP 插件';
     installBusy = true;
@@ -1901,7 +1946,7 @@ export function mountHppAdmin(root, options = {}) {
     try {
       if(previous){
         await apiRequest('/api/admin/hpp/'+encodeURIComponent(previous.id)+'/upgrade',
-          {method:'POST',body:{revision:previous.revision,code:body.code,confirmedGeneral:true}});
+          {method:'POST',body:{revision:previous.revision,code:body.code,confirmedGeneral:true,...review}});
       }else await apiRequest('/api/admin/hpp', { method: 'POST', body });
       if (!alive()) return;
       previewSeq += 1;
@@ -1947,6 +1992,7 @@ export function mountHppAdmin(root, options = {}) {
   return () => {
     if (disposed) return;
     disposed = true;
+    labRun?.abort();
     previewSeq += 1;
     listSeq += 1;
     configSeq += 1;
@@ -2392,6 +2438,7 @@ export async function searchHppSource(source, options = {}) {
       pluginId: installId,
       apiRequest,
       allowedApiHost: currentPlugin.apiHost,
+      settings:readOptions(settings.uid,currentPlugin),
     });
     const runOptions = hppRequestOptions(signal);
     let probe = null;
@@ -3622,6 +3669,7 @@ export function mountHppCatalog(root, options = {}) {
         pluginId: plugin.id,
         apiRequest,
         allowedApiHost: plugin.apiHost,
+        ...(bridge?.uid?{settings:readOptions(bridge.uid,plugin)}:{}),
       });
       if (!currentSelection(seq)) {
         terminateAny(created);
@@ -3642,7 +3690,16 @@ export function mountHppCatalog(root, options = {}) {
           const content = renderSavedMeta(probe);
           probeBox.replaceChildren();
           if (content) probeBox.append(content);
-          probeBox.hidden = !content;
+          const panel=renderOptions({h,uid:bridge?.uid,plugin,settings:probe?.meta?.settings,
+            onApply:async()=>{
+              if(!currentSelection(seq)||bridge?.active===false)return;
+              notifySessionReset();
+              bridge?.invalidateResults?.();
+              if(bridge?.choose)await bridge.choose(plugin.id);
+              else await selectPlugin(plugin);
+            }});
+          if(panel)probeBox.append(panel);
+          probeBox.hidden = !content&&!panel;
         } catch (error) {
           if (currentSelection(seq)) {
             pluginProbe = null;
