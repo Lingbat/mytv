@@ -253,9 +253,33 @@ export function createStepHistory(options = {}) {
     return entry;
   }
 
+  function checkpointCurrent(expectedHref) {
+    if (destroyed || restoreRunning) return false;
+    const current = entries[index];
+    if (!current) return false;
+    if (expectedHref !== undefined && current.href !== expectedHref) return false;
+    let snapshot;
+    try {
+      snapshot = cloneSnapshot(capture());
+    } catch {
+      return false;
+    }
+    if (snapshot && typeof snapshot === 'object' && typeof snapshot.href === 'string' &&
+        snapshot.href !== current.href) {
+      return false;
+    }
+    current.snapshot = snapshot;
+    if (snapshot === null || snapshot === undefined) snapshots.delete(current.id);
+    else snapshots.set(current.id, snapshot);
+    return true;
+  }
+
   function scheduleRestore(snapshot) {
+    // A newer history traversal supersedes earlier work immediately. The
+    // restore callback owns async cancellation, so starting it at once lets
+    // VOD/HPP invalidate stale requests before they can render or autoplay.
+    restoreQueue.length = 0;
     restoreQueue.push(snapshot);
-    if (restoreRunning) return;
     restoreRunning = true;
     const runId = ++restoreRunId;
     Promise.resolve().then(async () => {
@@ -264,7 +288,7 @@ export function createStepHistory(options = {}) {
         try {
           await restore(next);
         } catch (error) {
-          lastRestoreError = error;
+          if (runId === restoreRunId) lastRestoreError = error;
         }
       }
       if (runId === restoreRunId) restoreRunning = false;
@@ -282,6 +306,14 @@ export function createStepHistory(options = {}) {
     const token = markerToken(hist ? hist.state : null);
     const targetIndex = token ? entries.findIndex(entry => entry.id === token) : -1;
     if (token && targetIndex >= 0 && snapshots.has(token)) {
+      const current = entries[index];
+      const target = entries[targetIndex];
+      // Native back/forward has already changed location here. Only refresh
+      // the departing entry when the traversal stays on the same document
+      // step, otherwise capture() sees the target URL and would cross-write.
+      if (current && target && targetIndex !== index && current.href === target.href) {
+        checkpointCurrent(target.href);
+      }
       let overlayHandled = false;
       try {
         overlayHandled = Boolean(backOverlay());
@@ -376,6 +408,9 @@ export function createStepHistory(options = {}) {
 
   function back(commandOptions = {}) {
     if (destroyed) return false;
+    // Programmatic/keyboard/remote back runs while the current document is
+    // still intact, so this captures progress, scroll and typed input first.
+    checkpointCurrent(currentUrl());
     let overlayHandled = false;
     try {
       overlayHandled = Boolean(backOverlay());
@@ -424,8 +459,15 @@ export function createStepHistory(options = {}) {
     if (typeof win.removeEventListener === 'function') {
       win.removeEventListener('popstate', handlePopState);
       win.removeEventListener('pageshow', onPageShow);
+      win.removeEventListener('pagehide', onPageHide);
       win.removeEventListener('mytv:remote', onRemoteEvent);
+      win.removeEventListener('keydown', onKeyDown);
     }
+  }
+
+  function onPageHide() {
+    if (destroyed) return;
+    checkpointCurrent(currentUrl());
   }
 
   function onPageShow(event) {
@@ -449,11 +491,21 @@ export function createStepHistory(options = {}) {
     back({samePage: true});
   }
 
+  function onKeyDown(event) {
+    if (destroyed || !event) return;
+    if (event.key !== 'BrowserBack' && event.key !== 'GoBack') return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (privacyBlocked(doc)) return;
+    if (back() && typeof event.preventDefault === 'function') event.preventDefault();
+  }
+
   installBaseline(captureNow());
   if (typeof win.addEventListener === 'function') {
     win.addEventListener('popstate', handlePopState);
     win.addEventListener('pageshow', onPageShow);
+    win.addEventListener('pagehide', onPageHide);
     win.addEventListener('mytv:remote', onRemoteEvent);
+    win.addEventListener('keydown', onKeyDown);
   }
 
   return {

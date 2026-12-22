@@ -3,6 +3,24 @@
 const bytes = obj => new TextEncoder().encode(JSON.stringify(obj)).length;
 const keyOf = ({kind,id}) => kind + '/' + id;
 const isVodKind = kind => typeof kind === 'string' && kind.toLowerCase().startsWith('vod');
+// Unified film-library records that only reference general HPP plugins cannot
+// contain restricted VOD data. Keep them across a public-source policy reset;
+// mixed records (any VOD/source/option reference) keep the existing fail-closed
+// quarantine path in sync.js.
+const isHppRef = ref => Boolean(ref) && typeof ref === 'object' && !Array.isArray(ref) &&
+  ref.sourceType === 'hpp' && typeof ref.sourceId === 'string' &&
+  !Object.prototype.hasOwnProperty.call(ref, 'playId') &&
+  !Object.prototype.hasOwnProperty.call(ref, 'options');
+const isHppOnlyLibraryValue = value => {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || value.schema !== 2) return false;
+  if (Object.prototype.hasOwnProperty.call(value, 'playId') ||
+      Object.prototype.hasOwnProperty.call(value, 'sourceId') ||
+      Object.prototype.hasOwnProperty.call(value, 'options')) return false;
+  if (value.source !== undefined && !isHppRef(value.source)) return false;
+  if (value.lastSource !== undefined && !isHppRef(value.lastSource)) return false;
+  const sources = value.sources;
+  return Array.isArray(sources) && sources.length > 0 && sources.every(isHppRef);
+};
 const valid = ({kind,id,value,stamp,quarantined}) =>
   typeof kind === 'string' && /^[A-Za-z][\w-]{0,31}$/.test(kind) &&
   typeof id === 'string' && id.length > 0 && id.length <= 512 && !id.includes('\0') &&
@@ -100,7 +118,10 @@ export async function openSync(api, userId, onAccountChanged) {
       const key = localStorage.key(i);
       if (!key?.startsWith(prefix)) continue;
       const kind = key.slice(prefix.length).split('/')[0];
-      if (isVodKind(kind)) { hadLocalVod = true; break; }
+      if (!isVodKind(kind)) continue;
+      let entry = null;
+      try { entry = JSON.parse(localStorage.getItem(key)); } catch {}
+      if (!entry || !isHppOnlyLibraryValue(entry.value)) { hadLocalVod = true; break; }
     }
   } catch {}
   if (lastPolicy === null && hadLocalVod) {
@@ -118,6 +139,7 @@ export async function openSync(api, userId, onAccountChanged) {
     const cleared = new Set();
     for (const [key, entry] of [...records]) {
       if (!isVodKind(entry.kind)) continue;
+      if (isHppOnlyLibraryValue(entry.value)) continue;
       if (entry.dirty) {
         if (!entry.quarantined) {
           const isolated = {...entry, quarantined: true};
@@ -138,7 +160,10 @@ export async function openSync(api, userId, onAccountChanged) {
         if (!key?.startsWith(prefix)) continue;
         const suffix = key.slice(prefix.length);
         const kind = suffix.split('/')[0];
-        if (isVodKind(kind) && !records.has(suffix)) orphaned.push(key);
+        if (!isVodKind(kind) || records.has(suffix)) continue;
+        let raw = null;
+        try { raw = JSON.parse(localStorage.getItem(key)); } catch {}
+        if (!raw || !isHppOnlyLibraryValue(raw.value)) orphaned.push(key);
       }
       for (const key of orphaned) localStorage.removeItem(key);
     } catch {}

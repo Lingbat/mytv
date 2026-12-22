@@ -666,7 +666,9 @@ function renderRoute(options = {}) {
     const picker = main.querySelector('.vod-source-picker');
     if (picker) (main.querySelector('.vtabs') || picker).after(hppPlayerRoot, hppRoot);
     else main.append(hppRoot, hppPlayerRoot);
-    const hppPlayer = createHppVodPlayer(hppPlayerRoot, h);
+    const hppPlayer = createHppVodPlayer(hppPlayerRoot, h, {
+      onProgress: (context, progress) => catalog.library?.recordPlayback?.(context, progress),
+    });
     const privateZone = main.querySelector('.vprivate');
     const hideHpp = () => {
       hppRoot.hidden = !catalog.active || Boolean(privateZone && !privateZone.hidden);
@@ -692,6 +694,8 @@ function renderRoute(options = {}) {
         catalog,
         h,
         apiRequest,
+        library: catalog.library,
+        sync: accountSync,
         onSessionReset: () => hppPlayer.destroy(),
         onPlay: (selected, context) => hppPlayer.play(selected, context),
       });
@@ -1076,12 +1080,15 @@ function hppPlaybackHeaders(stream) {
 }
 
 function createHppVodPlayer(root, h) {
+  const options = arguments[2] || {};
   let generation = 0;
   let requestController = null;
   let hls = null;
   let video = null;
   let leaseId = null;
   let pluginId = '';
+  let flushProgress = null;
+  const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
 
   function cleanLabel(value, max = 100) {
     if (value === null || value === undefined) return '';
@@ -1103,6 +1110,11 @@ function createHppVodPlayer(root, h) {
   }
 
   function clearMedia() {
+    const flush = flushProgress;
+    flushProgress = null;
+    if (typeof flush === 'function') {
+      try { flush(); } catch { /* ignore progress persistence failure */ }
+    }
     const instance = hls;
     hls = null;
     if (instance) {
@@ -1147,6 +1159,53 @@ function createHppVodPlayer(root, h) {
       'aria-label': 'HPP 受控播放器',
     });
     video = element;
+
+    let lastProgressAt = 0;
+    let lastProgressTime = -1;
+    let lastProgressEnded = false;
+    const reportProgress = (completed = false, force = false) => {
+      if (typeof onProgress !== 'function' || !context) return;
+      const duration = Number(element.duration);
+      const current = Number(element.currentTime);
+      if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(current) || current < 0) return;
+      const ended = Boolean(completed || element.ended);
+      if (!ended && current < 0.5) return;
+      const now = Date.now();
+      if (!force && !ended && now - lastProgressAt < 10000) return;
+      if (!force && current === lastProgressTime && ended === lastProgressEnded) return;
+      lastProgressAt = now;
+      lastProgressTime = current;
+      lastProgressEnded = ended;
+      try {
+        onProgress(context, {
+          time: ended ? duration : current,
+          duration,
+          completed: ended,
+          at: now,
+        });
+      } catch { /* playback must continue when persistence is unavailable */ }
+    };
+    flushProgress = () => { reportProgress(Boolean(element.ended), true); };
+    if (typeof element.addEventListener === 'function') {
+      element.addEventListener('loadedmetadata', () => {
+        if (token !== generation) return;
+        const resume = Number(context && context.resumeTime);
+        const duration = Number(element.duration);
+        if (Number.isFinite(resume) && resume > 0 && Number.isFinite(duration) &&
+            duration > 0 && resume < duration - 5) {
+          try { element.currentTime = resume; } catch { /* browser may reject seek */ }
+        }
+      });
+      element.addEventListener('timeupdate', () => {
+        if (token === generation) reportProgress(false, false);
+      });
+      element.addEventListener('pause', () => {
+        if (token === generation) reportProgress(false, true);
+      });
+      element.addEventListener('ended', () => {
+        if (token === generation) reportProgress(true, true);
+      });
+    }
 
     const tryPlay = () => {
       try {
@@ -2471,11 +2530,6 @@ function renderLivePage(initialSnapshot = null) {
     activateChannel(channels[index]);
   }
   window.addEventListener('keydown', e => {
-    if ((e.key === 'BrowserBack' || e.key === 'GoBack') && !e.defaultPrevented &&
-        !e.altKey && !e.ctrlKey && !e.metaKey) {
-      if (stepHistory && stepHistory.back()) e.preventDefault();
-      return;
-    }
     if (!catalogLoaded || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey ||
         document.querySelector('dialog[open]') || e.target?.isContentEditable ||
         /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return;
@@ -2912,13 +2966,7 @@ function renderLivePage(initialSnapshot = null) {
   window.addEventListener('pagehide', (event) => {
     if (!event.persisted) {closeAllViews(); playback.dispose();}
   }, { signal });
-  window.addEventListener('pageshow', (event) => {
-    if (!event.persisted || disposed) return;
-    const active = playback.getChannel();
-    if (!active) return;
-    playback.reset();
-    activateChannel(active, {fromHistory: true});
-  }, { signal });
+
 
   /* ----------------------------- 列表 / 分组渲染 ----------------------------- */
 

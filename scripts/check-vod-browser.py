@@ -119,7 +119,11 @@ with sync_playwright() as engine:
         page.locator(".vsearch input").fill("测试")
         page.locator(".vsearch button").click()
         page.get_by_text("查看详情", exact=True).first.click()
-        page.get_by_text("四秒测试片段", exact=False).first.click()
+        page.locator('[data-hpp-action="favorite"]').click()
+        assert page.locator('[data-hpp-action="favorite"]').get_attribute("aria-pressed")=="true"
+        page.locator('[data-hpp-action="follow"]').click()
+        assert page.locator('[data-hpp-action="follow"]').get_attribute("aria-pressed")=="true"
+        page.locator('[data-hpp-action="episode"]').first.click()
 
         page.wait_for_function("""() => {
           const video=document.querySelector('#hpp-vod-player video');
@@ -146,6 +150,11 @@ with sync_playwright() as engine:
         page.get_by_role("button", name="普通测试", exact=True).click()
         assert page.locator("#hpp-vod-panel").is_hidden()
         assert page.locator(".vsearch input").input_value() == ""
+        page.get_by_role("button", name="全部片源", exact=True).click()
+        page.locator(".vtabs").get_by_text("收藏",exact=True).click()
+        page.locator(".vbody .vcard").first.click()
+        page.locator('[data-hpp-action="favorite"][aria-pressed=true]').wait_for()
+        print("PASS library favorite, tracking and reopening plugin")
         page.set_viewport_size({"width": 390, "height": 844})
         picker.click()
         item.click()

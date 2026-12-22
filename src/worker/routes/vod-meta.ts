@@ -5,13 +5,15 @@ import {
   TmdbUnavailableError,
   tmdbEnabled,
   tmdbLookup,
+  tmdbText,
   type TmdbDeps,
 } from "../lib/tmdb";
 import { resolveTmdbCredentials } from "../lib/integrations";
 import { one } from "./vod";
 
-// Provider ids only (e.g. iq-123). Never accept a client supplied title,
-// year, type or TMDB id: the lookup input comes from the provider detail.
+// Provider path accepts only a provider id (e.g. iq-123) and resolves the
+// title/year/type from provider detail. The separate HPP path accepts a
+// validated title/year/type from authenticated general-plugin details.
 const FILM_ID = /^[a-z]{2}-\d{1,10}$/;
 
 // Same-origin image proxy for TMDB artwork. Browsers in some networks cannot
@@ -19,6 +21,7 @@ const FILM_ID = /^[a-z]{2}-\d{1,10}$/;
 // session credentials. Only whitelisted sizes and plain TMDB filenames are
 // accepted, so a request can never become an arbitrary URL/SSRF fetch.
 const IMAGE_PATH = "/api/vod/image";
+const HPP_META_PATH = "/api/vod/meta/hpp";
 const IMAGE_SIZES = new Set(["w185", "w300", "w500", "w780", "w1280"]);
 // Optional single leading slash + a filename with no path separators and no
 // empty/".." segments. The extension is the only dot that may start a segment.
@@ -123,6 +126,27 @@ export async function proxyTmdbImage(
   return new Response(body, { status: 200, headers });
 }
 
+function hppMetaQuery(request: Request): { title: string; year: string; type: string } {
+  const params = new URL(request.url).searchParams;
+  const allowed = new Set(["title", "year", "type"]);
+  const seen = new Set<string>();
+  for (const [key, value] of params) {
+    if (!allowed.has(key) || seen.has(key)) {
+      throw new HttpError(400, "bad_hpp_meta", "影片资料参数无效");
+    }
+    seen.add(key);
+    if (/[\u0000-\u001f\u007f]/.test(value) || value.length > 120) {
+      throw new HttpError(400, "bad_hpp_meta", "影片资料参数无效");
+    }
+  }
+  const title = tmdbText(params.get("title") ?? "", 100);
+  if (!title) throw new HttpError(400, "bad_hpp_meta", "影片资料参数无效");
+  const year = params.get("year") ?? "";
+  if (year && !/^\d{4}$/.test(year)) throw new HttpError(400, "bad_hpp_meta", "影片资料参数无效");
+  const type = tmdbText(params.get("type") ?? "", 40);
+  return { title, year, type };
+}
+
 /**
  * GET /api/vod/meta?id=<provider film id>
  *
@@ -144,6 +168,24 @@ export async function vodMetaRoutes(
   path: string,
   deps: TmdbDeps = {},
 ): Promise<Response | null> {
+  if (path === HPP_META_PATH) {
+    requireMethod(request, ["GET"]);
+    await requireAuth(request, env);
+    const query = hppMetaQuery(request);
+    const tmdb = await resolveTmdbCredentials(env);
+    if (!tmdbEnabled(tmdb)) return json({ enabled: false, matched: false });
+    let meta;
+    try {
+      meta = await tmdbLookup({ name: query.title, year: query.year, type: query.type }, tmdb, deps);
+    } catch (error) {
+      if (error instanceof TmdbUnavailableError) {
+        throw new HttpError(502, "tmdb_unavailable", "TMDB 资料暂时不可用，请稍后重试");
+      }
+      throw error;
+    }
+    if (!meta) return json({ enabled: true, matched: false });
+    return json({ enabled: true, matched: true, meta });
+  }
   if (path === IMAGE_PATH) {
     requireMethod(request, ["GET"]);
     await requireAuth(request, env);

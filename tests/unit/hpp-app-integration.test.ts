@@ -413,4 +413,78 @@ describe("HPP app.js 接线与同源播放契约", () => {
     }
     expect(swSource).toContain("SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r3'");
   });
+
+  it("HPP 播放器恢复续播时间并把进度回调交给 app 片库接线", async () => {
+    const block = between(
+      appSource,
+      "const HPP_MEDIA_HEADER_ALLOWLIST = new Set([",
+      "function createPlaybackController(options) {",
+    );
+    const apiRequest: any = vi.fn(async () => ({
+      url: "/p/progress-token",
+      leaseId: "lease-progress",
+      kind: "progressive",
+      expiresAt: Date.now() + 60_000,
+    }));
+    const context: any = {
+      window: { location: { origin: "https://mytv.test" } },
+      URL,
+      AbortController,
+      apiRequest,
+      sendStopKeepalive: vi.fn(),
+    };
+    runInNewContext(`${block}\nthis.__createHppVodPlayer = createHppVodPlayer;`, context, {
+      filename: "app-hpp-progress.js",
+    });
+    function eventH(tag: string, attrs: Record<string, unknown> | null, ...children: unknown[]) {
+      const node: any = fakeH(tag, attrs, ...children);
+      if (tag === "video") {
+        node.listeners = {};
+        node.duration = 0;
+        node.currentTime = 0;
+        node.ended = false;
+        node.addEventListener = (type: string, fn: () => void) => {
+          (node.listeners[type] ||= []).push(fn);
+        };
+      }
+      return node;
+    }
+    const root = fakeElement("section");
+    const onProgress = vi.fn();
+    const player = context.__createHppVodPlayer(root, eventH, { onProgress });
+    const work = { workId: "tmdb:movie:55", name: "收藏影片" };
+    const source = { sourceType: "hpp", sourceId: "install", itemId: "m1" };
+    await player.play({
+      format: "progressive",
+      url: "https://media.example/video.mp4",
+    }, {
+      plugin: { id: "install", name: "演示插件" },
+      work,
+      source,
+      episodeInfo: { index: 0, episodeNumber: 1, label: "第 1 集" },
+      resumeTime: 42,
+    });
+    const video: any = root.children.find((child: any) => child.tagName === "VIDEO");
+    expect(video).toBeTruthy();
+    video.duration = 100;
+    for (const fn of video.listeners.loadedmetadata || []) fn();
+    expect(video.currentTime).toBe(42);
+
+    video.currentTime = 50;
+    for (const fn of video.listeners.timeupdate || []) fn();
+    expect(onProgress).toHaveBeenCalledWith(
+      expect.objectContaining({ work, source }),
+      expect.objectContaining({ time: 50, duration: 100, completed: false }),
+    );
+
+    video.currentTime = 100;
+    video.ended = true;
+    for (const fn of video.listeners.ended || []) fn();
+    expect(onProgress.mock.calls.at(-1)?.[1]).toMatchObject({ time: 100, duration: 100, completed: true });
+    expect(onProgress.mock.calls.at(-1)?.[0].episodeInfo).toMatchObject({ episodeNumber: 1, label: "第 1 集" });
+
+    expect(appSource).toContain("onProgress: (context, progress) => catalog.library?.recordPlayback?.(context, progress)");
+    expect(swSource).toContain("'/assets/vod-library.js'");
+    player.destroy({ keepalive: true });
+  });
 });

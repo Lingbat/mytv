@@ -163,3 +163,40 @@ it("removes permanently rejected dirty rows and keeps later sync flowing", async
   expect(localStorage.getItem("mytv.sync.v1.a/vodFav/iq-2")).not.toBeNull();
   client.close();
 });
+
+it("preserves HPP-only library records across a VOD policy reset while revoking legacy VOD cache", async () => {
+  const prefix = "mytv.sync.v1.a/";
+  const policyKey = "mytv.sync.policy.v1.a";
+  const hppId = "src:hpp:install-1:m1";
+  const hppValue = {
+    id: hppId,
+    schema: 2,
+    workId: hppId,
+    name: "插件收藏",
+    sources: [{ sourceType: "hpp", sourceId: "install-1", itemId: "m1" }],
+  };
+  localStorage.setItem(policyKey, "p1");
+  localStorage.setItem(prefix + "vodFav/" + hppId, JSON.stringify({
+    kind: "vodFav", id: hppId, stamp: stamp(1), value: hppValue,
+  }));
+  localStorage.setItem(prefix + "vodFav/iq-1", JSON.stringify({
+    kind: "vodFav",
+    id: "iq-1",
+    stamp: stamp(2),
+    value: { id: "iq-1", name: "旧普通收藏", options: [{ id: "iq-1", source: "普通源", sourceId: "iq" }] },
+  }));
+  let first = true;
+  const api = async (path: string, options: { body?: unknown[] } = {}) => {
+    if (options.body) return { uid: "a", accepted: options.body.map(() => true) };
+    if (first) {
+      first = false;
+      return { uid: "a", rows: [], more: false, reset: true, policy: "p2", cursor: 2 };
+    }
+    return { uid: "a", rows: [], more: false, policy: "p2", cursor: 2 };
+  };
+  const client = await openSync(api, "a");
+  expect(client.list("vodFav").map((row: { id: string }) => row.id)).toEqual([hppId]);
+  expect(localStorage.getItem(prefix + "vodFav/" + hppId)).not.toBeNull();
+  expect(localStorage.getItem(prefix + "vodFav/iq-1")).toBeNull();
+  client.close();
+});

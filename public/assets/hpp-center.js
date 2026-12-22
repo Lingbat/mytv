@@ -6,6 +6,15 @@
  * never evaluated here, and never used to build a script element.
  */
 
+import {
+  applyTmdbMetadata, canBindSource,
+  createVodLibrary,
+  episodeMatchScore,
+  findResumeEpisode,
+  hppSourceRef,
+  makeWork,
+} from './vod-library.js';
+
 const MAX_HPP_CODE_BYTES = 256 * 1024;
 const HPP_CLIENT_URL = '/assets/hpp-client.js';
 const HPP_WORKER_URL = '/assets/hpp-worker.js';
@@ -1566,9 +1575,16 @@ function streamHeight(stream) {
   return Number.isFinite(value) && value > 0 && value <= 10000 ? Math.floor(value) : 0;
 }
 
+function positiveNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
 function normalizeEpisode(entry, index, assetHosts) {
   if (typeof entry === 'string') {
     const value = textValue(entry, 160);
+    const numbered = /S(\d+)E(\d+)/i.exec(value);
+    const numberMatch = /第?\s*0*(\d+)\s*[集期话]?/.exec(value);
     return {
       name: value || '第 ' + (index + 1) + ' 集',
       id: value,
@@ -1576,17 +1592,24 @@ function normalizeEpisode(entry, index, assetHosts) {
       thumbnail: '',
       durationSec: 0,
       url: /^https?:\/\//i.test(entry.trim()) ? entry.trim() : '',
+      episodeIndex: index,
+      season: numbered ? Number(numbered[1]) : undefined,
+      episodeNumber: numbered ? Number(numbered[2]) : numberMatch ? positiveNumber(numberMatch[1]) : undefined,
       raw: entry,
     };
   }
   if (!isObject(entry)) {
-    return { name: '第 ' + (index + 1) + ' 集', id: '', flag: index, thumbnail: '', durationSec: 0, url: '', raw: entry };
+    return { name: '第 ' + (index + 1) + ' 集', id: '', flag: index, thumbnail: '', durationSec: 0, url: '', episodeIndex: index, raw: entry };
   }
   const idValue = entry.id ?? entry.episodeId ?? entry.value ?? entry.flag;
   const id = idValue === null || idValue === undefined ? '' : String(idValue);
   const url = [entry.url, entry.playUrl, entry.src, entry.link]
     .find((value) => typeof value === 'string' && value.trim()) || '';
   const duration = Number(entry.durationSec ?? entry.duration);
+  const numbered = /S(\d+)E(\d+)/i.exec(entry.name || entry.title || entry.label || '');
+  const seasonValue = Number(entry.season ?? entry.seasonNumber ?? numbered?.[1]);
+  const season = Number.isSafeInteger(seasonValue) && seasonValue >= 0 ? seasonValue : undefined;
+  const number = positiveNumber(entry.episodeNumber ?? entry.episode_number ?? entry.number ?? numbered?.[2] ?? entry.index);
   return {
     name: textValue(entry.name ?? entry.title ?? entry.label ?? entry.episodeName, 160) || '第 ' + (index + 1) + ' 集',
     id,
@@ -1594,6 +1617,9 @@ function normalizeEpisode(entry, index, assetHosts) {
     thumbnail: safeHppImageUrl(entry.thumbnail ?? entry.cover ?? entry.pic, assetHosts),
     durationSec: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0,
     url,
+    episodeIndex: index,
+    ...(season !== undefined ? { season } : {}),
+    ...(number !== undefined ? { episodeNumber: number } : {}),
     raw: entry,
   };
 }
@@ -1636,6 +1662,16 @@ function normalizeDetail(raw, fallbackId, assetHosts) {
   const desc = normalizeDescription(payload.description ?? payload.desc ?? payload.intro ?? payload.content ?? '');
   const cover = safeHppImageUrl(payload.cover ?? payload.poster ?? payload.pic ?? payload.image, assetHosts);
   const tags = normalizeTagList(payload.tags, 6);
+  const rawYear = Number(payload.year);
+  const year = Number.isInteger(rawYear) && rawYear >= 1000 && rawYear <= 2999 ? String(rawYear) : '';
+  const type = textValue(payload.type ?? payload.mediaType ?? payload.kind, 40);
+  const rawScore = Number(payload.score ?? payload.rating);
+  const score = Number.isFinite(rawScore) && rawScore > 0 && rawScore <= 10 ? Math.round(rawScore * 10) / 10 : 0;
+  const countValue = Number(payload.episodeCount ?? payload.totalEpisodes);
+  const count = Number.isSafeInteger(countValue) && countValue > 0 ? countValue : undefined;
+  const updatedValue = Number(payload.updatedAt ?? payload.updated);
+  const updated = Number.isSafeInteger(updatedValue) && updatedValue > 0 ? updatedValue : undefined;
+  const status = textValue(payload.status, 40);
   const facts = [payload.year, payload.type, payload.area, payload.category, tags.slice(0, 3).join(' · ')]
     .map((part) => textValue(part, 40)).filter(Boolean);
   const note = facts.join(' · ');
@@ -1675,14 +1711,23 @@ function normalizeDetail(raw, fallbackId, assetHosts) {
     }
   }
 
+  const totalEpisodes = count ?? (lines.reduce((max, line) => Math.max(max, line.episodes.length), 0) || undefined);
   return {
     id,
     name,
     description: desc.description,
     paragraphs: desc.paragraphs,
     cover,
+    pic: cover,
     note,
     credit,
+    year,
+    type,
+    score,
+    count: totalEpisodes,
+    updated,
+    status,
+    tags,
     lines,
     raw: payload,
   };
@@ -1722,6 +1767,10 @@ export function mountHppCatalog(root, options = {}) {
     ? options.createClient
     : defaultCreateClient;
   const bridge = options.catalog && typeof options.catalog === 'object' ? options.catalog : null;
+  let library = options.library && typeof options.library === 'object' ? options.library : null;
+  if (!library && options.sync) {
+    try { library = createVodLibrary({ sync: options.sync }); } catch { library = null; }
+  }
 
   let disposed = false;
   let catalogSeq = 0;
@@ -1765,6 +1814,11 @@ export function mountHppCatalog(root, options = {}) {
   let stepDepth = 0;
   let restoreDepth = 0;
   let restoreSeq = 0;
+  let currentWork = null;
+  let currentDetailSource = null;
+  let currentResume = null;
+  let pendingLibraryRecord = null;
+  let pendingOpen = null;
   const onSessionReset = typeof options.onSessionReset === 'function' ? options.onSessionReset : null;
 
   const alive = () => !disposed && root.isConnected !== false;
@@ -1925,28 +1979,45 @@ export function mountHppCatalog(root, options = {}) {
   let bridgeReady = Promise.resolve(false);
   let bridgeGeneration = 0;
   if (bridge) {
+    const notifyPendingLibraryRecord = (pluginId) => {
+      if (!pendingLibraryRecord || selectedPlugin?.id !== pluginId || !activeClient) return;
+      searchInput.value = pendingLibraryRecord.name || '';
+      bridge.setQuery?.(searchInput.value);
+      setWorkspaceStatus('已切换插件。请搜索并确认同名且年份/类型一致的影片；原收藏会保留。');
+    };
     bridge.choose = (id) => {
       bridgeGeneration += 1;
       restoreSeq += 1;
       const pluginId = typeof id === 'string' ? id : '';
       bridgeReady = Promise.resolve(false);
       if (!pluginId) {
+        pendingLibraryRecord = null;
         clearSession();
         return bridgeReady;
       }
       const plugin = plugins.find((entry) => entry.id === pluginId);
       if (!plugin) {
         clearSession();
+        if (pendingLibraryRecord) showReselect(pendingLibraryRecord);
         return bridgeReady;
       }
       if (!bridge.refreshStep) {
-        bridgeReady = runStep(() => { clearSession(); return selectPlugin(plugin); });
+        bridgeReady = runStep(() => {
+          clearSession();
+          return selectPlugin(plugin).then((selected) => {
+            if (selected) notifyPendingLibraryRecord(plugin.id);
+            return selected;
+          });
+        });
         return bridgeReady;
       }
       clearSession();
       const generation = bridgeGeneration;
-      bridgeReady = selectPlugin(plugin).finally(() => {
-        if (!disposed && generation===bridgeGeneration && bridge.active) bridge.refreshStep?.();
+      bridgeReady = selectPlugin(plugin).then((selected) => {
+        if (selected) notifyPendingLibraryRecord(plugin.id);
+        return selected;
+      }).finally(() => {
+        if (!disposed && generation === bridgeGeneration && bridge.active) bridge.refreshStep?.();
       });
       return bridgeReady;
     };
@@ -1957,6 +2028,54 @@ export function mountHppCatalog(root, options = {}) {
       if (bridge && bridge.active === false) return false;
       searchInput.value = typeof keyword === 'string' ? keyword : '';
       return runStep(() => submitSearch());
+    };
+    bridge.openRecord = async (record, opts = {}) => {
+      if (disposed || !isObject(record)) return false;
+      const refs = [];
+      if (Array.isArray(record.sources)) {
+        for (const ref of record.sources) {
+          if (ref?.sourceType === 'hpp' && ref.sourceId) refs.push(ref);
+        }
+      }
+      if (record.source && record.source.sourceType === 'hpp') refs.push(record.source);
+      if (record.lastSource?.sourceType === 'hpp') refs.unshift(record.lastSource);
+      const requested = textValue(opts.pluginId || '', 128);
+      const requestedRef = refs.find((ref) => ref.sourceId === requested) || null;
+      const installedRef = refs.find((ref) => plugins.some((p) => p.id === ref.sourceId)) || null;
+      const target = (requestedRef && plugins.some((p) => p.id === requestedRef.sourceId))
+        ? requestedRef
+        : installedRef || requestedRef || refs[0] || null;
+      const pluginId = target?.sourceId || requested || '';
+      const plugin = plugins.find((p) => p.id === pluginId);
+      if (catalogBusy && !plugins.length && !plugin) {
+        pendingOpen = { record, opts };
+        return false;
+      }
+      if (!plugin) {
+        pendingLibraryRecord = record;
+        showReselect(record);
+        return false;
+      }
+      if (!(activeClient && selectedPlugin?.id === plugin.id)) {
+        if (selectionBusy && selectedPlugin?.id === plugin.id) {
+          await bridgeReady;
+        } else {
+          bridgeGeneration += 1;
+          restoreSeq += 1;
+          clearSession();
+          bridgeReady = selectPlugin(plugin);
+          await bridgeReady;
+        }
+      }
+      if (disposed || !activeClient || selectedPlugin?.id !== plugin.id) return false;
+      const itemId = textValue(opts.itemId || target?.itemId || '', 240);
+      if (itemId) {
+        await openDetail({ id: itemId, name: textValue(record.name, 160) });
+      } else {
+        searchInput.value = textValue(record.name, 160);
+        setWorkspaceStatus('请搜索并确认同名且年份/类型一致的影片。');
+      }
+      return true;
     };
     bridge.capturePlugin = () => capturePluginSnapshot();
     bridge.restorePlugin = (snapshot) => {
@@ -2074,6 +2193,9 @@ export function mountHppCatalog(root, options = {}) {
       categories: false,
       features: [],
     };
+    currentWork = null;
+    currentDetailSource = null;
+    currentResume = null;
     searchState = null;
     detailState = null;
     streams = [];
@@ -2198,6 +2320,9 @@ export function mountHppCatalog(root, options = {}) {
     onPlayBusy = false;
     searchState = null;
     detailState = null;
+    currentWork = null;
+    currentDetailSource = null;
+    currentResume = null;
     streams = [];
     playContext = null;
     currentStreamIndex = -1;
@@ -2246,6 +2371,19 @@ export function mountHppCatalog(root, options = {}) {
     setHidden(workspace, false);
   }
 
+  function showReselect(record) {
+    pendingLibraryRecord = record;
+    clearSession();
+    selectedTitle.textContent = '重新选择来源';
+    setHidden(workspace, false);
+    setHidden(searchForm, true);
+    setWorkspaceStatus(record?.name ? '原影片：' + textValue(record.name, 120) : '收藏与历史已保留');
+    setMessageNode(
+      workspaceError,
+      '原 HPP 插件已卸载或停用，收藏与历史仍已保留。请从上方片源重新选择已启用的 HPP 插件，打开影片后点击“绑定到原记录”；不会自动合并同名影片。',
+    );
+  }
+
   function loadCatalog() {
     if (catalogBusy) return catalogLoadPromise || Promise.resolve(false);
     const seq = ++catalogSeq;
@@ -2269,6 +2407,7 @@ export function mountHppCatalog(root, options = {}) {
         plugins = unique;
         catalogLoaded = true;
         if (bridge && typeof bridge.setPlugins === 'function') bridge.setPlugins(plugins);
+        if (bridge) bridge.pluginIds = new Set(plugins.map((plugin) => plugin.id));
         catalogStatus.textContent = plugins.length
           ? '已加载 ' + plugins.length + ' 个已启用插件。'
           : '当前没有已启用的 HPP 插件。';
@@ -2292,6 +2431,11 @@ export function mountHppCatalog(root, options = {}) {
           catalogBusy = false;
           catalogLoadPromise = null;
           if (alive()) renderPluginList();
+        }
+        if (alive() && pendingOpen && bridge?.openRecord) {
+          const next = pendingOpen;
+          pendingOpen = null;
+          void bridge.openRecord(next.record, next.opts);
         }
       }
     })();
@@ -2650,7 +2794,25 @@ export function mountHppCatalog(root, options = {}) {
       detailState.sourceItem = item;
       detailState.lineIndex = 0;
       detailState.episodeIndex = -1;
+      detailState.meta = null;
+      currentDetailSource = hppSourceRef(selectedPlugin, normalized.id);
+      currentWork = makeWork(normalized, currentDetailSource);
+      currentResume = library && currentWork ? library.findHistory(currentWork) : null;
+      if (library && currentWork) {
+        const existingFavorite = library.findFavorite(currentWork);
+        if (existingFavorite && ((normalized.count || 0) > (existingFavorite.count || 0) ||
+            (normalized.updated || 0) > (existingFavorite.updated || 0))) {
+          library.saveFavorite({ ...existingFavorite, ...currentWork,
+            year:currentWork.year || existingFavorite.year, type:currentWork.type || existingFavorite.type,
+            pic:currentWork.pic || existingFavorite.pic }, {
+            groups: existingFavorite.groups,
+            tracking: existingFavorite.tracking,
+            added: existingFavorite.added,
+          });
+        }
+      }
       renderDetail();
+      void loadHppMetadata();
       return true;
     } catch (error) {
       if (alive() && seq === detailSeq) {
@@ -2697,6 +2859,71 @@ export function mountHppCatalog(root, options = {}) {
     return true;
   }
 
+
+  function metadataNode() {
+    if (!detailState || !isObject(detailState.meta)) return null;
+    const meta = detailState.meta;
+    const tmdbId = Number(meta.tmdbId);
+    const links = [];
+    if (Number.isSafeInteger(tmdbId) && tmdbId > 0) {
+      links.push(h('a', {
+        href: 'https://www.themoviedb.org/' + (meta.mediaType === 'tv' ? 'tv/' : 'movie/') + tmdbId,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        referrerpolicy: 'no-referrer',
+      }, '在 TMDB 查看 ↗'));
+    }
+    if (/^tt\d{7,10}$/.test(textValue(meta.imdbId, 20))) {
+      links.push(h('a', {
+        href: 'https://www.imdb.com/title/' + meta.imdbId,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        referrerpolicy: 'no-referrer',
+      }, 'IMDb 条目 ↗'));
+    }
+    const facts = [];
+    const score = Number(meta.rating);
+    if (Number.isFinite(score) && score > 0 && score <= 10) facts.push('TMDB 评分 ' + score.toFixed(1));
+    if (Array.isArray(meta.genres)) facts.push(...meta.genres.filter((item) => typeof item === 'string').slice(0, 6));
+    if (typeof meta.releaseDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate)) facts.push(meta.releaseDate);
+    if (meta.mediaType === 'tv' && Number(meta.seasons) > 0) facts.push('共 ' + Number(meta.seasons) + ' 季');
+    const nodes = [h('h5', { class: 'hpp-subtitle' }, 'TMDB 资料')];
+    if (links.length) nodes.push(h('p', { class: 'hpp-detail-meta' }, ...links));
+    if (facts.length) nodes.push(h('p', { class: 'field-hint' }, facts.join(' · ')));
+    if (textValue(meta.overview, 800)) nodes.push(h('p', { class: 'hpp-detail-overview' }, textValue(meta.overview, 800)));
+    const cast = Array.isArray(meta.cast)
+      ? meta.cast.filter((person) => isObject(person) && textValue(person.name, 80)).slice(0, 6)
+      : [];
+    if (cast.length) nodes.push(h('p', { class: 'field-hint' }, '演员：' + cast.map((person) => textValue(person.name, 80)).join('、')));
+    nodes.push(h('p', { class: 'field-hint' }, '资料来自 TMDB；IMDb 编号仅作外部标识，评分来源保持独立。'));
+    return h('section', { class: 'hpp-probe hpp-detail-meta', 'data-hpp-role': 'metadata' }, ...nodes);
+  }
+
+  async function loadHppMetadata() {
+    if (!detailState || !textValue(detailState.name, 180)) return;
+    const seq = detailSeq;
+    const selection = selectionSeq;
+    const params = new URLSearchParams({ title: textValue(detailState.name, 100) });
+    if (detailState.year) params.set('year', detailState.year);
+    if (detailState.type) params.set('type', detailState.type);
+    try {
+      const result = await apiRequest('/api/vod/meta/hpp?' + params.toString(), {
+        redirectOn401: false,
+        signal: currentSignal(),
+      });
+      if (!alive() || seq !== detailSeq || selection !== selectionSeq || !detailState) return;
+      if (!result || result.enabled !== true || result.matched !== true || !isObject(result.meta)) return;
+      detailState.meta = result.meta;
+      currentWork = library && currentWork
+        ? library.applyMetadata(currentWork, result.meta)
+        : applyTmdbMetadata(currentWork, result.meta);
+      currentResume = library && currentWork ? library.findHistory(currentWork) : currentResume;
+      renderDetail();
+    } catch {
+      // TMDB is optional; plugin details and its own rating remain usable.
+    }
+  }
+
   function renderEpisodes() {
     if (!detailState) return;
     const line = detailState.lines[detailState.lineIndex];
@@ -2723,12 +2950,21 @@ export function mountHppCatalog(root, options = {}) {
 
   function renderDetail() {
     if (!detailState) return;
+    if (library && currentWork) currentResume = library.findHistory(currentWork);
+    const scoreFact = detailState.score > 0 ? '★ ' + Number(detailState.score).toFixed(1) + ' 片源评分' : '';
+    const facts = [];
+    if (!detailState.note) {
+      if (detailState.year) facts.push(detailState.year);
+      if (detailState.type) facts.push(detailState.type);
+    }
+    if (scoreFact) facts.push(scoreFact);
     const paragraphs = Array.isArray(detailState.paragraphs) && detailState.paragraphs.length
       ? detailState.paragraphs.map((part) => h('p', { class: 'field-hint hpp-detail-desc' }, part))
       : (detailState.description ? [h('p', { class: 'field-hint hpp-detail-desc' }, detailState.description)] : []);
     const heading = h('div', { class: 'hpp-detail-head' },
       h('h4', {}, detailState.name),
-      detailState.note ? h('p', { class: 'field-hint' }, detailState.note) : null);
+      detailState.note ? h('p', { class: 'field-hint' }, detailState.note) : null,
+      facts.length ? h('p', { class: 'field-hint hpp-detail-meta' }, facts.join(' · ')) : null);
     const meta = h('div', { class: 'hpp-detail-meta' }, heading, ...paragraphs);
     const hero = h('div', { class: 'hpp-detail-hero' },
       posterNode(detailState.cover, detailState.name),
@@ -2748,6 +2984,83 @@ export function mountHppCatalog(root, options = {}) {
       if (!bridge?.back?.()) void runStep(() => closeDetail());
     });
     const toolbar = h('div', { class: 'hpp-detail-toolbar' }, backBtn);
+    const actions = [];
+    if (library && currentWork) {
+      const favorite = library.findFavorite(currentWork);
+      const tracking = favorite?.tracking ?? (favorite?.count > 1);
+      const favoriteBtn = h('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        'data-hpp-action': 'favorite',
+        'aria-pressed': String(Boolean(favorite)),
+      }, favorite ? '★ 已收藏' : '☆ 收藏');
+      favoriteBtn.addEventListener('click', () => {
+        if (library.findFavorite(currentWork)) library.removeFavorite(currentWork);
+        else library.saveFavorite(currentWork, { source: currentDetailSource, groups: [''], added: Date.now() });
+        currentResume = library.findHistory(currentWork);
+        renderDetail();
+      });
+      const followBtn = h('button', {
+        type: 'button',
+        class: 'btn btn-ghost btn-sm',
+        'data-hpp-action': 'follow',
+        'aria-pressed': String(Boolean(tracking)),
+      }, tracking ? '✓ 已追剧' : '＋ 追剧');
+      followBtn.addEventListener('click', () => {
+        const latest = library.findFavorite(currentWork);
+        const next = !(latest?.tracking ?? (latest?.count > 1));
+        library.setTracking(currentWork, next, currentDetailSource);
+        currentResume = library.findHistory(currentWork);
+        renderDetail();
+      });
+      actions.push(favoriteBtn, followBtn);
+      if (currentResume) {
+        let target = findResumeEpisode(detailState.lines, currentResume);
+        if (target && currentResume.completed) {
+          target.episodeIndex++;
+          if (!detailState.lines[target.lineIndex].episodes[target.episodeIndex]) target = null;
+        }
+        if (target) {
+          const resumeBtn = h('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            'data-hpp-action': 'resume',
+          }, '▶ 继续观看 · ' + textValue(detailState.lines[target.lineIndex].episodes[target.episodeIndex].name, 120));
+          resumeBtn.addEventListener('click', () => {
+            if (!detailState || playBusy || detailBusy) return;
+            detailState.lineIndex = target.lineIndex;
+            detailState.episodeIndex = target.episodeIndex;
+            void runStep(() => resolveEpisode(target.episodeIndex));
+          });
+          actions.push(resumeBtn);
+        }
+      }
+      if (pendingLibraryRecord && canBindSource(pendingLibraryRecord, currentWork)) {
+        const bindBtn = h('button', {
+          type: 'button',
+          class: 'btn btn-soft btn-sm',
+          'data-hpp-action': 'bind',
+        }, '绑定到原收藏/历史 · ' + pendingLibraryRecord.name);
+        bindBtn.addEventListener('click', () => {
+          const bound = library.bindSource(pendingLibraryRecord, currentWork, currentDetailSource);
+          if (!bound) return;
+          pendingLibraryRecord = null;
+          currentWork = {
+            ...currentWork,
+            workId: bound.workId || currentWork.workId,
+            externalIds: bound.externalIds || currentWork.externalIds,
+            ratings: bound.ratings || currentWork.ratings,
+            sources: bound.sources || currentWork.sources,
+          };
+          currentResume = library.findHistory(currentWork);
+          renderDetail();
+        });
+        actions.push(bindBtn);
+      }
+    }
+    const actionBar = actions.length
+      ? h('div', { class: 'hpp-chip-list hpp-library-actions', 'data-hpp-role': 'library-actions' }, ...actions)
+      : null;
 
     lineList.replaceChildren();
     if (!detailState.lines.length) {
@@ -2771,7 +3084,8 @@ export function mountHppCatalog(root, options = {}) {
       });
     }
     renderEpisodes();
-    detailBox.replaceChildren(toolbar, hero, credit || h('span', { hidden: true }), lineSection, episodeSection);
+    const metadata = metadataNode();
+    detailBox.replaceChildren(...[toolbar, hero, credit || h('span', { hidden: true }), actionBar, lineSection, episodeSection, metadata].filter(Boolean));
     setHidden(detailBox, false);
     if (!detailState.lines.length) {
       setDetailStatus('该插件未返回可播放的线路或分集。');
@@ -2854,6 +3168,18 @@ export function mountHppCatalog(root, options = {}) {
       format: supportedHppStreamFormat(stream),
       height: streamHeight(stream),
     }));
+
+    const episodeRaw = playContext && isObject(playContext.episodeRaw) ? playContext.episodeRaw : {};
+    const episodeInfo = {
+      index: playContext ? playContext.episodeIndex : undefined,
+      label: playContext ? playContext.episode : '',
+      episodeId: playContext ? playContext.episodeId : '',
+      season: episodeRaw.season,
+      episodeNumber: episodeRaw.episodeNumber ?? episodeRaw.episode_number ?? episodeRaw.number ?? episodeRaw.index,
+    };
+    const resumeMatches = currentResume && episodeMatchScore(currentResume, episodeInfo) > 0;
+    const resumeTime = resumeMatches && !currentResume.completed ? Number(currentResume.time) || 0 : 0;
+
     return {
       plugin: selectedPlugin ? {
         id: selectedPlugin.id,
@@ -2871,6 +3197,10 @@ export function mountHppCatalog(root, options = {}) {
       episodeName: playContext ? playContext.episode : '',
       episodeIndex: playContext ? playContext.episodeIndex : -1,
       flag: playContext ? playContext.flag : null,
+      work: currentWork,
+      source: currentDetailSource,
+      episodeInfo,
+      resumeTime,
       streams: streamOptions,
       streamIndex,
       lines,
@@ -3021,6 +3351,7 @@ export function mountHppCatalog(root, options = {}) {
         episodeId: episode.id,
         episodeIndex,
         flag: episode.flag,
+        episodeRaw: episode,
         detail: detailState.raw,
       };
       resolved = true;

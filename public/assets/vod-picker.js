@@ -92,7 +92,7 @@ function normalizeCategories(categories) {
  * @param {(tag: string, attrs?: Record<string, unknown> | null, ...children: unknown[]) => any} h
  * @param {(path: string, options?: Record<string, unknown>) => Promise<any>} api
  * @param {(id: string) => void} [onChange]
- * @returns {{element: any, reset: () => void, destroy: () => void, setPlugins: (list: any, retryLoad?: () => void) => void}}
+ * @returns {{element: any, reset: () => void, closeOverlay: () => boolean, destroy: () => void, setPlugins: (list: any, retryLoad?: () => void) => void}}
  */
 export function createVodPicker(h, api, onChange) {
   let destroyed = false;
@@ -345,6 +345,19 @@ export function createVodPicker(h, api, onChange) {
     if (destroyed || nodeContains(element, event && event.target)) return;
     closeInfo();
     closeMenu();
+  }
+
+  function closeOverlay() {
+    if (destroyed) return false;
+    const menuOpen = Boolean(menu && !menu.hidden);
+    const infoOpen = Boolean(popover && !popover.hidden);
+    if (!menuOpen && !infoOpen) return false;
+    closeInfo();
+    if (menuOpen) {
+      closeMenu();
+      focusNode(trigger);
+    }
+    return true;
   }
 
   function selectEntry(entry) {
@@ -657,7 +670,7 @@ export function createVodPicker(h, api, onChange) {
   }
 
   void load();
-  return { element, reset, destroy, setPlugins, restoreSelection };
+  return { element, reset, closeOverlay, destroy, setPlugins, restoreSelection };
 }
 
 /**

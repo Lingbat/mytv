@@ -105,10 +105,19 @@ function createHarness(options: { urls?: string[]; index?: number } = {}) {
       Object.defineProperty(event, "detail", { value: { action: "navigateBack" } });
       win.dispatchEvent(event);
     },
+    dispatchPageHide() {
+      win.dispatchEvent(new Event("pagehide"));
+    },
     dispatchPersistedPageShow() {
       const event = new Event("pageshow");
       Object.defineProperty(event, "persisted", { value: true });
       win.dispatchEvent(event);
+    },
+    dispatchKey(key: string) {
+      const event = new Event("keydown", { cancelable: true });
+      Object.defineProperty(event, "key", { value: key });
+      win.dispatchEvent(event);
+      return event;
     },
   };
 }
@@ -217,16 +226,21 @@ describe("shared step history", () => {
     expect(harness.history.index).toBe(index - 1);
   });
 
-  it("serializes rapid asynchronous restores so the latest step wins", async () => {
+  it("starts the latest rapid restore immediately and invalidates older work", async () => {
     createHarness();
-    let state: any = { view: "a", delay: 0 };
-    const restored: string[] = [];
+    let state: any = { view: "a", delay: 15 };
+    let generation = 0;
+    const started: string[] = [];
+    const committed: string[] = [];
     const history = createStepHistory({
       capture: () => state,
       restore: async snapshot => {
+        const ticket = ++generation;
+        started.push(snapshot.view);
         await flush(snapshot.delay);
+        if (ticket !== generation) return;
         state = snapshot;
-        restored.push(snapshot.view);
+        committed.push(snapshot.view);
       },
       backOverlay: () => false,
     });
@@ -235,10 +249,33 @@ describe("shared step history", () => {
     state = { view: "c", delay: 0 };
     history.push();
     history.back();
+    await flush(1);
     history.back();
-    await flush(70);
+    await flush(2);
+    expect(started).toEqual(["b", "a"]);
+    expect(committed).toEqual([]);
+    await flush(60);
     expect(state.view).toBe("a");
-    expect(restored).toEqual(["b", "a"]);
+    expect(committed).toEqual(["a"]);
+  });
+
+  it("checkpoints the departing step before back so forward keeps latest progress", async () => {
+    const harness = createHarness();
+    let state: any = { view: "detail", time: 0 };
+    const history = createStepHistory({
+      capture: () => state,
+      restore: snapshot => { state = snapshot; },
+      backOverlay: () => false,
+    });
+    state = { view: "play", time: 0 };
+    history.push();
+    state.time = 300;
+    harness.history.back();
+    await flush();
+    expect(state).toEqual({ view: "detail", time: 0 });
+    harness.history.forward();
+    await flush();
+    expect(state).toEqual({ view: "play", time: 300 });
   });
 
   it("reset clears memory and unknown stale entries never restore old snapshots", async () => {
@@ -262,6 +299,41 @@ describe("shared step history", () => {
     await flush();
     expect(restore).not.toHaveBeenCalled();
     expect(state.view).toBe("play");
+  });
+
+  it("routes global BrowserBack and GoBack keys through overlays, history and the privacy gate", async () => {
+    const harness = createHarness({ urls: ["/outside", "/vod"], index: 1 });
+    let state: any = { view: "list" };
+    let overlayOpen = true;
+    const history = createStepHistory({
+      capture: () => state,
+      restore: snapshot => { state = snapshot; },
+      backOverlay: () => {
+        if (!overlayOpen) return false;
+        overlayOpen = false;
+        return true;
+      },
+    });
+    state = { view: "play" };
+    history.push();
+    const overlayIndex = harness.history.index;
+
+    const browserBack = harness.dispatchKey("BrowserBack");
+    expect(browserBack.defaultPrevented).toBe(true);
+    expect(harness.history.index).toBe(overlayIndex);
+
+    const goBack = harness.dispatchKey("GoBack");
+    expect(goBack.defaultPrevented).toBe(true);
+    await flush();
+    expect(harness.history.index).toBe(overlayIndex - 1);
+    expect(state.view).toBe("list");
+
+    state = { view: "play" };
+    history.push();
+    harness.setGateBlocked(true);
+    const blocked = harness.dispatchKey("BrowserBack");
+    expect(blocked.defaultPrevented).toBe(false);
+    expect(harness.history.index).toBe(overlayIndex);
   });
 
   it("handles navigateBack only inside the current page and ignores private views", async () => {
@@ -291,31 +363,32 @@ describe("shared step history", () => {
     expect(harness.history.index).toBe(1);
   });
 
-  it("reconciles BFCache restores and removes listeners on destroy", async () => {
+  it("checkpoints pagehide and schedules BFCache restores, then removes listeners on destroy", async () => {
     const harness = createHarness();
-    let state = { view: "list" };
+    let state: any = { view: "list" };
     const restore = vi.fn((snapshot: any) => { state = snapshot; });
     const history = createStepHistory({
       capture: () => state,
       restore,
       backOverlay: () => false,
     });
-    state = { view: "play" };
+    state = { view: "play", time: 0 };
     history.push();
-    harness.setIndex(0);
+    state.time = 77;
+    harness.dispatchPageHide();
     harness.dispatchPersistedPageShow();
     await flush();
-    expect(restore).toHaveBeenCalledTimes(1);
-    expect(state.view).toBe("list");
-    expect(history.back()).toBe(false);
+    expect(restore).toHaveBeenCalledWith({ view: "play", time: 77 });
+    expect(state).toEqual({ view: "play", time: 77 });
 
     history.destroy();
     expect(history.push()).toBe(false);
     expect(history.back()).toBe(false);
     restore.mockClear();
-    harness.setIndex(1);
+    harness.setIndex(0);
     harness.win.dispatchEvent(new Event("popstate"));
     harness.dispatchRemoteBack();
+    harness.dispatchKey("BrowserBack");
     await flush();
     expect(restore).not.toHaveBeenCalled();
   });
@@ -324,6 +397,7 @@ describe("shared step history", () => {
 describe("app navigation wiring", () => {
   const app = readFileSync(resolve("public/assets/app.js"), "utf8");
   const navigation = readFileSync(resolve("public/assets/navigation.js"), "utf8");
+  const picker = readFileSync(resolve("public/assets/vod-picker.js"), "utf8");
 
   it("routes popstate through the shared engine first and snapshots only live memory", () => {
     expect(app).toContain("import {createStepHistory} from './navigation.js'");
@@ -335,5 +409,19 @@ describe("app navigation wiring", () => {
     expect(navigation).toContain("hist.state");
     expect(navigation).toContain("mytv:remote");
     expect(navigation).toContain("samePage: true");
+  });
+
+  it("owns global back keys and BFCache restore without duplicate live handlers", () => {
+    expect(navigation).toContain("addEventListener('keydown', onKeyDown)");
+    expect(navigation).toContain("checkpointCurrent");
+    expect(navigation).toContain("addEventListener('pagehide', onPageHide)");
+    expect(app).not.toContain("BrowserBack");
+    expect(app).not.toContain("GoBack");
+    expect(app).not.toContain("window.addEventListener('pageshow'");
+  });
+
+  it("exposes closeOverlay from the VOD picker for back handling", () => {
+    expect(picker).toContain("function closeOverlay()");
+    expect(picker).toContain("return { element, reset, closeOverlay, destroy");
   });
 });

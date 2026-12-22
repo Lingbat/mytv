@@ -39,6 +39,8 @@ export interface TmdbTrailer {
 
 export interface TmdbMeta {
   tmdbId: number;
+  /** Optional IMDb id copied from TMDB external_ids; never an IMDb rating. */
+  imdbId?: string;
   mediaType: TmdbMediaType;
   title: string;
   originalTitle: string;
@@ -263,6 +265,8 @@ export function yearOf(value: unknown): string {
 export function mediaHint(type: unknown): TmdbSearchHint {
   const text = typeof type === "string" ? type.normalize("NFKC").trim() : "";
   if (!text) return "any";
+  if (/^(?:movie|short)$/i.test(text)) return "movie";
+  if (/^(?:tv|series|anime|variety|documentary|doc|show)$/i.test(text)) return "tv";
   if (/纪录|记录|综艺/.test(text)) return "tv";
   if (/电影|剧场版/.test(text)) return "movie";
   if (/动漫|动画/.test(text)) return "tv";
@@ -378,7 +382,8 @@ export function scoreTmdbCandidate(
   // Only an exact title may match without a near year; fuzzy/substring titles
   // (e.g. a sequel sharing a prefix) need release-year support.
   if (title < 90 && yearScore < 18) return null;
-  const typeScore = hint === "any" ? 0 : hint === candidate.mediaType ? 15 : -6;
+  if (hint !== "any" && hint !== candidate.mediaType) return null;
+  const typeScore = hint === "any" ? 0 : 15;
   const popularity = Math.max(0, Number(candidate.popularity) || 0);
   const popularityScore = Math.min(4, Math.log10(popularity + 1));
   const votes = Math.max(0, Number(candidate.voteCount) || 0);
@@ -685,9 +690,13 @@ export function normalizeTmdbDetail(
   const runtime = movie ? countOf(raw.runtime) : 0;
   const seasons = movie ? 0 : countOf(raw.number_of_seasons);
   const episodes = movie ? 0 : countOf(raw.number_of_episodes);
+  const externalIds = rawObject(raw.external_ids);
+  const imdbRaw = tmdbText(externalIds.imdb_id ?? raw.imdb_id, 20);
+  const imdbId = /^tt\d{7,10}$/.test(imdbRaw) ? imdbRaw : "";
 
   return {
     tmdbId,
+    ...(imdbId ? { imdbId } : {}),
     mediaType,
     title: title || originalTitle,
     originalTitle: originalTitle || title,
@@ -725,7 +734,7 @@ async function detailTmdb(
       `/${mediaType}/${id}`,
       {
         language: "zh-CN",
-        append_to_response: "credits,videos,recommendations,similar",
+        append_to_response: "credits,videos,recommendations,similar,external_ids",
       },
       env,
       deps,

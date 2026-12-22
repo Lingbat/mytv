@@ -6,6 +6,9 @@ import { pathToFileURL } from "node:url";
 const { mountHppAdmin, mountHppCatalog }: any = await import(
   pathToFileURL(resolve("public/assets/hpp-center.js")).href
 );
+const { createVodLibrary, hppSourceRef }: any = await import(
+  pathToFileURL(resolve("public/assets/vod-library.js")).href
+);
 
 class FakeNode extends EventTarget {
   tagName: string;
@@ -64,8 +67,8 @@ class FakeNode extends EventTarget {
 
   remove() {
     this.attributes.set("data-removed", "true");
+    this.hidden = true;
   }
-
   contains(target: unknown): boolean {
     if (target === this) return true;
     for (const child of this.children) {
@@ -1656,5 +1659,179 @@ window.__hppExecuted = true;
     expect(mismatchClient.search).toHaveBeenCalledTimes(1);
     expect(findAll(root2, (node) => node.tagName === "IMG")).toEqual([]);
     cleanup2();
+  });
+
+  it("详情收藏、追剧、TMDB/IMDb 标识与播放上下文接通统一片库", async () => {
+    const rows = new Map<string, any>();
+    const sync = {
+      list(kind: string) {
+        return [...rows.values()].filter((row) => row.kind === kind).map((row) => structuredClone(row.value));
+      },
+      put(kind: string, value: any) {
+        rows.set(`${kind}/${value.id}`, { kind, value: structuredClone(value) });
+        return true;
+      },
+      remove(kind: string, id: string) { rows.delete(`${kind}/${id}`); },
+    };
+    const library = createVodLibrary({ sync, now: () => 5000 });
+    const code = "export const meta = { id: 'demo', name: 'Demo', version: '1' };";
+    const client = makeClient({
+      search: vi.fn(async () => ({ items: [{ id: "m1", title: "收藏影片", year: 2026, type: "movie" }], next: null })),
+      getDetail: vi.fn(async () => ({
+        id: "m1",
+        title: "收藏影片",
+        year: 2026,
+        type: "movie",
+        score: 8.4,
+        playlists: [{
+          id: "line-a",
+          label: "线路甲",
+          episodes: [{ id: "e1", index: 1, episodeNumber: 1, title: "第 1 集" }],
+        }],
+      })),
+      resolvePlayback: vi.fn(async () => ({
+        streams: [{ format: "hls", label: "1080P", url: "https://media.example/v.m3u8" }],
+      })),
+    });
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "on", name: "演示插件" })] };
+      if (path === "/api/hpp/on") return { code };
+      if (path.startsWith("/api/vod/meta/hpp")) {
+        return {
+          enabled: true,
+          matched: true,
+          meta: {
+            tmdbId: 55,
+            mediaType: "movie",
+            title: "收藏影片",
+            rating: 7.6,
+            imdbId: "tt1234567",
+          },
+        };
+      }
+      throw new Error("unexpected " + path);
+    });
+    const onPlay = vi.fn(async (_stream: any, _context: any) => undefined);
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, {
+      h: fakeH,
+      apiRequest,
+      createClient: async () => client,
+      library,
+      onPlay,
+    });
+    await settle();
+    oneByAction(root, "select-plugin").dispatchEvent(new Event("click"));
+    await settle(8);
+    const searchInput = byField(root, "search");
+    searchInput.value = "收藏";
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    oneByAction(root, "detail").dispatchEvent(new Event("click"));
+    await settle(12);
+
+    expect(root.textContent).toContain("★ 8.4 片源评分");
+    expect(root.textContent).toContain("TMDB 评分 7.6");
+    expect(root.textContent).toContain("IMDb 条目");
+    expect(root.textContent).not.toContain("IMDb 评分");
+
+    oneByAction(root, "favorite").dispatchEvent(new Event("click"));
+    await settle();
+    const favorite = library.favorites()[0];
+    expect(favorite.workId).toBe("tmdb:movie:55");
+    expect(favorite.externalIds).toMatchObject({ tmdbId: 55, imdbId: "tt1234567" });
+    expect(favorite.sources[0]).toMatchObject({ sourceType: "hpp", sourceId: "on", itemId: "m1" });
+
+    oneByAction(root, "follow").dispatchEvent(new Event("click"));
+    await settle();
+    expect(library.findFavorite(favorite)?.tracking).toBe(true);
+
+    oneByAction(root, "episode").dispatchEvent(new Event("click"));
+    await settle(8);
+    // 0.9.1.1 默认线路且单集单流时，点击分集即一键播放；同时携带 0.9.1.2 片库上下文。
+    expect(onPlay).toHaveBeenCalledTimes(1);
+    const context = onPlay.mock.calls[0]?.[1] as any;
+    expect(context).toBeTruthy();
+    expect(context.work.workId).toBe("tmdb:movie:55");
+    expect(context.source).toMatchObject({ sourceType: "hpp", sourceId: "on", itemId: "m1" });
+    expect(context.episodeInfo).toMatchObject({ index: 0, episodeNumber: 1, label: "第 1 集" });
+    expect(context.resumeTime).toBe(0);
+
+    expect(library.recordPlayback(context, { time: 90, duration: 1200, completed: false })).toBeTruthy();
+    oneByAction(root, "episode").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(byAction(root, "resume")).toHaveLength(1);
+    expect(onPlay).toHaveBeenCalledTimes(2);
+    expect((onPlay.mock.calls.at(-1)?.[1] as any)?.resumeTime).toBe(90);
+
+    cleanup();
+  });
+
+  it("卸载保留收藏，重新选源预填搜索并在详情显式绑定", async () => {
+    const rows = new Map<string, any>();
+    const sync = {
+      list(kind: string) {
+        return [...rows.values()].filter((row) => row.kind === kind).map((row) => structuredClone(row.value));
+      },
+      put(kind: string, value: any) {
+        rows.set(`${kind}/${value.id}`, { kind, value: structuredClone(value) });
+        return true;
+      },
+      remove(kind: string, id: string) { rows.delete(`${kind}/${id}`); },
+    };
+    const library = createVodLibrary({ sync, now: () => 6000 });
+    const oldRef = hppSourceRef({ id: "gone", pluginId: "old.plugin", name: "旧插件" }, "m1");
+    const oldWork = library.makeWork({ id: "m1", name: "保留影片", year: 2024, type: "movie" }, oldRef);
+    library.saveFavorite(oldWork, { source: oldRef, groups: ["保留"] });
+
+    const code = "export const meta = { id: 'demo', name: 'Demo', version: '1' };";
+    const client = makeClient({
+      search: vi.fn(async () => ({ items: [{ id: "m9", title: "保留影片", year: 2024, type: "movie" }], next: null })),
+      getDetail: vi.fn(async () => ({
+        id: "m9",
+        title: "保留影片",
+        year: 2024,
+        type: "movie",
+        playlists: [{ id: "new-line", label: "新线路", episodes: [{ id: "e9", index: 1, title: "正片" }] }],
+      })),
+    });
+    const apiRequest = vi.fn(async (path: string) => {
+      if (path === "/api/hpp") return { plugins: [catalogPlugin({ id: "newp", name: "新插件" })] };
+      if (path === "/api/hpp/newp") return { code };
+      if (path.startsWith("/api/vod/meta/hpp")) return { enabled: true, matched: false };
+      throw new Error("unexpected " + path);
+    });
+    const bridge: any = { active: true, setPlugins() {} };
+    const root = createRoot();
+    const cleanup = mountHppCatalog(root, {
+      h: fakeH,
+      apiRequest,
+      createClient: async () => client,
+      library,
+      catalog: bridge,
+    });
+    await settle();
+
+    expect(await bridge.openRecord(library.favorites()[0], { pluginId: "gone" })).toBe(false);
+    expect(root.textContent).toContain("已卸载或停用");
+    expect(library.favorites()).toHaveLength(1);
+
+    await bridge.choose("newp");
+    await settle(8);
+    expect(byField(root, "search").value).toBe("保留影片");
+    oneByAction(root, "search").dispatchEvent(new Event("click"));
+    await settle();
+    oneByAction(root, "detail").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(byAction(root, "bind")).toHaveLength(1);
+    oneByAction(root, "bind").dispatchEvent(new Event("click"));
+    await settle();
+
+    expect(library.favorites()).toHaveLength(1);
+    const rebound = library.findFavorite({ sources: [{ sourceType: "hpp", sourceId: "newp", itemId: "m9" }] });
+    expect(rebound?.workId).toBe(oldWork.workId);
+    expect(rebound?.groups).toContain("保留");
+    expect(rebound?.sources.some((ref: any) => ref.sourceId === "newp")).toBe(true);
+    cleanup();
   });
 });

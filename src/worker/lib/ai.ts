@@ -406,6 +406,7 @@ const SOURCE_IDENTIFIER_FIELDS = new Set([
   "filmId",
   "channelId",
   "sourceId",
+  "workId",
 ]);
 
 function missingLegacyTable(error: unknown, table: "vod_sources" | "private_vod_sources"): boolean {
@@ -431,6 +432,10 @@ function sourceKeyFromIdentifier(value: string): string | null {
   // 动态源两位数 ID（x/y/z 开头）与内置源 key 都是稳定来源标识。
   if (/^[xyz][a-z]$/.test(token)) return token;
   if ((sources as readonly string[]).includes(token)) return token;
+  // 0.9.1.2 统一片库的来源隔离键：src:vod:<sourceId>:<film token>。
+  // 只解析 vod 前缀；src:hpp:* 是普通插件来源，不是受限 VOD 来源。
+  const unified = /^src:vod:([a-z]{2}):[^:]+$/i.exec(token);
+  if (unified) return unified[1].toLowerCase();
   const film = /^([a-z]{2})-\d{1,10}$/.exec(token);
   return film ? film[1] : null;
 }

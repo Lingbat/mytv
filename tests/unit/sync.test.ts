@@ -72,3 +72,37 @@ it("rejects invalid or oversized batches before any data is written", async ()=>
   }
   expect((await request("a")).rows).toEqual([]);
 });
+it("allows HPP-only unified favourites while rejecting mixed records that reference a restricted VOD source", async () => {
+  const stampFor = (n:number) => "1" + String(n).padStart(13, "0") + ":" + "b".repeat(32);
+  const hpp = {
+    id: "src:hpp:install-1:m1",
+    schema: 2,
+    workId: "src:hpp:install-1:m1",
+    name: "普通插件影片",
+    sources: [{ sourceType: "hpp", sourceId: "install-1", itemId: "m1" }],
+  };
+  const mixed = {
+    id: "src:vod:xa:xa-1",
+    schema: 2,
+    workId: "src:vod:xa:xa-1",
+    name: "混合来源影片",
+    sources: [{ sourceType: "vod", sourceId: "xa", playId: "xa-1", sourceName: "需隔离来源" }],
+  };
+  const canonicalOnly = {
+    id: "src:vod:xa:xa-2",
+    schema: 2,
+    workId: "src:vod:xa:xa-2",
+    name: "只含规范键的受限影片",
+  };
+  const accepted = await request("a", [{ kind: "vodFav", id: hpp.id, stamp: stampFor(1), value: hpp }]);
+  expect(accepted.accepted).toEqual([true]);
+  await expect(
+    request("a", [{ kind: "vodFav", id: mixed.id, stamp: stampFor(2), value: mixed }]),
+  ).rejects.toMatchObject({ status: 403, code: "private_sync_forbidden" });
+  await expect(
+    request("a", [{ kind: "vodFav", id: canonicalOnly.id, stamp: stampFor(3), value: canonicalOnly }]),
+  ).rejects.toMatchObject({ status: 403, code: "private_sync_forbidden" });
+  const rows = (await request("a")).rows.map((row) => row.value);
+  expect(rows).toEqual([hpp]);
+  expect(db.prepare("SELECT item_id FROM account_items").all()).toEqual([{ item_id: hpp.id }]);
+});

@@ -244,10 +244,12 @@ describe("匹配评分", () => {
 
     const movie = scoreTmdbCandidate("共享标题", "2023", "movie", { ...base, title: "共享标题", originalTitle: "Shared", year: "2023", mediaType: "movie" })!;
     const tv = scoreTmdbCandidate("共享标题", "2023", "movie", { ...base, title: "共享标题", originalTitle: "Shared", year: "2023", mediaType: "tv" })!;
-    expect(movie).toBeGreaterThan(tv);
+    expect(movie).not.toBeNull();
+    expect(tv).toBeNull();
     const tvPreferred = scoreTmdbCandidate("共享标题", "2023", "tv", { ...base, title: "共享标题", originalTitle: "Shared", year: "2023", mediaType: "tv" })!;
     const movieNonPreferred = scoreTmdbCandidate("共享标题", "2023", "tv", { ...base, title: "共享标题", originalTitle: "Shared", year: "2023", mediaType: "movie" })!;
-    expect(tvPreferred).toBeGreaterThan(movieNonPreferred);
+    expect(tvPreferred).not.toBeNull();
+    expect(movieNonPreferred).toBeNull();
   });
 
   it("没有年份的弱相似标题不会被接受", () => {
@@ -1130,6 +1132,87 @@ describe("TMDB 路由契约（/api/vod/meta 与 /api/vod/image）", () => {
       proxyTmdbImage("w500", "../abc.jpg", { fetch: fetchSpy as unknown as typeof fetch }),
     ).rejects.toMatchObject({ status: 400, code: "bad_image" });
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("可选 IMDb id 与 TMDB 评分分离，非法外部标识直接丢弃", () => {
+    const meta = normalizeTmdbDetail({
+      id: 77,
+      title: "外部标识影片",
+      release_date: "2023-01-01",
+      vote_average: 7.6,
+      vote_count: 100,
+      external_ids: { imdb_id: "tt1234567" },
+    }, "movie");
+    expect(meta.imdbId).toBe("tt1234567");
+    expect(meta.rating).toBe(7.6);
+    expect(meta).not.toHaveProperty("imdbRating");
+    expect(normalizeTmdbDetail({ id: 78, title: "坏标识", external_ids: { imdb_id: "javascript:1" } }, "movie")).not.toHaveProperty("imdbId");
+  });
+
+  it("HPP 普通插件 TMDB 查询严格校验参数，返回 IMDb 标识与独立评分", async () => {
+    const tmdb = tmdbMock({
+      movie: [movieSearch(101, "插件影片", "2023")],
+      details: {
+        "movie:101": { ...movieDetail(101, "插件影片", "2023"), external_ids: { imdb_id: "tt1234567" } },
+      },
+    });
+    vi.stubGlobal("fetch", tmdb);
+    const request = new Request(
+      "https://mytv.test/api/vod/meta/hpp?title=" + encodeURIComponent("插件影片") + "&year=2023&type=movie",
+      { headers: { cookie: `mytv_session=${SESSION_TOKEN}` } },
+    );
+    const response = await vodMetaRoutes(request, fakeEnv(V4), "/api/vod/meta/hpp");
+    expect(response?.status).toBe(200);
+    const body = await response!.json() as Json;
+    expect(body).toMatchObject({
+      enabled: true,
+      matched: true,
+      meta: { tmdbId: 101, mediaType: "movie", imdbId: "tt1234567", rating: 8.1 },
+    });
+    expect(body.meta).not.toHaveProperty("imdbRating");
+    const calls = tmdb.mock.calls.map(([input]) => new URL(String(input)));
+    expect(calls).toHaveLength(3);
+    expect(calls.some((url) => url.pathname === "/3/movie/101" &&
+      url.searchParams.get("append_to_response")?.includes("external_ids"))).toBe(true);
+    expect(calls.every((url) => !url.searchParams.has("api_key"))).toBe(true);
+    expect(JSON.stringify(body)).not.toContain(V4.TMDB_READ_ACCESS_TOKEN);
+  });
+
+  it("HPP TMDB 查询拒绝多余/重复/畸形参数和未登录请求，未配置时不发起网络", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const authHeaders = { cookie: `mytv_session=${SESSION_TOKEN}` };
+    const hpp = (query: string, cookie = true) => new Request(
+      "https://mytv.test/api/vod/meta/hpp?" + query,
+      { headers: cookie ? authHeaders : {} },
+    );
+    await expect(vodMetaRoutes(hpp("title=x", false), fakeEnv(V4), "/api/vod/meta/hpp"))
+      .rejects.toMatchObject({ status: 401, code: "unauthorized" });
+    for (const query of [
+      "title=x&tmdbId=1",
+      "title=x&platform=web",
+      "title=x&title=y",
+      "title=x&year=23",
+      "title=x&year=2023&year=2024",
+      "title=" + "x".repeat(121),
+      "year=2023",
+    ]) {
+      await expect(vodMetaRoutes(hpp(query), fakeEnv(V4), "/api/vod/meta/hpp"))
+        .rejects.toMatchObject({ status: 400, code: "bad_hpp_meta" });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const disabled = await vodMetaRoutes(hpp("title=" + encodeURIComponent("无配置影片")), fakeEnv(), "/api/vod/meta/hpp");
+    expect(await disabled?.json()).toEqual({ enabled: false, matched: false });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("HPP 类型提示支持插件英文类型并保留 unknown 回退", () => {
+    expect(mediaHint("movie")).toBe("movie");
+    expect(mediaHint("series")).toBe("tv");
+    expect(mediaHint("anime")).toBe("tv");
+    expect(mediaHint("variety")).toBe("tv");
+    expect(mediaHint("documentary")).toBe("tv");
+    expect(mediaHint("other")).toBe("any");
   });
 });
 
