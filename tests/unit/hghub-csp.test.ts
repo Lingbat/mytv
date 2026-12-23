@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 // @ts-expect-error JavaScript build helper has no generated TypeScript declaration.
-import { withHghubMediaHosts } from "../../scripts/hghub-csp.mjs";
+import { withHghubMediaHosts, withBetaMediaHosts } from "../../scripts/hghub-csp.mjs";
 
 const BASE = "/*\n  Content-Security-Policy: default-src 'self'; media-src 'self' blob:; connect-src 'self'; object-src 'none'\n*/\n";
 
@@ -39,4 +39,14 @@ describe("HGhub media CSP", () => {
     const oversizedLine = `Content-Security-Policy: ${"x".repeat(4090)}; ${"media-src 'self' blob:; connect-src 'self';"}`;
     expect(() => withHghubMediaHosts(oversizedLine, "media.example.com")).toThrow(/line is too long/);
   });
+});
+
+it("pins both beta directives without a dashboard variable", () => {
+  const result = withBetaMediaHosts(BASE);
+  for (const host of "akua.girigirilove.com,omts.tc.qq.com,svip.tyghyj.com,v15.wsyzym3u8.com,v15.wsyzyts.vip".split(",")) {
+    expect(result.split("https://" + host)).toHaveLength(3);
+  }
+  expect(result).not.toContain("https://*");
+  expect(() => withBetaMediaHosts(BASE + BASE)).toThrow();
+  expect(() => withBetaMediaHosts(BASE.replace("media-src", "missing"))).toThrow();
 });

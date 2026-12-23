@@ -8,7 +8,7 @@
     "dev": "npm run build:pages && wrangler pages dev --port 8787",
     "build:hpp-runtime": "node scripts/build-hpp-runtime.mjs",
     "build:pages": "npm run build:hpp-runtime && node scripts/build-pages.mjs",
-    "build:pages:beta": "node scripts/prepare-beta-build.mjs && npm run build:pages",
+    "build:pages:beta": "node scripts/prepare-beta-build.mjs && npm run build:pages -- --beta",
     "deploy": "node scripts/require-main.mjs && npm run build:pages && wrangler pages deploy dist/pages --project-name mytv-live --branch main",
     "deploy:worker": "wrangler deploy --config wrangler.worker.jsonc",
     "deploy:worker:temporary": "wrangler deploy --temporary --config wrangler.worker.jsonc",

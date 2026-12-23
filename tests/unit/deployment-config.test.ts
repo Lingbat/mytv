@@ -41,7 +41,7 @@ describe("MyTV 部署配置", () => {
   it("B 构建命令保留 Pages 的预构建入口", () => {
     const pkg = readJson("package.json") as { scripts?: Record<string, string> };
     expect(pkg.scripts?.["build:pages:beta"]).toBe(
-      "node scripts/prepare-beta-build.mjs && npm run build:pages",
+      "node scripts/prepare-beta-build.mjs && npm run build:pages -- --beta",
     );
   });
 });
