@@ -13,7 +13,7 @@
 
 const PWA_VERSION = '0.10.0';
 const CACHE_PREFIX = 'mytv-shell-';
-const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r4';
+const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r5';
 
 /** 版本更新时同步修改 PWA_VERSION；这里的每个文件都必须真实存在于 public/。 */
 const SHELL_ASSETS = [

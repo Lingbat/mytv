@@ -1,5 +1,16 @@
 const text = value => typeof value === 'string' ? value : '';
 const label = (value, fallback = '') => text(value).trim() || fallback;
+const safeError = error => label(error?.message, '请求失败，请重试。').replace(/https?:\/\/[^\s"'<>]+/gi, '媒体地址');
+
+function classifyHlsFailure(data, HlsCtor) {
+  const details = text(data?.details).toLowerCase();
+  const type = text(data?.type).toLowerCase();
+  const mediaErrorType = text(HlsCtor?.ErrorTypes?.MEDIA_ERROR).toLowerCase();
+  if ((mediaErrorType && type === mediaErrorType) || /decode|buffer|parsing/.test(details)) return '解码';
+  if (/manifest|level/.test(details)) return '清单';
+  if (/frag|segment/.test(details)) return '分片';
+  return '其他';
+}
 
 /** Mount the independent HGhub direct-play catalog panel. */
 export function mountHgHubPanel(root, { h, apiRequest } = {}) {
@@ -7,6 +18,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
   let disposed = false;
   let generation = 0;
   let hls = null;
+  let cspHandler = null;
   let provider = '';
   let media = null;
   let playlist = null;
@@ -38,6 +50,8 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
     if (node) node.textContent = message;
   };
   const stopPlayer = () => {
+    if (cspHandler && typeof document !== 'undefined') document.removeEventListener('securitypolicyviolation', cspHandler);
+    cspHandler = null;
     if (hls) { try { hls.destroy(); } catch {} hls = null; }
     const video = activeVideo();
     if (video) { try { video.pause(); } catch {} video.removeAttribute?.('src'); video.load?.(); }
@@ -58,7 +72,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
   const clearListing = () => listing.replaceChildren();
   const showError = (error, retry, allowAddressRefresh = false) => {
     clearListing();
-    const msg = label(error?.message, '请求失败，请重试。');
+    const msg = safeError(error);
     listing.append(h('p', { class: 'hghub-error', role: 'alert' }, msg), h('button', { type: 'button', 'data-hghub-action': retry }, retry === 'refresh' ? '刷新来源' : '重试'));
     if (allowAddressRefresh) listing.append(h('button', { type: 'button', 'data-hghub-action': 'refresh-play' }, '刷新地址'));
     setStatus(msg);
@@ -122,6 +136,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
       player.replaceChildren(video, playerStatus, retry, refresh); player.hidden = false;
       let started = false;
       let failed = false;
+      let cspBlocked = false;
       let restored = false;
       const restoreProgress = () => {
         if (restored || resumeAt <= 0 || !current(token)) return;
@@ -134,16 +149,51 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
         started = true; playerStatus.textContent = '正在播放'; setStatus('播放中');
       });
       video.addEventListener('error', () => {
-        if (!current(token)) return;
+        if (!current(token) || cspBlocked) return;
         failed = true;
-        playerStatus.textContent = '媒体加载失败，可重试或刷新地址。'; setStatus('播放失败');
+        const code = Number(video.error?.code);
+        const reason = code === 1 ? '播放请求已中止' : code === 2 ? '媒体网络加载失败' : code === 3 ? '媒体解码失败' : code === 4 ? '媒体格式不受支持' : '媒体播放失败';
+        playerStatus.textContent = reason + '，可重试或刷新地址。'; setStatus('播放失败');
       });
       const HlsCtor = globalThis.window?.Hls;
-      if (format === 'hls' && HlsCtor?.isSupported?.()) {
-        const instance = new HlsCtor(); hls = instance; instance.loadSource(parsed.href); instance.attachMedia(video);
-        instance.on(HlsCtor.Events?.ERROR, (_event, data) => { if (data?.fatal && current(token)) { failed = true; playerStatus.textContent = '播放失败，可重试或刷新地址。'; setStatus('播放失败'); } });
-      } else video.src = parsed.href;
-      if (format === 'hls' && !HlsCtor?.isSupported?.() && !video.canPlayType?.('application/vnd.apple.mpegurl')) throw new Error('当前浏览器不支持 HLS');
+      const useHls = format === 'hls' && HlsCtor?.isSupported?.();
+      const resourceOrigins = new Set([parsed.origin]);
+      if (typeof document !== 'undefined') {
+        cspHandler = event => {
+          if (!current(token) || !/^(media|connect|default)-src(?:\s|$)/i.test(text(event?.violatedDirective))) return;
+          try {
+            const blocked = new URL(text(event?.blockedURI));
+            if (!resourceOrigins.has(blocked.origin)) return;
+          } catch { return; }
+          cspBlocked = true; failed = true;
+          playerStatus.textContent = '内容安全策略阻止了播放器加载媒体，请检查站点媒体或连接策略。'; setStatus('播放受站点安全策略限制');
+        };
+        document.addEventListener('securitypolicyviolation', cspHandler);
+      }
+      if (useHls) {
+        const instance = new HlsCtor(); hls = instance;
+        const loadEvents = ['MANIFEST_LOADING', 'LEVEL_LOADING', 'FRAG_LOADING', 'AUDIO_TRACK_LOADING', 'KEY_LOADING'];
+        for (const key of loadEvents) {
+          const eventName = HlsCtor.Events?.[key];
+          if (!eventName) continue;
+          instance.on(eventName, (_event, data) => {
+            if (!current(token)) return;
+            const resource = text(data?.url) || text(data?.frag?.url) || text(data?.level?.url);
+            try { const resourceUrl = new URL(resource); if (resourceUrl.protocol === 'https:') resourceOrigins.add(resourceUrl.origin); } catch { /* Ignore non-URL metadata. */ }
+          });
+        }
+        instance.on(HlsCtor.Events?.ERROR, (_event, data) => {
+          if (!data?.fatal || !current(token) || cspBlocked) return;
+          failed = true;
+          const category = classifyHlsFailure(data, HlsCtor);
+          const reasons = { 清单: '播放清单加载失败', 分片: '媒体分片加载失败', 解码: '媒体解码失败', 其他: '媒体播放遇到错误' };
+          playerStatus.textContent = reasons[category] + '，可重试或刷新地址。'; setStatus('播放失败：' + category);
+        });
+        instance.loadSource(parsed.href); instance.attachMedia(video);
+      } else {
+        if (format === 'hls' && !video.canPlayType?.('application/vnd.apple.mpegurl')) throw new Error('当前浏览器不支持 HLS');
+        video.src = parsed.href;
+      }
       try { await video.play(); } catch { /* The user may start playback manually. */ }
       if (!started && !failed && current(token)) { playerStatus.textContent = '媒体已就绪，等待播放。'; setStatus('等待播放'); }
     } catch (error) { if (current(token)) { stopPlayer(); showError(error, 'retry-play', true); } }
@@ -178,11 +228,12 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
   const onToggle = () => {
-    if (!panel.open) { loaded = false; cancel(); return; }
+    if (!panel.open) { loaded = false; cancel(); setStatus(readyStatus); return; }
     if (!loaded) { loaded = true; void loadSourceView(); }
   };
   const onSubmit = event => { if (event.target !== searchForm) return; event.preventDefault(); const value = query.value.trim(); if (value.length < 1 || value.length > 80) { setStatus('请输入 1–80 个字符'); return; } void loadItems('search', { query: value }); };
   let loaded = false;
+  let readyStatus = '';
   panel.addEventListener('click', onClick); panel.addEventListener('change', onChange); panel.addEventListener('toggle', onToggle); searchForm.addEventListener('submit', onSubmit);
   async function init(refresh = false) {
     cancel(); const token = generation; panel.hidden = true; setStatus('正在检查来源…');
@@ -192,6 +243,8 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
       if (!providers.length) { panel.hidden = true; root.replaceChildren(); return; }
       panel.hidden = false; sourceSelect.replaceChildren(...providers.map(p => h('option', { value: p.id }, p.name)));
       provider = providers.some(p => p.id === provider) ? provider : providers[0].id; sourceSelect.value = provider;
+      readyStatus = '已加载 ' + providers.length + ' 个来源';
+      setStatus(readyStatus);
       loaded = false;
       if (panel.open) { loaded = true; await loadSourceView(); }
       if (refresh && current(token)) setStatus('来源已刷新');

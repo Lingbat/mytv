@@ -200,6 +200,7 @@ def run_case(browser, playlists, segments, policy, allow_segment):
         assert counts["manifest"].get("episode1.m3u8", 0) >= 1, counts
         assert counts["segment"] == 0, counts
         assert page.evaluate("window.__csp.connectSegment") >= 1
+        page.locator(".hghub-player-status").filter(has_text="安全策略").wait_for(timeout=5000)
         print("PASS manifest-only CSP: manifest loaded and connect-src rejected TS requests")
         page.evaluate("window.__dispose()")
         page.close()

@@ -15,6 +15,12 @@ const OPS: Record<string, readonly string[]> = {
   categories: ["provider"], list: ["provider", "categoryId"],
   detail: ["provider", "id"], resolve: ["provider", "mediaId", "playlistId", "episodeId", "reason"], health: [],
 };
+const RESOLVE_422_ERRORS: Record<string, { code: string; message: string }> = {
+  host_not_allowed: { code: "hghub_host_not_allowed", message: "视频地址的域名未获允许，无法直连播放" },
+  dns_failed: { code: "hghub_dns_failed", message: "视频域名解析失败，请稍后重试或切换线路" },
+  unsafe_address: { code: "hghub_unsafe_address", message: "视频地址指向受限网络，已拒绝播放" },
+  unsupported: { code: "hghub_unsupported", message: "该资源暂不支持直连，请切换来源" },
+};
 
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -90,7 +96,10 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
 
 async function readBoundedJson(response: Response): Promise<unknown> {
   const length = Number(response.headers.get("content-length") || 0);
-  if (length > RESPONSE_LIMIT) throw badResponse();
+  if (length > RESPONSE_LIMIT) {
+    await response.body?.cancel().catch(() => {});
+    throw badResponse();
+  }
   if (!response.body) throw badResponse();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = []; let total = 0;
@@ -181,10 +190,35 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
       ? await bridge.fetch(destination, init)
       : await fetcher(destination, init);
     if (!upstream.ok || upstream.redirected) {
+      if (upstream.status === 429 || upstream.status === 400) {
+        await upstream.body?.cancel().catch(() => {});
+        if (upstream.status === 429) throw new HttpError(429, "hghub_busy", "来源繁忙，请稍后重试");
+        throw new HttpError(400, "hghub_expired", "条目已失效，请重新选择");
+      }
+      if (upstream.status === 422) {
+        if (op !== "resolve") {
+          await upstream.body?.cancel().catch(() => {});
+          throw new HttpError(422, "hghub_unsupported", "该资源暂不支持直连，请切换来源");
+        }
+        let upstreamCode: unknown;
+        try {
+          const payload = await readBoundedJson(upstream);
+          if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+            const error = (payload as Record<string, unknown>).error;
+            if (error && typeof error === "object" && !Array.isArray(error)) {
+              upstreamCode = (error as Record<string, unknown>).code;
+            }
+          }
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          throw badResponse();
+        }
+        const mapped = typeof upstreamCode === "string" && Object.hasOwn(RESOLVE_422_ERRORS, upstreamCode)
+          ? RESOLVE_422_ERRORS[upstreamCode]
+          : undefined;
+        throw new HttpError(422, mapped?.code ?? "hghub_unsupported", mapped?.message ?? "该资源暂不支持直连，请切换来源");
+      }
       await upstream.body?.cancel().catch(() => {});
-      if (upstream.status === 429) throw new HttpError(429, "hghub_busy", "来源繁忙，请稍后重试");
-      if (upstream.status === 400) throw new HttpError(400, "hghub_expired", "条目已失效，请重新选择");
-      if (upstream.status === 422) throw new HttpError(422, "hghub_unsupported", "该资源暂不支持直连，请切换来源");
       throw new HttpError(502, "hghub_unavailable", "HGhub 服务暂时不可用");
     }
     const result = await readBoundedJson(upstream);

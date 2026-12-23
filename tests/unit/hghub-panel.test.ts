@@ -1,11 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const { mountHgHubPanel }: any = await import(pathToFileURL(resolve("public/assets/hghub-panel.js")).href);
 
 class Node extends EventTarget {
-  tagName: string; children: Array<Node | string> = []; attrs = new Map<string, string>(); hidden = false; open = false; value = ""; text = ""; parent: Node | null = null; currentTime = 0;
+  tagName: string; children: Array<Node | string> = []; attrs = new Map<string, string>(); hidden = false; open = false; value = ""; text = ""; parent: Node | null = null; currentTime = 0; error: { code: number } | null = null;
   constructor(tag: string) { super(); this.tagName = tag.toUpperCase(); }
   setAttribute(k: string, v: unknown) { this.attrs.set(k, String(v)); }
   getAttribute(k: string) { return this.attrs.get(k) ?? null; }
@@ -25,6 +25,8 @@ function h(tag: string, attrs?: Record<string, any> | null, ...kids: unknown[]) 
 function byAction(root: Node, action: string): Node[] { const found: Node[] = []; const walk = (n: Node) => { if (n.attrs.get("data-hghub-action") === action) found.push(n); for (const x of n.children) if (x instanceof Node) walk(x); }; walk(root); return found; }
 async function settle() { for (let i = 0; i < 5; i++) await Promise.resolve(); }
 
+afterEach(() => vi.unstubAllGlobals());
+
 describe("HGhub 独立点播面板", () => {
   it("只探测来源，空来源不渲染面板", async () => {
     const root = new Node("div"); const api = vi.fn(async (_path: string, _options?: unknown) => ({ providers: [] }));
@@ -42,6 +44,8 @@ describe("HGhub 独立点播面板", () => {
     });
     const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle();
     expect(calls.map(c => c[0])).toEqual(["/api/hghub/providers"]);
+    expect(root.textContent).toContain("已加载 1 个来源");
+    expect(root.textContent).not.toContain("正在检查来源");
     const panel = root.children[0] as Node; panel.open = true; panel.fire("toggle", panel); await settle();
     expect(calls.slice(1).map(c => c[0]).sort()).toEqual(["/api/hghub/categories", "/api/hghub/home"]);
     panel.fire("click", byAction(root, "detail")[0]); await settle();
@@ -53,7 +57,7 @@ describe("HGhub 独立点播面板", () => {
     panel.fire("click", byAction(root, "refresh-play")[0]); await settle();
     expect(calls.at(-1)?.[1]).toEqual({ provider: "normal.one", mediaId: "media_handle_123456", playlistId: "playlist_handle_123456", episodeId: "episode_handle_123456", reason: "refresh" });
     const refreshedVideo = root.querySelector("video")!; refreshedVideo.fire("loadedmetadata"); expect(refreshedVideo.currentTime).toBe(81);
-    refreshedVideo.fire("error"); expect(root.textContent).toContain("媒体加载失败");
+    refreshedVideo.error = { code: 2 }; refreshedVideo.fire("error"); expect(root.textContent).toContain("媒体网络加载失败");
     expect(byAction(root, "retry-play")).toHaveLength(1); expect(byAction(root, "refresh-play")).toHaveLength(1);
     refreshedVideo.fire("playing"); expect(root.textContent).toContain("播放中");
     refreshedVideo.currentTime = 93; panel.fire("click", byAction(root, "episode")[1]); await settle();
@@ -103,5 +107,62 @@ describe("HGhub 独立点播面板", () => {
     expect(root.textContent).toContain("首页影片"); expect(root.textContent).not.toContain("请求失败");
     rejectCategories?.(new Error("分类暂不可用")); await settle();
     expect(root.textContent).toContain("首页影片"); expect(root.textContent).not.toContain("分类暂不可用"); cleanup();
+  });
+  it("按 Hls.js fatal 类型分类，不因缺少 ErrorTypes 或 type 误判解码，并过滤 CSP 地址", async () => {
+    let cspInstalled = false;
+    class FakeHls {
+      static Events = { ERROR: "hls-error", MANIFEST_LOADING: "manifest-loading", LEVEL_LOADING: "level-loading", FRAG_LOADING: "frag-loading" };
+      static ErrorTypes: any = { MEDIA_ERROR: "mediaError" };
+      static isSupported() { return true; }
+      listeners = new Map<string, Function[]>(); destroyed = false;
+      on(name: string, fn: Function) { this.listeners.set(name, [...(this.listeners.get(name) || []), fn]); }
+      emit(name: string, data: any) { for (const fn of this.listeners.get(name) || []) fn(name, data); }
+      loadSource(_url: string) { expect(cspInstalled).toBe(true); expect(this.listeners.has("hls-error")).toBe(true); } attachMedia(_video: Node) {} destroy() { this.destroyed = true; }
+    }
+    const doc = new class extends EventTarget { addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) { if (type === "securitypolicyviolation") cspInstalled = true; super.addEventListener(type, listener, options); } }();
+    vi.stubGlobal("window", { Hls: FakeHls }); vi.stubGlobal("document", doc);
+    const root = new Node("div"); let instance: FakeHls | undefined;
+    const api = vi.fn(async (path: string) => {
+      if (path.endsWith("providers")) return { providers: [{ id: "p", name: "来源" }] };
+      if (path.endsWith("home")) return { items: [{ id: "media_handle_123456", title: "节目" }] };
+      if (path.endsWith("detail")) return { id: "media_handle_123456", title: "节目", playlists: [{ id: "playlist_handle_123456", episodes: [{ id: "episode_handle_123456", label: "第 1 集" }] }] };
+      if (path.endsWith("resolve")) return { mode: "direct", format: "hls", url: "https://media.example/private/path/master.m3u8?secret=hidden" };
+      return { items: [] };
+    });
+    const original = FakeHls.prototype.on;
+    FakeHls.prototype.on = function(name: string, fn: Function) { instance = this; return original.call(this, name, fn); };
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle(); const panel = root.children[0] as Node;
+    panel.open = true; panel.fire("toggle", panel); await settle(); panel.fire("click", byAction(root, "detail")[0]); await settle(); panel.fire("click", byAction(root, "episode")[0]); await settle();
+    const emitFatal = (details?: string, type?: string) => instance?.emit("hls-error", { fatal: true, details, type });
+    emitFatal("manifestLoadError"); expect(root.textContent).toContain("清单加载失败");
+    emitFatal("fragLoadError"); expect(root.textContent).toContain("分片加载失败");
+    emitFatal("unknownError", "mediaError"); expect(root.textContent).toContain("解码失败");
+    emitFatal("unknownError"); expect(root.textContent).toContain("其他");
+    FakeHls.ErrorTypes = undefined; emitFatal("unknownError"); expect(root.textContent).toContain("其他");
+    const violation = new Event("securitypolicyviolation");
+    Object.defineProperties(violation, { violatedDirective: { value: "media-src" }, blockedURI: { value: "https://media.example/private/path/master.m3u8?secret=hidden" } });
+    doc.dispatchEvent(violation);
+    expect(root.textContent).toContain("内容安全策略阻止"); expect(root.textContent).not.toContain("media.example"); expect(root.textContent).not.toContain("secret=hidden");
+    emitFatal("manifestLoadError"); root.querySelector("video")!.error = { code: 3 }; root.querySelector("video")!.fire("error");
+    expect(root.textContent).toContain("内容安全策略阻止"); expect(root.textContent).not.toContain("媒体解码失败");
+    cleanup(); expect(instance?.destroyed).toBe(true);
+    doc.dispatchEvent(violation);
+  });
+  it("原生 video 错误分类且不暴露媒体 URL，折叠后恢复已加载提示", async () => {
+    const root = new Node("div");
+    const api = vi.fn(async (path: string) => {
+      if (path.endsWith("providers")) return { providers: [{ id: "p", name: "来源" }] };
+      if (path.endsWith("home")) return { items: [{ id: "media_handle_123456", title: "节目" }] };
+      if (path.endsWith("detail")) return { id: "media_handle_123456", title: "节目", playlists: [{ id: "playlist_handle_123456", episodes: [{ id: "episode_handle_123456", label: "第 1 集" }] }] };
+      if (path.endsWith("resolve")) return { mode: "direct", format: "progressive", url: "https://media.example/private/secret.mp4" };
+      return { items: [] };
+    });
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle(); const panel = root.children[0] as Node;
+    panel.open = true; panel.fire("toggle", panel); await settle(); panel.fire("click", byAction(root, "detail")[0]); await settle(); panel.fire("click", byAction(root, "episode")[0]); await settle();
+    const video = root.querySelector("video")!; video.error = { code: 3 }; video.fire("error");
+    expect(root.textContent).toContain("媒体解码失败"); expect(root.textContent).not.toContain("media.example");
+    expect(byAction(root, "retry-play")).toHaveLength(1); expect(byAction(root, "refresh-play")).toHaveLength(1);
+    panel.open = false; panel.fire("toggle", panel); expect(root.textContent).toContain("已加载 1 个来源");
+    cleanup();
   });
 });
