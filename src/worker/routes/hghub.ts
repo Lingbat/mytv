@@ -129,6 +129,13 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   }
   if (op === "search" && (typeof body.query !== "string" || !body.query.trim() || Array.from(body.query.trim()).length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(body.query))) throw badRequest();
   if (op === "resolve" && body.reason !== undefined && body.reason !== "play" && body.reason !== "refresh") throw badRequest();
+  const accessClientId = env.HGHUB_ACCESS_CLIENT_ID;
+  const accessClientSecret = env.HGHUB_ACCESS_CLIENT_SECRET;
+  const hasAccessClientId = typeof accessClientId === "string" && accessClientId.trim().length > 0;
+  const hasAccessClientSecret = typeof accessClientSecret === "string" && accessClientSecret.trim().length > 0;
+  if ((accessClientId !== undefined || accessClientSecret !== undefined) && (!hasAccessClientId || !hasAccessClientSecret)) {
+    throw new HttpError(503, "hghub_unavailable", "HGhub Access 服务令牌配置不完整");
+  }
   if (!env.HGHUB_URL || !env.HGHUB_TOKEN) {
     if (op === "providers") return json({ providers: [] });
     throw new HttpError(503, "hghub_unavailable", "HGhub 服务尚未配置");
@@ -142,9 +149,19 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   else request.signal.addEventListener("abort", cancel, { once: true });
   const gatewayTimer = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
   try {
+    const headers = new Headers({
+      "content-type": "application/json",
+      accept: "application/json",
+      authorization: `Bearer ${env.HGHUB_TOKEN}`,
+      "x-mytv-user": auth.user.id,
+    });
+    if (hasAccessClientId && hasAccessClientSecret) {
+      headers.set("cf-access-client-id", accessClientId!);
+      headers.set("cf-access-client-secret", accessClientSecret!);
+    }
     const upstream = await fetcher(new URL(`/v1/${op}`, base), {
       method: "POST", redirect: "manual", signal: controller.signal,
-      headers: { "content-type": "application/json", accept: "application/json", authorization: `Bearer ${env.HGHUB_TOKEN}`, "x-mytv-user": auth.user.id },
+      headers,
       body: JSON.stringify(op === "resolve" ? { ...body, reason: body.reason ?? "play" } : body),
     });
     if (!upstream.ok || upstream.redirected) {

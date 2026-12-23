@@ -13,4 +13,7 @@ export interface Env {
   /** Optional independent HGhub service endpoint and bearer token. */
   HGHUB_URL?: string;
   HGHUB_TOKEN?: string;
+  /** Optional paired Cloudflare Access service token for the HGhub origin. */
+  HGHUB_ACCESS_CLIENT_ID?: string;
+  HGHUB_ACCESS_CLIENT_SECRET?: string;
 }
