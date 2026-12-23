@@ -1,3 +1,4 @@
+import {loadMerged} from './live-merge.js';
 import {observePlayback,resetPlaybackBaseline} from './playback-baseline.js';
 import {enhancePlayer} from './player.js';
 import {mountEpg} from './epg.js';
@@ -317,6 +318,7 @@ function defaultPrefs() {
 }
 
 function channelKeyOf(channel) {
+  if(channel?.libraryKey)return channel.libraryKey;
   return String(channel && channel.group !== undefined ? channel.group : '') + '::' +
     String(channel && channel.title !== undefined ? channel.title : '');
 }
@@ -1562,6 +1564,28 @@ function createPlaybackController(options) {
   let gen = 0;
   let attempt = 0;
   let channel = null;
+  let variant = 0;
+  const physical = () => channel?.variants?.[variant] || channel;
+  const triedSources = new Set();
+  const picker = h('select',{class:'live-route','aria-label':'直播源与线路'});
+  picker.hidden = true;
+  elements.statusRow.append(picker);
+  picker.addEventListener('change',()=>{
+    if(!channel || disposed)return;
+    const [source,index]=picker.value.split(':').map(Number);
+    if(channel.variants?.[source] && index>=0 && index<channel.variants[source].lineCount)
+      void playChannel(channel,source,index);
+  });
+  function selectVariant(index){
+    variant=index;
+    triedSources.add(index);
+    attemptedLines.clear();
+    lineCount=physical().lineCount;
+    const past=sync.list('liveLine').find(item=>item.id===physical().id)?.stats;
+    stats=Array.isArray(past)?past.slice(0,64).map(row=>
+      row&&['at','rate','delay','until','failures'].every(k=>Number.isFinite(row[k]))?row:null):[];
+    lineIndex=rankLine();
+  }
   let lineIndex = 0;
   let lineCount = 0;
   let leaseId = null;
@@ -1605,7 +1629,7 @@ function createPlaybackController(options) {
 
   function noteLine(ok) {
     const elapsed = Math.min(60000, Math.max(0, Math.round(performance.now() - startedAt)));
-    recordHealth('live', channel.id + ':' + lineIndex, ok, elapsed);
+    recordHealth('live', physical().id + ':' + lineIndex, ok, elapsed);
     if (lineCount < 2 || lineIndex >= 64) return;
     const prev = stats[lineIndex];
     const failures = ok ? 0 : Math.min(6, (prev?.failures || 0) + 1);
@@ -1616,7 +1640,7 @@ function createPlaybackController(options) {
       delay: ok ? Math.round(((prev?.delay ?? elapsed) + elapsed) / 2) : prev?.delay || 0,
       until: ok ? 0 : Date.now() + 30000 * 2 ** failures,
     };
-    sync.put('liveLine', {id: channel.id, stats});
+    sync.put('liveLine', {id: physical().id, stats});
     for (const old of sync.list('liveLine').slice(120)) sync.remove('liveLine', old.id);
   }
   const MAX_LINE_PASSES = 2;
@@ -1638,7 +1662,8 @@ function createPlaybackController(options) {
     if (!channel) return;
     elements.title.textContent = displayName();
     const group = channel.group || '未分组';
-    const sourceName = getSourceName() || '';
+    const sourceName = physical().sourceName || getSourceName() || '';
+    picker.value=variant+':'+lineIndex;
     elements.meta.textContent = sourceName ? group + ' · ' + sourceName : String(group);
     elements.badge.textContent = lineCount > 0 ? lineLabel() : '无可用线路';
   }
@@ -1663,7 +1688,7 @@ function createPlaybackController(options) {
       watchdogTimer = null;
       if (g !== gen || a !== attempt || disposed || finished || !mediaActive) return;
       if (video.readyState < 3) failCurrentLine(g, a, 'timeout');
-    }, lineCount > 1 ? (!hasPlayed && linePass === 0 ? 10000 : 18000) : 30000);
+    }, channel.lineCount > 1 ? (!hasPlayed && linePass === 0 ? 10000 : 18000) : 30000);
   }
 
   function getHlsCtor() {
@@ -1838,7 +1863,7 @@ function createPlaybackController(options) {
     let resp;
     try {
       try {
-        resp = await requestPlay(channel.id, targetLine, effectiveLease);
+        resp = await requestPlay(physical().id, targetLine, effectiveLease);
       } catch (err) {
         // 旧租约失效/冲突时：释放它并用无 leaseId 的方式重新申请一次。
         if (err instanceof ApiError && effectiveLease &&
@@ -1849,7 +1874,7 @@ function createPlaybackController(options) {
           await releaseLeaseById(effectiveLease);
           if (g !== gen || disposed || token !== attempt) return;
           effectiveLease = null;
-          resp = await requestPlay(channel.id, targetLine, null);
+          resp = await requestPlay(physical().id, targetLine, null);
         } else {
           throw err;
         }
@@ -1944,7 +1969,7 @@ function createPlaybackController(options) {
           enableWorker: true,
           // Decode TS chunks as they arrive. Keep the normal loader on a retry pass.
           progressive: linePass === 0,
-          ...(lineCount > 1 && linePass === 0 ? {
+          ...(channel.lineCount > 1 && linePass === 0 ? {
             manifestLoadPolicy: { default: {
               maxTimeToFirstByteMs: 4500, maxLoadTimeMs: 6500,
               timeoutRetry: null, errorRetry: null,
@@ -2005,6 +2030,7 @@ function createPlaybackController(options) {
       const code = Number(data.response?.code);
       const stage = /^frag/.test(data.details) ? '视频分片' : /^manifest|^level/.test(data.details) ? '播放列表' : data.type === mediaType ? '音视频解码' : '媒体加载';
       lastError = stage + '失败' + (code > 0 ? '（HTTP ' + code + '）' : '');
+      if([401,402,403,407,429].includes(code)){finishFailure(g,lastError);return}
       failCurrentLine(g, a, data.type === networkType ? 'network' : data.type === mediaType ? 'media' : 'other');
       return;
     }
@@ -2034,9 +2060,19 @@ function createPlaybackController(options) {
       void fetchAndStart(g, lineIndex, leaseId, token);
       return;
     }
+    const alternate=channel.variants?.findIndex((v,i)=>!triedSources.has(i)&&v.lineCount>0)??-1;
+    if(alternate>=0){
+      selectVariant(alternate);
+      paintHeader();
+      setStatus('正在切换至 '+physical().sourceName+' · '+lineLabel(),'loading');
+      void fetchAndStart(g,lineIndex,leaseId,attempt);
+      return;
+    }
     // Retry at most once, in current health order, for transient network failures.
     if (otherFailures > 0 && linePass + 1 < MAX_LINE_PASSES) {
       linePass += 1;
+      triedSources.clear();
+      triedSources.add(variant);
       attemptedLines.clear();
       lineIndex = rankLine();
       paintHeader();
@@ -2114,7 +2150,7 @@ function createPlaybackController(options) {
     if (g !== gen || disposed || finished || !leaseId || !channel) return;
     if (renewing) return;
     renewing = true;
-    const chId = channel.id;
+    const chId = physical().id;
     const renewalAttempt = attempt;
     const li = lineIndex;
     try {
@@ -2184,7 +2220,7 @@ function createPlaybackController(options) {
       // Only a confirmed playback writes the global preference. The key is the
       // stable group::title (not the per-source channel id), and the value is
       // the line that actually played. Failed attempts/fallbacks never write.
-      void rememberSource(apiRequest, 'live', channelKeyOf(channel), lineIndex);
+      if(variant===0) void rememberSource(apiRequest, 'live', channelKeyOf(channel), lineIndex);
       if (!hasPlayed) options.onWatched(channel);
       hasPlayed = true;
     }
@@ -2237,7 +2273,7 @@ function createPlaybackController(options) {
 
   /* ----------------------------- 对外方法 ----------------------------- */
 
-  async function playChannel(nextChannel) {
+  async function playChannel(nextChannel,source=0,manualLine=null) {
     if (disposed || !nextChannel) return;
     const g = ++gen;
     attempt += 1;
@@ -2254,10 +2290,16 @@ function createPlaybackController(options) {
     linePass = 0;
     hasPlayed = false;
     attemptedLines.clear();
-    const past = sync.list('liveLine').find(item => item.id === channel.id)?.stats;
-    stats = Array.isArray(past) ? past.slice(0, 64).map(row =>
-      row && ['at','rate','delay','until','failures'].every(k => Number.isFinite(row[k])) ? row : null) : [];
-    lineIndex = rankLine();
+    triedSources.clear();
+    selectVariant(source);
+    picker.replaceChildren();
+    for(const [i,v] of (channel.variants||[]).entries()){
+      for(let j=0;j<v.lineCount;j++){
+        picker.append(new Option(v.sourceName+' · 线路 '+(j+1),i+':'+j));
+      }
+    }
+    picker.hidden=!picker.options.length;
+    picker.disabled=picker.options.length<2;
     // Prefer the last successfully played line for this stable channel key.
     // A remembered index that no longer exists (source version changed) falls
     // back to the existing health ranking above.
@@ -2265,6 +2307,7 @@ function createPlaybackController(options) {
     if (Number.isInteger(rememberedLine) && rememberedLine >= 0 && rememberedLine < lineCount) {
       lineIndex = rememberedLine;
     }
+    if(manualLine!==null)lineIndex=manualLine;
     elements.empty.hidden = true;
     elements.eyebrow.textContent = '正在连接';
     paintHeader();
@@ -2310,6 +2353,7 @@ function createPlaybackController(options) {
     const oldLease = leaseId;
     leaseId = null;
     channel = null;
+    picker.hidden=true;picker.replaceChildren();
     lineIndex = 0;
     lineCount = 0;
     kind = null;
@@ -3218,7 +3262,7 @@ function renderLivePage(initialSnapshot = null) {
     const tokens = searchQuery ? searchQuery.split(/\s+/).filter(Boolean) : [];
     const matchesSearch = (ch) => {
       if (!tokens.length) return true;
-      const haystack = (String(ch.title || '') + ' ' + String(ch.name || '') + ' ' + String(ch.group || '')).toLowerCase();
+      const haystack = (ch.variants||[ch]).map(v=>[v.title,v.name,v.group].join(' ')).join(' ').toLowerCase();
       return tokens.every((token) => String(ch.number) === token || haystack.includes(token));
     };
 
@@ -3243,7 +3287,7 @@ function renderLivePage(initialSnapshot = null) {
       frag.append(makeStatePanel({
         kind: 'empty',
         title: '该直播源没有频道',
-        detail: '请联系管理员检查直播源内容，或切换到其它直播源。',
+        detail: '请联系管理员检查已启用的直播源。',
       }));
     } else if (!matched.length) {
       if (!tokens.length && selectedGroup === FAVORITES_FILTER) {
@@ -3648,7 +3692,7 @@ function renderLivePage(initialSnapshot = null) {
     if (targetSnapshot && targetSnapshot.sourceId && ids.has(targetSnapshot.sourceId)) {
       chosen = targetSnapshot.sourceId;
     }
-    if (!chosen && prefs.lastSourceId && ids.has(prefs.lastSourceId)) chosen = prefs.lastSourceId;
+
     if (!chosen && defaultSourceId && ids.has(defaultSourceId)) chosen = defaultSourceId;
     if (!chosen) chosen = sources[0].id;
     selectedSourceId = chosen;
@@ -3691,6 +3735,9 @@ function renderLivePage(initialSnapshot = null) {
     channelById = new Map();
     channelsByGroup = new Map();
     for (const ch of channels) {
+      const aliases=(ch.variants||[ch]).map(channelKeyOf);
+      ch.libraryKey=aliases.find(k=>favoriteSet.has(k))||aliases.find(k=>k===lastChannelKey)
+        ||aliases.find(k=>historyMap.has(k))||aliases[0];
       if (!channelById.has(ch.id)) channelById.set(ch.id, ch);
       const groupName = String(ch.group || '未分组');
       const list = channelsByGroup.get(groupName);
@@ -3747,7 +3794,9 @@ function renderLivePage(initialSnapshot = null) {
 
     let data;
     try {
-      data = await apiRequest('/api/live/catalog?sourceId=' + encodeURIComponent(sourceId));
+      const ordered=sources.slice().sort((a,b)=>Number(b.id===sourceId)-Number(a.id===sourceId));
+      data=await loadMerged(ordered,id=>apiRequest('/api/live/catalog?sourceId='+encodeURIComponent(id),
+        {signal:AbortSignal.timeout?.(10000)}));
     } catch (err) {
       if (seq !== catalogSeq || disposed) return;
       if (options.restoreSeq !== undefined && options.restoreSeq !== restoreSeq) return;

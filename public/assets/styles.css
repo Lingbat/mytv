@@ -3487,3 +3487,9 @@ input[type="range"]::-moz-range-thumb {
   .vod-suggestion { align-items: stretch; }
   .vod-suggestion .btn { width: 100%; }
 }
+
+.player-status-row,.live-mini-status { flex-wrap:wrap; align-items:center }
+.player-status-row #player-status { flex:1 1 15rem; min-width:0 }
+.live-route { max-width:100%; min-width:0; width:auto; margin-inline-start:auto; padding:5px 9px;
+  color:inherit; background:var(--surface,#121d29); border:1px solid var(--border); border-radius:8px; font:inherit }
+.live-route[hidden],.source-picker .select-wrap[hidden]{display:none}

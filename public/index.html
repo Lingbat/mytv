@@ -170,9 +170,8 @@
             <p class="page-sub">选一个频道，点击即可观看。线路失败时会自动尝试下一条。</p>
           </div>
           <div class="source-picker">
-            <label class="field-label" for="source-select">直播源</label>
-            <div class="select-wrap">
-              <select id="source-select" data-testid="source-select" disabled>
+            <div class="select-wrap" hidden>
+              <select hidden aria-label="直播源" id="source-select" data-testid="source-select" disabled>
                 <option value="">加载中…</option>
               </select>
             </div>
