@@ -1,3 +1,9 @@
+import { createRequire } from "node:module";
+import { validateHghubDomains } from "./check-hghub-domains.mjs";
+
+const require = createRequire(import.meta.url);
+const DOMAIN_CONFIG = validateHghubDomains(require("./hghub-domains.json"));
+
 const CSP_RULE = "media-src 'self' blob:; connect-src 'self';";
 const MAX_ORIGINS_LENGTH = 1200;
 const MAX_CSP_LINE_LENGTH = 4096;
@@ -40,25 +46,11 @@ export function withHghubMediaHosts(headers, configuredHosts) {
   return updated;
 }
 
-// Reviewed root, redirect and segment hosts for the three beta providers.
-const BETA_HOSTS = [
-  "akua.girigirilove.com",
-  "omts.tc.qq.com",
-  "svip.tyghyj.com",
-  "v11.wsyzym3u8.com",
-  "v13.wsyzym3u8.com",
-  "v14.wsyzym3u8.com",
-  "v5.wsyzyts.vip",
-  "v13.wsyzyts.vip",
-  "v14.wsyzyts.vip",
-  "v15.wsyzym3u8.com",
-  "v15.wsyzyts.vip",
-  "jimaoys96.com",
-  "vod.ffzy-plays50.com",
-];
+// Reviewed root, redirect and segment hosts are kept in one shared config.
+export const BETA_HOSTS = DOMAIN_CONFIG.betaCspHosts;
 
 export function withBetaMediaHosts(headers) {
-  if (new Set(BETA_HOSTS).size !== 13) throw new Error("Incomplete beta host list");
+  if (new Set(BETA_HOSTS).size !== 14) throw new Error("Incomplete beta host list");
   const result = withHghubMediaHosts(headers, BETA_HOSTS.join(","));
   const policies = result.split(/\r?\n/).filter(line => /^\s*Content-Security-Policy:/i.test(line));
   if (policies.length !== 1) throw new Error("Expected one beta CSP");

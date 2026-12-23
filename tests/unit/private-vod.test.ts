@@ -2980,3 +2980,26 @@ describe("0.9.1.3 private independent space UI", () => {
     expect(findAll(panel, node => node.tagName === "A")).toHaveLength(0);
   });
 });
+
+it("loads private HGhub on demand and clears its catalog on lock", async () => {
+  const base = baseApi();
+  const api = vi.fn(async (path: string, init: any) => {
+    if (path === "/api/hghub/providers") return {providers:[{id:"example", name:"独立测试源"}]};
+    return base(path, init);
+  });
+  const {view, normalList, normalSearch} = createPrivateView(api as any);
+  await flush();
+  view.entry.dispatchEvent(new Event("click"));
+  const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+  pin.value = "123456";
+  pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable:true}));
+  await flush();
+  expect(api.mock.calls.some(([p]) => p.includes("hghub"))).toBe(false);
+  findButton(view.zone, "加载 HGhub 隐私来源")!.dispatchEvent(new Event("click"));
+  await flush();
+  expect(api).toHaveBeenCalledWith("/api/hghub/providers",expect.objectContaining({body:{space:"private"}}));
+  expect(view.zone.textContent).toContain("独立测试源");
+  view.lock({notify:false,broadcast:false,reason:"manual"});
+  expect(view.zone.textContent + normalList.textContent + normalSearch.textContent).not.toContain("独立测试源");
+  view.destroy();
+});

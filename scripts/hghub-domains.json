@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "betaCspHosts": [
+    "akua.girigirilove.com",
+    "omts.tc.qq.com",
+    "svip.tyghyj.com",
+    "v11.wsyzym3u8.com",
+    "v13.wsyzym3u8.com",
+    "v14.wsyzym3u8.com",
+    "v5.wsyzyts.vip",
+    "v13.wsyzyts.vip",
+    "v14.wsyzyts.vip",
+    "v15.wsyzym3u8.com",
+    "v15.wsyzyts.vip",
+    "jimaoys96.com",
+    "vod.ffzy-plays50.com",
+    "2612.v155p.com"
+  ],
+  "ecsMediaHosts": {
+    "girigiri.source": [
+      "akua.girigirilove.com"
+    ],
+    "jisu.source": [
+      "svip.tyghyj.com"
+    ],
+    "pianku.source": [
+      "v15.wsyzym3u8.com",
+      "jimaoys96.com",
+      "v11.wsyzym3u8.com",
+      "v13.wsyzym3u8.com",
+      "v14.wsyzym3u8.com"
+    ]
+  },
+  "privateMediaHosts": {
+    "private-09": [
+      "2612.v155p.com"
+    ]
+  }
+}

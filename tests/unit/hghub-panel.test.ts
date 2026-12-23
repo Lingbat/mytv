@@ -64,6 +64,29 @@ describe("HGhub 独立点播面板", () => {
     expect(calls.at(-1)?.[1].episodeId).toBe("episode_handle_123457"); expect(root.querySelector("video")?.currentTime).toBe(0);
     cleanup(); expect(root.children).toHaveLength(0);
   });
+  it("私有空间为所有请求增加 space，普通空间保持原请求体", async () => {
+    const privateRoot = new Node("div"); const privateBodies: any[] = [];
+    const privateApi = vi.fn(async (path: string, options: any) => { privateBodies.push([path, options.body]);
+      if (path.endsWith("providers")) return { providers: [{ id: "private.one", name: "私有来源" }] };
+      if (path.endsWith("home")) return { items: [] };
+      if (path.endsWith("categories")) return { items: [] };
+      return { items: [] };
+    });
+    const privateCleanup = mountHgHubPanel(privateRoot, { h, apiRequest: privateApi, privateSpace: true }); await settle();
+    const privatePanel = privateRoot.children[0] as Node; privatePanel.open = true; privatePanel.fire("toggle", privatePanel); await settle();
+    expect(privateBodies.length).toBeGreaterThanOrEqual(3);
+    expect(privateBodies.every(([, body]) => body.space === "private")).toBe(true);
+    privateCleanup();
+
+    const normalRoot = new Node("div"); const normalBodies: any[] = [];
+    const normalApi = vi.fn(async (path: string, options: any) => { normalBodies.push([path, options.body]);
+      if (path.endsWith("providers")) return { providers: [{ id: "normal.one", name: "普通来源" }] };
+      return { items: [] };
+    });
+    const normalCleanup = mountHgHubPanel(normalRoot, { h, apiRequest: normalApi }); await settle();
+    expect(normalBodies[0][1]).toEqual({});
+    normalCleanup();
+  });
   it("拒绝非 HTTPS 地址，且收起时取消请求并销毁播放器", async () => {
     const root = new Node("div");
     const api = vi.fn((path: string, options: any) => {
@@ -176,7 +199,11 @@ it("片库隐藏外部平台选集，卡住只刷新一次", async () => {
   const api = async (path: string) => {
     if (path.endsWith("providers")) return { providers: [{ id: "pianku.source", name: "片库" }] };
     if (path.endsWith("home")) return { items: [{ id: "film", title: "电影" }] };
-    if (path.endsWith("detail")) return { id: "film", playlists: ["奇异", "腾讯", "优酷", "B站", "备用线路"].map(label => ({ id: label, label, episodes: [{ id: "ep" }] })) };
+    if (path.endsWith("detail")) return { id: "film", playlists: [
+      { id: "external", label: "任意外部线路", capability: "external", episodes: [{ id: "external-ep" }] },
+      { id: "unknown", label: "未知能力线路", episodes: [{ id: "unknown-ep" }] },
+      { id: "normal", label: "备用线路", capability: "internal", episodes: [{ id: "normal-ep" }] },
+    ] };
     if (path.endsWith("resolve")) {
       requests++;
       return { mode: "direct", format: "progressive", url: "https://media.example/test.mp4" };
@@ -189,9 +216,9 @@ it("片库隐藏外部平台选集，卡住只刷新一次", async () => {
     const panel = root.children[0] as Node;
     panel.open = true; panel.fire("toggle"); await settle();
     panel.fire("click", byAction(root, "detail")[0]); await settle();
-    expect(byAction(root, "episode")).toHaveLength(1);
+    expect(byAction(root, "episode")).toHaveLength(2);
     expect(root.textContent).toContain("外部平台线路");
-    panel.fire("click", byAction(root, "episode")[0]); await settle();
+    panel.fire("click", byAction(root, "episode")[1]); await settle();
     await vi.advanceTimersByTimeAsync(18000);
     expect(requests).toBe(2);
     await vi.advanceTimersByTimeAsync(40000);

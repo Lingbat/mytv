@@ -1,3 +1,5 @@
+import { requirePrivateGrant } from "../lib/privacy";
+import { derivePrivacyGrantBinding } from "../lib/privacy-binding";
 import type { Env } from "../env";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
@@ -75,8 +77,10 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
     exactKeys(obj, ["id", "title", "playlists"], ["description"]);
     return { id: handle(obj.id), title: text(obj.title, 160), description: obj.description === undefined ? "" : text(obj.description, 1_500, true),
       playlists: array(obj.playlists, 20).map((entry) => {
-        const playlist = record(entry); exactKeys(playlist, ["id", "label", "episodes"]);
-        return { id: handle(playlist.id), label: text(playlist.label, 64, true), episodes: array(playlist.episodes, 300).map((raw) => {
+        const playlist = record(entry); exactKeys(playlist, ["id", "label", "episodes"], ["capability"]);
+        const capability = playlist.capability;
+        if (capability !== undefined && capability !== "direct" && capability !== "external" && capability !== "unknown") throw badResponse();
+        return { ...(capability ? { capability } : {}), id: handle(playlist.id), label: text(playlist.label, 64, true), episodes: array(playlist.episodes, 300).map((raw) => {
           const episode = record(raw); exactKeys(episode, ["id", "label"]); return { id: handle(episode.id), label: text(episode.label, 64, true) };
         }) };
       }) };
@@ -128,7 +132,9 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   const parsed = await readJson<unknown>(request, BODY_LIMIT);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw badRequest();
   const body = parsed as Record<string, unknown>;
+  const privateSpace = body.space === "private";
   const allowed = new Set(OPS[op]);
+  if (privateSpace && op !== "health") allowed.add("space");
   if (Object.keys(body).some((key) => !allowed.has(key)) || OPS[op].some((key) => key !== "reason" && !Object.hasOwn(body, key))) throw badRequest();
   for (const key of ["provider", "categoryId", "id", "mediaId", "playlistId", "episodeId"]) {
     if (Object.hasOwn(body, key)) {
@@ -139,6 +145,9 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   if (op === "search" && (typeof body.query !== "string" || !body.query.trim() || Array.from(body.query.trim()).length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(body.query))) throw badRequest();
   if (op === "resolve" && body.reason !== undefined && body.reason !== "play" && body.reason !== "refresh") throw badRequest();
   const bridge = env.HGHUB_BRIDGE;
+  // Never send private requests over the legacy HTTPS transport.
+  const grant = privateSpace ? await requirePrivateGrant(env, auth) : undefined;
+  if (privateSpace && !bridge) throw new HttpError(503, "hghub_unavailable", "隐私来源尚未配置");
   let legacyBase: URL | undefined;
   if (!bridge) {
     const accessClientId = env.HGHUB_ACCESS_CLIENT_ID;
@@ -166,6 +175,7 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
       accept: "application/json",
       "x-mytv-user": auth.user.id,
     });
+    if (grant !== undefined) headers.set("x-mytv-private-binding", await derivePrivacyGrantBinding(env, grant));
     let destination: URL;
     if (bridge) {
       destination = new URL(`/v1/${op}`, "https://hghub.internal");
@@ -222,7 +232,9 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
       throw new HttpError(502, "hghub_unavailable", "HGhub 服务暂时不可用");
     }
     const result = await readBoundedJson(upstream);
-    return json(await formatResponse(op, body, result, controller.signal));
+    const formatted = await formatResponse(op, body, result, controller.signal);
+    if (grant !== undefined) await requirePrivateGrant(env, auth, grant);
+    return json(formatted);
   } catch (error) {
     if (error instanceof HttpError) throw error;
     throw new HttpError(502, "hghub_unavailable", "HGhub 服务暂时不可用");

@@ -13,7 +13,7 @@ function classifyHlsFailure(data, HlsCtor) {
 }
 
 /** Mount the independent HGhub direct-play catalog panel. */
-export function mountHgHubPanel(root, { h, apiRequest } = {}) {
+export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = {}) {
   if (!root || typeof h !== 'function' || typeof apiRequest !== 'function') throw new TypeError('需要 root、h 和 apiRequest');
   let disposed = false;
   let generation = 0;
@@ -37,7 +37,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
   const refreshButton = h('button', { type: 'button', 'data-hghub-action': 'refresh' }, '刷新来源');
   toolbar.append(sourceSelect, homeButton, categorySelect, refreshButton);
   const searchForm = h('form', { class: 'hghub-search', 'data-hghub-action': 'search' });
-  const query = h('input', { type: 'search', maxlength: '80', placeholder: '搜索点播内容', 'aria-label': '搜索点播内容' });
+  const query = h('input', { type: 'search', ...(privateSpace ? {autocomplete: 'off', spellcheck: 'false'} : {}), maxlength: '80', placeholder: '搜索点播内容', 'aria-label': '搜索点播内容' });
   searchForm.append(query, h('button', { type: 'submit' }, '搜索'));
   const listing = h('div', { class: 'hghub-list', 'data-hghub-role': 'listing', 'aria-live': 'polite' });
   const detail = h('section', { class: 'hghub-detail', 'data-hghub-role': 'detail', hidden: true });
@@ -68,7 +68,8 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
   };
   const request = async (op, payload = {}) => {
     const controller = new AbortController(); controllers.add(controller);
-    try { return await apiRequest('/api/hghub/' + op, { method: 'POST', body: payload, signal: controller.signal }); }
+    const body = privateSpace ? { ...payload, space: 'private' } : payload;
+    try { return await apiRequest('/api/hghub/' + op, { method: 'POST', body, signal: controller.signal }); }
     finally { controllers.delete(controller); }
   };
   const current = token => !disposed && token === generation;
@@ -108,7 +109,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
       for (const list of lists) {
         if (!list || !text(list.id)) continue;
         const group = h('section', { class: 'hghub-playlist' }); group.append(h('h4', {}, label(list.label, '选集')));
-        if (provider === 'pianku.source' && /^(腾讯(?:视频)?|优酷|B站|哔哩哔哩|奇异|爱奇艺|芒果TV)$/i.test(text(list.label).trim())) {
+        if (list.capability === 'external') {
           group.append(h('p', { class: 'hghub-empty' }, '外部平台线路 · 不支持站内直连'));
           detail.append(group);
           continue;
@@ -279,7 +280,11 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
     try {
       const result = await request('providers'); if (!current(token)) return;
       const providers = Array.isArray(result?.providers) ? result.providers.filter(p => p && text(p.id) && text(p.name)).slice(0, 40) : [];
-      if (!providers.length) { panel.hidden = true; root.replaceChildren(); return; }
+      if (!providers.length) {
+        panel.hidden = true;
+        root.replaceChildren(...(privateSpace ? [h('p', {}, '暂无可用的 HGhub 隐私来源')] : []));
+        return;
+      }
       panel.hidden = false; sourceSelect.replaceChildren(...providers.map(p => h('option', { value: p.id }, p.name)));
       provider = providers.some(p => p.id === provider) ? provider : providers[0].id; sourceSelect.value = provider;
       readyStatus = '已加载 ' + providers.length + ' 个来源';

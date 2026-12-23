@@ -1,3 +1,4 @@
+import {mountHgHubPanel} from './hghub-panel.js';
 import {probeBackup,sourceHealth,bufferSeconds} from './vod-recovery.js';
 import {canRecoverMedia} from './failover-match.js';
 import {observePlayback} from './playback-baseline.js';
@@ -1920,7 +1921,9 @@ export function mountPrivateVod(options = {}) {
         !privateController || privateController.signal.aborted) {
       return Promise.reject(Object.assign(new Error('stale privacy request'), {stale: true}));
     }
-    const signal = privateController.signal;
+    const signal = init.signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([privateController.signal, init.signal])
+      : privateController.signal;
     return Promise.resolve()
       .then(() => {
         if (destroyed || !privateActive || expectedGeneration !== generation || signal.aborted || !isAuthorized()) {
@@ -2088,7 +2091,11 @@ export function mountPrivateVod(options = {}) {
     if (release) releaseLease(keepalive);
   }
 
+  let releasePrivateHub = null;
+
   function clearPrivateDom() {
+    releasePrivateHub?.();
+    releasePrivateHub = null;
     suppressPrivateWrites = true;
     stopMedia({keepEnhancer: false, removeVideo: true, release: false});
     clearSystemMediaSession();
@@ -2782,6 +2789,17 @@ export function mountPrivateVod(options = {}) {
     zone.replaceChildren();
     const gen = rotatePrivateContext();
     buildZoneSkeleton(gen);
+    const privateHub = h('section', {class: 'hghub-entry'});
+    const openHub = h('button', {type: 'button'}, '加载 HGhub 隐私来源');
+    openHub.addEventListener('click', () => {
+      if (!privateActive || destroyed || !isAuthorized() || releasePrivateHub || !zone.contains(openHub)) return;
+      releasePrivateHub = mountHgHubPanel(privateHub, {
+        h, privateSpace: true,
+        apiRequest: (path, init) => privateRequest(path, init, generation),
+      });
+    });
+    privateHub.append(openHub);
+    zone.append(privateHub);
     renderBar();
     setRemoteGate();
     try { onEnterPrivate?.(); } catch { /* ignore */ }
