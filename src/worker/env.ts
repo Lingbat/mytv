@@ -16,4 +16,6 @@ export interface Env {
   /** Optional paired Cloudflare Access service token for the HGhub origin. */
   HGHUB_ACCESS_CLIENT_ID?: string;
   HGHUB_ACCESS_CLIENT_SECRET?: string;
+  /** Private Worker service binding for the independent HGhub bridge. */
+  HGHUB_BRIDGE?: Fetcher;
 }

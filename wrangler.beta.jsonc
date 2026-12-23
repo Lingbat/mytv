@@ -3,6 +3,9 @@
   "name": "mytv-beta",
   "pages_build_output_dir": "./dist/pages",
   "compatibility_date": "2026-12-19",
+  "services": [
+    { "binding": "HGHUB_BRIDGE", "service": "mytv-hghub-bridge-beta" }
+  ],
   "d1_databases": [
     {
       "binding": "DB",

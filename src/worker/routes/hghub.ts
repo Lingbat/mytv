@@ -129,20 +129,23 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   }
   if (op === "search" && (typeof body.query !== "string" || !body.query.trim() || Array.from(body.query.trim()).length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(body.query))) throw badRequest();
   if (op === "resolve" && body.reason !== undefined && body.reason !== "play" && body.reason !== "refresh") throw badRequest();
-  const accessClientId = env.HGHUB_ACCESS_CLIENT_ID;
-  const accessClientSecret = env.HGHUB_ACCESS_CLIENT_SECRET;
-  const hasAccessClientId = typeof accessClientId === "string" && accessClientId.trim().length > 0;
-  const hasAccessClientSecret = typeof accessClientSecret === "string" && accessClientSecret.trim().length > 0;
-  if ((accessClientId !== undefined || accessClientSecret !== undefined) && (!hasAccessClientId || !hasAccessClientSecret)) {
-    throw new HttpError(503, "hghub_unavailable", "HGhub Access 服务令牌配置不完整");
+  const bridge = env.HGHUB_BRIDGE;
+  let legacyBase: URL | undefined;
+  if (!bridge) {
+    const accessClientId = env.HGHUB_ACCESS_CLIENT_ID;
+    const accessClientSecret = env.HGHUB_ACCESS_CLIENT_SECRET;
+    const hasAccessClientId = typeof accessClientId === "string" && accessClientId.trim().length > 0;
+    const hasAccessClientSecret = typeof accessClientSecret === "string" && accessClientSecret.trim().length > 0;
+    if ((accessClientId !== undefined || accessClientSecret !== undefined) && (!hasAccessClientId || !hasAccessClientSecret)) {
+      throw new HttpError(503, "hghub_unavailable", "HGhub Access 服务令牌配置不完整");
+    }
+    if (!env.HGHUB_URL || !env.HGHUB_TOKEN) {
+      if (op === "providers") return json({ providers: [] });
+      throw new HttpError(503, "hghub_unavailable", "HGhub 服务尚未配置");
+    }
+    try { legacyBase = validateSourceUrl(env.HGHUB_URL); } catch { throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效"); }
+    if (legacyBase.protocol !== "https:" || legacyBase.search || legacyBase.hash) throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效");
   }
-  if (!env.HGHUB_URL || !env.HGHUB_TOKEN) {
-    if (op === "providers") return json({ providers: [] });
-    throw new HttpError(503, "hghub_unavailable", "HGhub 服务尚未配置");
-  }
-  let base: URL;
-  try { base = validateSourceUrl(env.HGHUB_URL); } catch { throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效"); }
-  if (base.protocol !== "https:" || base.search || base.hash) throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效");
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (request.signal.aborted) cancel();
@@ -152,18 +155,31 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
     const headers = new Headers({
       "content-type": "application/json",
       accept: "application/json",
-      authorization: `Bearer ${env.HGHUB_TOKEN}`,
       "x-mytv-user": auth.user.id,
     });
-    if (hasAccessClientId && hasAccessClientSecret) {
-      headers.set("cf-access-client-id", accessClientId!);
-      headers.set("cf-access-client-secret", accessClientSecret!);
+    let destination: URL;
+    if (bridge) {
+      destination = new URL(`/v1/${op}`, "https://hghub.internal");
+    } else {
+      destination = new URL(`/v1/${op}`, legacyBase!);
+      headers.set("authorization", `Bearer ${env.HGHUB_TOKEN}`);
+      const accessClientId = env.HGHUB_ACCESS_CLIENT_ID;
+      const accessClientSecret = env.HGHUB_ACCESS_CLIENT_SECRET;
+      if (accessClientId && accessClientSecret) {
+        headers.set("cf-access-client-id", accessClientId);
+        headers.set("cf-access-client-secret", accessClientSecret);
+      }
     }
-    const upstream = await fetcher(new URL(`/v1/${op}`, base), {
+    const init: RequestInit = {
       method: "POST", redirect: "manual", signal: controller.signal,
       headers,
       body: JSON.stringify(op === "resolve" ? { ...body, reason: body.reason ?? "play" } : body),
-    });
+    };
+    // A configured binding is authoritative: any failure propagates without
+    // attempting the separately configured legacy public HTTPS origin.
+    const upstream = bridge
+      ? await bridge.fetch(destination, init)
+      : await fetcher(destination, init);
     if (!upstream.ok || upstream.redirected) {
       await upstream.body?.cancel().catch(() => {});
       if (upstream.status === 429) throw new HttpError(429, "hghub_busy", "来源繁忙，请稍后重试");
