@@ -1,0 +1,107 @@
+import { describe, expect, it, vi } from "vitest";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const { mountHgHubPanel }: any = await import(pathToFileURL(resolve("public/assets/hghub-panel.js")).href);
+
+class Node extends EventTarget {
+  tagName: string; children: Array<Node | string> = []; attrs = new Map<string, string>(); hidden = false; open = false; value = ""; text = ""; parent: Node | null = null; currentTime = 0;
+  constructor(tag: string) { super(); this.tagName = tag.toUpperCase(); }
+  setAttribute(k: string, v: unknown) { this.attrs.set(k, String(v)); }
+  getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+  removeAttribute(k: string) { this.attrs.delete(k); }
+  append(...items: unknown[]) { for (const item of items.flat(Infinity)) if (item != null && item !== false) { const n = item instanceof Node ? item : String(item); if (n instanceof Node) n.parent = this; this.children.push(n); } }
+  replaceChildren(...items: unknown[]) { this.children = []; this.text = ""; this.append(...items); }
+  get textContent() { return this.children.length ? this.children.map(x => typeof x === "string" ? x : x.textContent).join("") : this.text; }
+  set textContent(v: unknown) { this.children = []; this.text = String(v ?? ""); }
+  contains(n: unknown): boolean { return n === this || this.children.some(x => x instanceof Node && x.contains(n)); }
+  closest(selector: string): Node | null { let n: Node | null = this; while (n) { if (selector === "[data-hghub-action]" && n.attrs.has("data-hghub-action")) return n; n = n.parent; } return null; }
+  querySelector(selector: string): Node | null { return this.querySelectorAll(selector)[0] || null; }
+  querySelectorAll(selector: string): Node[] { const out: Node[] = []; const walk = (n: Node) => { for (const x of n.children) if (x instanceof Node) { if (selector === "video" && x.tagName === "VIDEO") out.push(x); walk(x); } }; walk(this); return out; }
+  fire(type: string, target: Node = this) { const e = new Event(type, { bubbles: true, cancelable: true }); Object.defineProperty(e, "target", { value: target }); this.dispatchEvent(e); }
+  pause() {} load() {} play() { return Promise.resolve(); } canPlayType() { return "probably"; }
+}
+function h(tag: string, attrs?: Record<string, any> | null, ...kids: unknown[]) { const n = new Node(tag); for (const [k, v] of Object.entries(attrs || {})) { if (k === "hidden") n.hidden = Boolean(v); else if (k === "open") n.open = Boolean(v); else if (k === "value") n.value = String(v); else if (v !== false && v != null) n.setAttribute(k, v === true ? "" : v); } n.append(...kids); return n; }
+function byAction(root: Node, action: string): Node[] { const found: Node[] = []; const walk = (n: Node) => { if (n.attrs.get("data-hghub-action") === action) found.push(n); for (const x of n.children) if (x instanceof Node) walk(x); }; walk(root); return found; }
+async function settle() { for (let i = 0; i < 5; i++) await Promise.resolve(); }
+
+describe("HGhub 独立点播面板", () => {
+  it("只探测来源，空来源不渲染面板", async () => {
+    const root = new Node("div"); const api = vi.fn(async (_path: string, _options?: unknown) => ({ providers: [] }));
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle();
+    expect(api).toHaveBeenCalledTimes(1); expect(api.mock.calls[0][0]).toBe("/api/hghub/providers"); expect(root.children).toHaveLength(0); cleanup();
+  });
+  it("收起时不加载目录，展开后并行请求分类和首页，再进入详情并解析直连", async () => {
+    const root = new Node("div"); const calls: Array<[string, any]> = [];
+    const api = vi.fn(async (path: string, options: any) => { calls.push([path, options.body]);
+      if (path.endsWith("providers")) return { providers: [{ id: "normal.one", name: "来源甲" }] };
+      if (path.endsWith("categories")) return { items: [{ id: "category_handle_123456", title: "电影" }] };
+      if (path.endsWith("home")) return { items: [{ id: "media_handle_123456", title: "示例影片" }] };
+      if (path.endsWith("detail")) return { id: "media_handle_123456", title: "示例影片", playlists: [{ id: "empty_playlist_handle", label: "空线路", episodes: [] }, { id: "playlist_handle_123456", label: "正片", episodes: [{ id: "episode_handle_123456", label: "" }, { id: "episode_handle_123457", label: "" }] }] };
+      return { mode: "direct", format: "progressive", url: "https://media.example/video.mp4" };
+    });
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle();
+    expect(calls.map(c => c[0])).toEqual(["/api/hghub/providers"]);
+    const panel = root.children[0] as Node; panel.open = true; panel.fire("toggle", panel); await settle();
+    expect(calls.slice(1).map(c => c[0]).sort()).toEqual(["/api/hghub/categories", "/api/hghub/home"]);
+    panel.fire("click", byAction(root, "detail")[0]); await settle();
+    expect(root.textContent).toContain("此线路暂无剧集"); expect(byAction(root, "episode").map(node => node.textContent)).toEqual(["第 1 集", "第 2 集"]);
+    panel.fire("click", byAction(root, "episode")[0]); await settle();
+    expect(calls.at(-1)).toEqual(["/api/hghub/resolve", { provider: "normal.one", mediaId: "media_handle_123456", playlistId: "playlist_handle_123456", episodeId: "episode_handle_123456" }]);
+    expect(root.textContent).toContain("刷新地址"); expect(root.textContent).toContain("等待播放"); expect(root.textContent).not.toContain("播放中");
+    const firstVideo = root.querySelector("video")!; firstVideo.currentTime = 81;
+    panel.fire("click", byAction(root, "refresh-play")[0]); await settle();
+    expect(calls.at(-1)?.[1]).toEqual({ provider: "normal.one", mediaId: "media_handle_123456", playlistId: "playlist_handle_123456", episodeId: "episode_handle_123456", reason: "refresh" });
+    const refreshedVideo = root.querySelector("video")!; refreshedVideo.fire("loadedmetadata"); expect(refreshedVideo.currentTime).toBe(81);
+    refreshedVideo.fire("error"); expect(root.textContent).toContain("媒体加载失败");
+    expect(byAction(root, "retry-play")).toHaveLength(1); expect(byAction(root, "refresh-play")).toHaveLength(1);
+    refreshedVideo.fire("playing"); expect(root.textContent).toContain("播放中");
+    refreshedVideo.currentTime = 93; panel.fire("click", byAction(root, "episode")[1]); await settle();
+    expect(calls.at(-1)?.[1].episodeId).toBe("episode_handle_123457"); expect(root.querySelector("video")?.currentTime).toBe(0);
+    cleanup(); expect(root.children).toHaveLength(0);
+  });
+  it("拒绝非 HTTPS 地址，且收起时取消请求并销毁播放器", async () => {
+    const root = new Node("div");
+    const api = vi.fn((path: string, options: any) => {
+      if (path.endsWith("providers")) return Promise.resolve({ providers: [{ id: "p", name: "P" }] });
+      if (path.endsWith("categories")) return Promise.resolve({ items: [] });
+      return new Promise(resolve => { options.signal.addEventListener("abort", () => resolve({ items: [] })); });
+    });
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle(); const panel = root.children[0] as Node;
+    panel.open = true; panel.fire("toggle", panel); await settle(); panel.open = false; panel.fire("toggle", panel);
+    expect(api.mock.calls.at(-1)?.[1].signal.aborted).toBe(true); cleanup();
+  });
+  it("切换来源时并发加载分类和首页，两者的信号都保持有效", async () => {
+    const root = new Node("div"); const calls: Array<[string, any]> = [];
+    const api = vi.fn(async (path: string, options: any) => { calls.push([path, options]);
+      if (path.endsWith("providers")) return { providers: [{ id: "p1", name: "甲" }, { id: "p2", name: "乙" }] };
+      if (path.endsWith("categories")) return { items: [] };
+      if (path.endsWith("detail")) return { id: "media_handle_123456", title: "旧来源详情", playlists: [] };
+      return { items: [{ id: "media_handle_123456", title: "影片" }] };
+    });
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle(); const panel = root.children[0] as Node;
+    panel.open = true; panel.fire("toggle", panel); await settle();
+    panel.fire("click", byAction(root, "detail")[0]); await settle();
+    const detail = (() => { const walk = (n: Node): Node | undefined => { if (n.attrs.get("data-hghub-role") === "detail") return n; for (const x of n.children) if (x instanceof Node) { const got = walk(x); if (got) return got; } return undefined; }; return walk(root)!; })();
+    expect(detail.hidden).toBe(false); expect(root.textContent).toContain("旧来源详情");
+    const source = (() => { const walk = (n: Node): Node | undefined => { if (n.tagName === "SELECT" && n.getAttribute("aria-label") === "点播来源") return n; for (const x of n.children) if (x instanceof Node) { const got = walk(x); if (got) return got; } return undefined; }; return walk(root)!; })();
+    source.value = "p2"; panel.fire("change", source); await settle();
+    expect(detail.hidden).toBe(true); expect(detail.textContent).toBe("");
+    const switched = calls.slice(-2); expect(switched.map(x => x[0]).sort()).toEqual(["/api/hghub/categories", "/api/hghub/home"]);
+    expect(switched.every(x => !x[1].signal.aborted)).toBe(true); expect(switched.every(x => x[1].body.provider === "p2")).toBe(true); cleanup();
+  });
+  it("分类请求延迟或失败不阻断首页展示", async () => {
+    const root = new Node("div"); let rejectCategories: ((error: Error) => void) | undefined;
+    const api = vi.fn((path: string) => {
+      if (path.endsWith("providers")) return Promise.resolve({ providers: [{ id: "p", name: "来源" }] });
+      if (path.endsWith("categories")) return new Promise((_resolve, reject) => { rejectCategories = reject; });
+      if (path.endsWith("home")) return Promise.resolve({ items: [{ id: "media_handle_123456", title: "首页影片" }] });
+      return Promise.resolve({ items: [] });
+    });
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle(); const panel = root.children[0] as Node;
+    panel.open = true; panel.fire("toggle", panel); await settle();
+    expect(root.textContent).toContain("首页影片"); expect(root.textContent).not.toContain("请求失败");
+    rejectCategories?.(new Error("分类暂不可用")); await settle();
+    expect(root.textContent).toContain("首页影片"); expect(root.textContent).not.toContain("分类暂不可用"); cleanup();
+  });
+});

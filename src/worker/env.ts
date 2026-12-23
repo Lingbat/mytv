@@ -10,4 +10,7 @@ export interface Env {
   TMDB_API_KEY?: string;
   DEEPSEEK_API_KEY?: string;
   DEEPSEEK_MODEL?: string;
+  /** Optional independent HGhub service endpoint and bearer token. */
+  HGHUB_URL?: string;
+  HGHUB_TOKEN?: string;
 }

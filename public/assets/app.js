@@ -8,6 +8,7 @@ let remoteControl=null;
 import {openSync} from './sync.js';
 import {recordHealth,initHealth,renderHealth} from './health.js';
 let accountSync=null;
+import {mountHgHubPanel} from './hghub-panel.js';
 import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
 import {initAi, syncAiAuth} from './ai.js';
@@ -675,7 +676,18 @@ function renderRoute(options = {}) {
       onProgress: (context, progress) => catalog.library?.recordPlayback?.(context, progress),
     });
     const privateZone = main.querySelector('.vprivate');
+    const remoteCatalog = h('section', {class:'hghub-entry',hidden:true});
+    hppRoot.after(remoteCatalog);
+    let releaseRemote = null;
     const hideHpp = () => {
+      const privateActive = Boolean(privateZone && !privateZone.hidden);
+      remoteCatalog.hidden = privateActive;
+      if (privateActive) {
+        releaseRemote?.();
+        releaseRemote = null;
+      } else if (!releaseRemote) {
+        releaseRemote = mountHgHubPanel(remoteCatalog, {h,apiRequest});
+      }
       hppRoot.hidden = !catalog.active || Boolean(privateZone && !privateZone.hidden);
       if (hppRoot.hidden) {
         const panel = hppRoot.querySelector('details');
@@ -712,6 +724,7 @@ function renderRoute(options = {}) {
     viewCleanup = () => {
       vodNavigation=null;
       privateObserver.disconnect();
+      releaseRemote?.();
       hppDisposed = true;
       window.removeEventListener('pagehide', onHppPageHide);
       try { hppCatalogCleanup?.(); } catch { /* ignore */ }

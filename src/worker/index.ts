@@ -1,3 +1,4 @@
+import { hghubRoutes } from "./routes/hghub";
 import { hppRoutes } from "./routes/hpp";
 import { vodAdminRoutes } from "./routes/vod-admin";
 import { vodDiagnostics } from "./routes/vod-diagnostics";
@@ -31,6 +32,7 @@ type RouteHandler = (
 
 const API_ROUTES: RouteHandler[] = [
   authRoutes,
+  hghubRoutes,
   hppRoutes,
   privacyRoutes,
   remoteRoutes,

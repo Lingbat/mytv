@@ -1,0 +1,166 @@
+import type { Env } from "../env";
+import { HttpError, json, readJson, requireMethod } from "../lib/http";
+import { requireAuth, requireCsrf } from "../lib/session";
+import { validateSourceUrl } from "../lib/safe-fetch";
+import { checkHppHostResolution } from "../lib/hpp-net";
+
+const PREFIX = "/api/hghub/";
+const BODY_LIMIT = 4096;
+const RESPONSE_LIMIT = 256 * 1024;
+const GATEWAY_TIMEOUT_MS = 18_000;
+const HANDLE = /^[A-Za-z0-9_-]{16,96}$/;
+const PROVIDER = /^[A-Za-z0-9._-]{1,64}$/;
+const OPS: Record<string, readonly string[]> = {
+  providers: [], home: ["provider"], search: ["provider", "query"],
+  categories: ["provider"], list: ["provider", "categoryId"],
+  detail: ["provider", "id"], resolve: ["provider", "mediaId", "playlistId", "episodeId", "reason"], health: [],
+};
+
+type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw badResponse();
+  return value as Record<string, unknown>;
+}
+function badResponse(): HttpError { return new HttpError(502, "hghub_invalid_response", "HGhub 服务返回的数据无效"); }
+function badRequest(): HttpError { return new HttpError(400, "invalid_hghub_request", "HGhub 请求参数无效"); }
+function exactKeys(value: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): void {
+  const allowed = new Set([...required, ...optional]);
+  if (required.some((key) => !Object.hasOwn(value, key)) || Object.keys(value).some((key) => !allowed.has(key))) throw badResponse();
+}
+function text(value: unknown, max = 500, allowEmpty = false): string {
+  if (typeof value !== "string" || (!allowEmpty && !value.trim()) || Array.from(value).length > max || /[\u0000-\u001f\u007f-\u009f]/.test(value)) throw badResponse();
+  return value;
+}
+function handle(value: unknown): string {
+  if (typeof value !== "string" || !HANDLE.test(value)) throw badResponse();
+  return value;
+}
+function array(value: unknown, max: number): unknown[] {
+  if (!Array.isArray(value) || value.length > max) throw badResponse();
+  return value;
+}
+async function formatResponse(op: string, input: Record<string, unknown>, value: unknown, signal: AbortSignal): Promise<Record<string, unknown>> {
+  const obj = record(value);
+  if (op === "detail" && obj.id !== input.id) throw badResponse();
+  if (op === "providers") {
+    exactKeys(obj, ["providers"]);
+    return { providers: array(obj.providers, 40).map((entry) => {
+      const p = record(entry); exactKeys(p, ["id", "name", "version"]);
+      const id = text(p.id, 64); if (!PROVIDER.test(id)) throw badResponse();
+      return { id, name: text(p.name, 120), version: text(p.version, 40) };
+    }) };
+  }
+  if (op === "health") {
+    exactKeys(obj, ["ok", "version"]); if (obj.ok !== true) throw badResponse();
+    return { ok: true, version: text(obj.version, 40) };
+  }
+  if (op === "home" || op === "search" || op === "categories" || op === "list") {
+    exactKeys(obj, ["items"]);
+    return { items: array(obj.items, 40).map((entry) => {
+      const item = record(entry);
+      const detail = op === "categories";
+      exactKeys(item, ["id", "title"], detail ? [] : ["subtitle"]);
+      const subtitle = item.subtitle === undefined ? undefined : text(item.subtitle, 160, true);
+      return { id: handle(item.id), title: text(item.title, 160), ...(subtitle ? { subtitle } : {}) };
+    }) };
+  }
+  if (op === "detail") {
+    exactKeys(obj, ["id", "title", "playlists"], ["description"]);
+    return { id: handle(obj.id), title: text(obj.title, 160), description: obj.description === undefined ? "" : text(obj.description, 1_500, true),
+      playlists: array(obj.playlists, 20).map((entry) => {
+        const playlist = record(entry); exactKeys(playlist, ["id", "label", "episodes"]);
+        return { id: handle(playlist.id), label: text(playlist.label, 64, true), episodes: array(playlist.episodes, 300).map((raw) => {
+          const episode = record(raw); exactKeys(episode, ["id", "label"]); return { id: handle(episode.id), label: text(episode.label, 64, true) };
+        }) };
+      }) };
+  }
+  if (op === "resolve") {
+    exactKeys(obj, ["mode", "url", "format"]);
+    if (obj.mode !== "direct" || (obj.format !== "hls" && obj.format !== "progressive") || typeof obj.url !== "string") throw badResponse();
+    let url: URL;
+    try { url = validateSourceUrl(obj.url); } catch { throw badResponse(); }
+    if (url.protocol !== "https:" || url.port || url.hash) throw badResponse();
+    const resolution = await checkHppHostResolution(url.hostname, { signal });
+    if (resolution !== "allowed") throw badResponse();
+    return { mode: "direct", url: url.href, format: obj.format };
+  }
+  throw badResponse();
+}
+
+async function readBoundedJson(response: Response): Promise<unknown> {
+  const length = Number(response.headers.get("content-length") || 0);
+  if (length > RESPONSE_LIMIT) throw badResponse();
+  if (!response.body) throw badResponse();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = []; let total = 0;
+  try {
+    while (true) {
+      const next = await reader.read(); if (next.done) break;
+      total += next.value.byteLength; if (total > RESPONSE_LIMIT) { await reader.cancel(); throw badResponse(); }
+      chunks.push(next.value);
+    }
+  } finally { reader.releaseLock(); }
+  try { return JSON.parse(new TextDecoder().decode(BufferlessConcat(chunks, total))); } catch { throw badResponse(); }
+}
+function BufferlessConcat(chunks: Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total); let offset = 0;
+  for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+  return out;
+}
+
+export async function hghubRoutes(request: Request, env: Env, path: string, fetcher: Fetcher = fetch): Promise<Response | null> {
+  if (!path.startsWith(PREFIX)) return null;
+  const op = path.slice(PREFIX.length);
+  if (!Object.hasOwn(OPS, op)) throw new HttpError(404, "not_found", "接口不存在");
+  requireMethod(request, ["POST"]);
+  const auth = await requireAuth(request, env);
+  await requireCsrf(request, auth);
+  const parsed = await readJson<unknown>(request, BODY_LIMIT);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw badRequest();
+  const body = parsed as Record<string, unknown>;
+  const allowed = new Set(OPS[op]);
+  if (Object.keys(body).some((key) => !allowed.has(key)) || OPS[op].some((key) => key !== "reason" && !Object.hasOwn(body, key))) throw badRequest();
+  for (const key of ["provider", "categoryId", "id", "mediaId", "playlistId", "episodeId"]) {
+    if (Object.hasOwn(body, key)) {
+      if (key === "provider") { if (typeof body[key] !== "string" || !PROVIDER.test(body[key])) throw badRequest(); }
+      else if (typeof body[key] !== "string" || !HANDLE.test(body[key])) throw badRequest();
+    }
+  }
+  if (op === "search" && (typeof body.query !== "string" || !body.query.trim() || Array.from(body.query.trim()).length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(body.query))) throw badRequest();
+  if (op === "resolve" && body.reason !== undefined && body.reason !== "play" && body.reason !== "refresh") throw badRequest();
+  if (!env.HGHUB_URL || !env.HGHUB_TOKEN) {
+    if (op === "providers") return json({ providers: [] });
+    throw new HttpError(503, "hghub_unavailable", "HGhub 服务尚未配置");
+  }
+  let base: URL;
+  try { base = validateSourceUrl(env.HGHUB_URL); } catch { throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效"); }
+  if (base.protocol !== "https:" || base.search || base.hash) throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效");
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (request.signal.aborted) cancel();
+  else request.signal.addEventListener("abort", cancel, { once: true });
+  const gatewayTimer = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
+  try {
+    const upstream = await fetcher(new URL(`/v1/${op}`, base), {
+      method: "POST", redirect: "manual", signal: controller.signal,
+      headers: { "content-type": "application/json", accept: "application/json", authorization: `Bearer ${env.HGHUB_TOKEN}`, "x-mytv-user": auth.user.id },
+      body: JSON.stringify(op === "resolve" ? { ...body, reason: body.reason ?? "play" } : body),
+    });
+    if (!upstream.ok || upstream.redirected) {
+      await upstream.body?.cancel().catch(() => {});
+      if (upstream.status === 429) throw new HttpError(429, "hghub_busy", "来源繁忙，请稍后重试");
+      if (upstream.status === 400) throw new HttpError(400, "hghub_expired", "条目已失效，请重新选择");
+      if (upstream.status === 422) throw new HttpError(422, "hghub_unsupported", "该资源暂不支持直连，请切换来源");
+      throw new HttpError(502, "hghub_unavailable", "HGhub 服务暂时不可用");
+    }
+    const result = await readBoundedJson(upstream);
+    return json(await formatResponse(op, body, result, controller.signal));
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, "hghub_unavailable", "HGhub 服务暂时不可用");
+  } finally {
+    clearTimeout(gatewayTimer);
+    request.signal.removeEventListener("abort", cancel);
+  }
+}

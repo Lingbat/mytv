@@ -5,10 +5,11 @@
  * The same Worker entrypoint serves `/api/*`, `/p/*` and falls back to
  * `env.ASSETS` for the SPA assets; the Pages runtime provides that binding.
  */
-import { cp, mkdir, rm } from "node:fs/promises";
+import { cp, mkdir, rm, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { build } from "esbuild";
+import { withHghubMediaHosts } from "./hghub-csp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = path.join(root, "dist", "pages");
@@ -16,6 +17,12 @@ const outDir = path.join(root, "dist", "pages");
 await rm(outDir, { recursive: true, force: true });
 await mkdir(outDir, { recursive: true });
 await cp(path.join(root, "public"), outDir, { recursive: true });
+// Direct playback needs explicit origins for both HLS fetches and native media.
+if (process.env.HGHUB_MEDIA_HOSTS) {
+  const filename = path.join(outDir, '_headers');
+  const headers = await readFile(filename, 'utf8');
+  await writeFile(filename, withHghubMediaHosts(headers, process.env.HGHUB_MEDIA_HOSTS));
+}
 await build({
   entryPoints: [path.join(root, "src", "worker", "index.ts")],
   outfile: path.join(outDir, "_worker.js"),
