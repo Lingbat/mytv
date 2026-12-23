@@ -33,9 +33,16 @@ with sync_playwright() as pw:
     p.wait_for_function("document.querySelector('#video-player').videoWidth===320")
     route=p.locator('#player-status-row select')
     assert calls==[('a1',0),('b1',0)] and route.input_value()=='1:0',calls
+    def verify(label,reason):
+        assert p.locator('#now-playing-line').inner_text()==label
+        status=p.locator('#player-status').inner_text()
+        assert label in status and reason in status,status
+        assert route.locator('option:checked').inner_text()==label
+    verify('b · 线路 2/2','已自动换源')
     assert not p.locator('#source-select').is_visible()
     route.select_option('0:0')
     p.wait_for_function("document.querySelector('#player-status').textContent.includes('正在播放') && document.querySelector('#video-player').videoWidth===320")
+    verify('a · 线路 1/2','已手动切换')
     assert calls[-1]==('a1',0) and not errors,(calls,errors)
     assert route.evaluate('e=>e.getBoundingClientRect().right<=innerWidth')
     print('PASS',calls)

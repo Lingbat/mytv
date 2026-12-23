@@ -434,7 +434,7 @@ describe("HPP 安装、静态校验与存储", () => {
     });
 
     const adminList = await jsonOf(await api("/api/admin/hpp"));
-    expect(adminList).toEqual({ plugins: [{...created.plugin,revision:1,originalName:"Demo Plugin"}] });
+    expect(adminList).toEqual({ plugins: [{...created.plugin,revision:1,originalName:"Demo Plugin",reviewedRating:"general"}] });
     expect(JSON.stringify(adminList)).not.toContain("SECRET_BODY_ONLY_IN_DB");
 
     // 禁用状态下普通用户不可见、不可取代码
@@ -460,10 +460,16 @@ describe("HPP 安装、静态校验与存储", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM hpp_plugins").get()).toEqual({ n: 2 });
   });
 
-  it("只允许明确 mature:false 的普通插件，拒绝成人/未知/非法 meta 与未确认安装", async () => {
+  it("成人声明仅隔离入库，未知/非法 meta 与未确认安装仍拒绝", async () => {
     const adult = await install({ id: "adult", code: pluginCode({ id: "adult", mature: true }) });
-    expect(adult.response.status).toBe(422);
-    expect(adult.body.error.code).toBe("hpp_plugin_not_general");
+    expect(adult.response.status).toBe(201);
+    expect(adult.body.plugin.enabled).toBe(false);
+    const adultId = adult.body.plugin.id;
+    expect((await jsonOf(await api(`/api/admin/hpp/${adultId}`))).plugin).toMatchObject({ reviewedRating: "adult", originalMature: true });
+    expect((await patchEnabled(adultId, true)).status).toBe(409);
+    expect((await api(`/api/hpp/${adultId}`, { token: USER_TOKEN })).status).toBe(404);
+    const downgrade = await api(`/api/admin/hpp/${adultId}`, { method: "PATCH", body: { action: "rating", revision: 1, reviewedRating: "general" } });
+    expect(downgrade.status).toBe(409);
 
     const unknownMaturity = await install({ id: "unknown-maturity", code: pluginCode({ id: "unknown-maturity", mature: null }) });
     expect(unknownMaturity.response.status).toBe(422);
@@ -512,7 +518,19 @@ describe("HPP 安装、静态校验与存储", () => {
     });
     expect(missingCode.status).toBe(400);
 
-    expect(db.prepare("SELECT COUNT(*) AS n FROM hpp_plugins").get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM hpp_plugins").get()).toEqual({ n: 1 });
+  });
+
+  it("管理员分级变更使用 revision 审计，受限自动停用且恢复普通不自动启用", async () => {
+    const created = await install({ id: "rating-flow" });
+    const id = created.body.plugin.id;
+    expect((await patchEnabled(id, true)).status).toBe(200);
+    const mixed = await api(`/api/admin/hpp/${id}`, { method: "PATCH", body: { action: "rating", revision: 2, reviewedRating: "mixed" } });
+    expect((await jsonOf(mixed)).plugin).toMatchObject({ enabled: false, reviewedRating: "mixed", revision: 3 });
+    expect((await patchEnabled(id, true)).status).toBe(409);
+    const general = await api(`/api/admin/hpp/${id}`, { method: "PATCH", body: { action: "rating", revision: 3, reviewedRating: "general" } });
+    expect((await jsonOf(general)).plugin).toMatchObject({ enabled: false, reviewedRating: "general", revision: 4 });
+    expect((await patchEnabled(id, true)).status).toBe(200);
   });
 
   it("apiHost/mediaHost 只存精确 HTTPS 主机名，拒绝通配符、端口、路径、凭据和私网地址", async () => {
@@ -576,7 +594,7 @@ describe("HPP 安装、静态校验与存储", () => {
 });
 
 describe("HPP 启停、用户可见性与固定 404", () => {
-  it("默认停用，最多同时启用 10 个；停用后用户接口统一 404；卸载后不再列出", async () => {
+  it("默认停用，最多同时启用至配置上限；停用后用户接口统一 404；卸载后不再列出", async () => {
     const installedIds: string[] = [];
     for (let i = 0; i < MAX_ENABLED_HPP_PLUGINS + 1; i += 1) {
       const result = await install({ id: `plug-${i}`, apiHost: "api.example", mediaHost: "cdn.example" });
@@ -611,16 +629,16 @@ describe("HPP 启停、用户可见性与固定 404", () => {
     expect(codeRes.status).toBe(200);
     expect(await jsonOf(codeRes)).toEqual({ code: pluginCode({ id: "plug-0" }) });
 
-    // 第 11 个启用被拒绝，仍保持停用且对普通用户 404。
-    const overLimit = await patchEnabled(installedIds[10], true);
+    // 超出上限的插件启用被拒绝，仍保持停用且对普通用户 404。
+    const overLimit = await patchEnabled(installedIds[MAX_ENABLED_HPP_PLUGINS], true);
     expect(overLimit.status).toBe(409);
     expect((await jsonOf(overLimit)).error.code).toBe("hpp_enabled_limit");
-    expect(db.prepare("SELECT enabled FROM hpp_plugins WHERE id = ?").get(installedIds[10])).toEqual({ enabled: 0 });
+    expect(db.prepare("SELECT enabled FROM hpp_plugins WHERE id = ?").get(installedIds[MAX_ENABLED_HPP_PLUGINS])).toEqual({ enabled: 0 });
     expect(
       db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'hpp.update' AND target_id = ?")
-        .get(installedIds[10]),
+        .get(installedIds[MAX_ENABLED_HPP_PLUGINS]),
     ).toEqual({ n: 0 });
-    expect((await api(`/api/hpp/${installedIds[10]}`, { token: USER_TOKEN })).status).toBe(404);
+    expect((await api(`/api/hpp/${installedIds[MAX_ENABLED_HPP_PLUGINS]}`, { token: USER_TOKEN })).status).toBe(404);
 
     // 已启用插件重复启用是幂等的。
     expect((await patchEnabled(installedIds[1], true)).status).toBe(200);
@@ -635,8 +653,8 @@ describe("HPP 启停、用户可见性与固定 404", () => {
       error: { code: "hpp_not_found", message: "HPP 插件不存在" },
     });
 
-    // 释放一个启用名额后，第 11 个可以启用。
-    expect((await patchEnabled(installedIds[10], true)).status).toBe(200);
+    // 释放一个启用名额后，超出上限的插件可以启用。
+    expect((await patchEnabled(installedIds[MAX_ENABLED_HPP_PLUGINS], true)).status).toBe(200);
 
     const fixed404 = { error: { code: "hpp_not_found", message: "HPP 插件不存在" } };
     const unknownId = "00000000-0000-4000-8000-000000000000";
@@ -662,12 +680,12 @@ describe("HPP 启停、用户可见性与固定 404", () => {
     });
     expect(JSON.stringify(adminListBeforeDelete)).not.toContain("HPP_PLUGIN_BODY");
 
-    const deleted = await api(`/api/admin/hpp/${installedIds[10]}`, { method: "DELETE" });
+    const deleted = await api(`/api/admin/hpp/${installedIds[MAX_ENABLED_HPP_PLUGINS]}`, { method: "DELETE" });
     expect(deleted.status).toBe(200);
     expect(await jsonOf(deleted)).toEqual({ ok: true });
     const adminListAfterDelete = await jsonOf(await api("/api/admin/hpp"));
-    expect(adminListAfterDelete.plugins.find((p: Json) => p.id === installedIds[10])).toBeUndefined();
-    const deleteAgain = await api(`/api/admin/hpp/${installedIds[10]}`, { method: "DELETE" });
+    expect(adminListAfterDelete.plugins.find((p: Json) => p.id === installedIds[MAX_ENABLED_HPP_PLUGINS])).toBeUndefined();
+    const deleteAgain = await api(`/api/admin/hpp/${installedIds[MAX_ENABLED_HPP_PLUGINS]}`, { method: "DELETE" });
     expect(deleteAgain.status).toBe(404);
     expect(await jsonOf(deleteAgain)).toEqual(fixed404);
   });
@@ -693,6 +711,8 @@ describe("管理员 HPP 详情与配置", () => {
       ...installed.body.plugin,
       originalName: "Original Name",
       revision: 1,
+      reviewedRating: "general",
+      originalMature: false,
     });
     expect(JSON.stringify(initial)).not.toContain("HPP_PLUGIN_BODY_detail-plugin");
     expect(JSON.stringify(initial)).not.toContain("export const meta");
@@ -723,6 +743,8 @@ describe("管理员 HPP 详情与配置", () => {
       apiHost: "api.example",
       mediaHost: "cdn.example",
       revision: 3,
+      reviewedRating: "general",
+      originalMature: false,
     });
     expect((await jsonOf(await api("/api/hpp", { token: USER_TOKEN }))).plugins[0].name).toBe("自定义名称");
 

@@ -3493,3 +3493,5 @@ input[type="range"]::-moz-range-thumb {
 .live-route { max-width:100%; min-width:0; width:auto; margin-inline-start:auto; padding:5px 9px;
   color:inherit; background:var(--surface,#121d29); border:1px solid var(--border); border-radius:8px; font:inherit }
 .live-route[hidden],.source-picker .select-wrap[hidden]{display:none}
+#now-playing-line { max-width:55%; white-space:normal; overflow-wrap:anywhere; text-align:end }
+@media(max-width:600px){ #now-playing-line { max-width:100% } }

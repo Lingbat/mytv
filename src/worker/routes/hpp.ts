@@ -24,6 +24,7 @@ import {
   listEnabledHppPlugins,
   listHppPlugins,
   setHppPluginEnabled,
+  setHppPluginRating,
   uninstallHppPlugin,
 } from "../lib/hpp-store";
 import { checkHppHostResolution, hppUrlMatchesHost } from "../lib/hpp-net";
@@ -255,6 +256,14 @@ async function handleAdminPatch(
   if (!validInstallId(id)) throw hppNotFound();
   const body = asRecord(await readJson<unknown>(request, ACTION_BODY_LIMIT));
   if (Object.prototype.hasOwnProperty.call(body, "action")) {
+    if (body.action === "rating") {
+      rejectUnexpectedFields(body, new Set(["action", "revision", "reviewedRating"]));
+      if (typeof body.reviewedRating !== "string") throw new HttpError(400, "invalid_hpp_rating", "插件分级无效");
+      if (typeof body.revision !== "number" || !Number.isSafeInteger(body.revision) || body.revision < 0) throw new HttpError(400, "invalid_hpp_revision", "插件修订号无效");
+      const plugin = await setHppPluginRating(env, id, body.reviewedRating as "general" | "mixed" | "adult" | "pending", auth.user.id, body.revision as number);
+      if (!plugin) throw hppNotFound();
+      return json({ plugin });
+    }
     if (body.action !== "configure") {
       throw new HttpError(400, "invalid_action", "action 仅支持 configure");
     }

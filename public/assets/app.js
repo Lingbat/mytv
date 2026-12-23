@@ -1565,6 +1565,7 @@ function createPlaybackController(options) {
   let attempt = 0;
   let channel = null;
   let variant = 0;
+  let routeChange = '';
   const physical = () => channel?.variants?.[variant] || channel;
   const triedSources = new Set();
   const picker = h('select',{class:'live-route','aria-label':'直播源与线路'});
@@ -1654,8 +1655,12 @@ function createPlaybackController(options) {
     return channel ? (channel.title || channel.name || '未命名频道') : '未命名频道';
   }
 
-  function lineLabel() {
-    return '线路 ' + (lineCount > 0 ? Math.min(lineIndex + 1, lineCount) + '/' + lineCount : '—');
+  function lineLabel(index=lineIndex) {
+    const variants=channel?.variants;
+    const offset=variants?.slice(0,variant).reduce((n,v)=>n+v.lineCount,0)||0;
+    const total=variants?.reduce((n,v)=>n+v.lineCount,0)||lineCount;
+    const name=physical()?.sourceName||getSourceName();
+    return (name?name+' · ':'')+'线路 '+(total>0?(offset+index+1)+'/'+total:'—');
   }
 
   function paintHeader() {
@@ -1818,8 +1823,7 @@ function createPlaybackController(options) {
 
   function readablePlayRequestError(err, targetLine) {
     const message = err && err.message ? err.message : '无法获取播放地址，请稍后重试。';
-    const total = Math.max(1, lineCount);
-    return '无法播放（线路 ' + (targetLine + 1) + '/' + total + '）：' + message;
+    return '无法播放（' + lineLabel(targetLine) + '）：' + message;
   }
 
   function finishFailure(g, message) {
@@ -2044,7 +2048,7 @@ function createPlaybackController(options) {
     attempt += 1; // 使本次线路的其它事件回调失效
     if (reason === 'timeout') lastError = '缓冲超时';
     else if (reason === 'media' && !lastError) lastError = '音视频解码失败';
-    const failedNumber = lineIndex + 1;
+    const failedLabel = lineLabel();
     if (reason === 'unsupported') unsupportedFailures += 1;
     else otherFailures += 1;
     clearRenewTimer();
@@ -2055,16 +2059,18 @@ function createPlaybackController(options) {
     if (next < lineCount) {
       lineIndex = next;
       paintHeader();
-      setStatus('线路 ' + failedNumber + ' 加载失败，正在尝试线路 ' + (lineIndex + 1) + '/' + lineCount + '…', 'loading');
+      if(!routeChange.startsWith('已自动换源'))routeChange='已自动切线';
+      setStatus(failedLabel+' 失败，正在尝试 '+lineLabel()+'…','loading');
       const token = attempt;
       void fetchAndStart(g, lineIndex, leaseId, token);
       return;
     }
     const alternate=channel.variants?.findIndex((v,i)=>!triedSources.has(i)&&v.lineCount>0)??-1;
     if(alternate>=0){
+      routeChange='已自动换源（原 '+physical().sourceName+'）';
       selectVariant(alternate);
       paintHeader();
-      setStatus('正在切换至 '+physical().sourceName+' · '+lineLabel(),'loading');
+      setStatus('正在切换至 '+lineLabel(),'loading');
       void fetchAndStart(g,lineIndex,leaseId,attempt);
       return;
     }
@@ -2076,7 +2082,7 @@ function createPlaybackController(options) {
       attemptedLines.clear();
       lineIndex = rankLine();
       paintHeader();
-      setStatus('线路均加载失败，正在重新尝试线路 ' + (lineIndex + 1) + '/' + lineCount + '…', 'loading');
+      setStatus('正在重试 '+lineLabel() + '…', 'loading');
       const token = attempt;
       window.setTimeout(() => {
         if (g !== gen || token !== attempt || disposed || finished) return;
@@ -2088,7 +2094,7 @@ function createPlaybackController(options) {
     if (otherFailures === 0 && unsupportedFailures > 0) {
       message = '该频道暂不支持播放：当前浏览器无法播放该频道的线路格式。';
     } else {
-      message = '线路均不可用：已尝试 ' + lineCount + ' 条线路，请稍后重试或切换频道。';
+      message = '线路均不可用：已尝试 ' + channel.lineCount + ' 条线路，请稍后重试或切换频道。';
     }
     finishFailure(g, lastError ? lastError + '。' + message : message);
   }
@@ -2226,7 +2232,7 @@ function createPlaybackController(options) {
     }
     elements.eyebrow.textContent = '正在播放';
     paintHeader();
-    setStatus('正在播放：' + displayName() + ' · ' + lineLabel(), 'playing');
+    setStatus('正在播放：' + displayName() + ' · ' + lineLabel() + (routeChange?' · '+routeChange:''), 'playing');
   }
 
   function onWaiting() {
@@ -2280,6 +2286,7 @@ function createPlaybackController(options) {
     clearRenewTimer();
     clearWatchdog();
     destroyMedia();
+    routeChange=manualLine===null?'':'已手动切换';
     channel = nextChannel;
     lineIndex = 0;
     lineCount = Number.isInteger(nextChannel.lineCount) ? Math.max(0, nextChannel.lineCount) : 0;
@@ -2293,9 +2300,10 @@ function createPlaybackController(options) {
     triedSources.clear();
     selectVariant(source);
     picker.replaceChildren();
+    let ordinal=0;
     for(const [i,v] of (channel.variants||[]).entries()){
       for(let j=0;j<v.lineCount;j++){
-        picker.append(new Option(v.sourceName+' · 线路 '+(j+1),i+':'+j));
+        picker.append(new Option(v.sourceName+' · 线路 '+(++ordinal)+'/'+channel.lineCount,i+':'+j));
       }
     }
     picker.hidden=!picker.options.length;

@@ -422,7 +422,7 @@ window.__hppExecuted = true;`;
     cleanup();
   });
 
-  it("拒绝超过 256 KiB 的预览代码和成人标记，不执行且不开放安装", async () => {
+  it("拒绝超限预览，并允许成人声明仅隔离入库", async () => {
     const apiRequest = vi.fn(async (path: string, options?: any) => {
       if (path === "/api/admin/hpp" && !options) return { plugins: [] };
       if (path === "/api/admin/hpp/preview" && options?.body?.url.includes("large")) {
@@ -450,11 +450,11 @@ window.__hppExecuted = true;`;
     urlInput.dispatchEvent(new Event("input"));
     oneByAction(root, "preview-form").dispatchEvent(new Event("submit"));
     await settle();
-    expect(root.textContent).toContain("成人协议，禁止安装");
+    expect(root.textContent).toContain("管理员可隔离入库，但插件保持停用且不会运行");
     const confirm = byField(root, "confirmed-general");
     confirm.checked = true;
     confirm.dispatchEvent(new Event("change"));
-    expect(oneByAction(root, "install").disabled).toBe(true);
+    expect(oneByAction(root, "install").disabled).toBe(false);
   });
 
   it("启停与二次确认卸载后重新拉取，动作期间防重复提交", async () => {

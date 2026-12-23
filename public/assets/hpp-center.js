@@ -841,9 +841,10 @@ export function mountHppAdmin(root, options = {}) {
     class: 'btn btn-primary',
     'data-hpp-action': 'install',
   }, '安装插件');
+  const confirmedText = h('span', {}, '仅安装明确声明为普通、非成人协议插件');
   const confirmedLabel = h('label', { class: 'hpp-confirm' },
     confirmInput,
-    h('span', {}, '仅安装明确声明为普通、非成人协议插件'));
+    confirmedText);
   const installHint = h('p', { class: 'field-hint', 'data-hpp-role': 'install-hint' },
     '请先预览并勾选确认；提交时只会发送插件代码、主机声明和确认标记。');
   const aliasInput=h('input',{type:'text',maxlength:'160',id:'hpp-install-name',
@@ -947,11 +948,11 @@ export function mountHppAdmin(root, options = {}) {
     if (previewState.tooLarge) return '插件代码超过 256 KiB 限制。';
     if (!previewState.meta.found) return '未找到可静态识别的 meta 声明。';
     if (previewState.meta.missing.length) return 'meta 缺少完整声明：' + previewState.meta.missing.join('、') + '。';
-    if (previewState.meta.meta.mature === true) return '静态 meta 标记为成人协议，不能在此安装。';
+    const declaredAdult = previewState.meta.meta.mature === true;
     const reviewing=previewState.compatibility?.reviewRequired===true&&previewState.meta.meta.mature===undefined;
     if(reviewing&&rating.value!=='general')return '需要管理员逐项复核为普通内容后再次确认。';
-    if (!reviewing && previewState.meta.meta.mature !== false) return '仅支持静态声明 mature: false 的普通插件。';
-    if(!reviewing&&previewState.compatibility?.admitted===false)return previewState.compatibility.reason;
+    if (!reviewing && !declaredAdult && previewState.meta.meta.mature !== false) return '仅支持明确声明 mature 的插件。';
+    if(!reviewing&&!declaredAdult&&previewState.compatibility?.admitted===false)return previewState.compatibility.reason;
     const old=previewState.previous;
     if(old){
       if(old.enabled)return '更新前请先停用插件，然后重新预览。';
@@ -961,7 +962,7 @@ export function mountHppAdmin(root, options = {}) {
       if(index<0||parts[index].length<prior[index].length||
         (parts[index].length===prior[index].length&&parts[index]<prior[index]))return '已安装相同或更新的版本。需要改名称或主机时请使用「配置」。';
     }
-    if (!confirmInput.checked) return '必须勾选“仅安装明确声明为普通、非成人协议插件”。';
+    if (!confirmInput.checked) return declaredAdult ? '必须确认成人声明插件仅隔离入库且不会运行。' : '必须勾选“仅安装明确声明为普通、非成人协议插件”。';
     return '';
   }
 
@@ -977,6 +978,9 @@ export function mountHppAdmin(root, options = {}) {
     rating.disabled=installBusy;
     reviewPanel.hidden=!previewState?.compatibility?.reviewRequired;
     confirmInput.disabled = installBusy || (!reviewPanel.hidden && rating.value!=='general');
+    confirmedText.textContent = previewState?.meta?.meta?.mature === true
+      ? '确认成人声明插件仅隔离入库，保持停用且不会运行'
+      : '仅安装明确声明为普通、非成人协议插件';
     installHint.textContent = installBusy
       ? '正在保存并刷新插件列表…'
       : (installBlockReason() || (upgrade?'确认替换后需手动重新启用。':'确认无误后安装，默认停用。'));
@@ -1012,7 +1016,7 @@ export function mountHppAdmin(root, options = {}) {
       }
       if (meta.mature === true) {
         metaContent.append(h('p', { class: 'hpp-warning', role: 'note' },
-          '此插件明确标记为成人协议，管理端禁止在此安装。'));
+          '此插件明确标记为成人协议；管理员可隔离入库，但插件保持停用且不会运行。'));
       }
       if (Array.isArray(meta.linkDomains) && meta.linkDomains.length) {
         metaContent.append(h('p', { class: 'field-hint' },
@@ -1081,6 +1085,8 @@ export function mountHppAdmin(root, options = {}) {
       originalName,
       displayName,
       revision,
+      reviewedRating: ['general', 'mixed', 'adult', 'pending'].includes(raw.reviewedRating) ? raw.reviewedRating : 'pending',
+      originalMature: raw.originalMature === true ? true : raw.originalMature === false ? false : null,
     };
   }
 
@@ -1270,6 +1276,11 @@ export function mountHppAdmin(root, options = {}) {
       'data-hpp-field': 'config-media-host',
     });
     mediaHostInput.value = detail.mediaHost || '';
+    const ratingSelect = h('select', { 'data-hpp-field': 'config-rating', 'aria-label': 'MyTV 本地分级' },
+      h('option', { value: 'general' }, '普通'), h('option', { value: 'mixed' }, '混合'),
+      h('option', { value: 'adult' }, '成人'), h('option', { value: 'pending' }, '待审'));
+    ratingSelect.value = detail.reviewedRating || 'pending';
+    ratingSelect.disabled = detail.originalMature === true;
     const confirmHosts = h('input', {
       type: 'checkbox',
       'data-hpp-field': 'config-confirmed-hosts',
@@ -1360,6 +1371,8 @@ export function mountHppAdmin(root, options = {}) {
         h('label', { for: 'hpp-config-media-host' }, '媒体主机（可留空）'),
         mediaHostInput,
         h('p', { class: 'field-hint' }, '只填写精确 HTTPS 主机名，不含协议、路径、端口或通配符。'))),
+    h('div', { class: 'field' }, h('label', {}, 'MyTV 本地分级'), ratingSelect,
+      h('p', { class: 'field-hint' }, detail.originalMature === true ? '原始成人声明不可降级。' : '受限分级会自动停用；切回普通后仍需手动启用。')),
     hostNotice,
     confirmHostsRow,
     errorNode,
@@ -1389,6 +1402,7 @@ export function mountHppAdmin(root, options = {}) {
       displayNameInput,
       apiHostInput,
       mediaHostInput,
+      ratingSelect,
       confirmHosts,
       confirmHostsRow,
       hostNotice,
@@ -1402,6 +1416,10 @@ export function mountHppAdmin(root, options = {}) {
     };
 
     displayNameInput.addEventListener('input', () => {
+      setConfigError('');
+      updateConfigControls();
+    });
+    ratingSelect.addEventListener('change', () => {
       setConfigError('');
       updateConfigControls();
     });
@@ -1455,7 +1473,7 @@ export function mountHppAdmin(root, options = {}) {
       : '保存后生效名称：' + textValue(original, 160) + '（已还原原始名称）';
 
     const hostChanged = configHasHostChange(detail, c);
-    const hasChanges = configHasChanges(detail, c);
+    const hasChanges = configHasChanges(detail, c) || c.ratingSelect.value !== (detail.reviewedRating || 'pending');
     const savedApi = String(detail.apiHost || '').trim();
     const savedMedia = String(detail.mediaHost || '').trim();
     const draftApi = String(c.apiHostInput.value ?? '').trim();
@@ -1480,13 +1498,14 @@ export function mountHppAdmin(root, options = {}) {
     if (hostChanged && detail.enabled) c.confirmHosts.checked = false;
 
     c.displayNameInput.disabled = saving;
+    c.ratingSelect.disabled = saving || detail.originalMature === true;
     c.apiHostInput.disabled = saving;
     c.mediaHostInput.disabled = saving;
     c.confirmHosts.disabled = saving || detail.enabled;
     c.resetNameBtn.disabled = saving || !String(c.displayNameInput.value ?? '').trim();
     c.cancelBtn.disabled = saving;
 
-    let saveDisabled = saving || !hasChanges;
+    let saveDisabled = saving || (!hasChanges && c.ratingSelect.value === (detail.reviewedRating || 'pending'));
     if (hostChanged && detail.enabled) saveDisabled = true;
     if (hostChanged && !c.confirmHosts.checked) saveDisabled = true;
     c.saveBtn.disabled = saveDisabled;
@@ -1586,7 +1605,8 @@ export function mountHppAdmin(root, options = {}) {
     }
     const hostChanged = checkedApi.value !== String(detail.apiHost || '').trim().toLowerCase()
       || checkedMedia.value !== String(detail.mediaHost || '').trim().toLowerCase();
-    const hasChanges = checkedName.value !== String(detail.displayName ?? '').trim() || hostChanged;
+    const ratingChanged = c.ratingSelect.value !== (detail.reviewedRating || 'pending');
+    const hasChanges = checkedName.value !== String(detail.displayName ?? '').trim() || hostChanged || ratingChanged;
     if (!hasChanges) {
       setConfigError('当前没有待保存的修改。');
       updateConfigControls();
@@ -1611,11 +1631,32 @@ export function mountHppAdmin(root, options = {}) {
     renderAdminList();
     let saved = false;
     try {
+      let currentRevision = detail.revision;
+      if (ratingChanged) {
+        const rated = await apiRequest('/api/admin/hpp/' + encodeURIComponent(detail.id), { method: 'PATCH', body: {
+          action: 'rating', revision: currentRevision, reviewedRating: c.ratingSelect.value,
+        } });
+        if (!alive() || seq !== configSeq) return;
+        const ratedDetail = normalizeAdminPlugin(rated && rated.plugin, detail);
+        if (!ratedDetail || ratedDetail.id !== detail.id) throw new Error('插件分级保存响应格式无效。');
+        configDetail = ratedDetail;
+        upsertPluginFromDetail(ratedDetail);
+        currentRevision = ratedDetail.revision;
+        if (!hostChanged && checkedName.value === String(detail.displayName ?? '').trim()) {
+          saved = true;
+          configSaving = false;
+          configNotice = '已保存本地分级；受限分级已停用，切回普通后仍需手动启用。';
+          setFeedback(feedback, configNotice, 'success');
+          renderAdminList();
+          renderConfigPanel('panel');
+          return;
+        }
+      }
       const data = await apiRequest('/api/admin/hpp/' + encodeURIComponent(detail.id), {
         method: 'PATCH',
         body: {
           action: 'configure',
-          revision: detail.revision,
+          revision: currentRevision,
           displayName: checkedName.value,
           apiHost: checkedApi.value,
           mediaHost: checkedMedia.value,
@@ -1695,7 +1736,7 @@ export function mountHppAdmin(root, options = {}) {
         'aria-label': '卸载 ' + name,
       }, '卸载');
       configure.disabled = locked;
-      toggle.disabled = locked;
+      toggle.disabled = locked || (!enabled && ['pending','mixed','adult'].includes(plugin.reviewedRating));
       remove.disabled = locked;
       configure.addEventListener('click', () => {
         if (configure.disabled || controlsLocked()) return;
@@ -1719,7 +1760,7 @@ export function mountHppAdmin(root, options = {}) {
 
       const metaParts = [];
       if (plugin.pluginId) metaParts.push('插件 ID：' + textValue(plugin.pluginId, 120));
-      if(plugin.reviewedRating==='general')metaParts.push('管理员已复核为普通内容');
+      metaParts.push('MyTV 本地分级：' + ({ general: '普通', mixed: '混合', adult: '成人', pending: '待审' }[plugin.reviewedRating] || '待审'));
       if (plugin.version) metaParts.push('版本：' + textValue(plugin.version, 80));
       if (originalName && textValue(originalName, 120) !== name) {
         metaParts.push('原始名称：' + textValue(originalName, 120));

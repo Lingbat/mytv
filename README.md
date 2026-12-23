@@ -1,4 +1,4 @@
-# MyTV 0.9.6.2
+# MyTV 0.9.6.3
 
 [0.9.6 播放中断恢复与插件诊断](docs/0.9.6-release-notes.md)
 
