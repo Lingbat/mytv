@@ -18,6 +18,8 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
   let disposed = false;
   let generation = 0;
   let hls = null;
+  let watchdog;
+  const clearWatchdog = () => { clearTimeout(watchdog); watchdog = undefined; };
   let cspHandler = null;
   let provider = '';
   let media = null;
@@ -50,6 +52,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
     if (node) node.textContent = message;
   };
   const stopPlayer = () => {
+    clearWatchdog();
     if (cspHandler && typeof document !== 'undefined') document.removeEventListener('securitypolicyviolation', cspHandler);
     cspHandler = null;
     if (hls) { try { hls.destroy(); } catch {} hls = null; }
@@ -105,6 +108,11 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
       for (const list of lists) {
         if (!list || !text(list.id)) continue;
         const group = h('section', { class: 'hghub-playlist' }); group.append(h('h4', {}, label(list.label, '选集')));
+        if (provider === 'pianku.source' && /^(腾讯(?:视频)?|优酷|B站|哔哩哔哩|奇异|爱奇艺|芒果TV)$/i.test(text(list.label).trim())) {
+          group.append(h('p', { class: 'hghub-empty' }, '外部平台线路 · 不支持站内直连'));
+          detail.append(group);
+          continue;
+        }
         const episodes = Array.isArray(list.episodes) ? list.episodes.slice(0, 300).filter(ep => ep && text(ep.id)) : [];
         if (!episodes.length) group.append(h('p', { class: 'hghub-empty' }, '此线路暂无剧集'));
         for (const [index, ep] of episodes.entries()) {
@@ -117,7 +125,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
       setStatus('');
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
-  const play = async (listId, episodeId, reason = 'play') => {
+  const play = async (listId, episodeId, reason = 'play', recovered = false) => {
     const oldVideo = activeVideo();
     const resumeAt = reason === 'refresh' && Number.isFinite(oldVideo?.currentTime) ? Math.max(0, oldVideo.currentTime) : 0;
     cancel(); const token = generation; playlist = listId; episode = episodeId; setStatus('正在解析播放地址…');
@@ -142,15 +150,32 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
         if (restored || resumeAt <= 0 || !current(token)) return;
         try { video.currentTime = resumeAt; restored = true; } catch { /* Media may not be seekable yet. */ }
       };
+      let stage = format === 'hls' ? '清单' : '媒体';
+      const watch = () => {
+        if (!current(token) || failed || watchdog !== undefined) return;
+        watchdog = setTimeout(() => {
+          if (!current(token) || failed) return;
+          clearWatchdog();
+          if (!recovered) {
+            void play(listId, episodeId, 'refresh', true);
+            return;
+          }
+          cancel();
+          showError(new Error(stage + '加载超时，已刷新一次，请切换线路或重试。'), 'retry-play', true);
+        }, 18000);
+      };
+      video.addEventListener('waiting', watch);
+      video.addEventListener('pause', () => { if (current(token)) clearWatchdog(); });
       video.addEventListener('loadedmetadata', restoreProgress);
       video.addEventListener('playing', () => {
         if (!current(token)) return;
         restoreProgress();
+        clearWatchdog();
         started = true; playerStatus.textContent = '正在播放'; setStatus('播放中');
       });
       video.addEventListener('error', () => {
         if (!current(token) || cspBlocked) return;
-        failed = true;
+        clearWatchdog(); failed = true;
         const code = Number(video.error?.code);
         const reason = code === 1 ? '播放请求已中止' : code === 2 ? '媒体网络加载失败' : code === 3 ? '媒体解码失败' : code === 4 ? '媒体格式不受支持' : '媒体播放失败';
         playerStatus.textContent = reason + '，可重试或刷新地址。'; setStatus('播放失败');
@@ -165,7 +190,7 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
             const blocked = new URL(text(event?.blockedURI));
             if (!resourceOrigins.has(blocked.origin)) return;
           } catch { return; }
-          cspBlocked = true; failed = true;
+          cspBlocked = true; clearWatchdog(); failed = true;
           playerStatus.textContent = '内容安全策略阻止了播放器加载媒体，请检查站点媒体或连接策略。'; setStatus('播放受站点安全策略限制');
         };
         document.addEventListener('securitypolicyviolation', cspHandler);
@@ -178,13 +203,22 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
           if (!eventName) continue;
           instance.on(eventName, (_event, data) => {
             if (!current(token)) return;
+            if (key === 'FRAG_LOADING') stage = '分片';
             const resource = text(data?.url) || text(data?.frag?.url) || text(data?.level?.url);
             try { const resourceUrl = new URL(resource); if (resourceUrl.protocol === 'https:') resourceOrigins.add(resourceUrl.origin); } catch { /* Ignore non-URL metadata. */ }
           });
         }
         instance.on(HlsCtor.Events?.ERROR, (_event, data) => {
-          if (!data?.fatal || !current(token) || cspBlocked) return;
-          failed = true;
+          if (!current(token) || cspBlocked) return;
+          if (data?.response?.code === 403 && /frag/i.test(text(data.details))) {
+            clearWatchdog(); failed = true;
+            instance.stopLoad?.();
+            playerStatus.textContent = '上游拒绝媒体分片（403），请刷新地址或切换线路。';
+            setStatus('媒体分片被拒绝');
+            return;
+          }
+          if (!data?.fatal) return;
+          clearWatchdog(); failed = true;
           const category = classifyHlsFailure(data, HlsCtor);
           const reasons = { 清单: '播放清单加载失败', 分片: '媒体分片加载失败', 解码: '媒体解码失败', 其他: '媒体播放遇到错误' };
           playerStatus.textContent = reasons[category] + '，可重试或刷新地址。'; setStatus('播放失败：' + category);
@@ -194,7 +228,12 @@ export function mountHgHubPanel(root, { h, apiRequest } = {}) {
         if (format === 'hls' && !video.canPlayType?.('application/vnd.apple.mpegurl')) throw new Error('当前浏览器不支持 HLS');
         video.src = parsed.href;
       }
-      try { await video.play(); } catch { /* The user may start playback manually. */ }
+      if (failed || !current(token)) return;
+      setStatus('正在连接直连媒体…');
+      watch();
+      try { await video.play(); } catch (error) {
+        if (current(token) && error?.name === 'NotAllowedError') clearWatchdog();
+      }
       if (!started && !failed && current(token)) { playerStatus.textContent = '媒体已就绪，等待播放。'; setStatus('等待播放'); }
     } catch (error) { if (current(token)) { stopPlayer(); showError(error, 'retry-play', true); } }
   };

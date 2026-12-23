@@ -133,6 +133,8 @@ describe("HGhub 独立点播面板", () => {
     FakeHls.prototype.on = function(name: string, fn: Function) { instance = this; return original.call(this, name, fn); };
     const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle(); const panel = root.children[0] as Node;
     panel.open = true; panel.fire("toggle", panel); await settle(); panel.fire("click", byAction(root, "detail")[0]); await settle(); panel.fire("click", byAction(root, "episode")[0]); await settle();
+    instance?.emit("hls-error", { fatal: false, response: { code: 403 }, details: "fragLoadError" });
+    expect(root.textContent).toContain("上游拒绝媒体分片");
     const emitFatal = (details?: string, type?: string) => instance?.emit("hls-error", { fatal: true, details, type });
     emitFatal("manifestLoadError"); expect(root.textContent).toContain("清单加载失败");
     emitFatal("fragLoadError"); expect(root.textContent).toContain("分片加载失败");
@@ -165,4 +167,35 @@ describe("HGhub 独立点播面板", () => {
     panel.open = false; panel.fire("toggle", panel); expect(root.textContent).toContain("已加载 1 个来源");
     cleanup();
   });
+});
+
+it("片库隐藏外部平台选集，卡住只刷新一次", async () => {
+  vi.useFakeTimers();
+  const root = new Node("div");
+  let requests = 0;
+  const api = async (path: string) => {
+    if (path.endsWith("providers")) return { providers: [{ id: "pianku.source", name: "片库" }] };
+    if (path.endsWith("home")) return { items: [{ id: "film", title: "电影" }] };
+    if (path.endsWith("detail")) return { id: "film", playlists: ["奇异", "腾讯", "优酷", "B站", "备用线路"].map(label => ({ id: label, label, episodes: [{ id: "ep" }] })) };
+    if (path.endsWith("resolve")) {
+      requests++;
+      return { mode: "direct", format: "progressive", url: "https://media.example/test.mp4" };
+    }
+    return { items: [] };
+  };
+  const cleanup = mountHgHubPanel(root, { h, apiRequest: api });
+  try {
+    await settle();
+    const panel = root.children[0] as Node;
+    panel.open = true; panel.fire("toggle"); await settle();
+    panel.fire("click", byAction(root, "detail")[0]); await settle();
+    expect(byAction(root, "episode")).toHaveLength(1);
+    expect(root.textContent).toContain("外部平台线路");
+    panel.fire("click", byAction(root, "episode")[0]); await settle();
+    await vi.advanceTimersByTimeAsync(18000);
+    expect(requests).toBe(2);
+    await vi.advanceTimersByTimeAsync(40000);
+    expect(requests).toBe(2);
+    expect(root.textContent).toContain("加载超时");
+  } finally { cleanup(); vi.useRealTimers(); }
 });
