@@ -43,7 +43,7 @@ describe("HGhub media CSP", () => {
 
 it("pins both beta directives without a dashboard variable", () => {
   const result = withBetaMediaHosts(BASE);
-  for (const host of "akua.girigirilove.com,omts.tc.qq.com,svip.tyghyj.com,v15.wsyzym3u8.com,v15.wsyzyts.vip".split(",")) {
+  for (const host of "akua.girigirilove.com,omts.tc.qq.com,svip.tyghyj.com,v15.wsyzym3u8.com,v15.wsyzyts.vip,jimaoys96.com,vod.ffzy-plays50.com".split(",")) {
     expect(result.split("https://" + host)).toHaveLength(3);
   }
   expect(result).not.toContain("https://*");

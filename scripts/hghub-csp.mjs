@@ -47,10 +47,12 @@ const BETA_HOSTS = [
   "svip.tyghyj.com",
   "v15.wsyzym3u8.com",
   "v15.wsyzyts.vip",
+  "jimaoys96.com",
+  "vod.ffzy-plays50.com",
 ];
 
 export function withBetaMediaHosts(headers) {
-  if (new Set(BETA_HOSTS).size !== 5) throw new Error("Incomplete beta host list");
+  if (new Set(BETA_HOSTS).size !== 7) throw new Error("Incomplete beta host list");
   const result = withHghubMediaHosts(headers, BETA_HOSTS.join(","));
   const policies = result.split(/\r?\n/).filter(line => /^\s*Content-Security-Policy:/i.test(line));
   if (policies.length !== 1) throw new Error("Expected one beta CSP");
