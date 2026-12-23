@@ -64,7 +64,7 @@ it('模块与分级分别判定，并保留旧 API 的准入、原因、警告�
   expect(byStage(pending,'playback').status).toBe('unverified');
 
   const adult=inspectHppCompatibility(source.replace('mature:false','mature:true'));
-  expect(adult).toMatchObject({admitted:false,reason:'源码分级不属于普通内容，不可安装。'});
+  expect(adult).toMatchObject({admitted:false,reason:'源码声明成人内容，仅可隔离保存，不可启用。'});
   expect(byStage(adult,'module').status).toBe('passed');
   expect(byStage(adult,'rating').status).toBe('blocked');
 

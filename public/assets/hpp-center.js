@@ -680,7 +680,7 @@ function metaDisplayRows(meta) {
     ['协议', meta.protocol === undefined ? '未声明' : textValue(meta.protocol, 40)],
     ['类型', textValue(meta.kind, 80) || '未声明'],
     ['作者', textValue(meta.author, 120) || '未声明'],
-    ['成人标记', meta.mature === true ? '是（成人协议，禁止安装）' : meta.mature === false ? '否（普通）' : '未声明'],
+    ['成人标记', meta.mature === true ? '是（仅隔离保存）' : meta.mature === false ? '否（普通）' : '未声明'],
     ['仓库声明', meta.enabled === true ? '已启用' : meta.enabled === false ? '已停用' : '未声明'],
   ];
   if (meta.description) rows.push(['说明', textValue(meta.description, 320)]);
@@ -1106,6 +1106,7 @@ export function mountHppAdmin(root, options = {}) {
       mediaHost: detail.mediaHost,
       originalName: detail.originalName,
       revision: detail.revision,
+      reviewedRating: detail.reviewedRating,
     };
     if (index >= 0) plugins[index] = { ...plugins[index], ...summary };
     else plugins.push(summary);

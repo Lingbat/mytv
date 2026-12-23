@@ -207,9 +207,9 @@ export function inspectHppCompatibility(code:string):HppCompatibilityReport {
       ratingStage={
         stage:"rating",label:"分级",status:"blocked",
         summary:"源码明确声明 mature: true，属于成人内容，不能作为普通插件安装。",
-        suggestion:"仅普通内容可进入当前安装流程；不要通过改写分级绕过限制，成人能力需要独立隔离与授权设计。",
+        suggestion:"可在管理后台隔离保存，插件保持停用，不能进入普通点播。",
       };
-      return finish({admitted:false,reason:"源码分级不属于普通内容，不可安装。",meta},moduleStage,ratingStage);
+      return finish({admitted:false,reason:"源码声明成人内容，仅可隔离保存，不可启用。",meta},moduleStage,ratingStage);
     }
     if(mature===undefined){
       ratingStage={

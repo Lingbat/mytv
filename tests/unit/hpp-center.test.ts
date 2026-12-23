@@ -561,6 +561,28 @@ window.__hppExecuted = true;`;
     expect(byAction(root, "toggle")).toHaveLength(1);
   });
 
+  it("修改本地分级后立即同步停用状态和列表标签", async () => {
+    const plugin={...adminPlugin({id:"p1",enabled:true}),reviewedRating:"general",revision:1};
+    const apiRequest=vi.fn(async(path:string, options?:any)=>{
+      if(path==="/api/admin/hpp")return {plugins:[plugin]};
+      if(!options)return {plugin};
+      expect(options.body).toEqual({action:"rating",revision:1,reviewedRating:"mixed"});
+      return {plugin:{...plugin,enabled:false,reviewedRating:"mixed",revision:2}};
+    });
+    const root=createRoot();
+    mountHppAdmin(root,{h:fakeH,apiRequest});
+    await settle();
+    oneByAction(root,"configure").dispatchEvent(new Event("click"));
+    await settle(8);
+    const field=byField(root,"config-rating");
+    field.value="mixed";
+    field.dispatchEvent(new Event("change"));
+    oneByAction(root,"configure-save").dispatchEvent(new Event("click"));
+    await settle(8);
+    expect(byRole(root,"admin-list").textContent).toContain("MyTV 本地分级：混合");
+    expect(oneByAction(root,"toggle").disabled).toBe(true);
+  });
+
   it("配置按钮读取详情，对比原始与生效值，清空显示名恢复原名且不改动主机和启用状态", async () => {
     let detail: any = {
       ...adminPlugin({ id: "p1", name: "自定义显示名", enabled: true, apiHost: "api.old.example", mediaHost: "media.old.example" }),
