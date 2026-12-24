@@ -30,3 +30,9 @@
 
 .hghub-media-frame{display:block;width:100%;aspect-ratio:16/9;max-height:75vh;border:0;background:#000}
 .hghub-list>.hghub-section{grid-column:1/-1}.hghub-panel [hidden]{display:none!important}
+
+.hghub-artwork{width:100%;aspect-ratio:2/3;display:block;object-fit:cover;border-radius:7px;background:var(--surface)}
+.hghub-item:has(.hghub-artwork){display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:.45rem}
+.hghub-detail>.hghub-artwork{max-width:138px;float:left;margin:0 1rem .8rem 0}
+.hghub-playlist{clear:both}
+.hghub-blurb{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}

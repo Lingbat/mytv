@@ -1,6 +1,8 @@
 import { hghubDistributionRoutes } from "./routes/hghub-distribution";
 import { hghubFrameRoutes } from "./routes/hghub-frame";
+import { hghubCoverRoutes } from "./routes/hghub-cover";
 import { hghubAdminRoutes } from "./routes/hghub-admin";
+import { hghubHealthRoutes } from "./routes/hghub-health";
 import { hghubRoutes } from "./routes/hghub";
 import { hppRoutes } from "./routes/hpp";
 import { vodAdminRoutes } from "./routes/vod-admin";
@@ -37,7 +39,9 @@ const API_ROUTES: RouteHandler[] = [
   authRoutes,
   hghubDistributionRoutes,
   hghubAdminRoutes,
+  hghubHealthRoutes,
   hghubFrameRoutes,
+  hghubCoverRoutes,
   hghubRoutes,
   hppRoutes,
   privacyRoutes,

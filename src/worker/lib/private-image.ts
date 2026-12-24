@@ -217,7 +217,7 @@ export async function validatePrivateImageRequest(
 
 /** Fetch and buffer one validated private artwork with strict headers. */
 export async function fetchPrivateImage(
-  target: PrivateImageTarget,
+  target: Pick<PrivateImageTarget, "url">,
   deps: PrivateImageDeps = {},
 ): Promise<Response> {
   const fetchImpl = deps.fetch ?? fetch;

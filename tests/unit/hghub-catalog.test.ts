@@ -88,3 +88,28 @@ describe("HGhub 0.11 catalog protocol", () => {
     await expect(hghubRoutes(request("list", { provider: "demo", categoryId: handle("category") }), env, "/api/hghub/list", extraField)).rejects.toMatchObject({ status: 502 });
   });
 });
+
+it("accepts cover handles, summaries and years while rejecting upstream cover URLs",async()=>{
+  const op="search", path="/api/hghub/search", body={provider:"demo",query:"test"};
+  const item={id:handle("film"),title:"电影",summary:"介绍",year:2025,coverTicket:handle("poster")};
+  const data=await json(await hghubRoutes(request(op,body),env,path,upstream({items:[item]})));
+  expect(data.items[0]).toEqual({...item,year:"2025"});
+  await expect(hghubRoutes(request(op,body),env,path,upstream({items:[{...item,coverTicket:"https://bad.example/path"}]}))).rejects.toMatchObject({status:502});
+});
+
+it("only sends an exact host under the admin's playback observation ticket",async()=>{
+  const path="/api/hghub/observe";
+  const fetcher=upstream({ok:true});
+  const target={HGHUB_BRIDGE:{fetch:fetcher}} as unknown as Env;
+  const body={ticket:handle("sample"),host:"segment.example.org"};
+  await expect(hghubRoutes(request("observe",body),target,path)).rejects.toMatchObject({status:403});
+  const admin={user:{id:"catalog-user",role:"admin"}};
+  session.requireAuth.mockResolvedValueOnce(admin);
+  await expect(hghubRoutes(request("observe",{...body,host:"https://segment.example.org/file?a=1"}),target,path)).rejects.toMatchObject({status:400});
+  session.requireAuth.mockResolvedValueOnce(admin);
+  expect((await hghubRoutes(request("observe",body),target,path))?.status).toBe(200);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  const init=fetcher.mock.calls[0][1]!;
+  expect(JSON.parse(String(init.body))).toEqual(body);
+  expect(new Headers(init.headers).get("x-mytv-admin")).toBe("1");
+});

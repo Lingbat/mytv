@@ -106,8 +106,17 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
       target.seen.add(item.id); target.items.push(item);
     }
   };
+  const artwork = item => {
+    if (!/^[a-zA-Z0-9_-]{16,96}$/.test(text(item?.coverTicket))) return null;
+    const image = h('img', {class:'hghub-artwork',loading:'lazy',decoding:'async',alt:'',
+      referrerpolicy:'no-referrer',src:'/api/hghub/cover?ticket='+item.coverTicket+(privateSpace?'&space=private':'')});
+    image.addEventListener('error', () => image.remove(), {once:true});
+    return image;
+  };
   const itemButton = item => h('button', { type: 'button', class: 'hghub-item', 'data-hghub-action': 'detail', 'data-id': item.id },
-    h('strong', {}, label(item.title, '未命名内容')), item.subtitle ? h('span', {}, text(item.subtitle)) : null);
+    artwork(item), h('strong', {}, label(item.title, '未命名内容')),
+    item.year || item.subtitle ? h('span', {}, [item.year,item.subtitle].filter(Boolean).join(' · ')) : null,
+    item.summary ? h('span',{class:'hghub-blurb'},item.summary) : null);
   const pageButton = (action, textValue, attrs = {}) => h('button', { type: 'button', 'data-hghub-action': action, ...attrs }, textValue);
   const renderSection = state => {
     state.node.replaceChildren(h('div', { class: 'hghub-section-heading' }, h('h3', {}, state.title)));
@@ -189,7 +198,9 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     try {
       const result = await request('detail', { provider, id }); if (!current(token)) return;
       media = result; playlist = null; episode = null; detail.replaceChildren(); detail.hidden = false;
-      detail.append(h('h3', {}, label(result?.title, '内容详情')));
+      const poster = artwork(result);
+      if (poster) detail.append(poster);
+      detail.append(h('h3', {}, label(result?.title, '内容详情')+(result?.year?' · '+result.year:'')));
       if (text(result?.description)) detail.append(h('p', { class: 'hghub-description' }, result.description));
       const lists = Array.isArray(result?.playlists) ? result.playlists.slice(0, 20) : [];
       let playableCount = 0;
@@ -297,15 +308,27 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
       const HlsCtor = mediaWindow?.Hls;
       const useHls = format === 'hls' && HlsCtor?.isSupported?.();
       const resourceOrigins = new Set([parsed.origin]);
+      const reported = new Set();
       if (typeof document !== 'undefined') {
         cspHandler = event => {
           if (!current(token) || !/^(media|connect|default)-src(?:\s|$)/i.test(text(event?.violatedDirective))) return;
           try {
             const blocked = new URL(text(event?.blockedURI));
-            if (!resourceOrigins.has(blocked.origin)) return;
+            if (blocked.protocol !== 'https:' || blocked.port || blocked.username || blocked.password) return;
+            if (!resourceOrigins.has(blocked.origin) && !frameVideo) return;
+            // The managed document contains only the media player. Some browsers
+            // report only a cross-origin redirect host, never its full URL.
+            if (result.observationTicket && blocked.origin !== parsed.origin &&
+                !reported.has(blocked.hostname) && reported.size < 6) {
+              reported.add(blocked.hostname);
+              void request('observe',{ticket:result.observationTicket,host:blocked.hostname})
+                .then(() => {
+                  if (current(token)) playerStatus.textContent='内容安全策略阻止了媒体加载。已发现分片或跳转域名，请在后台核对后重试。';
+                }).catch(()=>{});
+            }
           } catch { return; }
           cspBlocked = true; clearWatchdog(); failed = true;
-          playerStatus.textContent = '内容安全策略阻止了播放器加载媒体，请检查站点媒体或连接策略。'; setStatus('播放受站点安全策略限制');
+          playerStatus.textContent = '内容安全策略阻止了媒体加载，请核对播放清单、分片或跳转域名。'; setStatus('播放受站点安全策略限制');
         };
         cspDocument = video.ownerDocument || document;
         cspDocument.addEventListener('securitypolicyviolation', cspHandler);

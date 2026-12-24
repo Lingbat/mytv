@@ -46,10 +46,21 @@ describe("HGhub 插件目录管理扩展", () => {
     const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } }; const bodies: any[] = [];
     const api = vi.fn(async (_path: string, options: any) => { bodies.push(options.body); return options.body.action === "list" ? { plugins: [{ id: "p", name: "P", grade: "normal", revision: "r1", candidates: ["media.example.com"], mediaHosts: ["old.example.com"], enabled: false }] } : { ok: true }; });
     const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
+    (root.children[0] as Node).fire("click", action(root, "manage")[0]);
+    const detail = all(root, node => node.getAttribute("data-hghub-admin-detail-id") === "p")[0]; expect(detail.hidden).toBe(false);
     const panel = root.children[0] as Node; panel.fire("click", action(root, "adopt-candidates")[0]);
     const media = all(root, node => node.getAttribute("data-hghub-permissions-field") === "media")[0]; expect(media.value).toBe("media.example.com");
     media.value = ""; panel.fire("click", action(root, "permissions")[0]); await settle();
     expect(bodies).toContainEqual({ action: "permissions", id: "p", revision: "r1", mediaHosts: [] });
+    cleanup();
+  });
+
+  it("以紧凑表格展示版本和健康摘要，并把分片候选与入口候选分开", async () => {
+    const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } };
+    const api = vi.fn(async (_path: string, options: any) => options.body.action === "list" ? { plugins: [{ id: "p", name: "P", version: "3.1", enabled: true, grade: "normal", candidates: ["media.example.com"], segmentCandidates: ["cdn.example.com"] }] } : { ok: true });
+    const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
+    expect(root.textContent).toContain("插件/版本"); expect(root.textContent).toContain("域名待核对数");
+    expect(action(root, "adopt-candidates")).toHaveLength(1); expect(action(root, "adopt-segment-candidates")).toHaveLength(1);
     cleanup();
   });
 });

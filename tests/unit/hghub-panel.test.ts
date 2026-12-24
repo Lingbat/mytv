@@ -149,7 +149,7 @@ describe("HGhub 独立点播面板", () => {
       if (path.endsWith("providers")) return { providers: [{ id: "p", name: "来源" }] };
       if (path.endsWith("home")) return { items: [{ id: "media_handle_123456", title: "节目" }] };
       if (path.endsWith("detail")) return { id: "media_handle_123456", title: "节目", playlists: [{ id: "playlist_handle_123456", episodes: [{ id: "episode_handle_123456", label: "第 1 集" }] }] };
-      if (path.endsWith("resolve")) return { mode: "direct", format: "hls", url: "https://media.example/private/path/master.m3u8?secret=hidden" };
+      if (path.endsWith("resolve")) return { mode: "direct", format: "hls", observationTicket:"observation_123456", url: "https://media.example/private/path/master.m3u8?secret=hidden" };
       return { items: [] };
     });
     const original = FakeHls.prototype.on;
@@ -164,6 +164,13 @@ describe("HGhub 独立点播面板", () => {
     emitFatal("unknownError", "mediaError"); expect(root.textContent).toContain("解码失败");
     emitFatal("unknownError"); expect(root.textContent).toContain("其他");
     FakeHls.ErrorTypes = undefined; emitFatal("unknownError"); expect(root.textContent).toContain("其他");
+    instance?.emit("frag-loading",{frag:{url:"https://segments.example.org/secret.ts?token=never"}});
+    const blocked = new Event("securitypolicyviolation");
+    Object.defineProperties(blocked,{violatedDirective:{value:"connect-src"},blockedURI:{value:"https://segments.example.org/private.ts?signed=never"}});
+    doc.dispatchEvent(blocked); doc.dispatchEvent(blocked); await settle();
+    const reports=api.mock.calls.filter(c=>c[0].endsWith("/observe"));
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toEqual(["/api/hghub/observe",expect.objectContaining({body:{host:"segments.example.org",ticket:"observation_123456"}})]);
     const violation = new Event("securitypolicyviolation");
     Object.defineProperties(violation, { violatedDirective: { value: "media-src" }, blockedURI: { value: "https://media.example/private/path/master.m3u8?secret=hidden" } });
     doc.dispatchEvent(violation);

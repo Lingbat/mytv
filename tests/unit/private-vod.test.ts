@@ -441,7 +441,7 @@ function fakeH(tag: string, attrs?: Record<string, unknown> | null, ...children:
   return node;
 }
 
-function findAll(root: FakeNode, predicate: (node: FakeNode) => boolean): FakeNode[] {
+function findAll(root: FakeNode, predicate: (node: FakeNode) => boolean | undefined): FakeNode[] {
   const matches: FakeNode[] = [];
   const walk = (node: FakeNode) => {
     if (predicate(node)) matches.push(node);
@@ -531,7 +531,7 @@ async function openUnlockedDetail(api: ReturnType<typeof vi.fn>, harness = creat
   const ctx = createPrivateView(api, harness);
   await flush();
   ctx.view.entry.dispatchEvent(new Event("click"));
-  const pin = findAll(ctx.view.dialog!, node => node.getAttribute("type") === "password")[0];
+  const pin = findAll(ctx.view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin") === true)[0];
   pin.value = "123456";
   pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
   await flush();
@@ -645,11 +645,13 @@ describe("VOD content and privacy", () => {
     expect(hintId).toBeTruthy();
     expect(dialog.querySelector("#" + titleId!)?.textContent).toContain("开启隐私模式");
     expect(dialog.querySelector("#" + hintId!)?.textContent).toContain("不会保存到浏览器存储");
-    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(dialog, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     expect(pin).toBeTruthy();
     expect(pin.getAttribute("inputmode")).toBe("numeric");
     expect(pin.getAttribute("maxlength")).toBe("6");
     expect(pin.getAttribute("autocomplete")).toBe("off");
+    expect(pin.getAttribute("type")).toBe("text");
+    expect(pin.getAttribute("name")).toBeNull();
     expect(pin.focused).toBe(true);
     expect(pin.closest("form")!.getAttribute("novalidate")).toBe("");
 
@@ -698,7 +700,7 @@ describe("VOD content and privacy", () => {
     view.entry.dispatchEvent(new Event("click"));
     expect(view.dialog?.open).toBe(true);
     expect(view.entry.getAttribute("aria-checked")).toBe("false");
-    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -770,7 +772,7 @@ describe("VOD content and privacy", () => {
     const {view} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -828,7 +830,7 @@ describe("VOD content and privacy", () => {
     const {view} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -980,7 +982,7 @@ describe("VOD content and privacy", () => {
     await flush();
     view.entry.dispatchEvent(new Event("click"));
     const dialog = view.dialog!;
-    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(dialog, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "000000";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -1087,7 +1089,7 @@ describe("VOD content and privacy", () => {
     const {view} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "654321";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -1121,7 +1123,7 @@ describe("VOD content and privacy", () => {
     const {view, harness} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     const unlockCall = api.mock.calls.find(([, init]) => init?.body?.action === "unlock");
@@ -1155,7 +1157,7 @@ describe("VOD content and privacy", () => {
     const {view, normalList} = createPrivateView(api as any);
     await flush();
     view.entry.dispatchEvent(new Event("click"));
-    const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush();
@@ -1449,7 +1451,7 @@ describe("VOD content and privacy", () => {
     entry.dispatchEvent(new Event("click"));
     const dialog = findClass(root, "vprivacy-dialog")[0];
     expect(dialog?.open).toBe(true);
-    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(dialog, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush(30);
@@ -2089,7 +2091,7 @@ describe("VOD step navigation", () => {
     privacyEntry.dispatchEvent(new Event("click"));
     await flush();
     const dialog = findClass(root, "vprivacy-dialog")[0];
-    const pin = findAll(dialog, node => node.getAttribute("type") === "password")[0];
+    const pin = findAll(dialog, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
     pin.value = "123456";
     pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable: true}));
     await flush(60);
@@ -2990,7 +2992,7 @@ it("loads private HGhub on demand and clears its catalog on lock", async () => {
   const {view, normalList, normalSearch} = createPrivateView(api as any);
   await flush();
   view.entry.dispatchEvent(new Event("click"));
-  const pin = findAll(view.dialog!, node => node.getAttribute("type") === "password")[0];
+  const pin = findAll(view.dialog!, node => node.getAttribute("class")?.includes("vprivacy-pin"))[0];
   pin.value = "123456";
   pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable:true}));
   await flush();

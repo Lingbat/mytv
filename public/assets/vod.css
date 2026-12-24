@@ -245,7 +245,7 @@
 .cinema button.vprivacy-dialog-close,.vprivacy-dialog-close{flex:none;width:32px;height:32px;padding:0;border-radius:999px;background:transparent;color:var(--text-muted);font-size:20px;line-height:1}
 .cinema button.vprivacy-dialog-close:hover,.cinema button.vprivacy-dialog-close:focus-visible,.vprivacy-dialog-close:hover{background:var(--surface-2);color:var(--text)}
 .vprivacy-dialog-field{display:grid;gap:6px;color:var(--text-muted);font-size:13px}
-.cinema .vprivacy-pin,.vprivacy-pin{width:100%;height:46px;padding:8px 12px;border:1px solid var(--border-strong);border-radius:12px;background:var(--surface-solid);color:var(--text);font:inherit;font-size:20px;letter-spacing:.34em;text-align:center;color-scheme:dark}
+.cinema .vprivacy-pin,.vprivacy-pin{width:100%;height:46px;padding:8px 12px;border:1px solid var(--border-strong);border-radius:12px;background:var(--surface-solid);color:var(--text);font:inherit;font-size:20px;letter-spacing:.34em;text-align:center;color-scheme:dark;-webkit-text-security:disc}
 .cinema .vprivacy-pin:focus-visible,.vprivacy-pin:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-color:var(--accent)}
 .cinema .vprivacy-pin[aria-invalid="true"],.vprivacy-pin[aria-invalid="true"]{border-color:var(--danger)}
 .vprivacy-dialog-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}

@@ -23,6 +23,7 @@ const OPS: Record<string, Operation> = {
   section: { required: ["provider", "sectionId"], optional: ["cursor"] },
   detail: { required: ["provider", "id"], optional: [] },
   resolve: { required: ["provider", "mediaId", "playlistId", "episodeId"], optional: ["reason"] },
+  observe: {required: ["ticket","host"], optional: []},
   health: { required: [], optional: [] },
 };
 const RESOLVE_422_ERRORS: Record<string, { code: string; message: string }> = {
@@ -60,11 +61,19 @@ function nextCursor(value: Record<string, unknown>): string | undefined {
   if (value.next === undefined) return undefined;
   return handle(value.next);
 }
-function catalogItem(value: unknown): { id: string; title: string; subtitle?: string } {
+function metadata(item: Record<string, unknown>) {
+  const year = item.year;
+  if (year !== undefined && ((typeof year !== "string" && typeof year !== "number") || !/^[0-9]{4}$/.test(String(year)))) throw badResponse();
+  return {
+    ...(year !== undefined ? { year: String(year) } : {}),
+    ...(item.coverTicket !== undefined ? {coverTicket: handle(item.coverTicket)} : {}),
+  };
+}
+function catalogItem(value: unknown) {
   const item = record(value);
-  exactKeys(item, ["id", "title"], ["subtitle"]);
+  exactKeys(item, ["id", "title"], ["subtitle", "summary", "year", "coverTicket"]);
   const subtitle = item.subtitle === undefined ? undefined : text(item.subtitle, 160, true);
-  return { id: handle(item.id), title: text(item.title, 160), ...(subtitle ? { subtitle } : {}) };
+  return { ...metadata(item), ...(item.summary === undefined ? {} : {summary:text(item.summary,120,true)}), id: handle(item.id), title: text(item.title, 160), ...(subtitle ? { subtitle } : {}) };
 }
 function formatPagedItems(value: Record<string, unknown>, max = 40): Record<string, unknown> {
   exactKeys(value, ["items"], ["next"]);
@@ -92,6 +101,7 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
       return { id, name: text(p.name, 120), version: text(p.version, 40), ...(methods === undefined ? {} : { methods }) };
     }) };
   }
+  if (op === "observe") { exactKeys(obj,["ok"]); if (obj.ok !== true) throw badResponse(); return {ok:true}; }
   if (op === "health") {
     exactKeys(obj, ["ok", "version"]); if (obj.ok !== true) throw badResponse();
     return { ok: true, version: text(obj.version, 40) };
@@ -132,8 +142,8 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
     }) };
   }
   if (op === "detail") {
-    exactKeys(obj, ["id", "title", "playlists"], ["description"]);
-    return { id: handle(obj.id), title: text(obj.title, 160), description: obj.description === undefined ? "" : text(obj.description, 1_500, true),
+    exactKeys(obj, ["id", "title", "playlists"], ["description","coverTicket","year"]);
+    return { ...metadata(obj), id: handle(obj.id), title: text(obj.title, 160), description: obj.description === undefined ? "" : text(obj.description, 1_500, true),
       playlists: array(obj.playlists, 20).map((entry) => {
         const playlist = record(entry); exactKeys(playlist, ["id", "label", "episodes"], ["capability"]);
         const capability = playlist.capability;
@@ -144,14 +154,14 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
       }) };
   }
   if (op === "resolve") {
-    exactKeys(obj, ["mode", "url", "format"], ["frameTicket"]);
+    exactKeys(obj, ["mode", "url", "format"], ["frameTicket","observationTicket"]);
     if (obj.mode !== "direct" || (obj.format !== "hls" && obj.format !== "progressive") || typeof obj.url !== "string") throw badResponse();
     let url: URL;
     try { url = validateSourceUrl(obj.url); } catch { throw badResponse(); }
     if (url.protocol !== "https:" || url.port || url.hash) throw badResponse();
     const resolution = await checkHppHostResolution(url.hostname, { signal });
     if (resolution !== "allowed") throw badResponse();
-    return { mode: "direct", url: url.href, format: obj.format, ...(obj.frameTicket === undefined ? {} : {frameTicket: handle(obj.frameTicket)}) };
+    return { ...(obj.observationTicket===undefined ? {} : {observationTicket:handle(obj.observationTicket)}), mode: "direct", url: url.href, format: obj.format, ...(obj.frameTicket === undefined ? {} : {frameTicket: handle(obj.frameTicket)}) };
   }
   throw badResponse();
 }
@@ -201,6 +211,11 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
       else if (typeof body[key] !== "string" || !HANDLE.test(body[key])) throw badRequest();
     }
   }
+  if (op === "observe") {
+    if (auth.user.role !== "admin" || !env.HGHUB_BRIDGE) throw new HttpError(403,"forbidden","需要管理员权限");
+    if (typeof body.ticket !== "string" || !HANDLE.test(body.ticket) || typeof body.host !== "string"
+        || body.host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(body.host)) throw badRequest();
+  }
   if (op === "search" && (typeof body.query !== "string" || !body.query.trim() || Array.from(body.query.trim()).length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(body.query))) throw badRequest();
   if (op === "resolve" && body.reason !== undefined && body.reason !== "play" && body.reason !== "refresh") throw badRequest();
   const bridge = env.HGHUB_BRIDGE;
@@ -238,6 +253,8 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
     let destination: URL;
     if (bridge) {
       headers.set("x-mytv-catalog","2");
+      if (op === "resolve" && auth.user.role === "admin") headers.set("x-mytv-observe","1");
+      if (op === "observe") headers.set("x-mytv-admin","1");
       destination = new URL(`/v1/${op}`, "https://hghub.internal");
     } else {
       destination = new URL(`/v1/${op}`, legacyBase!);
@@ -288,6 +305,17 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
           : undefined;
         throw new HttpError(422, mapped?.code ?? "hghub_unsupported", mapped?.message ?? "该资源暂不支持直连，请切换来源");
       }
+      if (upstream.status === 504) {
+        await upstream.body?.cancel().catch(() => {});
+        throw new HttpError(504,"hghub_timeout","来源响应超时，请稍后重试或切换来源");
+      }
+      if (upstream.status === 502 && !upstream.redirected) {
+        const failure = await readBoundedJson(upstream).catch(() => null) as {error?:{code?:string}} | null;
+        if (failure?.error?.code === "source_failed") {
+          const label = ({home:"首页",categories:"分类",list:"列表",section:"分区",search:"搜索",detail:"详情",resolve:"播放地址"} as Record<string,string>)[op];
+          throw new HttpError(502,"hghub_source_failed","插件获取"+(label || "内容")+"失败，请切换来源或在后台检测");
+        }
+      }
       await upstream.body?.cancel().catch(() => {});
       throw new HttpError(502, "hghub_unavailable", "HGhub 服务暂时不可用");
     }
@@ -297,6 +325,7 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
     return json(formatted);
   } catch (error) {
     if (error instanceof HttpError) throw error;
+    if (controller.signal.aborted && !request.signal.aborted) throw new HttpError(504,"hghub_timeout","来源响应超时，请稍后重试或切换来源");
     throw new HttpError(502, "hghub_unavailable", "HGhub 服务暂时不可用");
   } finally {
     clearTimeout(gatewayTimer);

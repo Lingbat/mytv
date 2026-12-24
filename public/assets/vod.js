@@ -12,6 +12,7 @@ import {loadSourceMemory, preferredVodSource, rememberSource} from './source-mem
 import {shouldPrefetchNext, prefetchNextEpisode, createPrefetchLoaders, isPrefetchUsable, findLevelIndex, PREFETCH_MAX_SEGMENTS, PREFETCH_MAX_BYTES, PREFETCH_MAX_MILLIS} from './prefetch.js';
 import {createPeopleView} from './people.js';
 import {createVodLibrary,sameWork,workIdFor,vodSourceRef} from './vod-library.js';
+import {createPinEntry} from './pin-entry.js';
 const genres = ['电影','电视剧','综艺','动漫','纪录片'];
 const subgenres = [['动作','喜剧','剧情','科幻','爱情','悬疑'],['国产','港剧','韩剧','欧美','台剧','日剧'],['大陆','港台','日韩','欧美'],['国产','日本','欧美','动画电影'],['纪录片']];
 const tabs = ['推荐',...genres,'榜单','追剧','收藏','历史'];
@@ -1697,16 +1698,8 @@ export function mountPrivateVod(options = {}) {
       return;
     }
 
-    const pinInput = h('input', {
-      type: 'password',
+    const pinInput = createPinEntry(h, {
       class: 'vprivacy-pin',
-      inputmode: 'numeric',
-      pattern: '[0-9]{6}',
-      minlength: 6,
-      maxlength: 6,
-      autocomplete: 'off',
-      spellcheck: 'false',
-      autocapitalize: 'off',
       enterkeyhint: 'done',
       'aria-label': '六位内容与隐私 PIN',
       'aria-describedby': 'vprivacy-dialog-hint vprivacy-dialog-error',

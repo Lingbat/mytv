@@ -9,6 +9,7 @@ import {
   subscribePrivacy,
   unlockPrivacyPin,
 } from './vod.js';
+import { createPinEntry } from './pin-entry.js';
 import { mountSubscriptions } from './subscriptions.js';
 
 // Only keep the current tab's short navigation history. No browser storage.
@@ -344,8 +345,8 @@ export function mountVodSources(root, { h, apiRequest }) {
     }, String(value) + ' 分钟')));
     idleSelect.value = String(PRIVACY_DEFAULT_IDLE_MINUTES);
     const setupButton = h('button', {type: 'submit', class: 'btn btn-soft btn-sm'}, '设置 / 重置 PIN');
-    const unlockPin = h('input', {
-      type: 'password', name: 'adminUnlockPin', inputmode: 'numeric', pattern: '[0-9]{6}',
+    const unlockPin = createPinEntry(h, {
+      inputmode: 'numeric',
       maxlength: '6', autocomplete: 'off', required: true,
       placeholder: '管理员六位 PIN', 'aria-label': '验证管理员隐私 PIN',
     });
