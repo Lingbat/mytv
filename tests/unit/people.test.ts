@@ -323,7 +323,7 @@ describe('vod.js · actor search wiring', () => {
     expect(vodSource).toContain('tmdb.replaceChildren(...nodes);tmdb.hidden=false;\n    peopleView.enhanceCast(tmdb);');
     expect(vodSource).not.toMatch(/\bpeople\.enhanceCast\s*\(/);
 
-    const cleanupAt = vodSource.lastIndexOf("return ()=>{window.removeEventListener('mytv:remote',remote)");
+    const cleanupAt = vodSource.lastIndexOf("window.removeEventListener('mytv:remote',remote)");
     expect(cleanupAt).toBeGreaterThan(-1);
     const cleanup = vodSource.slice(cleanupAt, vodSource.indexOf('\n}', cleanupAt));
     expect(cleanup).toContain('peopleView.destroy()');

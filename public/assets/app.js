@@ -664,7 +664,7 @@ function renderRoute(options = {}) {
     document.title = '点播 · MyTV';
     const main = h('main', {class:'cinema',id:'main-content'});
     appRoot.replaceChildren(renderTopbar('vod'), main);
-    const catalog = {steps:ensureStepHistory()};
+    const catalog = {steps:ensureStepHistory(), isAdmin:authState.user.role === 'admin'};
     vodNavigation=catalog;
     const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync,catalog);
     const hppRoot = h('section', {class:'hpp-center hpp-vod-entry',id:'hpp-vod-panel'});
@@ -679,15 +679,26 @@ function renderRoute(options = {}) {
     const privateZone = main.querySelector('.vprivate');
     const remoteCatalog = h('section', {class:'hghub-entry',hidden:true});
     hppRoot.after(remoteCatalog);
+    const stageRoot = h('section', {class:'hghub-stage'});
+    (picker || hppRoot).before(stageRoot);
+    const register = key => fn => {
+      catalog[key] = fn;
+      return () => { if (catalog[key] === fn) delete catalog[key]; };
+    };
     let releaseRemote = null;
     const hideHpp = () => {
       const privateActive = Boolean(privateZone && !privateZone.hidden);
-      remoteCatalog.hidden = privateActive;
+      stageRoot.hidden = remoteCatalog.hidden = privateActive;
       if (privateActive) {
         releaseRemote?.();
         releaseRemote = null;
       } else if (!releaseRemote) {
-        releaseRemote = mountHgHubPanel(remoteCatalog, {h,apiRequest});
+        releaseRemote = mountHgHubPanel(remoteCatalog, {
+          h, apiRequest, stageRoot, isAdmin:catalog.isAdmin,
+          onDetailActions:catalog.hgActions,
+          registerOpen:register('hgReopen'), registerStop:register('stopHub'),
+          onStart:() => { hppPlayer.destroy(); catalog.stopVodForHub?.(); }
+        });
       }
       hppRoot.hidden = !catalog.active || Boolean(privateZone && !privateZone.hidden);
       if (hppRoot.hidden) {
@@ -715,7 +726,7 @@ function renderRoute(options = {}) {
         library: catalog.library,
         sync: accountSync,
         onSessionReset: () => hppPlayer.destroy(),
-        onPlay: (selected, context) => hppPlayer.play(selected, context),
+        onPlay: (selected, context) => { catalog.stopHub?.(); return hppPlayer.play(selected, context); },
       });
     }).catch(() => {
       if (!hppDisposed && hppRoot.isConnected) {

@@ -13,6 +13,9 @@ const GATEWAY_TIMEOUT_MS = 18_000;
 const HANDLE = /^[A-Za-z0-9_-]{16,96}$/;
 const PROVIDER = /^[A-Za-z0-9._-]{1,64}$/;
 const METHOD = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const LIBRARY_KEY = /^[a-f0-9]{64}$/;
+const CANDIDATE_TICKET = /^[A-Za-z0-9_-]{32}$/;
+const HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 type Operation = { required: readonly string[]; optional: readonly string[] };
 const OPS: Record<string, Operation> = {
   providers: { required: [], optional: [] },
@@ -24,6 +27,8 @@ const OPS: Record<string, Operation> = {
   detail: { required: ["provider", "id"], optional: [] },
   resolve: { required: ["provider", "mediaId", "playlistId", "episodeId"], optional: ["reason"] },
   observe: {required: ["ticket","host"], optional: []},
+  library: { required: [], optional: [] },
+  reopen: { required: ["key"], optional: [] },
   health: { required: [], optional: [] },
 };
 const RESOLVE_422_ERRORS: Record<string, { code: string; message: string }> = {
@@ -45,12 +50,19 @@ function exactKeys(value: Record<string, unknown>, required: readonly string[], 
   const allowed = new Set([...required, ...optional]);
   if (required.some((key) => !Object.hasOwn(value, key)) || Object.keys(value).some((key) => !allowed.has(key))) throw badResponse();
 }
+function requestExactKeys(value: Record<string, unknown>, required: readonly string[]): void {
+  if (required.some((key) => !Object.hasOwn(value, key)) || Object.keys(value).some((key) => !required.includes(key))) throw badRequest();
+}
 function text(value: unknown, max = 500, allowEmpty = false): string {
   if (typeof value !== "string" || (!allowEmpty && !value.trim()) || Array.from(value).length > max || /[\u0000-\u001f\u007f-\u009f]/.test(value)) throw badResponse();
   return value;
 }
 function handle(value: unknown): string {
   if (typeof value !== "string" || !HANDLE.test(value)) throw badResponse();
+  return value;
+}
+function libraryKey(value: unknown): string {
+  if (typeof value !== "string" || !LIBRARY_KEY.test(value)) throw badResponse();
   return value;
 }
 function array(value: unknown, max: number): unknown[] {
@@ -101,7 +113,15 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
       return { id, name: text(p.name, 120), version: text(p.version, 40), ...(methods === undefined ? {} : { methods }) };
     }) };
   }
-  if (op === "observe") { exactKeys(obj,["ok"]); if (obj.ok !== true) throw badResponse(); return {ok:true}; }
+  if (op === "observe") {
+    exactKeys(obj, ["ok"], ["candidateTicket", "host", "kind"]);
+    if (obj.ok !== true) throw badResponse();
+    const hasCandidate = obj.candidateTicket !== undefined || obj.host !== undefined || obj.kind !== undefined;
+    if (!hasCandidate) return { ok: true };
+    if (typeof obj.candidateTicket !== "string" || !CANDIDATE_TICKET.test(obj.candidateTicket)
+        || typeof obj.host !== "string" || !HOST.test(obj.host) || obj.kind !== "segment") throw badResponse();
+    return { ok: true, candidateTicket: obj.candidateTicket, host: obj.host, kind: "segment" };
+  }
   if (op === "health") {
     exactKeys(obj, ["ok", "version"]); if (obj.ok !== true) throw badResponse();
     return { ok: true, version: text(obj.version, 40) };
@@ -142,16 +162,29 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
     }) };
   }
   if (op === "detail") {
-    exactKeys(obj, ["id", "title", "playlists"], ["description","coverTicket","year"]);
-    return { ...metadata(obj), id: handle(obj.id), title: text(obj.title, 160), description: obj.description === undefined ? "" : text(obj.description, 1_500, true),
-      playlists: array(obj.playlists, 20).map((entry) => {
-        const playlist = record(entry); exactKeys(playlist, ["id", "label", "episodes"], ["capability"]);
-        const capability = playlist.capability;
-        if (capability !== undefined && capability !== "direct" && capability !== "external" && capability !== "unknown") throw badResponse();
-        return { ...(capability ? { capability } : {}), id: handle(playlist.id), label: text(playlist.label, 64, true), episodes: array(playlist.episodes, 300).map((raw) => {
-          const episode = record(raw); exactKeys(episode, ["id", "label"]); return { id: handle(episode.id), label: text(episode.label, 64, true) };
-        }) };
-      }) };
+    exactKeys(obj, ["id", "title", "playlists"], ["description", "coverTicket", "year", "libraryKey"]);
+    if (obj.id !== input.id) throw badResponse();
+    return formatDetail(obj);
+  }
+  if (op === "reopen") {
+    exactKeys(obj, ["id", "provider", "title", "playlists"], ["description", "coverTicket", "year", "libraryKey"]);
+    if (typeof obj.provider !== "string" || !PROVIDER.test(obj.provider)) throw badResponse();
+    return formatDetail(obj, true);
+  }
+  if (op === "library") {
+    exactKeys(obj, ["items"]);
+    return { items: array(obj.items, 1_000).map((raw) => {
+      const item = record(raw);
+      exactKeys(item, ["key", "provider", "title", "tracking", "updatedAt", "available", "episodeCount"]);
+      if (typeof item.provider !== "string" || !PROVIDER.test(item.provider)
+          || typeof item.tracking !== "boolean" || typeof item.available !== "boolean"
+          || typeof item.updatedAt !== "number" || !Number.isSafeInteger(item.updatedAt) || item.updatedAt < 0
+          || typeof item.episodeCount !== "number" || !Number.isSafeInteger(item.episodeCount) || item.episodeCount < 0) throw badResponse();
+      return {
+        key: libraryKey(item.key), provider: item.provider, title: text(item.title, 160), tracking: item.tracking,
+        updatedAt: item.updatedAt, available: item.available, episodeCount: item.episodeCount,
+      };
+    }) };
   }
   if (op === "resolve") {
     exactKeys(obj, ["mode", "url", "format"], ["frameTicket","observationTicket"]);
@@ -164,6 +197,57 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
     return { ...(obj.observationTicket===undefined ? {} : {observationTicket:handle(obj.observationTicket)}), mode: "direct", url: url.href, format: obj.format, ...(obj.frameTicket === undefined ? {} : {frameTicket: handle(obj.frameTicket)}) };
   }
   throw badResponse();
+}
+
+function formatDetail(obj: Record<string, unknown>, includeProvider = false): Record<string, unknown> {
+  const playlists = array(obj.playlists, 20).map((entry) => {
+    const playlist = record(entry); exactKeys(playlist, ["id", "label", "episodes"], ["capability"]);
+    const capability = playlist.capability;
+    if (capability !== undefined && capability !== "direct" && capability !== "external" && capability !== "unknown") throw badResponse();
+    return { ...(capability ? { capability } : {}), id: handle(playlist.id), label: text(playlist.label, 64, true), episodes: array(playlist.episodes, 300).map((raw) => {
+      const episode = record(raw); exactKeys(episode, ["id", "label"]); return { id: handle(episode.id), label: text(episode.label, 64, true) };
+    }) };
+  });
+  if (obj.libraryKey !== undefined && (typeof obj.libraryKey !== "string" || !LIBRARY_KEY.test(obj.libraryKey))) throw badResponse();
+  return {
+    ...(includeProvider ? { provider: obj.provider } : {}),
+    ...metadata(obj), id: handle(obj.id), title: text(obj.title, 160),
+    description: obj.description === undefined ? "" : text(obj.description, 1_500, true), playlists,
+    ...(obj.libraryKey === undefined ? {} : { libraryKey: obj.libraryKey }),
+  };
+}
+
+function validateLibraryBody(body: Record<string, unknown>): void {
+  const action = body.action;
+  if (action === "list") {
+    requestExactKeys(body, ["action"]);
+    return;
+  }
+  if (action === "save") {
+    requestExactKeys(body, ["action", "provider", "id", "tracking"]);
+    if (typeof body.provider !== "string" || !PROVIDER.test(body.provider)
+        || typeof body.id !== "string" || !HANDLE.test(body.id) || typeof body.tracking !== "boolean") throw badRequest();
+    return;
+  }
+  if (action === "remove") {
+    requestExactKeys(body, ["action", "key"]);
+    if (typeof body.key !== "string" || !LIBRARY_KEY.test(body.key)) throw badRequest();
+    return;
+  }
+  if (action === "track") {
+    requestExactKeys(body, ["action", "key", "tracking"]);
+    if (typeof body.key !== "string" || !LIBRARY_KEY.test(body.key) || typeof body.tracking !== "boolean") throw badRequest();
+    return;
+  }
+  throw badRequest();
+}
+
+function resolveCandidateDetails(value: unknown): { candidateTicket: string; host: string; kind: "entry" } | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.candidateTicket !== "string" || !CANDIDATE_TICKET.test(obj.candidateTicket)
+      || typeof obj.host !== "string" || !HOST.test(obj.host) || obj.kind !== "entry") return undefined;
+  return { candidateTicket: obj.candidateTicket, host: obj.host, kind: "entry" };
 }
 
 async function readBoundedJson(response: Response): Promise<unknown> {
@@ -203,8 +287,14 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   const privateSpace = body.space === "private";
   const spec = OPS[op];
   const allowed = new Set([...spec.required, ...spec.optional]);
-  if (privateSpace && op !== "health") allowed.add("space");
-  if (Object.keys(body).some((key) => !allowed.has(key)) || spec.required.some((key) => !Object.hasOwn(body, key))) throw badRequest();
+  if (privateSpace && op !== "health" && op !== "library" && op !== "reopen") allowed.add("space");
+  if (op === "library") {
+    if (Object.hasOwn(body, "space")) throw badRequest();
+    validateLibraryBody(body);
+  } else {
+    if (op === "reopen" && (Object.hasOwn(body, "space") || typeof body.key !== "string" || !LIBRARY_KEY.test(body.key))) throw badRequest();
+    if (Object.keys(body).some((key) => !allowed.has(key)) || spec.required.some((key) => !Object.hasOwn(body, key))) throw badRequest();
+  }
   for (const key of ["provider", "categoryId", "id", "mediaId", "playlistId", "episodeId", "cursor", "sectionId"]) {
     if (Object.hasOwn(body, key)) {
       if (key === "provider") { if (typeof body[key] !== "string" || !PROVIDER.test(body[key])) throw badRequest(); }
@@ -253,8 +343,10 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
     let destination: URL;
     if (bridge) {
       headers.set("x-mytv-catalog","2");
-      if (op === "resolve" && auth.user.role === "admin") headers.set("x-mytv-observe","1");
-      if (op === "observe") headers.set("x-mytv-admin","1");
+      if (op === "observe" || (op === "resolve" && auth.user.role === "admin")) {
+        headers.set("x-mytv-admin", "1");
+        headers.set("x-mytv-observe", "1");
+      }
       destination = new URL(`/v1/${op}`, "https://hghub.internal");
     } else {
       destination = new URL(`/v1/${op}`, legacyBase!);
@@ -277,6 +369,7 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
       ? await bridge.fetch(destination, init)
       : await fetcher(destination, init);
     if (!upstream.ok || upstream.redirected) {
+      if (grant !== undefined) await requirePrivateGrant(env, auth, grant);
       if (upstream.status === 429 || upstream.status === 400) {
         await upstream.body?.cancel().catch(() => {});
         if (upstream.status === 429) throw new HttpError(429, "hghub_busy", "来源繁忙，请稍后重试");
@@ -288,12 +381,17 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
           throw new HttpError(422, "hghub_unsupported", "该资源暂不支持直连，请切换来源");
         }
         let upstreamCode: unknown;
+        let candidateDetails: { candidateTicket: string; host: string; kind: "entry" } | undefined;
         try {
           const payload = await readBoundedJson(upstream);
           if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-            const error = (payload as Record<string, unknown>).error;
+            const response = payload as Record<string, unknown>;
+            const error = response.error;
             if (error && typeof error === "object" && !Array.isArray(error)) {
               upstreamCode = (error as Record<string, unknown>).code;
+            }
+            if (auth.user.role === "admin" && bridge && upstreamCode === "host_not_allowed") {
+              candidateDetails = resolveCandidateDetails(response);
             }
           }
         } catch (error) {
@@ -303,7 +401,7 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
         const mapped = typeof upstreamCode === "string" && Object.hasOwn(RESOLVE_422_ERRORS, upstreamCode)
           ? RESOLVE_422_ERRORS[upstreamCode]
           : undefined;
-        throw new HttpError(422, mapped?.code ?? "hghub_unsupported", mapped?.message ?? "该资源暂不支持直连，请切换来源");
+        throw new HttpError(422, mapped?.code ?? "hghub_unsupported", mapped?.message ?? "该资源暂不支持直连，请切换来源", candidateDetails);
       }
       if (upstream.status === 504) {
         await upstream.body?.cancel().catch(() => {});

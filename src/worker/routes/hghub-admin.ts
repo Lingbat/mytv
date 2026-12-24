@@ -15,6 +15,7 @@ const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
 const REVISION_PATTERN = /^[A-Za-z0-9._:-]{0,256}$/;
 const METHOD_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const HOST_PATTERN = /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+const CANDIDATE_TICKET_PATTERN = /^[A-Za-z0-9_-]{32}$/;
 const GRADE_VALUES = new Set(["normal", "missing", "adult"]);
 
 type Body = Record<string, unknown>;
@@ -184,7 +185,7 @@ function responsePlugin(value: unknown): Record<string, unknown> {
   };
 }
 
-function filterResponse(action: string, value: unknown, privateSpace: boolean): Record<string, unknown> {
+function filterResponse(action: string, value: unknown, privateSpace: boolean, expectedKind?: string): Record<string, unknown> {
   const obj = asRecord(value);
   if (action === "list") {
     exactKeys(obj, ["plugins"]);
@@ -208,18 +209,30 @@ function filterResponse(action: string, value: unknown, privateSpace: boolean): 
     if (obj.ok !== true) throw invalidResponse();
     return { ok: true };
   }
+  if (action === "approveCandidate") {
+    exactKeys(obj, ["ok", "kind", "host"]);
+    if (obj.ok !== true || (obj.kind !== "entry" && obj.kind !== "segment")
+        || (expectedKind !== undefined && obj.kind !== expectedKind)
+        || typeof obj.host !== "string" || !HOST_PATTERN.test(obj.host) || obj.host !== obj.host.toLowerCase()) throw invalidResponse();
+    return { ok: true, kind: obj.kind, host: obj.host };
+  }
   exactKeys(obj, ["ok"]);
   if (obj.ok !== true) throw invalidResponse();
   return { ok: true };
 }
 
 function validateRequest(action: unknown, value: unknown): { action: string; body: Body; privateSpace: boolean } {
-  if (typeof action !== "string" || !["list", "preview", "install", "permissions", "enable", "disable", "remove", "rollback"].includes(action)) throw invalidRequest();
+  if (typeof action !== "string" || !["list", "preview", "install", "permissions", "enable", "disable", "remove", "rollback", "approveCandidate"].includes(action)) throw invalidRequest();
   const body = asRecord(value);
   const privateSpace = body.space === "private";
   if (body.space !== undefined && body.space !== "private") throw invalidRequest();
   const optional = privateSpace ? ["space"] : [];
-  if (action === "list") {
+  if (action === "approveCandidate") {
+    requestExactKeys(body, ["action", "candidateTicket", "kind"], optional);
+    const ticket = requestString(body.candidateTicket, 32);
+    if (!CANDIDATE_TICKET_PATTERN.test(ticket) || (body.kind !== "entry" && body.kind !== "segment")) throw invalidRequest();
+    return { action, body, privateSpace };
+  } else if (action === "list") {
     requestExactKeys(body, ["action"], optional);
   } else if (action === "preview") {
     requestExactKeys(body, ["action", "code"], optional);
@@ -328,12 +341,13 @@ export async function hghubAdminRoutes(request: Request, env: Env, path: string)
   }
   if (!upstream.ok || upstream.redirected) {
     await upstream.body?.cancel().catch(() => {});
+    if (grant !== undefined) await requirePrivateGrant(env, auth, grant);
     if (upstream.redirected) throw unavailable();
     throw upstreamFailure(upstream.status);
   }
-  const formatted = filterResponse(action, await readBoundedJson(upstream), privateSpace);
+  const formatted = filterResponse(action, await readBoundedJson(upstream), privateSpace, action === "approveCandidate" ? String(body.kind) : undefined);
   if (grant !== undefined) await requirePrivateGrant(env, auth, grant);
-  const targetId = privateSpace || action === "list" || action === "preview" ? null : String(body.id);
+  const targetId = privateSpace || action === "list" || action === "preview" || action === "approveCandidate" ? null : String(body.id);
   await writeAudit(env, auth.user.id, `hghub.${action}`, "hghub_plugin", targetId, {
     space: privateSpace ? "private" : "normal",
   });

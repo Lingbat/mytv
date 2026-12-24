@@ -13,6 +13,8 @@ import {shouldPrefetchNext, prefetchNextEpisode, createPrefetchLoaders, isPrefet
 import {createPeopleView} from './people.js';
 import {createVodLibrary,sameWork,workIdFor,vodSourceRef} from './vod-library.js';
 import {createPinEntry} from './pin-entry.js';
+import {bindPrivacyLockLifecycle, createPrivacyAutoLockPreference} from './privacy-auto-lock.js';
+import {createHghubLibraryClient, mountHghubLibraryActions} from './hghub-library.js';
 const genres = ['电影','电视剧','综艺','动漫','纪录片'];
 const subgenres = [['动作','喜剧','剧情','科幻','爱情','悬疑'],['国产','港剧','韩剧','欧美','台剧','日剧'],['大陆','港台','日韩','欧美'],['国产','日本','欧美','动画电影'],['纪录片']];
 const tabs = ['推荐',...genres,'榜单','追剧','收藏','历史'];
@@ -640,10 +642,14 @@ export function mountPrivateVod(options = {}) {
 
   const doc = options.documentRef || (typeof document !== 'undefined' ? document : null);
   const win = options.windowRef || (typeof window !== 'undefined' ? window : doc?.defaultView || null);
+  let preferenceStorage = null;
+  try { preferenceStorage = win?.localStorage || null; } catch { /* storage may be blocked by browser policy */ }
+  const autoLockPreference = createPrivacyAutoLockPreference(preferenceStorage, options.userId);
   const enhance = typeof options.enhancePlayerImpl === 'function' ? options.enhancePlayerImpl : enhancePlayer;
   const onEnterPrivate = typeof options.onEnterPrivate === 'function' ? options.onEnterPrivate : null;
   const onLeavePrivate = typeof options.onLeavePrivate === 'function' ? options.onLeavePrivate : null;
   const onLocked = typeof options.onLocked === 'function' ? options.onLocked : null;
+  const stopHub = typeof options.stopHub === 'function' ? options.stopHub : null;
   const BroadcastChannelImpl = options.BroadcastChannelImpl ||
     (typeof globalThis.BroadcastChannel === 'function' ? globalThis.BroadcastChannel : null);
 
@@ -1075,11 +1081,25 @@ export function mountPrivateVod(options = {}) {
       class: 'btn btn-ghost btn-sm',
       on: {click: () => void clearPrivateSpaceRecords(scope, gen)},
     }, label);
+    const autoLockInput = h('input', {type: 'checkbox', 'aria-label': '切换窗口或标签页时自动锁定'});
+    autoLockInput.checked = autoLockPreference.get();
+    autoLockInput.addEventListener('change', () => {
+      if (!privateActive || gen !== generation) return;
+      const saved = autoLockPreference.set(Boolean(autoLockInput.checked));
+      setMessage(saved
+        ? '自动锁定偏好已保存在当前账号的此设备。'
+        : '此页面已应用设置，但浏览器未能保存设备偏好。');
+    });
+    const autoLockRow = h('label', {class: 'vprivate-setting-row'}, autoLockInput,
+      h('span', {class: 'vprivate-setting-copy'},
+        h('strong', {}, '切换窗口或标签页时自动锁定'),
+        h('small', {}, '仅保存在当前账号的此设备。关闭后，窗口失焦或临时切到后台不会自动锁定；离开页面、手动锁定、授权到期和其他标签页撤销仍会锁定。此设置不会延长 PIN 授权时间。')));
     contentEl.replaceChildren(
       h('div', {class: 'vprivate-panel-head'},
         h('h3', {}, '隐私空间设置'),
-        h('span', {class: 'field-hint'}, '默认全部关闭；仅当前账号解锁后可修改')),
+        h('span', {class: 'field-hint'}, '隐私记录默认不同步；仅当前账号解锁后可修改')),
       h('div', {class: 'vprivate-settings'},
+        autoLockRow,
         row('historySync', '历史记录跨端同步', '显式开启后，在当前账号的其他设备解锁后可查看；关闭会清除云端历史。'),
         row('progressSync', '播放进度跨端同步', '显式开启后同步各集进度与续播时间；关闭会清除云端进度。'),
         row('searchSync', '搜索记录跨端同步', '显式开启后同步当前隐私片源内的搜索词；关闭会清除云端搜索。'),
@@ -1871,7 +1891,7 @@ export function mountPrivateVod(options = {}) {
       if (destroyed || epoch !== statusEpoch || controller.signal.aborted) return null;
       let pageHidden = false;
       try { pageHidden = Boolean(doc && (doc.hidden || doc.visibilityState === 'hidden')); } catch { /* ignore */ }
-      if (pageHidden) {
+      if (pageHidden && autoLockPreference.get()) {
         lock({notify: true, broadcast: true, reason: 'visibility'});
         return null;
       }
@@ -2085,10 +2105,12 @@ export function mountPrivateVod(options = {}) {
   }
 
   let releasePrivateHub = null;
+  let privateHubRoot = null;
 
   function clearPrivateDom() {
     releasePrivateHub?.();
     releasePrivateHub = null;
+    privateHubRoot = null;
     suppressPrivateWrites = true;
     stopMedia({keepEnhancer: false, removeVideo: true, release: false});
     clearSystemMediaSession();
@@ -2125,7 +2147,7 @@ export function mountPrivateVod(options = {}) {
     const wasUnlocked = state.unlocked && state.expiresAt > now;
     const wasPrivate = privateActive;
     const wasActive = wasUnlocked || wasPrivate;
-    const keepalive = reason === 'pagehide' || reason === 'beforeunload' ||
+    const keepalive = reason === 'blur' || reason === 'pagehide' || reason === 'beforeunload' ||
       reason === 'visibility' || reason === 'destroy';
 
     if (statusController) {
@@ -2670,6 +2692,8 @@ export function mountPrivateVod(options = {}) {
       if (!Number.isInteger(index) || index < 0 || index >= episodeCount) return;
       const resumeSeconds = Number(resumeAt);
       const startAt = Number.isFinite(resumeSeconds) && resumeSeconds > 0 ? resumeSeconds : 0;
+      try { stopHub?.(); } catch { /* Hub playback stop is best-effort. */ }
+      try { privateHubRoot?.querySelector?.('[data-hghub-action="close-dock"]')?.click?.(); } catch { /* Ignore detached Hub controls. */ }
       void savePrivateProgress(true);
       stopMedia({keepEnhancer: true, removeVideo: false, release: false});
       const token = ++playSequence;
@@ -2783,12 +2807,14 @@ export function mountPrivateVod(options = {}) {
     const gen = rotatePrivateContext();
     buildZoneSkeleton(gen);
     const privateHub = h('section', {class: 'hghub-entry'});
+    privateHubRoot = privateHub;
     const openHub = h('button', {type: 'button'}, '加载 HGhub 隐私来源');
     openHub.addEventListener('click', () => {
       if (!privateActive || destroyed || !isAuthorized() || releasePrivateHub || !zone.contains(openHub)) return;
       releasePrivateHub = mountHgHubPanel(privateHub, {
-        h, privateSpace: true,
+        h, privateSpace: true, isAdmin:options.isAdmin === true,
         apiRequest: (path, init) => privateRequest(path, init, generation),
+        onStart: () => stopMedia({keepEnhancer: true, removeVideo: false, release: false}),
       });
     });
     privateHub.append(openHub);
@@ -2831,15 +2857,13 @@ export function mountPrivateVod(options = {}) {
     });
   }
 
-  const onVisibility = () => {
-    let hidden = false;
-    try { hidden = Boolean(doc && (doc.hidden || doc.visibilityState === 'hidden')); } catch { /* ignore */ }
-    if (hidden) lock({notify: true, broadcast: true, reason: 'visibility'});
-  };
-  const onPageHide = () => lock({notify: true, broadcast: true, reason: 'pagehide'});
-  const onBeforeUnload = () => lock({notify: true, broadcast: true, reason: 'beforeunload'});
   const onStorage = event => {
-    if (!event || event.key !== EVENT_STORAGE_KEY || !event.newValue) return;
+    if (!event) return;
+    if (autoLockPreference.key && event.key === autoLockPreference.key) {
+      autoLockPreference.sync(event.newValue);
+      return;
+    }
+    if (event.key !== EVENT_STORAGE_KEY || !event.newValue) return;
     try {
       if (isLockPayload(JSON.parse(event.newValue))) {
         lock({notify: false, broadcast: false, reason: 'storage'});
@@ -2847,9 +2871,12 @@ export function mountPrivateVod(options = {}) {
     } catch { /* ignore malformed non-sensitive marker */ }
   };
 
-  listen(doc, 'visibilitychange', onVisibility);
-  listen(win, 'pagehide', onPageHide);
-  listen(win, 'beforeunload', onBeforeUnload);
+  lifecycleCleanups.push(bindPrivacyLockLifecycle({
+    doc,
+    win,
+    isAutoLockEnabled: () => autoLockPreference.get(),
+    lock: reason => lock({notify: true, broadcast: true, reason}),
+  }));
   listen(win, 'storage', onStorage);
   listen(root, 'pointerdown', onActivity, {passive: true});
   listen(root, 'keydown', onActivity);
@@ -2949,6 +2976,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   const memory=new Map(),timerState={};
   const vodLibrary=catalog.library||createVodLibrary({sync});
   catalog.library=vodLibrary;
+  const hgLibraryClient=createHghubLibraryClient(api);
   // Global playback preferences are optional; load in the background so a slow
   // or failed request never delays the VOD page or playback.
   void loadSourceMemory(api);
@@ -2978,9 +3006,46 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   let privateView=null,detailContext=null,catalogSource='',stepHistory=null;
   let restoreEpoch=0,restoringNavigation=false;
   const chosen=new Set(),checked=new Set();
+  let hgLibraryItems=[],hgLibraryLoaded=false,hgLibraryLoading=false,hgLibraryError='',hgLibraryTask=null,hgLibraryController=null;
   const box=(cls,...kids)=>h('div',{class:cls},kids);
   const button=(label,fn,cls='',dataset=null)=>h('button',{type:'button',class:cls,...(dataset?{dataset}:{}),on:{click:fn}},label);
   const note=text=>h('p',{class:'vnote',role:'status'},text);
+  function acceptHgLibraryItems(items){
+    hgLibraryItems=items;
+    hgLibraryLoaded=true;
+    hgLibraryLoading=false;
+    hgLibraryError='';
+    if(!closed&&!catalog.active&&!inDetail&&(active==='收藏'||active==='追剧'))void render();
+  }
+  function refreshHgLibrary(){
+    if(hgLibraryTask)return hgLibraryTask;
+    hgLibraryLoading=true;
+    hgLibraryError='';
+    if(!closed&&!catalog.active&&!inDetail&&(active==='收藏'||active==='追剧'))void render();
+    hgLibraryController=new AbortController();
+    const controller=hgLibraryController;
+    const task=hgLibraryClient.list({signal:controller.signal}).then(items=>{
+      if(closed||controller.signal.aborted)return null;
+      acceptHgLibraryItems(items);
+      return items;
+    }).catch(error=>{
+      if(closed||controller.signal.aborted)return null;
+      hgLibraryLoading=false;
+      hgLibraryError='HGhub 收藏暂时无法读取。';
+      if(!catalog.active&&!inDetail&&(active==='收藏'||active==='追剧'))void render();
+      return null;
+    }).finally(()=>{
+      if(hgLibraryTask===task)hgLibraryTask=null;
+      if(hgLibraryController===controller)hgLibraryController=null;
+    });
+    hgLibraryTask=task;
+    return task;
+  }
+  const hgActionsHook=(container,{provider,media}={})=>mountHghubLibraryActions(container,{
+    provider,media,client:hgLibraryClient,h,onItems:acceptHgLibraryItems,
+  });
+  catalog.hgActions=hgActionsHook;
+  void refreshHgLibrary();
   const search=h('input',{type:'search',placeholder:'搜索片名、剧名',maxlength:50,'aria-label':'搜索片名'});
   let scope='',category='';
   let aggregateMode='',candidateKey='',candidateSerial=0;
@@ -3229,11 +3294,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     onClose:()=>{picker.element.hidden=false},
   });
   privateView=mountPrivateVod({
+    isAdmin:catalog.isAdmin,
     root,
     container:privacyHost,
     toggleContainer:nav,
     h,
     api,
+    userId:uid,
+    stopHub:()=>catalog.stopHub?.(),
     normalNodes:[form,recent,picker.element,body,peopleView.elements?.entry,peopleView.elements?.panel].filter(Boolean),
     onEnterPrivate:()=>{
       aggregate.stop(true);invalidateCandidates();
@@ -3330,6 +3398,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       api('/api/play/stop',{method:'POST',body:{leaseId:id},...(keepalive?{keepalive:true}:{})}).catch(()=>{});
     }
   }
+  const stopVodForHubHook=()=>stop();
+  catalog.stopVodForHub=stopVodForHubHook;
   function go(tab,index=0,pg=1,nextFilter={},options={}){
     if(privateView?.isActive())return Promise.resolve();
     const record=options.record!==false;
@@ -3420,6 +3490,51 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     del.setAttribute('aria-label','移除 '+v.name);
     return box('vrecord',b,del);
   }
+  function hgLibraryCard(item){
+    let busy=false;
+    const status=h('span',{class:'vhint hg-library-card-status',role:'status','aria-live':'polite'},
+      item.available?'':'此来源暂不可用');
+    const open=button([poster({name:item.title}),h('strong',{},item.title),
+      h('span',{class:'vhint'},[item.provider,item.episodeCount+' 集'].join(' · '))],async()=>{
+      if(busy||!item.available)return;
+      busy=true;open.disabled=true;status.textContent='正在打开…';
+      try{
+        if(typeof catalog.hgReopen!=='function')throw new Error('HGhub 收藏打开功能尚未接线');
+        await catalog.hgReopen(item.provider,item.key);
+      }catch(error){
+        status.textContent=error?.message==='HGhub 收藏打开功能尚未接线'
+          ?error.message:'暂时无法打开，请稍后重试。';
+      }finally{busy=false;open.disabled=!item.available;}
+    },'vcard',{hgLibraryKey:item.key});
+    open.disabled=!item.available;
+    open.title=item.available?'打开 '+item.title:'来源暂不可用';
+    const follow=button(item.tracking?'停止追剧':'加入追剧',async()=>{
+      if(busy)return;
+      busy=true;follow.disabled=remove.disabled=true;status.textContent='正在保存…';
+      try{acceptHgLibraryItems(await hgLibraryClient.track(item.key,!item.tracking));}
+      catch{status.textContent='操作失败，请稍后重试。';}
+      finally{busy=false;follow.disabled=remove.disabled=false;}
+    },'hg-library-action');
+    const remove=button('取消收藏',async()=>{
+      if(busy)return;
+      busy=true;follow.disabled=remove.disabled=true;status.textContent='正在保存…';
+      try{acceptHgLibraryItems(await hgLibraryClient.remove(item.key));}
+      catch{status.textContent='操作失败，请稍后重试。';}
+      finally{busy=false;follow.disabled=remove.disabled=false;}
+    },'hg-library-action');
+    return box('vrecord hg-library-card',open,box('hg-library-actions',follow,remove),status);
+  }
+  function hgLibrarySection(title,items){
+    const refresh=button(hgLibraryLoading?'正在刷新…':'刷新 HGhub',()=>{void refreshHgLibrary()});
+    refresh.disabled=hgLibraryLoading;
+    const section=box('vsection hg-library-section',box('vtitle',h('h2',{},title+' · '+items.length),refresh));
+    if(title==='HGhub 追剧')section.append(note('独立显示普通 HGhub 追剧记录，不受上方普通点播筛选影响。'));
+    if(hgLibraryLoading)section.append(note(hgLibraryLoaded?'正在刷新 HGhub 收藏…':'正在读取 HGhub 收藏…'));
+    if(hgLibraryError)section.append(note(hgLibraryError),button('重试',()=>{void refreshHgLibrary()}));
+    if(items.length)section.append(box('vgrid',items.map(hgLibraryCard)));
+    else if(!hgLibraryLoading&&!hgLibraryError)section.append(note('这里还没有 HGhub 记录。'));
+    return section;
+  }
   function historySection(limit){
     const list=history().slice(0,limit);
     return box('vsection',box('vtitle',h('h2',{},limit===6?'继续观看':'观看历史'),
@@ -3469,13 +3584,15 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     const all=favorites(),gs=groups(),g=gs.find(x=>x.id===group);
     if(!g&&group!=='default')group='';
     const list=all.filter(v=>!group||(g?v.groups.includes(group):v.groups.includes('')||!gs.some(x=>v.groups.includes(x.id))));
+    const showHgLibrary=!group||group==='default';
+    const hgItems=showHgLibrary?hgLibraryItems:[];
     if(sort==='name')list.sort((a,b)=>a.name.localeCompare(b.name,'zh'));
     if(sort==='updated')list.sort((a,b)=>(b.updated||0)-(a.updated||0));
     const reset=()=>{batch=false;chosen.clear();render()};
     const withSelected=fn=>{const rows=list.filter(v=>chosen.has(v.id));if(rows.length)fn(rows);else alert('请先选择影片')};
     const order=h('select',{'aria-label':'收藏排序',on:{change:()=>{sort=order.value;render()}}},
       [['added','收藏时间'],['updated','更新时间'],['name','影片名称']].map(([value,label])=>h('option',{value,selected:sort===value},label)));
-    body.append(box('vtitle',h('h2',{},'我的收藏 · '+list.length),button('＋ 新建分组',()=>{const id=editGroup();if(id){group=id;reset()}})),
+    body.append(box('vtitle',h('h2',{},'我的收藏 · '+(list.length+(hgLibraryLoaded?hgItems.length:0))),button('＋ 新建分组',()=>{const id=editGroup();if(id){group=id;reset()}})),
       box('vsubs',[{id:'',name:'全部收藏'},{id:'default',name:'默认收藏'},...gs].map(x=>button(x.name,()=>{group=x.id;reset()},group===x.id?'selected':''))),
       box('vactions',order,g&&button('重命名',()=>{if(editGroup(g))render()}),
         g&&button('删除分组',()=>{
@@ -3492,7 +3609,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       button('添加到分组',()=>withSelected(rows=>pick(rows,reset,'添加到分组'))),
       button('移动到',()=>withSelected(rows=>pick(rows,reset,'移动到'))),
       button('取消收藏',()=>withSelected(rows=>{if(confirm('取消收藏所选的 '+rows.length+' 部影片？')){rows.forEach(x=>vodLibrary.removeFavorite(x));reset()}}))));
-    body.append(list.length?box('vgrid',list.map(v=>card(v,0,false,true))):note('这里还没有影片。进入影片详情，点击「☆ 收藏」即可加入。'));
+    if(list.length)body.append(box('vgrid',list.map(v=>card(v,0,false,true))));
+    else if(!showHgLibrary||(!hgLibraryLoading&&!hgLibraryError&&!hgItems.length))body.append(note('这里还没有影片。进入影片详情，点击「☆ 收藏」即可加入。'));
+    if(showHgLibrary)body.append(hgLibrarySection('HGhub 收藏',hgItems));
     if(!batch)checkUpdates(list,seq);
   }
   async function checkUpdates(list,id){
@@ -3547,12 +3666,12 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     return favorites().filter(v=>v.tracking??(v.count>1));
   }
   function followCenter(id){
-    const rows=followed(), watched=history();
+    const rows=followed(), watched=history(),hgRows=hgLibraryItems.filter(item=>item.tracking);
     const counts=rows.filter(x=>x.fresh).length;
     const newItems=rows.filter(x=>x.fresh);
     const stamps=Array.from({length:7},(_,i)=>Date.now()-(6-i)*86400000);
     const visibleOn=ms=>rows.filter(v=>v.updated>0&&ymd(v.updated*1000)===ymd(ms));
-    const head=box('vtitle',h('h2',{},'追剧中心 · '+rows.length),
+    const head=box('vtitle',h('h2',{},'追剧中心 · '+(rows.length+(hgLibraryLoaded?hgRows.length:0))),
       button('检查更新',()=>{checked.clear();render()}));
     const week=box('vweek',stamps.map((ms,i)=>{
       const day=ymd(ms),total=visibleOn(ms).length;
@@ -3574,7 +3693,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     body.append(head,box('vcalendar',h('strong',{},'更新日历'),note('按片源最近一次更新显示，日期为北京时间。'),week),
       box('vsubs',[['all','全部追剧'],['fresh','有更新 · '+counts],['done','已追平']].map(([key,label])=>
         button(label,()=>{followView=key;render()},key===followView?'selected':''))),grid);
-    if(!filtered.length)body.append(note(rows.length?'此筛选下没有影片。':'收藏多集影片后会自动追剧，也可以在影片详情中开启追剧。'));
+    if(!filtered.length&&!hgRows.length)body.append(note(rows.length?'此筛选下没有影片。':'收藏多集影片后会自动追剧，也可以在影片详情中开启追剧。'));
+    else if(!filtered.length&&followView!=='all')body.append(note('当前筛选下没有普通点播记录；HGhub 追剧在下方单独显示。'));
+    body.append(hgLibrarySection('HGhub 追剧',hgRows));
     checkUpdates(rows,id);
   }
 
@@ -4247,6 +4368,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     async function play(n,time,switched=false,renewed=false,historyMode='push'){
       const requestKey=v.id+'\0'+n;
       if(!renewed&&!switched&&activeAttempt&&activeAttempt.detailId===id&&activeAttempt.token===playing&&activeAttempt.key===requestKey)return;
+      try { catalog.stopHub?.(); } catch { /* Hub playback stop is best-effort. */ }
       const wasPlaying=detailContext?.mode==='play';
       const canRecord=!restoringNavigation;
       if(canRecord&&historyMode==='push'&&!wasPlaying){
@@ -4663,5 +4785,19 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   window.addEventListener('mytv:save',onHide);
   window.addEventListener('pagehide',onPageHide);
   render();
-  return ()=>{window.removeEventListener('mytv:remote',remote);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('mytv:save',onHide);window.removeEventListener('pagehide',onPageHide);unsubscribe();closed=true;aggregate.stop(true);interruptRestore();if(!catalog.steps)stepHistory?.destroy();listingController.abort();privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush()};
+  return ()=>{
+    if(closed)return;
+    closed=true;
+    window.removeEventListener('mytv:remote',remote);
+    document.removeEventListener('visibilitychange',visibility);
+    window.removeEventListener('mytv:save',onHide);
+    window.removeEventListener('pagehide',onPageHide);
+    unsubscribe();
+    hgLibraryController?.abort();hgLibraryController=null;hgLibraryTask=null;
+    if(catalog.hgActions===hgActionsHook)delete catalog.hgActions;
+    if(catalog.stopVodForHub===stopVodForHubHook)delete catalog.stopVodForHub;
+    aggregate.stop(true);interruptRestore();
+    if(!catalog.steps)stepHistory?.destroy();
+    listingController.abort();privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush();
+  };
 }

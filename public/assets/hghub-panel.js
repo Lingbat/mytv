@@ -1,6 +1,18 @@
 const text = value => typeof value === 'string' ? value : '';
 const label = (value, fallback = '') => text(value).trim() || fallback;
 const safeError = error => label(error?.message, '请求失败，请重试。').replace(/https?:\/\/[^\s"'<>]+/gi, '媒体地址');
+const LIBRARY_KEY = /^[a-f0-9]{64}$/;
+const CANDIDATE_TICKET = /^[A-Za-z0-9_-]{32}$/;
+const SAFE_HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+
+function candidateDetails(value, fallbackHost = '') {
+  const details = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const ticket = text(details.candidateTicket);
+  const kind = text(details.kind);
+  const host = text(details.host || fallbackHost).toLowerCase();
+  if (!CANDIDATE_TICKET.test(ticket) || !['entry', 'segment'].includes(kind) || !SAFE_HOST.test(host)) return null;
+  return { candidateTicket: ticket, kind, host };
+}
 
 function classifyHlsFailure(data, HlsCtor) {
   const details = text(data?.details).toLowerCase();
@@ -13,7 +25,7 @@ function classifyHlsFailure(data, HlsCtor) {
 }
 
 /** Mount the independent HGhub direct-play catalog panel. */
-export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = {}) {
+export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, stageRoot, onDetailActions, registerOpen, registerStop, onStart, isAdmin = false } = {}) {
   if (!root || typeof h !== 'function' || typeof apiRequest !== 'function') throw new TypeError('需要 root、h 和 apiRequest');
   let disposed = false;
   let generation = 0;
@@ -24,6 +36,12 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   let provider = '';
   let providerMethods = null;
   let providerCatalog = new Map();
+  let pendingCandidate = null;
+  let playableEpisodes = [];
+  let currentEpisodePosition = -1;
+  let detailActionContainer = null;
+  let detailEpisodeControls = null;
+  let playlistViews = new Map();
   const nativeMethods = {
     home: 'home.getSections',
     section: 'home.listSection',
@@ -42,6 +60,13 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   const sectionStates = new Map();
   let frameVideo = null;
   let cancelFrame = null;
+  let detailActionsCleanup = null;
+  let selectedItem = null;
+  let savedListScroll = null;
+  let savedListItemTop = null;
+  let dockObserver = null;
+  let autoDockDisabled = false;
+  let emptyMessage = null;
   let cspDocument = null;
   const activeVideo = () => frameVideo || (player.querySelector ? player.querySelector('video') : player.children?.find?.(n => n?.tagName === 'VIDEO'));
   const panel = h('details', { class: 'hghub-panel', 'data-hghub-role': 'panel' });
@@ -58,8 +83,11 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   searchForm.append(query, h('button', { type: 'submit' }, '搜索'));
   const listing = h('div', { class: 'hghub-list', 'data-hghub-role': 'listing', 'aria-live': 'polite' });
   const detail = h('section', { class: 'hghub-detail', 'data-hghub-role': 'detail', hidden: true });
+  const playerAnchor = h('div', { class: 'hghub-player-anchor', 'aria-hidden': 'true' });
   const player = h('section', { class: 'hghub-player', 'data-hghub-role': 'player', hidden: true });
-  body.append(toolbar, searchForm, listing, detail, player);
+  const preferredStage = !privateSpace && stageRoot && stageRoot !== root && typeof stageRoot.append === 'function' ? stageRoot : null;
+  if (preferredStage) body.append(toolbar, searchForm, listing);
+  else body.append(toolbar, searchForm, detail, playerAnchor, player, listing);
   panel.append(summary, body);
   root.replaceChildren(panel);
   const statusNode = summary.querySelector ? summary.querySelector('[data-hghub-role="status"]') : null;
@@ -67,6 +95,24 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   const setStatus = message => {
     const node = statusNode || summary.children?.[1];
     if (node) node.textContent = message;
+  };
+  const detachStageNode = node => {
+    if (typeof node?.remove === 'function') node.remove();
+    else if (node?.parentNode?.removeChild) node.parentNode.removeChild(node);
+    else if (node?.parent?.children) node.parent.children = node.parent.children.filter(child => child !== node);
+  };
+  const mountStageContent = () => {
+    if (preferredStage) preferredStage.append(detail, playerAnchor, player);
+  };
+  const pruneStageContent = ({ keepDetail = false, keepPlayer = false } = {}) => {
+    if (!preferredStage) return;
+    if (!keepDetail) detachStageNode(detail);
+    if (!keepPlayer || player.hidden) {
+      detachStageNode(playerAnchor);
+      detachStageNode(player);
+    } else if (!keepDetail) {
+      preferredStage.append(playerAnchor, player);
+    }
   };
   const stopPlayer = () => {
     clearWatchdog();
@@ -77,12 +123,18 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     const video = activeVideo();
     if (video) { try { video.pause(); } catch {} video.removeAttribute?.('src'); video.load?.(); }
     frameVideo = null; player.replaceChildren(); player.hidden = true;
+    player.removeAttribute?.('data-docked');
+    player.removeAttribute?.('data-pinned');
+    if (playerAnchor.style) playerAnchor.style.height = '';
+    dockObserver?.disconnect?.(); dockObserver = null;
+    autoDockDisabled = false;
   };
   const cancel = () => {
     generation += 1;
     for (const controller of controllers) controller.abort();
     controllers.clear();
     stopPlayer();
+    clearCandidatePrompt();
   };
   const request = async (op, payload = {}) => {
     const controller = new AbortController(); controllers.add(controller);
@@ -92,6 +144,96 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   };
   const current = token => !disposed && token === generation;
   const clearListing = () => listing.replaceChildren();
+  const clearDetailActions = () => {
+    try { detailActionsCleanup?.(); } catch { /* Extension cleanup must not break panel teardown. */ }
+    detailActionsCleanup = null;
+  };
+  const clearCandidatePrompt = () => {
+    pendingCandidate?.container?.remove?.();
+    pendingCandidate = null;
+  };
+  const renderCandidatePrompt = (candidate, target, retry) => {
+    clearCandidatePrompt();
+    const typeLabel = candidate.kind === 'entry' ? '播放入口域名' : '媒体分片域名';
+    const container = h('div', { class: 'hghub-candidate-approval', role: 'status' },
+      h('p', {}, '需要确认 ' + typeLabel + ' ' + candidate.host + '。批准只适用于此主机。'));
+    if (isAdmin) container.append(pageButton('approve-candidate', '批准并重试', {
+      'data-ticket': candidate.candidateTicket, 'data-kind': candidate.kind,
+    }));
+    else container.append(h('p', { class: 'hghub-empty' }, '请管理员确认此主机。'));
+    target.append(container);
+    pendingCandidate = { ...candidate, container, target, retry };
+  };
+  const approveCandidate = async button => {
+    const pending = pendingCandidate;
+    if (!pending || button.getAttribute('data-ticket') !== pending.candidateTicket || !isAdmin) return;
+    button.disabled = true;
+    const token = generation;
+    const controller = new AbortController(); controllers.add(controller);
+    try {
+      const body = {
+        action: 'approveCandidate', candidateTicket: pending.candidateTicket, kind: pending.kind,
+        ...(privateSpace ? { space: 'private' } : {}),
+      };
+      const result = await apiRequest('/api/admin/hghub', { method: 'POST', body, signal: controller.signal });
+      if (!current(token)) return;
+      if (result?.ok !== true) throw new Error('域名批准未完成');
+      const retry = pending.retry;
+      clearCandidatePrompt();
+      setStatus('已批准 ' + pending.host + '，正在重试播放…');
+      await retry();
+    } catch (error) {
+      if (current(token) && error?.name !== 'AbortError') {
+        const message = safeError(error);
+        pending.container?.append(h('p', { class: 'hghub-error', role: 'alert' }, '批准失败：' + message));
+        const retryButton = pending.container?.querySelector?.('[data-hghub-action="approve-candidate"]');
+        if (retryButton) retryButton.disabled = false;
+        setStatus('域名批准失败');
+      }
+    } finally { controllers.delete(controller); }
+  };
+  const scrollIntoView = node => {
+    if (!node?.scrollIntoView) return;
+    const reduced = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    try { node.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' }); } catch { /* Minimal DOM adapters may not implement scrolling. */ }
+  };
+  const dockPlayer = () => {
+    if (disposed || player.hidden || autoDockDisabled || player.getAttribute?.('data-pinned') === 'true') return;
+    if (playerAnchor.getBoundingClientRect && playerAnchor.style) {
+      const rect = player.getBoundingClientRect ? player.getBoundingClientRect() : playerAnchor.getBoundingClientRect();
+      playerAnchor.style.height = Math.max(0, rect.height) + 'px';
+    }
+    player.setAttribute('data-docked', 'true');
+  };
+  const undockPlayer = ({ returnToPlayer = false, cancelPin = false } = {}) => {
+    if (cancelPin) { autoDockDisabled = true; player.setAttribute('data-pinned', 'true'); }
+    player.removeAttribute?.('data-docked');
+    if (playerAnchor.style) playerAnchor.style.height = '';
+    if (returnToPlayer) scrollIntoView(playerAnchor);
+  };
+  const observePlayerPosition = () => {
+    dockObserver?.disconnect?.(); dockObserver = null;
+    autoDockDisabled = false;
+    player.removeAttribute?.('data-pinned');
+    if (typeof globalThis.IntersectionObserver === 'function') {
+      dockObserver = new globalThis.IntersectionObserver(entries => {
+        const entry = entries?.[0];
+        if (entry && !entry.isIntersecting) dockPlayer();
+      });
+      dockObserver.observe(playerAnchor);
+      return;
+    }
+    const win = globalThis.window;
+    if (!win?.addEventListener || !playerAnchor.getBoundingClientRect) return;
+    const check = () => {
+      const rect = playerAnchor.getBoundingClientRect();
+      const height = win.innerHeight || globalThis.document?.documentElement?.clientHeight || 0;
+      if (rect.bottom <= 0 || (height && rect.top >= height)) dockPlayer();
+    };
+    win.addEventListener('scroll', check, { passive: true });
+    dockObserver = { disconnect: () => win.removeEventListener('scroll', check) };
+    check();
+  };
   const showError = (error, retry, allowAddressRefresh = false) => {
     clearListing();
     const msg = safeError(error);
@@ -163,7 +305,9 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   };
   const loadItems = async (op, payload = {}) => {
     if (!supports(op)) return;
+    clearDetailActions();
     cancel(); const token = generation; setStatus('正在加载…'); clearListing(); detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null; sectionStates.clear();
+    pruneStageContent();
     browse = { op, payload: { ...payload }, items: [], seen: new Set(), next: null };
     try {
       const result = await request(op, { provider, ...payload }); if (!current(token)) return;
@@ -192,21 +336,34 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
       setStatus('');
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
-  const showDetail = async id => {
+  const showDetail = async (id, existingResult = null) => {
     if (!supports('detail')) return;
+    clearDetailActions();
     cancel(); const token = generation; setStatus('正在加载详情…'); detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null;
+    pruneStageContent();
+    playableEpisodes = []; currentEpisodePosition = -1; detailActionContainer = null; detailEpisodeControls = null; playlistViews = new Map();
     try {
-      const result = await request('detail', { provider, id }); if (!current(token)) return;
-      media = result; playlist = null; episode = null; detail.replaceChildren(); detail.hidden = false;
+      const result = existingResult || await request('detail', { provider, id }); if (!current(token)) return;
+      media = result; playlist = null; episode = null; detail.replaceChildren(); detail.hidden = false; mountStageContent();
+      const header = h('div', { class: 'hghub-detail-header' });
+      header.append(pageButton('back-list', '返回列表'));
+      const episodeStatus = h('span', { class: 'hghub-episode-status', 'aria-live': 'polite' }, '请选择剧集');
+      const previous = pageButton('episode-prev', '上一集', { disabled: true });
+      const next = pageButton('episode-next', '下一集', { disabled: true });
+      header.append(previous, episodeStatus, next);
+      detail.append(header);
       const poster = artwork(result);
       if (poster) detail.append(poster);
       detail.append(h('h3', {}, label(result?.title, '内容详情')+(result?.year?' · '+result.year:'')));
       if (text(result?.description)) detail.append(h('p', { class: 'hghub-description' }, result.description));
       const lists = Array.isArray(result?.playlists) ? result.playlists.slice(0, 20) : [];
       let playableCount = 0;
+      let playlistIndex = 0;
       for (const list of lists) {
         if (!list || !text(list.id)) continue;
-        const group = h('section', { class: 'hghub-playlist' }); group.append(h('h4', {}, label(list.label, '选集')));
+        const group = h('details', { class: 'hghub-playlist', ...(playlistIndex === 0 ? { open: true } : {}) });
+        group.append(h('summary', {}, label(list.label, '选集')));
+        playlistIndex += 1;
         if (list.capability === 'external') {
           group.append(h('p', { class: 'hghub-empty' }, '外部平台线路 · 不支持站内直连'));
           detail.append(group);
@@ -214,18 +371,93 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
         }
         const episodes = Array.isArray(list.episodes) ? list.episodes.slice(0, 300).filter(ep => ep && text(ep.id)) : [];
         if (!episodes.length) group.append(h('p', { class: 'hghub-empty' }, '此线路暂无剧集'));
-        for (const [index, ep] of episodes.entries()) {
-          playableCount += 1;
-          group.append(h('button', { type: 'button', 'data-hghub-action': 'episode', 'data-list': list.id, 'data-episode': ep.id }, label(ep.label, '第 ' + (index + 1) + ' 集')));
+        if (episodes.length) {
+          const pages = h('div', { class: 'hghub-episode-pages', 'aria-label': '选集分段' });
+          const episodeList = h('div', { class: 'hghub-episode-list' });
+          const view = { listId: list.id, episodes, pages, episodeList, group, page: 0 };
+          const pageCount = Math.ceil(episodes.length / 50);
+          const renderPage = page => {
+            view.page = Math.max(0, Math.min(pageCount - 1, page));
+            pages.replaceChildren();
+            for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+              const from = pageIndex * 50 + 1;
+              const to = Math.min(episodes.length, from + 49);
+              pages.append(pageButton('episode-page', from + '–' + to + ' 集', {
+                'data-list': list.id, 'data-page': pageIndex,
+                ...(pageIndex === view.page ? { 'aria-current': 'page' } : {}),
+              }));
+            }
+            episodeList.replaceChildren();
+            for (const [offset, ep] of episodes.slice(view.page * 50, (view.page + 1) * 50).entries()) {
+              const index = view.page * 50 + offset;
+              episodeList.append(h('button', {
+                type: 'button', class: 'hghub-episode', 'data-hghub-action': 'episode',
+                'data-list': list.id, 'data-episode': ep.id,
+              }, label(ep.label, '第 ' + (index + 1) + ' 集')));
+            }
+          };
+          view.renderPage = renderPage;
+          renderPage(0);
+          group.append(pages, episodeList);
+          playlistViews.set(list.id, view);
+          for (const ep of episodes) {
+            playableEpisodes.push({ listId: list.id, episodeId: ep.id, label: label(ep.label, '第 ' + (playableCount + 1) + ' 集') });
+            playableCount += 1;
+          }
         }
         detail.append(group);
       }
       if (!playableCount) detail.append(h('p', { class: 'hghub-empty' }, '暂无可播放剧集'));
+      detailActionContainer = h('div', { class: 'hghub-detail-actions', 'data-hghub-role': 'detail-actions' });
+      detail.append(detailActionContainer);
+      const updateEpisodeControls = () => {
+        episodeStatus.textContent = currentEpisodePosition >= 0
+          ? '正在选择 ' + playableEpisodes[currentEpisodePosition].label
+          : '请选择剧集';
+        previous.disabled = currentEpisodePosition <= 0;
+        next.disabled = currentEpisodePosition < 0 || currentEpisodePosition >= playableEpisodes.length - 1;
+      };
+      detailEpisodeControls = updateEpisodeControls;
+      updateEpisodeControls();
+      if (typeof onDetailActions === 'function') {
+        try {
+          const cleanup = onDetailActions(detailActionContainer, { provider, media, open: (listId, episodeId) => play(listId, episodeId) });
+          detailActionsCleanup = typeof cleanup === 'function' ? cleanup : null;
+        } catch { detailActionsCleanup = null; }
+      }
       setStatus('');
-    } catch (error) { if (current(token)) showError(error, 'retry'); }
+      scrollIntoView(detail);
+      return result;
+    } catch (error) { if (current(token)) showError(error, 'retry'); return null; }
   };
-  const play = async (listId, episodeId, reason = 'play', recovered = false) => {
+  const markCurrentEpisode = (listId, episodeId) => {
+    const visit = node => {
+      for (const child of node?.children || []) {
+        if (!child || typeof child.getAttribute !== 'function') continue;
+        if (child.getAttribute('data-hghub-action') === 'episode') {
+          const active = child.getAttribute('data-list') === listId && child.getAttribute('data-episode') === episodeId;
+          if (active) { child.setAttribute('data-current', 'true'); child.setAttribute('aria-current', 'true'); }
+          else { child.removeAttribute('data-current'); child.removeAttribute('aria-current'); }
+        }
+        visit(child);
+      }
+    };
+    visit(detail);
+  };
+  const play = async (listId, episodeId, reason = 'play', recovered = false, approvedRetry = false) => {
     if (!supports('resolve') || !media) return;
+    try { onStart?.(); } catch { /* Host playback arbitration is optional. */ }
+    clearCandidatePrompt();
+    currentEpisodePosition = playableEpisodes.findIndex(item => item.listId === listId && item.episodeId === episodeId);
+    const selectedView = playlistViews.get(listId);
+    if (selectedView) {
+      selectedView.group.open = true;
+      const index = selectedView.episodes.findIndex(item => item.id === episodeId);
+      const targetPage = Math.floor(index / 50);
+      if (index >= 0 && selectedView.page !== targetPage) selectedView.renderPage(targetPage);
+    }
+    markCurrentEpisode(listId, episodeId);
+    detailEpisodeControls?.();
     const oldVideo = activeVideo();
     const resumeAt = reason === 'refresh' && Number.isFinite(oldVideo?.currentTime) ? Math.max(0, oldVideo.currentTime) : 0;
     cancel(); const token = generation; playlist = listId; episode = episodeId; setStatus('正在解析播放地址…');
@@ -266,7 +498,12 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
       const retry = h('button', { type: 'button', 'data-hghub-action': 'retry-play' }, '重试');
       const refresh = h('button', { type: 'button', 'data-hghub-action': 'refresh-play' }, '刷新地址');
       const playerStatus = h('p', { class: 'hghub-player-status', role: 'status' }, '正在连接直连媒体…');
-      player.append(playerStatus, retry, refresh); player.hidden = false;
+      const dockControls = h('div', { class: 'hghub-dock-controls', 'data-hghub-role': 'dock-controls' },
+        pageButton('restore-player', '还原播放器'),
+        pageButton('cancel-pin', '取消固定'),
+        pageButton('close-dock', '关闭小窗'));
+      player.append(playerStatus, retry, refresh, dockControls); player.hidden = false;
+      observePlayerPosition();
       let started = false;
       let failed = false;
       let cspBlocked = false;
@@ -286,6 +523,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
             return;
           }
           cancel();
+          pruneStageContent({ keepDetail: true });
           showError(new Error(stage + '加载超时，已刷新一次，请切换线路或重试。'), 'retry-play', true);
         }, 18000);
       };
@@ -322,8 +560,11 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
                 !reported.has(blocked.hostname) && reported.size < 6) {
               reported.add(blocked.hostname);
               void request('observe',{ticket:result.observationTicket,host:blocked.hostname})
-                .then(() => {
-                  if (current(token)) playerStatus.textContent='内容安全策略阻止了媒体加载。已发现分片或跳转域名，请在后台核对后重试。';
+                .then(observed => {
+                  if (!current(token)) return;
+                  const candidate = candidateDetails(observed, blocked.hostname);
+                  if (candidate) renderCandidatePrompt(candidate, player, () => play(listId, episodeId, 'play', true, true));
+                  playerStatus.textContent='内容安全策略阻止了媒体加载。请核对候选主机后重试。';
                 }).catch(()=>{});
             }
           } catch { return; }
@@ -373,19 +614,59 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
         if (current(token) && error?.name === 'NotAllowedError') clearWatchdog();
       }
       if (!started && !failed && current(token)) { playerStatus.textContent = '媒体已就绪，等待播放。'; setStatus('等待播放'); }
-    } catch (error) { if (current(token)) { stopPlayer(); showError(error, 'retry-play', true); } }
+    } catch (error) {
+      if (current(token)) {
+        stopPlayer(); showError(error, 'retry-play', true);
+        pruneStageContent({ keepDetail: true });
+        const candidate = candidateDetails(error?.details || error?.error?.details);
+        if (candidate) renderCandidatePrompt(candidate, listing, () => play(listId, episodeId, 'play', true, true));
+        else if (approvedRetry) setStatus('授权后重试仍未成功，请切换线路或检查媒体源。');
+      }
+    }
   };
   const onClick = event => {
-    const button = event.target?.closest?.('[data-hghub-action]'); if (!button || !panel.contains(button)) return;
+    const button = event.target?.closest?.('[data-hghub-action]');
+    if (!button || (!panel.contains(button) && !(preferredStage && preferredStage.contains(button)))) return;
     const action = button.getAttribute('data-hghub-action');
     if (action === 'home') void loadItems('home');
     else if (action === 'page-next') void loadNextPage();
     else if (action === 'section-next') void loadSectionPage(button.getAttribute('data-section') || '');
-    else if (action === 'detail') void showDetail(button.getAttribute('data-id') || '');
+    else if (action === 'detail') {
+      selectedItem = button;
+      savedListScroll = Number.isFinite(globalThis.window?.scrollY) ? globalThis.window.scrollY : null;
+      savedListItemTop = Number.isFinite(button.getBoundingClientRect?.().top) ? button.getBoundingClientRect().top : null;
+      void showDetail(button.getAttribute('data-id') || '');
+    }
     else if (action === 'episode') void play(button.getAttribute('data-list') || '', button.getAttribute('data-episode') || '');
+    else if (action === 'episode-page') {
+      const view = playlistViews.get(button.getAttribute('data-list') || '');
+      if (view) { view.renderPage(Number(button.getAttribute('data-page')) || 0); markCurrentEpisode(playlist, episode); }
+    }
+    else if (action === 'episode-prev' || action === 'episode-next') {
+      const index = currentEpisodePosition + (action === 'episode-prev' ? -1 : 1);
+      const target = playableEpisodes[index];
+      if (target) void play(target.listId, target.episodeId);
+    }
+    else if (action === 'back-list') {
+      clearDetailActions(); clearCandidatePrompt(); detail.hidden = true; detail.replaceChildren(); detailActionContainer = null;
+      pruneStageContent({ keepPlayer: true });
+      if (savedListScroll !== null && typeof globalThis.window?.scrollTo === 'function') {
+        const reduced = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+        const currentScroll = Number.isFinite(globalThis.window.scrollY) ? globalThis.window.scrollY : savedListScroll;
+        const currentItemTop = Number.isFinite(selectedItem?.getBoundingClientRect?.().top) ? selectedItem.getBoundingClientRect().top : savedListItemTop;
+        const offsetCorrection = Number.isFinite(currentItemTop) && Number.isFinite(savedListItemTop) ? currentItemTop - savedListItemTop : 0;
+        const restoreTop = selectedItem ? currentScroll + offsetCorrection : savedListScroll;
+        globalThis.window.scrollTo({ top: Math.max(0, restoreTop), behavior: reduced ? 'auto' : 'smooth' });
+      } else if (selectedItem) scrollIntoView(selectedItem);
+      try { selectedItem?.focus?.({ preventScroll: true }); } catch { /* Focus is optional for minimal DOM adapters. */ }
+    }
+    else if (action === 'restore-player') undockPlayer({ returnToPlayer: true });
+    else if (action === 'cancel-pin') undockPlayer({ returnToPlayer: true, cancelPin: true });
+    else if (action === 'close-dock') { cancel(); pruneStageContent({ keepDetail: true }); }
+    else if (action === 'approve-candidate') void approveCandidate(button);
     else if (action === 'retry') void (browse ? loadItems(browse.op, browse.payload) : loadItems('home'));
     else if (action === 'retry-play') void play(playlist, episode, 'play');
-    else if (action === 'refresh') void init(true);
+    else if (action === 'refresh') { initialization = init(true); }
     else if (action === 'refresh-play') void play(playlist, episode, 'refresh');
   };
   const onChange = event => {
@@ -393,8 +674,10 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     else if (event.target === categorySelect) void (categorySelect.value ? loadItems('list', { categoryId: categorySelect.value }) : loadItems('home'));
   };
   const loadSourceView = async () => {
+    clearDetailActions();
     cancel(); const token = generation; setStatus('正在加载…'); clearListing(); categorySelect.replaceChildren(h('option', { value: '' }, '全部分类'));
     detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null;
+    pruneStageContent();
     browse = null; sectionStates.clear();
     const selectedProvider = provider;
     const selectedMeta = providerCatalog.get(selectedProvider);
@@ -423,13 +706,21 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
   const onToggle = () => {
-    if (!panel.open) { loaded = false; cancel(); setStatus(readyStatus); return; }
+    if (!panel.open) {
+      loaded = false; cancel(); clearDetailActions();
+      detail.hidden = true; detail.replaceChildren(); detailActionContainer = null;
+      clearListing(); browse = null; media = null; playlist = null; episode = null; sectionStates.clear();
+      pruneStageContent();
+      setStatus(readyStatus); return;
+    }
     if (!loaded) { loaded = true; void loadSourceView(); }
   };
   const onSubmit = event => { if (event.target !== searchForm) return; event.preventDefault(); const value = query.value.trim(); if (value.length < 1 || value.length > 80) { setStatus('请输入 1–80 个字符'); return; } if (supports('search')) void loadItems('search', { query: value }); };
   let loaded = false;
   let readyStatus = '';
-  panel.addEventListener('click', onClick); panel.addEventListener('change', onChange); panel.addEventListener('toggle', onToggle); searchForm.addEventListener('submit', onSubmit);
+  let initialization = Promise.resolve();
+  panel.addEventListener('click', onClick); preferredStage?.addEventListener('click', onClick);
+  panel.addEventListener('change', onChange); panel.addEventListener('toggle', onToggle); searchForm.addEventListener('submit', onSubmit);
   async function init(refresh = false) {
     cancel(); const token = generation; panel.hidden = true; setStatus('正在检查来源…');
     try {
@@ -437,9 +728,16 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
       const providers = Array.isArray(result?.providers) ? result.providers.filter(p => p && text(p.id) && text(p.name)).slice(0, 256) : [];
       if (!providers.length) {
         panel.hidden = true;
-        root.replaceChildren(...(privateSpace ? [h('p', {}, '暂无可用的 HGhub 隐私来源')] : []));
+        pruneStageContent();
+        removeMountedPanel();
+        if (privateSpace && !emptyMessage) {
+          emptyMessage = h('p', {}, '暂无可用的 HGhub 隐私来源');
+          root.append(emptyMessage);
+        }
         return;
       }
+      if (emptyMessage) { emptyMessage.remove?.(); emptyMessage = null; }
+      if (!root.contains?.(panel)) root.append(panel);
       panel.hidden = false; sourceSelect.replaceChildren(...providers.map(p => h('option', { value: p.id }, p.name)));
       providerCatalog = new Map(providers.map(p => [p.id, p]));
       provider = providers.some(p => p.id === provider) ? provider : providers[0].id; sourceSelect.value = provider;
@@ -455,10 +753,61 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
       if (refresh && current(token)) setStatus('来源已刷新');
     } catch (error) { if (current(token)) { panel.hidden = false; showError(error, 'refresh'); } }
   }
-  void init();
+  function removeMountedPanel() {
+    detachStageNode(panel);
+  }
+  const openSavedMedia = async (providerId, key) => {
+    await initialization;
+    if (privateSpace || !providerCatalog.has(providerId) || !LIBRARY_KEY.test(key)) throw new Error('片库条目无效或此来源暂不可用');
+    const selected = providerCatalog.get(providerId);
+    provider = providerId;
+    sourceSelect.value = providerId;
+    providerMethods = Array.isArray(selected?.methods) ? new Set(selected.methods.filter(method => typeof method === 'string' && method)) : null;
+    homeButton.hidden = !supports('home');
+    categorySelect.hidden = !supports('categories') || !supports('list');
+    searchForm.hidden = !supports('search');
+    selectedItem = null;
+    savedListScroll = Number.isFinite(globalThis.window?.scrollY) ? globalThis.window.scrollY : null;
+    savedListItemTop = null;
+    panel.hidden = false; panel.open = true; loaded = true;
+    clearDetailActions(); detail.hidden = true; detail.replaceChildren(); media = null; pruneStageContent();
+    cancel(); const token = generation; setStatus('正在重新打开片库条目…');
+    try {
+      const result = await request('reopen', { key });
+      if (!current(token)) throw new Error('片库条目已过期');
+      if (result?.provider !== providerId || typeof result?.id !== 'string' || !/^[A-Za-z0-9_-]{16,96}$/.test(result.id)) {
+        throw new Error('重新打开的条目与来源不匹配');
+      }
+      const rendered = await showDetail(result.id, result);
+      if (!rendered) throw new Error('内容详情加载失败');
+      return rendered;
+    } catch (error) {
+      if (current(token)) setStatus(safeError(error));
+      throw error;
+    }
+  };
+  initialization = init();
+  let unregisterOpen = null;
+  let unregisterStop = null;
+  if (typeof registerOpen === 'function') {
+    try { const cleanup = registerOpen(openSavedMedia); unregisterOpen = typeof cleanup === 'function' ? cleanup : null; }
+    catch { unregisterOpen = null; }
+  }
+  if (typeof registerStop === 'function') {
+    try {
+      const cleanup = registerStop(() => { cancel(); pruneStageContent({ keepDetail: true }); setStatus(readyStatus); });
+      unregisterStop = typeof cleanup === 'function' ? cleanup : null;
+    } catch { unregisterStop = null; }
+  }
   return () => {
     if (disposed) return; disposed = true; cancel();
+    pruneStageContent();
+    clearDetailActions();
+    try { unregisterOpen?.(); } catch { /* Host cleanup must not prevent panel teardown. */ }
+    try { unregisterStop?.(); } catch { /* Host cleanup must not prevent panel teardown. */ }
     panel.removeEventListener('click', onClick); panel.removeEventListener('change', onChange); panel.removeEventListener('toggle', onToggle); searchForm.removeEventListener('submit', onSubmit);
-    root.replaceChildren();
+    preferredStage?.removeEventListener('click', onClick);
+    removeMountedPanel();
+    emptyMessage?.remove?.(); emptyMessage = null;
   };
 }

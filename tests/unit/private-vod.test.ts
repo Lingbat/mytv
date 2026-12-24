@@ -3005,3 +3005,89 @@ it("loads private HGhub on demand and clears its catalog on lock", async () => {
   expect(view.zone.textContent + normalList.textContent + normalSearch.textContent).not.toContain("独立测试源");
   view.destroy();
 });
+
+it("shows ordinary HGhub favorites in favorites and tracking views and reopens by provider key", async () => {
+  let rows = [{
+    key: "c".repeat(64), provider: "ordinary.source", title: "HGhub 追剧测试",
+    tracking: false, updatedAt: Date.now(), available: true, episodeCount: 8,
+  }];
+  const base = createVodNavigationApi();
+  const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+    if (path === "/api/hghub/library") {
+      if (init?.body?.action === "list") return {items: rows};
+      if (init?.body?.action === "track") {
+        rows = rows.map(row => row.key === init.body.key ? {...row, tracking: init.body.tracking} : row);
+      } else if (init?.body?.action === "remove") {
+        rows = rows.filter(row => row.key !== init.body.key);
+      }
+      return {items: rows};
+    }
+    return base.api(path, init);
+  });
+  const catalog: Record<string, any> = {};
+  const harness = createVodHistoryHarness(api, {catalog});
+  catalog.hgReopen = vi.fn(async () => ({id: "fresh-detail-handle"}));
+  await flush(40);
+  expect(typeof catalog.hgActions).toBe("function");
+
+  findButton(harness.root, "收藏")!.dispatchEvent(new Event("click"));
+  await flush(20);
+  expect(harness.root.textContent).toContain("HGhub 收藏 · 1");
+  expect(harness.root.textContent).toContain("HGhub 追剧测试");
+  const favoriteCard = findClass(harness.root, "hg-library-card")[0];
+  expect(favoriteCard).toBeTruthy();
+  findAll(favoriteCard, node => node.tagName === "BUTTON" && node.dataset.hgLibraryKey === "c".repeat(64))[0]!
+    .dispatchEvent(new Event("click"));
+  await flush(10);
+  expect(catalog.hgReopen).toHaveBeenCalledWith("ordinary.source", "c".repeat(64));
+
+  rows = rows.map(row => ({...row, available: false}));
+  findButton(harness.root, "刷新 HGhub")!.dispatchEvent(new Event("click"));
+  await flush(20);
+  const refreshedCard = findClass(harness.root, "hg-library-card")[0];
+  const unavailableOpen = findAll(refreshedCard, node => node.tagName === "BUTTON" && node.dataset.hgLibraryKey === "c".repeat(64))[0]!;
+  expect(unavailableOpen.disabled).toBe(true);
+  unavailableOpen.dispatchEvent(new Event("click"));
+  expect(catalog.hgReopen).toHaveBeenCalledTimes(1);
+
+  findButton(refreshedCard, "加入追剧")!.dispatchEvent(new Event("click"));
+  await flush(20);
+  expect(api).toHaveBeenCalledWith("/api/hghub/library", expect.objectContaining({
+    body: {action: "track", key: "c".repeat(64), tracking: true},
+  }));
+  findButton(harness.root, "追剧")!.dispatchEvent(new Event("click"));
+  await flush(20);
+  expect(harness.root.textContent).toContain("HGhub 追剧 · 1");
+  expect(harness.root.textContent).toContain("HGhub 追剧测试");
+  expect(harness.sync.put).not.toHaveBeenCalledWith("vodFav", expect.anything());
+
+  harness.cleanup();
+  expect(catalog.hgActions).toBeUndefined();
+  expect(catalog.stopVodForHub).toBeUndefined();
+});
+
+it("aborts the HGhub list request and releases catalog hooks when VOD unmounts", async () => {
+  const base = createVodNavigationApi();
+  let resolveLibrary: ((value: {items: any[]}) => void) | undefined;
+  let librarySignal: AbortSignal | undefined;
+  const api = vi.fn((path: string, init?: Record<string, any>) => {
+    if (path === "/api/hghub/library") {
+      librarySignal = init?.signal;
+      return new Promise<{items: any[]}>(resolve => { resolveLibrary = resolve; });
+    }
+    return base.api(path, init);
+  });
+  const catalog: Record<string, any> = {};
+  const harness = createVodHistoryHarness(api as any, {catalog});
+  await flush(10);
+  expect(librarySignal).toBeTruthy();
+  expect(catalog.hgActions).toBeTypeOf("function");
+  expect(catalog.stopVodForHub).toBeTypeOf("function");
+
+  harness.cleanup();
+  expect(librarySignal?.aborted).toBe(true);
+  expect(catalog.hgActions).toBeUndefined();
+  expect(catalog.stopVodForHub).toBeUndefined();
+  resolveLibrary?.({items: []});
+  await flush(10);
+});
