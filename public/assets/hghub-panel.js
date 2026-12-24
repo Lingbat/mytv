@@ -411,7 +411,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     cancel(); const token = generation; panel.hidden = true; setStatus('正在检查来源…');
     try {
       const result = await request('providers'); if (!current(token)) return;
-      const providers = Array.isArray(result?.providers) ? result.providers.filter(p => p && text(p.id) && text(p.name)).slice(0, 40) : [];
+      const providers = Array.isArray(result?.providers) ? result.providers.filter(p => p && text(p.id) && text(p.name)).slice(0, 256) : [];
       if (!providers.length) {
         panel.hidden = true;
         root.replaceChildren(...(privateSpace ? [h('p', {}, '暂无可用的 HGhub 隐私来源')] : []));

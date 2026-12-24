@@ -77,7 +77,7 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
   if (op === "detail" && obj.id !== input.id) throw badResponse();
   if (op === "providers") {
     exactKeys(obj, ["providers"]);
-    return { providers: array(obj.providers, 40).map((entry) => {
+    return { providers: array(obj.providers, 256).map((entry) => {
       const p = record(entry); exactKeys(p, ["id", "name", "version"], ["methods"]);
       const id = text(p.id, 64); if (!PROVIDER.test(id)) throw badResponse();
       let methods: string[] | undefined;

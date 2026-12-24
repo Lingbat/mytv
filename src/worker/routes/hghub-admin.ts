@@ -15,6 +15,7 @@ const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
 const REVISION_PATTERN = /^[A-Za-z0-9._:-]{0,256}$/;
 const METHOD_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const HOST_PATTERN = /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+const GRADE_VALUES = new Set(["normal", "missing", "adult"]);
 
 type Body = Record<string, unknown>;
 
@@ -84,8 +85,8 @@ function requestArray(value: unknown, max: number): unknown[] {
   return value;
 }
 
-function mediaHosts(value: unknown, error: () => HttpError): string[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > 100) throw error();
+function mediaHosts(value: unknown, error: () => HttpError, allowEmpty = false): string[] {
+  if (!Array.isArray(value) || (!allowEmpty && value.length === 0) || value.length > 100) throw error();
   const hosts = value.map((host) => {
     if (typeof host !== "string" || !HOST_PATTERN.test(host)) throw error();
     return host;
@@ -111,7 +112,20 @@ function responseRevision(value: unknown): string {
 }
 
 function responseHostList(value: unknown): string[] {
-  return mediaHosts(value, invalidResponse);
+  if (!Array.isArray(value) || value.length > 100) throw invalidResponse();
+  const hosts = value.map((host) => {
+    if (typeof host !== "string" || !HOST_PATTERN.test(host)) throw invalidResponse();
+    return host;
+  });
+  if (new Set(hosts.map((host) => host.toLowerCase())).size !== hosts.length) throw invalidResponse();
+  return hosts;
+}
+
+function responseStringList(value: unknown, maxItems: number, maxLength: number): string[] {
+  const raw = boundedArray(value, maxItems);
+  const out = raw.map((entry) => stringValue(entry, maxLength));
+  if (new Set(out).size !== out.length) throw invalidResponse();
+  return out;
 }
 
 function originAddress(value: unknown, error: () => HttpError): string {
@@ -125,11 +139,27 @@ function originAddress(value: unknown, error: () => HttpError): string {
 
 function responsePlugin(value: unknown): Record<string, unknown> {
   const plugin = asRecord(value);
-  exactKeys(plugin, ["id", "name", "version", "enabled", "private", "revision", "methods", "mediaHosts", "canRollback"],["segmentHosts","origin"]);
+  exactKeys(plugin, ["id", "name", "version", "enabled", "private", "revision", "methods", "mediaHosts", "canRollback"],["segmentHosts","origin","sourceId","grade","digest","repositories","capabilities","pending","candidates"]);
   const id = stringValue(plugin.id, 64);
   if (!ID_PATTERN.test(id) || typeof plugin.enabled !== "boolean" || typeof plugin.private !== "boolean" || typeof plugin.canRollback !== "boolean") {
     throw invalidResponse();
   }
+  let sourceId: string | undefined;
+  if (plugin.sourceId !== undefined) {
+    sourceId = stringValue(plugin.sourceId, 64);
+    if (!ID_PATTERN.test(sourceId)) throw invalidResponse();
+  }
+  let grade: string | undefined;
+  if (plugin.grade !== undefined) {
+    grade = stringValue(plugin.grade, 16);
+    if (!GRADE_VALUES.has(grade)) throw invalidResponse();
+  }
+  let digest: string | undefined;
+  if (plugin.digest !== undefined) {
+    digest = stringValue(plugin.digest, 64);
+    if (!/^[a-f0-9]{64}$/.test(digest)) throw invalidResponse();
+  }
+  if (plugin.pending !== undefined && typeof plugin.pending !== "boolean") throw invalidResponse();
   return {
     id,
     name: stringValue(plugin.name, 160),
@@ -141,6 +171,13 @@ function responsePlugin(value: unknown): Record<string, unknown> {
     ...(plugin.origin ? {origin:originAddress(plugin.origin,invalidResponse)} : {}),
     mediaHosts: responseHostList(plugin.mediaHosts),
     ...(plugin.segmentHosts === undefined ? {} : {segmentHosts: Array.isArray(plugin.segmentHosts) && !plugin.segmentHosts.length ? [] : responseHostList(plugin.segmentHosts)}),
+    ...(sourceId === undefined ? {} : {sourceId}),
+    ...(grade === undefined ? {} : {grade}),
+    ...(digest === undefined ? {} : {digest}),
+    ...(plugin.repositories === undefined ? {} : {repositories: responseStringList(plugin.repositories, 64, 512)}),
+    ...(plugin.capabilities === undefined ? {} : {capabilities: responseStringList(plugin.capabilities, 64, 128)}),
+    ...(plugin.pending === undefined ? {} : {pending: plugin.pending}),
+    ...(plugin.candidates === undefined ? {} : {candidates: responseHostList(plugin.candidates)}),
     canRollback: plugin.canRollback,
   };
 }
@@ -151,7 +188,8 @@ function filterResponse(action: string, value: unknown, privateSpace: boolean): 
     exactKeys(obj, ["plugins"]);
     const plugins = boundedArray(obj.plugins, 256).map((plugin) => {
       const filtered = responsePlugin(plugin);
-      if (filtered.private !== privateSpace) throw invalidResponse();
+      const grade = filtered.grade;
+      if (privateSpace ? (!filtered.private && grade !== "missing") : (filtered.private || grade === "adult" || grade === "missing")) throw invalidResponse();
       return filtered;
     });
     return { plugins };
@@ -163,13 +201,18 @@ function filterResponse(action: string, value: unknown, privateSpace: boolean): 
     if (!ID_PATTERN.test(id) || typeof obj.mature !== "boolean" || !SHA256_PATTERN.test(sha256)) throw invalidResponse();
     return { id, name: stringValue(obj.name, 160), version: stringValue(obj.version, 80), mature: obj.mature, sha256 };
   }
+  if (action === "permissions") {
+    exactKeys(obj, ["ok"]);
+    if (obj.ok !== true) throw invalidResponse();
+    return { ok: true };
+  }
   exactKeys(obj, ["ok"]);
   if (obj.ok !== true) throw invalidResponse();
   return { ok: true };
 }
 
 function validateRequest(action: unknown, value: unknown): { action: string; body: Body; privateSpace: boolean } {
-  if (typeof action !== "string" || !["list", "preview", "install", "enable", "disable", "remove", "rollback"].includes(action)) throw invalidRequest();
+  if (typeof action !== "string" || !["list", "preview", "install", "permissions", "enable", "disable", "remove", "rollback"].includes(action)) throw invalidRequest();
   const body = asRecord(value);
   const privateSpace = body.space === "private";
   if (body.space !== undefined && body.space !== "private") throw invalidRequest();
@@ -180,6 +223,8 @@ function validateRequest(action: unknown, value: unknown): { action: string; bod
     requestExactKeys(body, ["action", "code"], optional);
   } else if (action === "install") {
     requestExactKeys(body, ["action", "id", "code", "sha256", "rating", "mediaHosts", "revision"], [...optional,"segmentHosts","origin"]);
+  } else if (action === "permissions") {
+    requestExactKeys(body, ["action", "id", "revision", "mediaHosts"], [...optional, "segmentHosts"]);
   } else {
     requestExactKeys(body, ["action", "id", "revision"], optional);
   }
@@ -197,15 +242,18 @@ function validateRequest(action: unknown, value: unknown): { action: string; bod
     const revision = requestString(body.revision, 256, true);
     if (!REVISION_PATTERN.test(revision)) throw invalidRequest();
   }
+  if (action === "install" || action === "permissions") {
+    const roots = mediaHosts(body.mediaHosts, invalidRequest, true);
+    const segments = body.segmentHosts === undefined ? [] : mediaHosts(body.segmentHosts, invalidRequest, true);
+    const all = [...roots, ...segments];
+    if (all.length > 32 || new Set(all).size !== all.length || all.some(host => host !== host.toLowerCase())) throw invalidRequest();
+    if (roots.length === 0 && segments.length !== 0) throw invalidRequest();
+  }
   if (action === "install") {
     const sha256 = requestString(body.sha256, 64);
     if (!SHA256_PATTERN.test(sha256)) throw invalidRequest();
     if (body.rating !== "normal" && body.rating !== "adult") throw invalidRequest();
     if (body.origin !== undefined) originAddress(body.origin,invalidRequest);
-    const roots = mediaHosts(body.mediaHosts, invalidRequest);
-    const segments = body.segmentHosts === undefined ? [] : mediaHosts(body.segmentHosts, invalidRequest);
-    const all = [...roots, ...segments];
-    if (all.length > 32 || new Set(all).size !== all.length || all.some(host => host !== host.toLowerCase())) throw invalidRequest();
     if ((privateSpace && body.rating !== "adult") || (!privateSpace && body.rating !== "normal")) throw invalidRequest();
   }
   return { action, body, privateSpace };

@@ -19,6 +19,36 @@ function validHosts(value) {
   return { ok: true, value: hosts };
 }
 
+const capabilityLabels = {
+  'home.getSections': '首页', 'home.listSection': '分区', 'catalog.list': '分类浏览',
+  'catalog.getCategories': '分类树', 'search.search': '搜索', 'media.getDetail': '详情',
+  'media.resolvePlayback': '取流', search: '搜索', browse: '浏览', playback: '取流', detail:'详情', home:'首页', catalog:'分类', endpoints:'端点',
+};
+const knownCapabilities = ['browse', 'search', 'detail', 'playback'];
+const stringList = value => Array.isArray(value) ? [...new Set(value.map(item => String(item).trim()).filter(Boolean))] : [];
+function normalizePlugin(plugin, privateMode) {
+  const grade = plugin.grade || plugin.rating || (plugin.private ? 'adult' : 'normal');
+  const capabilities = stringList(plugin?.capabilities); const methods = stringList(plugin?.methods);
+  const supported = new Set([...capabilities,...methods.flatMap(method => ({
+    'home.getSections':['home'], 'catalog.list':['catalog'], 'search.search':['search'],
+    'media.getDetail':['detail'], 'media.resolvePlayback':['playback']
+  })[method] || [])]);
+  if (supported.has('home') || supported.has('catalog')) supported.add('browse');
+  const capabilityGaps = supported.size ? knownCapabilities.filter(k => !supported.has(k)) : [];
+  return { ...plugin, id: asText(plugin?.id), sourceId: asText(plugin?.sourceId), name: asText(plugin?.name), version: asVersion(plugin?.version), revision: asText(plugin?.revision),
+    grade, private: Boolean(plugin.private || grade !== 'normal'), mediaHosts: stringList(plugin?.mediaHosts), segmentHosts: stringList(plugin?.segmentHosts),
+    repositories: stringList(plugin?.repositories), capabilities, capabilityGaps, candidates: stringList(plugin?.candidates), methods,
+    digest: /^[a-f0-9]{64}$/.test(asText(plugin?.digest || plugin?.sha256)) ? asText(plugin.digest || plugin.sha256) : '', pending: Boolean(plugin?.pending),
+    duplicateIdSources: stringList(plugin?.duplicateIdSources || plugin?.idSources) };
+}
+
+function findDescendant(node, predicate) {
+  if (!node) return null;
+  if (predicate(node)) return node;
+  for (const child of node.children || []) { const found = child && typeof child === 'object' ? findDescendant(child, predicate) : null; if (found) return found; }
+  return null;
+}
+
 function canConfirm(root) {
   const view = root?.ownerDocument?.defaultView;
   if (typeof view?.confirm === 'function') return view.confirm.bind(view);
@@ -43,7 +73,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   const controllers = new Set();
 
   const panel = h('section', { class: 'hghub-admin', 'data-hghub-admin-role': 'panel' });
-  const heading = h('div', { class: 'hghub-admin-heading' }, h('div', {}, h('h2', {}, 'HGhub 插件管理'), h('p', { class: 'hghub-admin-muted' }, '安装前请完成人工审核，媒体域名必须逐项确认。')));
+  const heading = h('div', { class: 'hghub-admin-heading' }, h('div', {}, h('h2', {}, 'HGhub 插件管理'), h('p', { class: 'hghub-admin-muted' }, '安装前请完成人工审核，填写的媒体域名必须逐项确认。')));
   const mode = h('div', { class: 'hghub-admin-mode' });
   const normalButton = h('button', { type: 'button', 'data-hghub-admin-action': 'normal' }, '普通目录');
   const privateButton = h('button', { type: 'button', 'data-hghub-admin-action': 'private' }, '私密目录');
@@ -63,9 +93,15 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   const mediaHosts = h('textarea', { rows: '3', placeholder: 'media.example.com\ncdn.example.com', 'data-hghub-admin-field': 'media-hosts' });
   const segmentHosts = h('textarea', {rows:'2', placeholder:'cdn.example.com', 'data-hghub-admin-field':'segment-hosts'});
   const installButton = h('button', { type: 'button', 'data-hghub-admin-action': 'install', disabled: true }, '确认人工审核并安装');
+  const searchInput = h('input', { type: 'search', autocomplete:'off',placeholder: '关键词、插件 ID 或版本', 'data-hghub-admin-field': 'search' });
+  const repositoryInput = h('input', { type: 'search', autocomplete:'off',placeholder: '来源仓库', 'data-hghub-admin-field': 'repository' });
+  const gradeFilter = h('select', { 'data-hghub-admin-field': 'grade-filter' }, h('option', { value: '' }, '全部分级'), h('option', { value: 'normal' }, '普通'), h('option', { value: 'adult' }, '成人'), h('option', { value: 'missing' }, '未分级'));
+  const statusFilter = h('select', { 'data-hghub-admin-field': 'status-filter' }, h('option', { value: '' }, '全部状态'), h('option', { value: 'enabled' }, '已启用'), h('option', { value: 'disabled' }, '已停用'), h('option', { value: 'pending' }, '待验证'));
+  const count = h('span',{class:'hghub-admin-muted'});
+  const filters = h('div', { class: 'hghub-admin-filters' }, searchInput, repositoryInput, gradeFilter, statusFilter, count);
   const importBox = h('section', { class: 'hghub-admin-import' },
     h('h3', {}, '导入插件'),
-    h('p', { class: 'hghub-admin-muted' }, '选择本地单文件插件后先预览摘要。预览由隔离宿主读取元数据，不启用插件。'),
+    h('p', { class: 'hghub-admin-muted' }, '可以先留空域名，仅浏览目录。尝试播放后，刷新本页，在「管理播放域名」中核对自动发现的入口。'),
     h('div', { class: 'hghub-admin-import-row' }, fileInput, previewButton),
     previewBox,
     h('label', { class: 'hghub-admin-check' }, review, '我已人工审核插件来源、分级和媒体域名。'),
@@ -74,7 +110,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     h('label', {class:'hghub-admin-hosts'}, '仅用于分片或跳转的域名（可选，勿重复填写入口）', segmentHosts),
     installButton
   );
-  const toolbar = h('div', { class: 'hghub-admin-toolbar' }, h('h3', {}, '已安装插件'), refresh);
+  const toolbar = h('div', { class: 'hghub-admin-toolbar' }, h('div', {}, h('h3', {}, '已安装插件'), h('p', { class: 'hghub-admin-muted' }, '未分级和私密插件只在 PIN 解锁后显示。')), refresh);
   const distribution = h('div', {});
   let releaseDistribution;
   const resetDistribution = () => {
@@ -87,7 +123,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
       onError: error => setFeedback(errorText(error,'订阅读取失败。'),true),
     });
   };
-  panel.append(heading, guide, privateUnlockBox, distribution, feedback, importBox, toolbar, list);
+  panel.append(heading, guide, privateUnlockBox, distribution, feedback, importBox, toolbar, filters, list);
   root.replaceChildren(panel);
 
   const setFeedback = (message, error = false) => { feedback.textContent = message; feedback.dataset.hghubAdminTone = error ? 'error' : 'success'; };
@@ -95,7 +131,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   const setMode = () => {
     normalButton.disabled = !privateMode; privateButton.disabled = privateMode;
     rating.value = privateMode ? 'adult' : 'normal'; rating.disabled = privateMode;
-    importBox.hidden = toolbar.hidden = list.hidden = privateMode && !privateAuthorized;
+    importBox.hidden = toolbar.hidden = filters.hidden = list.hidden = privateMode && !privateAuthorized;
     privateUnlockBox.hidden = !privateMode || privateAuthorized;
     guide.textContent = privateMode
       ? (privateAuthorized ? '私密目录已解锁。Worker 会对每次管理操作实时验证授权，离开或锁定后立即清空私密内容。' : '私密目录需要六位数字 PIN。PIN 只用于本次解锁，不会保存或显示。')
@@ -117,7 +153,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     abortPrivateWork();
     clearPreview();
     pinInput.value = '';
-    plugins = [];
+    plugins = []; searchInput.value = ''; repositoryInput.value = ''; gradeFilter.value = ''; statusFilter.value = '';
     releaseDistribution?.(); releaseDistribution = null;
     renderList();
     setMode();
@@ -150,29 +186,49 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
         h('dt', {}, '分级'), h('dd', {}, preview.mature ? '成人' : '普通'),
         h('dt', {}, 'SHA-256'), h('dd', {}, preview.sha256 || '未返回')
       ),
-      h('p', { class: 'hghub-admin-warning' }, '请人工核对插件来源、源码用途、分级和全部媒体域名，再勾选确认安装。')
+      h('p', { class: 'hghub-admin-warning' }, '请人工核对插件来源、源码用途、分级和已填写的媒体域名，再勾选确认安装。')
     );
-    installButton.disabled = !(preview.id && preview.sha256 && review.checked && validHosts(mediaHosts.value).ok && (!privateMode || rating.value === 'adult'));
+    installButton.disabled = !(preview.id && preview.sha256 && review.checked && (!privateMode || rating.value === 'adult'));
   };
+  const visiblePlugins = () => {
+    const query = String(searchInput.value || '').trim().toLowerCase(); const repository = String(repositoryInput.value || '').trim().toLowerCase();
+    const grade = String(gradeFilter.value || ''); const status = String(statusFilter.value || '');
+    return plugins.filter(plugin => {
+      const haystack = [plugin.id, plugin.sourceId, plugin.name, plugin.version, ...plugin.repositories, ...plugin.capabilities].join(' ').toLowerCase();
+      return (!query || haystack.includes(query)) && (!repository || plugin.repositories.some(item => item.toLowerCase().includes(repository))) && (!grade || plugin.grade === grade)
+        && (!status || (status === 'pending' ? plugin.pending : status === 'enabled' ? plugin.enabled : !plugin.enabled));
+    });
+  };
+  const permissionDraft = plugin => h('div', { class: 'hghub-admin-permissions' },
+    h('label', {}, '入口域名', h('textarea', { rows: '2', 'data-hghub-permissions-field': 'media', 'data-id': plugin.id }, plugin.mediaHosts.join('\n'))),
+    h('label', {}, '分片域名（可选）', h('textarea', { rows: '2', 'data-hghub-permissions-field': 'segment', 'data-id': plugin.id }, plugin.segmentHosts.join('\n'))),
+    h('button', { type: 'button', 'data-hghub-admin-action': 'permissions', 'data-id': plugin.id }, '保存域名权限')
+  );
   const renderList = () => {
     list.replaceChildren();
-    if (!plugins.length) { list.append(h('p', { class: 'hghub-admin-muted' }, '暂无插件。')); return; }
-    for (const plugin of plugins) {
-      const title = h('div', { class: 'hghub-admin-plugin-title' }, h('strong', {}, plugin.name || plugin.id), h('span', {}, plugin.private ? '私密' : '普通'));
+    const rows = visiblePlugins().sort((a,b)=>Number(b.enabled)-Number(a.enabled)||a.name.localeCompare(b.name,'zh-CN'));
+    count.textContent = '显示 ' + rows.length + ' / ' + plugins.length + ' · 已启用 ' + plugins.filter(p=>p.enabled).length;
+    if (!rows.length) { list.append(h('p', { class: 'hghub-admin-muted' }, plugins.length ? '没有符合当前筛选条件的插件。' : '暂无插件。')); return; }
+    for (const plugin of rows) {
+      const title = h('div', { class: 'hghub-admin-plugin-title' }, h('strong', {}, plugin.name || plugin.id), h('span', {}, plugin.grade === 'adult' ? '成人' : plugin.grade === 'missing' ? '未分级' : '普通'));
       const hosts = Array.isArray(plugin.mediaHosts) ? plugin.mediaHosts.join('、') : '';
       const details = h('p', { class: 'hghub-admin-plugin-meta' },
         plugin.id + ' · v' + (plugin.version || '未知') + ' · ' + (plugin.enabled ? '已启用' : '已停用'),
+        plugin.sourceId && plugin.sourceId !== plugin.id ? ' · 真实 ID ' + plugin.sourceId : '',
         plugin.origin ? ' · 已关联订阅' : '',
-        plugin.methods?.length ? ' · ' + plugin.methods.map(method => ({
-          'home.getSections':'首页','home.listSection':'分区','catalog.list':'分类浏览',
-          'catalog.getCategories':'分类树','search.search':'搜索','media.getDetail':'详情','media.resolvePlayback':'取流'
-        })[method]).filter(Boolean).join(' / ') : '',
-        hosts ? ' · 媒体域名 ' + hosts : '', plugin.segmentHosts?.length ? ' · 分片 ' + plugin.segmentHosts.join(', ') : '');
+        plugin.duplicateIdSources.length ? ' · 重复 ID 来源 ' + plugin.duplicateIdSources.join('、') : '',
+        plugin.capabilities.length ? ' · 能力 ' + plugin.capabilities.map(item => capabilityLabels[item] || item).join('、') : '',
+        plugin.capabilityGaps.length ? ' · 未识别到 ' + plugin.capabilityGaps.map(item => capabilityLabels[item] || item).join('、') : '',
+        plugin.repositories.length ? ' · 仓库 ' + plugin.repositories.join('、') : '', plugin.digest ? ' · SHA-256 ' + plugin.digest : '', plugin.pending ? ' · 首次启用待验证' : '',
+        hosts ? ' · 媒体域名 ' + hosts : ' · 仅浏览（未配置入口域名）', plugin.segmentHosts?.length ? ' · 分片 ' + plugin.segmentHosts.join(', ') : '');
       const actions = h('div', { class: 'hghub-admin-plugin-actions' });
       actions.append(h('button', { type: 'button', 'data-hghub-admin-action': plugin.enabled ? 'disable' : 'enable', 'data-id': plugin.id }, plugin.enabled ? '停用' : '启用'));
+
       if (plugin.canRollback) actions.append(h('button', { type: 'button', 'data-hghub-admin-action': 'rollback', 'data-id': plugin.id }, '回滚'));
       actions.append(h('button', { type: 'button', 'data-hghub-admin-action': 'remove', 'data-id': plugin.id }, '删除'));
-      list.append(h('article', { class: 'hghub-admin-plugin', 'data-id': plugin.id }, title, details, actions));
+      const permissions = h('details', {class:'hghub-permission-box'}, h('summary',{},plugin.candidates.length ? '发现 '+plugin.candidates.length+' 个新域名，点击核对' : '管理播放域名'), permissionDraft(plugin));
+      if (plugin.candidates.length) permissions.append(h('button', { type: 'button', 'data-hghub-admin-action': 'adopt-candidates', 'data-id': plugin.id }, '带入候选域名'));
+      list.append(h('article', { class: 'hghub-admin-plugin', 'data-id': plugin.id }, title, details, actions, permissions));
     }
   };
   const unlockPrivate = async () => {
@@ -202,7 +258,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     const seq = ++requestSeq; busy = true; refresh.disabled = true; setFeedback('正在刷新…');
     try {
       const result = await request('list'); if (!alive() || seq !== requestSeq) return;
-      plugins = Array.isArray(result?.plugins) ? result.plugins.filter(Boolean).map(plugin => ({ ...plugin, id: asText(plugin.id), name: asText(plugin.name), version: asVersion(plugin.version), revision: asText(plugin.revision), mediaHosts: Array.isArray(plugin.mediaHosts) ? plugin.mediaHosts.map(String) : [], segmentHosts: Array.isArray(plugin.segmentHosts) ? plugin.segmentHosts.map(String) : [] })).filter(plugin => plugin.id && plugin.private === privateMode) : [];
+      plugins = Array.isArray(result?.plugins) ? result.plugins.filter(Boolean).map(plugin => normalizePlugin(plugin, privateMode)).filter(plugin => plugin.id && plugin.private === privateMode && (privateMode || plugin.grade === 'normal')) : [];
       renderList(); resetDistribution(); setFeedback('列表已刷新。');
     } catch (error) { if (alive() && seq === requestSeq) { list.replaceChildren(h('p', { class: 'hghub-admin-error', role: 'alert' }, errorText(error, '无法加载插件列表。'))); setFeedback('刷新失败。', true); } }
     finally { busy = false; if (alive()) refresh.disabled = false; }
@@ -231,7 +287,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   };
   const install = async () => {
     if (!preview || busy) return;
-    const hosts = validHosts(mediaHosts.value);
+    const hosts = mediaHosts.value.trim() ? validHosts(mediaHosts.value) : { ok: true, value: [] };
     const segments = segmentHosts.value.trim() ? validHosts(segmentHosts.value) : {ok:true,value:[]};
     if (!segments.ok) { setFeedback(segments.message,true); return; }
     if (!review.checked) { setFeedback('请先勾选人工审核确认。', true); return; }
@@ -257,6 +313,22 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     catch (error) { if (alive()) setFeedback(errorText(error, '插件操作失败。'), true); }
     finally { busy = false; }
   };
+  const savePermissions = async plugin => {
+    if (!plugin || busy) return;
+    const card = findDescendant(list, node => node?.getAttribute?.('data-id') === plugin.id);
+    const media = findDescendant(card, node => node?.getAttribute?.('data-hghub-permissions-field') === 'media');
+    const segment = findDescendant(card, node => node?.getAttribute?.('data-hghub-permissions-field') === 'segment');
+    const mediaResult = String(media?.value || '').trim() ? validHosts(media.value) : { ok: true, value: [] };
+    const segmentResult = String(segment?.value || '').trim() ? validHosts(segment.value) : { ok: true, value: [] };
+    if (!mediaResult.ok || !segmentResult.ok) { setFeedback((!mediaResult.ok ? mediaResult : segmentResult).message, true); return; }
+    if (!confirmAction('确认保存“'+plugin.name+'”的精确域名权限？'+(!mediaResult.value.length ? '清空后只能浏览。' : ''),'permissions')) return;
+    busy = true;
+    try {
+      await request('permissions', { id: plugin.id, revision: plugin.revision || '', mediaHosts: mediaResult.value, ...(segmentResult.value.length ? { segmentHosts: segmentResult.value } : {}) });
+      await loadList(); if (alive()) setFeedback('域名权限已保存。');
+    } catch (error) { if (alive()) setFeedback(errorText(error, '域名权限保存失败。'), true); }
+    finally { busy = false; }
+  };
   const onClick = event => {
     const button = event.target?.closest?.('[data-hghub-admin-action]'); if (!button || !panel.contains(button)) return;
     const name = button.getAttribute('data-hghub-admin-action');
@@ -276,10 +348,17 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     else if (name === 'preview') void previewFile();
     else if (name === 'install') void install();
     else if (['enable', 'disable', 'remove', 'rollback'].includes(name)) void action(name, plugins.find(plugin => plugin.id === button.getAttribute('data-id')));
+    else if (name === 'permissions') void savePermissions(plugins.find(plugin => plugin.id === button.getAttribute('data-id')));
+    else if (name === 'adopt-candidates') {
+      const plugin = plugins.find(item => item.id === button.getAttribute('data-id')); const card = findDescendant(list, node => node?.getAttribute?.('data-id') === plugin?.id);
+      const media = findDescendant(card, node => node?.getAttribute?.('data-hghub-permissions-field') === 'media');
+      if (plugin && media) { media.value = stringList([...hostList(media.value),...plugin.candidates]).join('\n'); setFeedback('候选域名已带入，请人工确认后保存。'); }
+    }
   };
   const onChange = event => {
     if (event.target === fileInput) { clearPreview({ clearFile: false }); setFeedback('已选择文件，请点击预览。'); }
     else if (event.target === segmentHosts || event.target === review || event.target === mediaHosts || event.target === rating) renderPreview();
+    else if ([searchInput, repositoryInput, gradeFilter, statusFilter].includes(event.target)) renderList();
   };
   panel.addEventListener('click', onClick); panel.addEventListener('change', onChange); panel.addEventListener('input', onChange);
   privateAuthorized = isAuthorizedSnapshot(getPrivacySnapshot());
