@@ -2189,7 +2189,7 @@ describe("VOD ordinary playback resilience", () => {
   function createFakeHlsClass() {
     return class FakeHls extends EventTarget {
       static instances: FakeHls[] = [];
-      static Events = {ERROR: "hlsError", MANIFEST_PARSED: "hlsManifestParsed"};
+      static Events = {ERROR: "hlsError", MANIFEST_PARSED: "hlsManifestParsed", FRAG_LOADED:"hlsFragLoaded"};
       static isSupported() { return true; }
       handlers = new Map<string, Array<(event: unknown, data: any) => void>>();
       destroy = vi.fn();
@@ -2293,6 +2293,95 @@ describe("VOD ordinary playback resilience", () => {
     harness.cleanup();
   });
 
+  it("首次清单 503 仅重试一次，复用同一授权，失败提示不带原始地址", async () => {
+    vi.useFakeTimers();
+    const FakeHls = createFakeHlsClass();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    harness.win.Hls = FakeHls;
+    const video = await openOrdinaryPlayback(harness);
+    video.currentTime = 96;
+    mediaEvent(video, "timeupdate");
+    const inst = FakeHls.instances[0];
+    const fail = () => inst.emit("hlsError", {type:"networkError",details:"manifestLoadError",
+      fatal:true,response:{code:503,url:"https://private.invalid/signed"}});
+    fail(); fail();
+    vi.advanceTimersByTime(801);
+    expect(inst.loadSource).toHaveBeenCalledTimes(2);
+    expect(playback.grants).toBe(1);
+    expect(playback.stops).toHaveLength(0);
+    fail();
+    await flush(20);
+    expect(playback.stops).toEqual(["lease-1"]);
+    expect(harness.root.textContent).toContain("HTTP 503");
+    expect(harness.root.textContent).toContain("01:36");
+    expect(harness.root.textContent).not.toContain("private.invalid");
+    harness.cleanup();
+  });
+
+  it("限流不自动重试，离开页面取消已排队的清单重试", async () => {
+    vi.useFakeTimers();
+    for (const code of [429,502]) {
+      const FakeHls = createFakeHlsClass();
+      const playback = createPlaybackApi();
+      const harness = createVodHistoryHarness(playback.api);
+      harness.win.Hls = FakeHls;
+      await openOrdinaryPlayback(harness);
+      const inst = FakeHls.instances[0];
+      inst.emit("hlsError",{type:"networkError",details:"manifestLoadError",fatal:true,response:{code}});
+      if(code===429)expect(harness.root.textContent).toContain("HTTP 429");
+      harness.cleanup();
+      vi.advanceTimersByTime(2000);
+      expect(inst.loadSource).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("慢清单和分片仍在推进时保留播放，起播上报不阻塞播放", async () => {
+    vi.useFakeTimers();
+    const FakeHls = createFakeHlsClass();
+    const playback = createPlaybackApi();
+    const reportVodStart = vi.fn(() => new Promise<void>(() => {}));
+    const harness = createVodHistoryHarness(playback.api, {catalog:{reportVodStart}});
+    harness.win.Hls = FakeHls;
+    const video = await openOrdinaryPlayback(harness);
+    vi.advanceTimersByTime(10000);
+    FakeHls.instances[0].emit("hlsManifestParsed");
+    vi.advanceTimersByTime(9500);
+    expect(playback.stops).toHaveLength(0);
+    FakeHls.instances[0].emit("hlsFragLoaded",{frag:{type:"main"}});
+    vi.advanceTimersByTime(3000);
+    expect(reportVodStart).not.toHaveBeenCalled();
+    video.readyState = 4;
+    mediaEvent(video,"playing");
+    mediaEvent(video,"playing");
+    vi.advanceTimersByTime(32000);
+    expect(reportVodStart).toHaveBeenCalledTimes(1);
+    expect(playback.stops).toHaveLength(0);
+    harness.cleanup();
+  });
+
+  it("重复分片事件不能无限延长起播，保留 58:36 续播位置", async () => {
+    vi.useFakeTimers();
+    const FakeHls = createFakeHlsClass();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    harness.win.Hls = FakeHls;
+    const video = await openOrdinaryPlayback(harness);
+    video.currentTime = 3516;
+    mediaEvent(video,"timeupdate");
+    for(let n=0;n<3;n++){
+      vi.advanceTimersByTime(9000);
+      FakeHls.instances[0].emit("hlsFragLoaded",{frag:{type:"main"}});
+    }
+    expect(playback.stops).toHaveLength(0);
+    vi.advanceTimersByTime(3001);
+    await flush(20);
+    expect(playback.stops).toEqual(["lease-1"]);
+    expect(harness.root.textContent).toContain("58:36");
+    expect(harness.root.textContent).toContain("分片");
+    harness.cleanup();
+  });
+
   it("HLS 清单迟迟不返回也会触发首帧超时并保留同源重试", async () => {
     vi.useFakeTimers();
     const FakeHls = createFakeHlsClass();
@@ -2304,7 +2393,7 @@ describe("VOD ordinary playback resilience", () => {
     expect(playback.grants).toBe(1);
     expect(FakeHls.instances[0].loadSource).toHaveBeenCalledWith("/p/media-1");
 
-    vi.advanceTimersByTime(12001);
+    vi.advanceTimersByTime(18001);
     await flush(20);
     const retry = findButton(harness.root, "重试本集")!;
     expect(retry.hidden).toBe(false);
@@ -2334,7 +2423,7 @@ describe("VOD ordinary playback resilience", () => {
     findButton(harness.root, "第1集")!.dispatchEvent(new Event("click"));
     await flush(10);
     expect(playback.grants).toBe(1);
-    vi.advanceTimersByTime(12001);
+    vi.advanceTimersByTime(18001);
     await flush(20);
     expect(findButton(harness.root, "重试本集")!.hidden).toBe(false);
     expect(playback.stops).toEqual(["lease-1"]);
@@ -2350,14 +2439,14 @@ describe("VOD ordinary playback resilience", () => {
 
     video.paused = true;
     mediaEvent(video, "pause");
-    vi.advanceTimersByTime(12001);
+    vi.advanceTimersByTime(18001);
     await flush(10);
     expect(findButton(harness.root, "重试本集")!.hidden).toBe(true);
     expect(playback.stops).toHaveLength(0);
 
     video.paused = false;
     mediaEvent(video, "play");
-    vi.advanceTimersByTime(12001);
+    vi.advanceTimersByTime(18001);
     await flush(20);
     const retry = findButton(harness.root, "重试本集")!;
     expect(retry.hidden).toBe(false);

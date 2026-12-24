@@ -4489,8 +4489,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       };
       let handled=false,startup=null,stallTimer=null,reported=false,mediaReady=false,pausedByUser=false;
       let prefetchStableSince=0,prefetchAttempted=false,prefetchWaiting=false;
+      let networkRetry=null, retriedStartup=false;
       let watchedTime=Number.isFinite(Number(time))?Math.max(0,Number(time)):0;
       const clearTimers=()=>{
+        if(networkRetry!==null){clearTimeout(networkRetry);networkRetry=null}
         if(startup!==null){clearTimeout(startup);startup=null}
         if(stallTimer!==null){clearTimeout(stallTimer);stallTimer=null}
       };
@@ -4597,7 +4599,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         retryPlayback={episode:n,time:at.time};
         retry.dataset.vodEpisode=String(n);
         retry.disabled=false;retry.hidden=false;retryBar.hidden=false;
-        const label=reason==='forbidden'?'播放授权失败':reason==='startup'?'首帧加载超时':reason==='stall'?'播放长时间卡顿':message||'当前片源播放失败';
+        const label=reason==='forbidden'?'播放授权失败':reason==='startup'?'首帧加载超时（'+startupStage+'）':reason==='stall'?'播放长时间卡顿':message||({network:'媒体网络请求失败',decode:'媒体解码失败',segment:'媒体分片加载失败'}[reason]||'当前片源播放失败');
         status.textContent=label+(at.time>=0.5?'，已保留 '+clock(at.time)+' 进度':'')+'，请重试本集。';
       };
       async function recover(reason,message){
@@ -4636,12 +4638,25 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         }
         showFailure(reason,message);
       };
-      const scheduleStartup=()=>{
-        if(!current()||handled||reported||pausedByUser||startup!==null)return;
+      // Only completed media milestones buy extra time. Repeated waiting
+      // events and a preset currentTime do not demonstrate playback.
+      let startupSince=null, startupDeadline=0, startupStage='媒体数据';
+      const scheduleStartup=(stage='')=>{
+        if(!current()||handled||reported||pausedByUser)return;
+        const now=Date.now();
+        if(startupSince===null){
+          startupSince=now;
+          startupDeadline=now+18000;
+        }
+        if(stage){
+          startupStage=stage;
+          startupDeadline=Math.min(startupSince+30000,Math.max(startupDeadline,now+12000));
+        }else if(startup!==null)return;
+        if(startup!==null)clearTimeout(startup);
         startup=setTimeout(()=>{
           startup=null;
           if(current()&&!handled&&!reported&&!pausedByUser)failure(0,'startup');
-        },12000);
+        },Math.max(0,startupDeadline-now));
       };
       const scheduleStall=()=>{
         if(!current()||handled||!reported||video.paused||stallTimer!==null)return;
@@ -4691,6 +4706,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         video.defaultPlaybackRate=video.playbackRate=Number(speed.value);
         video.onloadedmetadata=()=>{
           if(!current())return;
+          scheduleStartup('已读取媒体信息，等待起播');
           mediaReady=true;
           const head=v.episodes.length>1?seconds(skip.head):0;
           if(!time&&head&&head<video.duration/2){video.currentTime=head;watchedTime=head}
@@ -4707,11 +4723,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
             const scheduleReady=canSchedulePrefetch({
               bufferAheadSeconds:forwardBufferedSeconds(video.buffered,Number(video.currentTime)||0),
               stableForMs:healthyFor,visible:!document.hidden,paused:video.paused,seeking:video.seeking,
-              waiting:prefetchWaiting,saveData:!!window.navigator.connection?.saveData,
+              waiting:prefetchWaiting,saveData:!!window.navigator?.connection?.saveData,
             });
             if(prefetchAbort&&(!scheduleReady||video.dataset.stopAtEnd==='1'))interruptPrefetchScheduling();
             if(!prefetch&&!prefetchAbort&&!prefetchAttempted&&scheduleReady&&shouldPrefetchNext({episodeIndex:n,episodeCount:v.episodes.length,remaining,
-              paused:video.paused,stopAtEnd:video.dataset.stopAtEnd==='1',saveData:!!window.navigator.connection?.saveData})){
+              paused:video.paused,stopAtEnd:video.dataset.stopAtEnd==='1',saveData:!!window.navigator?.connection?.saveData})){
               prefetchAttempted=true;startPrefetch(n+1);
             }
           }
@@ -4723,7 +4739,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         video.onpause=()=>{
           if(!current())return;
           interruptPrefetchScheduling();
-          pausedByUser=true;clearTimers();if(!handled)discardProbe();
+          pausedByUser=true;startupSince=null;clearTimers();if(!handled)discardProbe();
           if(mediaReady&&Number.isFinite(video.currentTime))watchedTime=video.currentTime;
           save?.();void sync.flush();
         };
@@ -4739,7 +4755,6 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           if(!current())return;
           if(handled)return;
           prefetchWaiting=false;prefetchStableSince=Date.now();
-          if(!startReported){startReported=true;catalog.reportVodStart?.();}
           discardProbe();failedSegment=null;
           pausedByUser=false;clearTimers();mediaReady=true;
           if(Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
@@ -4748,6 +4763,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
             waitingSince=null;
           }
           report(true);
+          if(!startReported){startReported=true;catalog.reportVodStart?.();}
           status.textContent=(switched?'已自动换源 · ':'')+'正在播放 · '+v.name+' · '+v.episodes[n];
         };
         video.onended=()=>{
@@ -4772,7 +4788,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           try{attempt=video.play()}catch(e){failure(0,'error',text(e?.message)?e.message:'');return}
           if(attempt&&typeof attempt.catch==='function')attempt.catch(e=>{
             if(!current())return;
-            if(e?.name==='NotAllowedError'){clearTimers();status.textContent='点击播放器开始播放'}
+            if(e?.name==='NotAllowedError'){pausedByUser=true;startupSince=null;clearTimers();status.textContent='点击播放器开始播放'}
             else if(e?.name!=='AbortError')failure(0,'error',text(e?.message)?e.message:'');
           });
         };
@@ -4787,7 +4803,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
             // parsed; wait so we can pin startLevel to the prefetched variant.
             config.autoStartLoad=false;
           }
+          startupStage='等待播放清单';
           const inst=player=new Hls(config);
+          if(Hls.Events.FRAG_LOADED)inst.on(Hls.Events.FRAG_LOADED,(_,data)=>{
+            if(data?.frag?.type==='main')scheduleStartup('分片已下载，等待起播');
+          });
           inst.on(window.Hls.Events.ERROR,(_,d)=>{
             if(!current()||handled||!d)return;
             const code=Number(d.response?.code||d.networkDetails?.status||0);
@@ -4796,10 +4816,31 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
             if(segment&&Number.isFinite(d.frag?.start))failedSegment=d.frag.start;
             if([401,402,403,407,429].includes(code))restricted=true;
             if(!canRecoverMedia({status:code,reason}))discardProbe();
-            if(d.fatal)failure(code,reason);
+            if(d.fatal){
+              const part=segment?'媒体分片':/^manifest/.test(d.details||'')?'播放清单':/^level/.test(d.details||'')?'线路清单':reason==='decode'?'媒体解码':'媒体';
+              const hint=part+'加载失败'+(Number.isInteger(code)&&code>=100&&code<600?'（HTTP '+code+'）':'');
+              const transient=d.type==='networkError' && [0,408,500,502,503,504].includes(code)
+                && /^(manifest|level|frag)Load(Error|TimeOut)$/.test(d.details||'');
+              if(transient&&!restricted&&!reported&&!pausedByUser&&!warm&&!document.hidden){
+                if(networkRetry!==null)return;
+                if(!retriedStartup){
+                  retriedStartup=true;
+                  status.textContent=hint+'，正在重试本集…';
+                  networkRetry=setTimeout(()=>{
+                    networkRetry=null;
+                    if(!current()||handled||reported||pausedByUser||player!==inst)return;
+                    try{inst.loadSource(grant.url)}catch{failure(code,reason,hint)}
+                  },800);
+                  return;
+                }
+              }
+              failure(code,reason,hint);
+            }
             else if(segment&&canRecoverMedia({status:code,reason}))scheduleProbe();
           });
           inst.on(window.Hls.Events.MANIFEST_PARSED,(_,data)=>{
+            if(!current()||handled)return;
+            scheduleStartup('清单已解析，等待媒体分片');
             if(warm){
               const level=findLevelIndex(data?.levels,warm.variantUrl||warm.mediaUrl,location.href);
               if(level>=0)inst.startLevel=level;
