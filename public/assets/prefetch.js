@@ -28,6 +28,10 @@ export const PREFETCH_MAX_SEGMENTS = 2;
 export const PREFETCH_MAX_BYTES = 6 * 1024 * 1024;
 /** 一次预取的墙钟上限；到点中止并走正常网络路径。 */
 export const PREFETCH_MAX_MILLIS = 8000;
+/** Stop after warming about ten seconds of media, subject to the two-segment cap. */
+export const PREFETCH_TARGET_SECONDS = 10;
+/** Require this much continuous stable playback before scheduling a prefetch. */
+export const PREFETCH_STABLE_MILLIS = 8000;
 /** 单个 playlist 的读取上限（Worker 允许的最大值为 2MB）。 */
 export const PREFETCH_PLAYLIST_BYTES = 1024 * 1024;
 /**
@@ -429,6 +433,50 @@ export function shouldPrefetchNext(state = {}) {
   return true;
 }
 
+/** Return the forward portion of the TimeRange containing currentTime. */
+export function forwardBufferedSeconds(ranges, currentTime) {
+  if (!Number.isFinite(currentTime) || !ranges || !Number.isInteger(ranges.length)) return 0;
+  for (let i = 0; i < ranges.length; i++) {
+    let start;
+    let end;
+    try {
+      start = Number(ranges.start(i));
+      end = Number(ranges.end(i));
+    } catch {
+      continue;
+    }
+    if (Number.isFinite(start) && Number.isFinite(end) && start <= currentTime && currentTime < end) {
+      return end - currentTime;
+    }
+  }
+  return 0;
+}
+
+/** Additional playback-health gates shared by the UI scheduler and unit tests. */
+export function canSchedulePrefetch(state = {}) {
+  const { bufferAheadSeconds, stableForMs, visible, paused, seeking, waiting, saveData } = state;
+  return Number.isFinite(bufferAheadSeconds) && bufferAheadSeconds >= PREFETCH_TARGET_SECONDS &&
+    Number.isFinite(stableForMs) && stableForMs >= PREFETCH_STABLE_MILLIS &&
+    visible === true && paused !== true && seeking !== true && waiting !== true && saveData !== true;
+}
+
+/** Pick no more than maxSegments, stopping once the selected media spans targetSeconds. */
+export function selectPrefetchSegments(segments, maxSegments = PREFETCH_MAX_SEGMENTS, targetSeconds = PREFETCH_TARGET_SECONDS) {
+  const limit = Math.max(0, Math.min(PREFETCH_MAX_SEGMENTS,
+    Number.isFinite(maxSegments) ? Math.floor(maxSegments) : PREFETCH_MAX_SEGMENTS));
+  const target = Number.isFinite(targetSeconds) && targetSeconds > 0 ? targetSeconds : PREFETCH_TARGET_SECONDS;
+  const selected = [];
+  let duration = 0;
+  for (const segment of Array.isArray(segments) ? segments : []) {
+    if (selected.length >= limit) break;
+    selected.push(segment);
+    const value = Number(segment?.duration);
+    if (Number.isFinite(value) && value > 0) duration += value;
+    if (duration >= target) break;
+  }
+  return selected;
+}
+
 /* ---------------------------------- cache ---------------------------------- */
 
 /** Stable cache key: absolute URL plus optional inclusive/exclusive byte range. */
@@ -808,6 +856,7 @@ export async function prefetchNextEpisode(options = {}) {
     let response;
     try {
       response = await fetchImpl(url, {
+        priority: 'low',
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
@@ -942,7 +991,10 @@ export async function prefetchNextEpisode(options = {}) {
     const chosenLimit = hasTarget
       ? Math.max(0, Math.min(PREFETCH_MAX_SEGMENTS, Number.isFinite(maxSegments) ? Math.floor(maxSegments) : PREFETCH_MAX_SEGMENTS))
       : Math.max(0, Math.floor(maxSegments));
-    const chosenSegments = media.segments.slice(targetIndex, targetIndex + chosenLimit);
+    const availableSegments = media.segments.slice(targetIndex, targetIndex + chosenLimit);
+    const chosenSegments = !hasTarget && !hasExpected
+      ? selectPrefetchSegments(availableSegments, chosenLimit)
+      : availableSegments;
 
     if (strictMode) {
       const risky = chosenSegments.some((segment) =>

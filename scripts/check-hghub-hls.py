@@ -145,7 +145,7 @@ def run_case(browser, playlists, segments, policy, allow_segment):
                               headers={"Content-Security-Policy": policy}, body=PAGE)
             elif parsed.path == "/test.js":
                 route.fulfill(status=200, content_type="application/javascript", body=APP_MODULE)
-            elif parsed.path in ("/assets/hghub-panel.js", "/assets/vendor/hls.min.js"):
+            elif parsed.path in ("/assets/hls-policy.js", "/assets/hghub-panel.js", "/assets/vendor/hls.min.js"):
                 local = ROOT / "public" / parsed.path.lstrip("/")
                 route.fulfill(status=200, content_type="application/javascript", path=local)
             else:

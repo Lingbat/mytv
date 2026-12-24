@@ -13,7 +13,7 @@
 
 const PWA_VERSION = '0.13.4';
 const CACHE_PREFIX = 'mytv-shell-';
-const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r15';
+const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r16';
 
 /** 版本更新时同步修改 PWA_VERSION；这里的每个文件都必须真实存在于 public/。 */
 const SHELL_ASSETS = [
@@ -55,6 +55,7 @@ const SHELL_ASSETS = [
   '/assets/hpp-worker.js',
   '/assets/hpp-center.css',
   '/assets/hghub-panel.css',
+  '/assets/hls-policy.js',
   '/assets/hghub-panel.js',
   '/assets/hghub-library.js',
   '/assets/privacy-auto-lock.js',

@@ -1,3 +1,4 @@
+import {hlsPolicy} from './hls-policy.js';
 import {mountHgHubPanel} from './hghub-panel.js';
 import {probeBackup,sourceHealth,bufferSeconds} from './vod-recovery.js';
 import {canRecoverMedia} from './failover-match.js';
@@ -9,7 +10,7 @@ import {createStepHistory} from './navigation.js';
 import {enhancePlayer} from './player.js';
 import {recordHealth} from './health.js';
 import {loadSourceMemory, preferredVodSource, rememberSource} from './source-memory.js';
-import {shouldPrefetchNext, prefetchNextEpisode, createPrefetchLoaders, isPrefetchUsable, findLevelIndex, PREFETCH_MAX_SEGMENTS, PREFETCH_MAX_BYTES, PREFETCH_MAX_MILLIS} from './prefetch.js';
+import {shouldPrefetchNext, canSchedulePrefetch, forwardBufferedSeconds, prefetchNextEpisode, createPrefetchLoaders, isPrefetchUsable, findLevelIndex, PREFETCH_MAX_SEGMENTS, PREFETCH_MAX_BYTES, PREFETCH_MAX_MILLIS} from './prefetch.js';
 import {createPeopleView} from './people.js';
 import {createVodLibrary,sameWork,workIdFor,vodSourceRef} from './vod-library.js';
 import {createPinEntry} from './pin-entry.js';
@@ -2735,11 +2736,7 @@ export function mountPrivateVod(options = {}) {
         };
         const HlsImpl = win && win.Hls;
         if (HlsImpl && typeof HlsImpl.isSupported === 'function' && HlsImpl.isSupported()) {
-          const inst = new HlsImpl({
-            maxBufferLength: 24,
-            backBufferLength: 30,
-            lowLatencyMode: false,
-          });
+          const inst = new HlsImpl(hlsPolicy());
           activeHls = inst;
           const events = HlsImpl.Events || {};
           if (typeof inst.on === 'function') {
@@ -4485,12 +4482,13 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       Array.from(episodes.children).forEach((b,i)=>b.classList.toggle('selected',i===n));
       const current=()=>token===playing&&seq===id&&!closed;
       diagnosis.replaceChildren();
-      const bufferTarget=bufferSeconds(healthOf(v),navigator.connection);
+      const bufferTarget=hlsPolicy({target:bufferSeconds(healthOf(v),navigator.connection)}).maxBufferLength;
       let stalls=0,waitingSince=null;
       const diagnose=reason=>{
         diagnosis.textContent='播放诊断 · '+clock(watchedTime)+' · '+reason+' · 卡顿 '+stalls+' 次 · 缓冲目标 '+bufferTarget+' 秒';
       };
       let handled=false,startup=null,stallTimer=null,reported=false,mediaReady=false,pausedByUser=false;
+      let prefetchStableSince=0,prefetchAttempted=false,prefetchWaiting=false;
       let watchedTime=Number.isFinite(Number(time))?Math.max(0,Number(time)):0;
       const clearTimers=()=>{
         if(startup!==null){clearTimeout(startup);startup=null}
@@ -4500,6 +4498,19 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         video.onloadedmetadata=null;video.ontimeupdate=null;video.onpause=null;video.onplay=null;
         video.onplaying=null;video.onwaiting=null;video.onstalled=null;video.onended=null;video.onerror=null;
       };
+      const interruptPrefetchScheduling=()=>{
+        prefetchStableSince=0;
+        if(prefetchAbort){
+          prefetchTask++;
+          prefetchAbort.abort();prefetchAbort=null;
+          prefetchAttempted=false;
+        }
+      };
+      const onPrefetchVisibility=()=>{
+        if(document.hidden){interruptPrefetchScheduling();return}
+        if(!video.paused&&video.readyState>=3)prefetchStableSince=Date.now();
+      };
+      document.addEventListener('visibilitychange',onPrefetchVisibility);
       let probe=null,probeTimer=null,probeCount=0;
       let failedSegment=null;
       let restricted=false;
@@ -4547,9 +4558,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         if(!auto.checked)discardProbe();
         else if(video.readyState<3)scheduleProbe();
       };
-      video.onseeking=()=>{if(!handled){discardProbe();failedSegment=null;}};
+      video.onseeking=()=>{interruptPrefetchScheduling();if(!handled){discardProbe();failedSegment=null;}};
+      video.onseeked=()=>{
+        if(!video.paused&&!document.hidden&&video.readyState>=3)prefetchStableSince=Date.now();
+      };
       cleanupPlayback=()=>{
-        discardProbe();auto.onchange=null;video.onseeking=null;
+        interruptPrefetchScheduling();
+        document.removeEventListener('visibilitychange',onPrefetchVisibility);
+        discardProbe();auto.onchange=null;video.onseeking=null;video.onseeked=null;
         clearTimers();clearHandlers();if(activeAttempt===attempt)activeAttempt=null;
       };
       position=()=>({label:v.episodes[n],time:watchedTime,single:v.episodes.length===1});
@@ -4655,7 +4671,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           return;
         }
         lease=grant.leaseId;
-        let last=0,lastTime=-1,lastEnded=false,prefetchAttempted=false;
+        let last=0,lastTime=-1,lastEnded=false;
         save=()=>{
           const at=Number(video.currentTime)||0;
           if(!Number.isFinite(video.duration)||!video.duration||at<0.5)return;
@@ -4687,7 +4703,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           const remaining=video.duration-video.currentTime-(tail<video.duration/2?tail:0);
           if(!probe&&!handled&&n+1<v.episodes.length){
             if(prefetch&&!isPrefetchUsable(prefetch,{episode:n+1,leaseId:lease,now:Date.now()})){disposePrefetch();prefetchAttempted=false}
-            if(!prefetch&&!prefetchAbort&&!prefetchAttempted&&shouldPrefetchNext({episodeIndex:n,episodeCount:v.episodes.length,remaining,
+            const healthyFor=prefetchStableSince ? Date.now()-prefetchStableSince : 0;
+            const scheduleReady=canSchedulePrefetch({
+              bufferAheadSeconds:forwardBufferedSeconds(video.buffered,Number(video.currentTime)||0),
+              stableForMs:healthyFor,visible:!document.hidden,paused:video.paused,seeking:video.seeking,
+              waiting:prefetchWaiting,saveData:!!window.navigator.connection?.saveData,
+            });
+            if(prefetchAbort&&(!scheduleReady||video.dataset.stopAtEnd==='1'))interruptPrefetchScheduling();
+            if(!prefetch&&!prefetchAbort&&!prefetchAttempted&&scheduleReady&&shouldPrefetchNext({episodeIndex:n,episodeCount:v.episodes.length,remaining,
               paused:video.paused,stopAtEnd:video.dataset.stopAtEnd==='1',saveData:!!window.navigator.connection?.saveData})){
               prefetchAttempted=true;startPrefetch(n+1);
             }
@@ -4699,12 +4722,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         };
         video.onpause=()=>{
           if(!current())return;
+          interruptPrefetchScheduling();
           pausedByUser=true;clearTimers();if(!handled)discardProbe();
           if(mediaReady&&Number.isFinite(video.currentTime))watchedTime=video.currentTime;
           save?.();void sync.flush();
         };
         video.onplay=()=>{
           if(!current()||handled)return;
+          prefetchWaiting=false;
           pausedByUser=false;
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
           if(!reported)scheduleStartup();else if(video.readyState<3)scheduleStall();
@@ -4713,6 +4738,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         video.onplaying=()=>{
           if(!current())return;
           if(handled)return;
+          prefetchWaiting=false;prefetchStableSince=Date.now();
           if(!startReported){startReported=true;catalog.reportVodStart?.();}
           discardProbe();failedSegment=null;
           pausedByUser=false;clearTimers();mediaReady=true;
@@ -4732,7 +4758,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           if(n+1<v.episodes.length)play(n+1,0,false,false,'replace');
         };
         const waiting=()=>{
-          if(!current()||handled||video.paused)return;
+          if(!current())return;
+          prefetchWaiting=true;interruptPrefetchScheduling();
+          if(handled||video.paused)return;
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
           if(!reported)scheduleStartup();else {if(!video.seeking&&video.readyState<3)waitingSince??=Date.now();scheduleStall();scheduleProbe();}
         };
@@ -4751,7 +4779,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         scheduleStartup();
         if(window.Hls?.isSupported()){
           const Hls=window.Hls;
-          const config={startPosition:time||0,maxBufferLength:bufferTarget,backBufferLength:30,lowLatencyMode:false};
+          const config={startPosition:time||0,...hlsPolicy({target:bufferTarget,warm:Boolean(warm)})};
           if(warm){
             const loaders=createPrefetchLoaders(Hls,warm.cache,{baseUrl:location.href,strict:switched});
             config.loader=loaders.loader;config.pLoader=loaders.pLoader;config.fLoader=loaders.fLoader;
@@ -4798,7 +4826,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       const expectedLease=lease;
       prefetchNextEpisode({
         baseUrl:location.href,
-        requestGrant:()=>api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:episode,leaseId:expectedLease}}),
+        requestGrant:()=>api('/api/play',{method:'POST',signal:controller.signal,body:{channelId:'vod:'+v.id,lineIndex:episode,leaseId:expectedLease}}),
         leaseId:expectedLease,
         releaseLease:id=>api('/api/play/stop',{method:'POST',body:{leaseId:id}}).catch(()=>{}),
         signal:controller.signal,

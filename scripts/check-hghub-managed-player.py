@@ -122,6 +122,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/assets/hghub-panel.css":
             body, content_type = PANEL.with_suffix(".css").read_bytes(), "text/css"
             headers = {}
+        elif path == "/assets/hls-policy.js":
+            body, content_type = (PANEL.parent / "hls-policy.js").read_bytes(), "text/javascript; charset=utf-8"
+            headers = {}
         elif path == "/assets/hghub-panel.js":
             body, content_type = PANEL.read_bytes(), "text/javascript; charset=utf-8"
             headers = {}

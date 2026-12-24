@@ -1,3 +1,4 @@
+import {hlsPolicy} from './hls-policy.js';
 const text = value => typeof value === 'string' ? value : '';
 const label = (value, fallback = '') => text(value).trim() || fallback;
 const safeError = error => label(error?.message, '请求失败，请重试。').replace(/https?:\/\/[^\s"'<>]+/gi, '媒体地址');
@@ -789,7 +790,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
         cspDocument.addEventListener('securitypolicyviolation', cspHandler);
       }
       if (useHls) {
-        const instance = new HlsCtor(); hls = instance;
+        const instance = new HlsCtor(hlsPolicy()); hls = instance;
         const loadEvents = ['MANIFEST_LOADING', 'LEVEL_LOADING', 'FRAG_LOADING', 'AUDIO_TRACK_LOADING', 'KEY_LOADING'];
         for (const key of loadEvents) {
           const eventName = HlsCtor.Events?.[key];

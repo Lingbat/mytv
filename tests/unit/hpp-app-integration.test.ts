@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
+const {hlsPolicy} = await import(new URL("../../public/assets/hls-policy.js", import.meta.url).href);
 const appSource = readFileSync("public/assets/app.js", "utf8");
 const indexSource = readFileSync("public/index.html", "utf8");
 const swSource = readFileSync("public/sw.js", "utf8");
@@ -202,6 +203,7 @@ describe("HPP app.js 接线与同源播放契约", () => {
     };
     const context: any = {
       window: windowMock,
+      hlsPolicy,
       URL,
       AbortController,
       apiRequest,
@@ -414,7 +416,7 @@ describe("HPP app.js 接线与同源播放契约", () => {
     ]) {
       expect(swSource, asset).toContain(`'${asset}'`);
     }
-    expect(swSource).toContain("SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r15'");
+    expect(swSource).toContain("SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r16'");
   });
 
   it("HPP 播放器恢复续播时间并把进度回调交给 app 片库接线", async () => {

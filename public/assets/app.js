@@ -1,3 +1,4 @@
+import {hlsPolicy} from './hls-policy.js';
 import {loadMerged} from './live-merge.js';
 import {observePlayback,resetPlaybackBaseline} from './playback-baseline.js';
 import {enhancePlayer} from './player.js';
@@ -1471,9 +1472,7 @@ function createHppVodPlayer(root, h) {
         // permission to the strict CSP while preserving the same vendor parser.
         const instance = new HlsCtor({
           enableWorker: false,
-          maxBufferLength: 24,
-          backBufferLength: 30,
-          lowLatencyMode: false,
+          ...hlsPolicy(),
         });
         hls = instance;
         const errorEvent = HlsCtor.Events && HlsCtor.Events.ERROR;
@@ -2030,10 +2029,7 @@ function createPlaybackController(options) {
               timeoutRetry: null, errorRetry: null,
             } },
           } : {}),
-          lowLatencyMode: false,
-          backBufferLength: 90,
-          maxBufferLength: 30,
-          capLevelToPlayerSize: true,
+          ...hlsPolicy({live:true}),
           startLevel: -1,
         });
       } catch {
