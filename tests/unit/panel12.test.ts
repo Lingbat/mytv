@@ -174,8 +174,12 @@ describe("HGhub 0.12 provider selection", () => {
     });
     const cleanup = mountHgHubPanel(root, { h, apiRequest: api, privateSpace: true, onProviders: vi.fn() });
     try {
-      await settle();
       const panel = root.children[0] as Node;
+      panel.fire("toggle");
+      expect(bodies.map(([path]) => path)).toEqual(["/api/hghub/providers"]);
+      await settle();
+      expect(panel.hidden).toBe(false);
+      expect(bodies.some(([path, body]) => path.endsWith("home") && body.provider === "private-a")).toBe(true);
       expect(panel.open).toBe(true);
       const source = findBy(root, node => node.tagName === "SELECT" && node.getAttribute("aria-label") === "点播来源");
       expect(source).toBeDefined();

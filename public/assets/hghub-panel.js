@@ -798,6 +798,9 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     return true;
   };
   const onToggle = () => {
+    // Opening <details> queues a toggle before the provider request may finish.
+    // Starting a source view here would cancel that request and leave the panel hidden.
+    if (panel.hidden || !providerCatalog.has(provider)) return;
     if (!panel.open) {
       openedFromLibrary = false;
       loaded = false; cancel(); clearDetailActions();

@@ -2973,6 +2973,7 @@ describe("0.9.1.3 private independent space UI", () => {
 it("loads private HGhub immediately after unlock and clears its catalog on lock", async () => {
   const base = baseApi();
   const api = vi.fn(async (path: string, init: any) => {
+    if (path === "/api/vod/sources?private=1") return {sources:[]};
     if (path === "/api/hghub/providers") return {providers:[{
       id:"example", name:"独立测试源",
       methods:["home.getSections","catalog.getCategories","media.getDetail","media.resolvePlayback"],
@@ -2997,6 +2998,8 @@ it("loads private HGhub immediately after unlock and clears its catalog on lock"
   await flush();
   expect(api).toHaveBeenCalledWith("/api/hghub/providers",expect.objectContaining({body:{space:"private"}}));
   expect(view.zone.textContent).toContain("独立测试源");
+  expect(findClass(view.zone, "vprivate-source")[0].hidden).toBe(true);
+  expect(view.zone.textContent).not.toContain("暂无可用隐私片源");
   expect(findButton(view.zone, "加载 HGhub 隐私来源")).toBeUndefined();
   await flush(30);
   const privateHubPanel = findClass(view.zone, "hghub-panel")[0];

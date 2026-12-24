@@ -1153,7 +1153,8 @@ export function mountPrivateVod(options = {}) {
     if (panel === 'browse') {
       const gen = rotatePrivateContext();
       if (selectedSource) void loadList(gen);
-      else contentEl.replaceChildren(h('p', {class: 'vnote'}, '请选择隐私片源；隐私收藏与同步设置可在上方单独打开。'));
+      else if (privateSources.length) contentEl.replaceChildren(h('p', {class: 'vnote'}, '请选择隐私片源；隐私收藏与同步设置可在上方单独打开。'));
+      else contentEl.replaceChildren();
       return;
     }
     const gen = rotatePrivateContext();
@@ -2372,7 +2373,9 @@ export function mountPrivateVod(options = {}) {
       const payload = await privateRequest('/api/vod/sources?private=1', {method: 'GET'}, gen);
       if (destroyed || !privateActive || gen !== generation || !sourceSelect) return;
       privateSources = normalizedPrivateSources(payload);
-      const options = [h('option', {value: ''}, privateSources.length ? '请选择隐私片源' : '暂无可用隐私片源')];
+      const legacyControls = zone.querySelector('.vprivate-source');
+      if (legacyControls) legacyControls.hidden = !privateSources.length;
+      const options = privateSources.length ? [h('option', {value: ''}, '请选择隐私片源')] : [];
       for (const row of privateSources) {
         options.push(h('option', {value: row.id}, row.name));
       }
@@ -2383,7 +2386,7 @@ export function mountPrivateVod(options = {}) {
       if (spacePanel === 'favorites' && spaceLoaded) renderFavoritesPanel(gen);
       if (!privateSources.length) {
         if (spacePanel === 'browse') {
-          setMessage('没有可用的隐私片源。请管理员解锁后，为成人或混合分级来源开启隐私专区。');
+          setMessage('');
           contentEl?.replaceChildren();
         }
         return;
