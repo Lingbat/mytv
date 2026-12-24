@@ -139,7 +139,7 @@ function originAddress(value: unknown, error: () => HttpError): string {
 
 function responsePlugin(value: unknown): Record<string, unknown> {
   const plugin = asRecord(value);
-  exactKeys(plugin, ["id", "name", "version", "enabled", "private", "revision", "methods", "mediaHosts", "canRollback"],["segmentHosts","origin","sourceId","grade","digest","repositories","capabilities","pending","candidates"]);
+  exactKeys(plugin, ["id", "name", "version", "enabled", "private", "revision", "methods", "mediaHosts", "canRollback"],["segmentHosts","origin","sourceId","grade","digest","repositories","capabilities","pending","candidates","rotatingParent"]);
   const id = stringValue(plugin.id, 64);
   if (!ID_PATTERN.test(id) || typeof plugin.enabled !== "boolean" || typeof plugin.private !== "boolean" || typeof plugin.canRollback !== "boolean") {
     throw invalidResponse();
@@ -177,6 +177,7 @@ function responsePlugin(value: unknown): Record<string, unknown> {
     ...(plugin.repositories === undefined ? {} : {repositories: responseStringList(plugin.repositories, 64, 512)}),
     ...(plugin.capabilities === undefined ? {} : {capabilities: responseStringList(plugin.capabilities, 64, 128)}),
     ...(plugin.pending === undefined ? {} : {pending: plugin.pending}),
+    ...(plugin.rotatingParent === undefined ? {} : {rotatingParent: responseHostList([plugin.rotatingParent])[0]}),
     ...(plugin.candidates === undefined ? {} : {candidates: responseHostList(plugin.candidates)}),
     canRollback: plugin.canRollback,
   };

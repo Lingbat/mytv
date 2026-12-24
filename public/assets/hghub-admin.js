@@ -220,6 +220,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
         plugin.capabilities.length ? ' · 能力 ' + plugin.capabilities.map(item => capabilityLabels[item] || item).join('、') : '',
         plugin.capabilityGaps.length ? ' · 未识别到 ' + plugin.capabilityGaps.map(item => capabilityLabels[item] || item).join('、') : '',
         plugin.repositories.length ? ' · 仓库 ' + plugin.repositories.join('、') : '', plugin.digest ? ' · SHA-256 ' + plugin.digest : '', plugin.pending ? ' · 首次启用待验证' : '',
+        plugin.rotatingParent ? ' · 已审核动态一级子域 '+plugin.rotatingParent+'，每次仅授权实际播放主机。保存精确权限将关闭动态授权。' : '',
         hosts ? ' · 媒体域名 ' + hosts : ' · 仅浏览（未配置入口域名）', plugin.segmentHosts?.length ? ' · 分片 ' + plugin.segmentHosts.join(', ') : '');
       const actions = h('div', { class: 'hghub-admin-plugin-actions' });
       actions.append(h('button', { type: 'button', 'data-hghub-admin-action': plugin.enabled ? 'disable' : 'enable', 'data-id': plugin.id }, plugin.enabled ? '停用' : '启用'));
@@ -321,7 +322,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     const mediaResult = String(media?.value || '').trim() ? validHosts(media.value) : { ok: true, value: [] };
     const segmentResult = String(segment?.value || '').trim() ? validHosts(segment.value) : { ok: true, value: [] };
     if (!mediaResult.ok || !segmentResult.ok) { setFeedback((!mediaResult.ok ? mediaResult : segmentResult).message, true); return; }
-    if (!confirmAction('确认保存“'+plugin.name+'”的精确域名权限？'+(!mediaResult.value.length ? '清空后只能浏览。' : ''),'permissions')) return;
+    if (!confirmAction((plugin.rotatingParent?'此操作将关闭动态域名授权。':'')+'确认保存“'+plugin.name+'”的精确域名权限？'+(!mediaResult.value.length ? '清空后只能浏览。' : ''),'permissions')) return;
     busy = true;
     try {
       await request('permissions', { id: plugin.id, revision: plugin.revision || '', mediaHosts: mediaResult.value, ...(segmentResult.value.length ? { segmentHosts: segmentResult.value } : {}) });
