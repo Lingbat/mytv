@@ -172,10 +172,11 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     stopPlayer();
     clearCandidatePrompt();
   };
-  const request = async (op, payload = {}, { timeoutMs = 0 } = {}) => {
+  const request = async (op, payload = {}, { timeoutMs = 0, refreshMetadata = false } = {}) => {
     const controller = new AbortController(); controllers.add(controller);
     const body = privateSpace ? { ...payload, space: 'private' } : payload;
-    const init = { method: 'POST', body, signal: controller.signal };
+    const init = { method: 'POST', body, signal: controller.signal,
+      ...(refreshMetadata ? { headers: { 'X-MyTV-Refresh': '1' } } : {}) };
     if (timeoutMs <= 0) {
       try { return await apiRequest('/api/hghub/' + op, init); }
       finally { controllers.delete(controller); }
@@ -514,7 +515,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       setStatus('');
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
-  const showDetail = async (id, existingResult = null, providerId = provider) => {
+  const showDetail = async (id, existingResult = null, providerId = provider, { refreshMetadata = false } = {}) => {
     if (providerCatalog.has(providerId)) {
       detailReturnProvider = provider;
       provider = providerId;
@@ -539,10 +540,11 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     media = null; playlist = null; episode = null;
     playableEpisodes = []; currentEpisodePosition = -1; detailActionContainer = null; detailEpisodeControls = null; playlistViews = new Map();
     try {
-      const result = existingResult || await request('detail', { provider, id }); if (!current(token)) return;
+      const result = existingResult || await request('detail', { provider, id }, { refreshMetadata }); if (!current(token)) return;
       detailLoading = false; media = result; playlist = null; episode = null; detail.replaceChildren(); detail.hidden = false; mountStageContent();
       const header = h('div', { class: 'hghub-detail-header' });
       header.append(pageButton('back-list', '返回列表'));
+      header.append(pageButton('refresh-detail', '刷新详情'));
       const episodeStatus = h('span', { class: 'hghub-episode-status', 'aria-live': 'polite' }, '请选择剧集');
       const previous = pageButton('episode-prev', '上一集', { disabled: true });
       const next = pageButton('episode-next', '下一集', { disabled: true });
@@ -907,6 +909,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       if (target) void play(target.listId, target.episodeId);
     }
     else if (action === 'back-list') returnToList();
+    else if (action === 'refresh-detail' && media?.id) void showDetail(media.id, null, provider, { refreshMetadata: true });
     else if (action === 'expand-dock') player.removeAttribute?.('data-compact');
     else if (action === 'restore-player') undockPlayer({ returnToPlayer: true });
     else if (action === 'cancel-pin') undockPlayer({ returnToPlayer: true, cancelPin: true });
@@ -943,7 +946,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       updatePrivateAggregateChoiceLimits();
     }
   };
-  const loadSourceView = async () => {
+  const loadSourceView = async ({ refreshMetadata = false } = {}) => {
     if (privateSpace) {
       privateAggregateSnapshot = null;
       privateSearchActive = false;
@@ -960,7 +963,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     homeButton.hidden = !supports('home');
     categorySelect.hidden = !supports('categories') || !supports('list');
     searchForm.hidden = !supports('search') && !(privateSpace && privateSearchProviders().length >= 2);
-    if (supports('categories')) void request('categories', { provider: selectedProvider }).then(result => {
+    if (supports('categories')) void request('categories', { provider: selectedProvider }, { refreshMetadata }).then(result => {
       if (!current(token) || provider !== selectedProvider) return;
       for (const item of (Array.isArray(result?.items) ? result.items : []).slice(0, 40)) {
         if (!item || !text(item.id)) continue;
@@ -979,12 +982,12 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     showListingState('正在加载来源内容…', 'loading');
     try {
       browse = { op: 'home', payload: {}, items: [], seen: new Set(), next: null };
-      const homeResult = await request('home', { provider: selectedProvider });
+      const homeResult = await request('home', { provider: selectedProvider }, { refreshMetadata });
       if (!current(token)) return;
       renderHome(homeResult); setStatus('');
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
-  const selectProvider = async providerId => {
+  const selectProvider = async (providerId, { refreshMetadata = false } = {}) => {
     if (disposed || !providerCatalog.has(providerId)) return false;
     openedFromLibrary = false;
     privateAggregateSnapshot = null;
@@ -1000,7 +1003,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       panel.open = true;
       loaded = true;
     }
-    await loadSourceView();
+    await loadSourceView({ refreshMetadata });
     return true;
   };
   const onToggle = () => {
@@ -1093,14 +1096,14 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
         let selection = null;
         const select = providerId => {
           selectionRequested = true;
-          selection = selectProvider(providerId);
+          selection = selectProvider(providerId, { refreshMetadata: refresh });
           return selection;
         };
         try { onProviders(providers.map(({ id, name }) => ({ id, name })), select); }
         catch { /* Host registration must not break independent panel operation. */ }
         if (selectionRequested) await selection;
-        else if (refresh && retainedProvider) await selectProvider(retainedProvider);
-      } else if (panel.open) { loaded = true; await loadSourceView(); }
+        else if (refresh && retainedProvider) await selectProvider(retainedProvider, { refreshMetadata: true });
+      } else if (panel.open) { loaded = true; await loadSourceView({ refreshMetadata: refresh }); }
       if (refresh && current(token)) setStatus('来源已刷新');
     } catch (error) { if (current(token)) { panel.hidden = false; showError(error, 'refresh'); } }
   }

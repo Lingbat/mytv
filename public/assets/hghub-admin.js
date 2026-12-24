@@ -78,6 +78,8 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   let healthBulk = false;
   let autoRefresh = true;
   let autoRefreshTimer;
+  let cacheBusy = false;
+  let cacheRequestSeq = 0;
   const alive = () => !disposed && root.isConnected !== false;
   const controllers = new Set();
 
@@ -113,6 +115,36 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   const statusFilter = h('select', { 'data-hghub-admin-field': 'status-filter' }, h('option', { value: '' }, '全部状态'), h('option', { value: 'enabled' }, '已启用'), h('option', { value: 'disabled' }, '已停用'), h('option', { value: 'pending' }, '待验证'));
   const count = h('span',{class:'hghub-admin-muted'});
   const filters = h('div', { class: 'hghub-admin-filters' }, searchInput, repositoryInput, gradeFilter, statusFilter, count);
+  const cacheEnabled = h('input', { type: 'checkbox', 'data-hghub-admin-field': 'cache-enabled' });
+  const cacheDisk = h('input', { type: 'number', min: '32', max: '2048', step: '1', inputmode: 'numeric', 'data-hghub-admin-field': 'cache-disk' });
+  const cacheMemory = h('input', { type: 'number', min: '1', max: '64', step: '1', inputmode: 'numeric', 'data-hghub-admin-field': 'cache-memory' });
+  const cacheCoverHours = h('input', { type: 'number', min: '1', max: '168', step: '1', inputmode: 'numeric', 'data-hghub-admin-field': 'cache-cover-hours' });
+  const cacheSearchHours = h('input', { type: 'number', min: '1', max: '24', step: '1', inputmode: 'numeric', 'data-hghub-admin-field': 'cache-search-hours' });
+  const cacheHomeHours = h('input', { type: 'number', min: '1', max: '24', step: '1', inputmode: 'numeric', 'data-hghub-admin-field': 'cache-home-hours' });
+  const cacheDetailMinutes = h('input', { type: 'number', min: '5', max: '1440', step: '1', inputmode: 'numeric', 'data-hghub-admin-field': 'cache-detail-minutes' });
+  const cacheRetentionSettings = h('div', { class: 'hghub-admin-cache-retention', hidden: true, 'data-hghub-admin-role': 'cache-retention-settings' },
+    h('label', {}, '搜索缓存（小时）', cacheSearchHours),
+    h('label', {}, '首页缓存（小时）', cacheHomeHours),
+    h('label', {}, '详情缓存（分钟）', cacheDetailMinutes));
+  const cachePlugin = h('select', { 'data-hghub-admin-field': 'cache-plugin' }, h('option', { value: '' }, '选择普通插件'));
+  const cacheStats = h('dl', { class: 'hghub-cache-metrics', 'data-hghub-admin-role': 'cache-stats' });
+  const cacheStatus = h('p', { class: 'hghub-admin-muted', role: 'status', 'data-hghub-admin-role': 'cache-status' }, '统计尚未获取。');
+  const cacheStatsButton = h('button', { type: 'button', 'data-hghub-admin-action': 'cache-stats' }, '获取统计');
+  const cacheClearExpired = h('button', { type: 'button', 'data-hghub-admin-action': 'cache-clear-expired' }, '清理过期缓存');
+  const cacheClearAll = h('button', { type: 'button', 'data-hghub-admin-action': 'cache-clear-all' }, '清理全部缓存');
+  const cacheClearPlugin = h('button', { type: 'button', 'data-hghub-admin-action': 'cache-clear-plugin' }, '清理指定插件');
+  const cacheSave = h('button', { type: 'button', 'data-hghub-admin-action': 'cache-save' }, '保存缓存设置');
+  const cachePanel = h('section', { class: 'hghub-admin-cache', 'data-hghub-admin-role': 'cache-panel' },
+    h('div', {}, h('h3', {}, '普通缓存'), h('p', { class: 'hghub-admin-muted' }, '统计仅含普通插件。命中率按服务启动后直接命中与未命中计算，合并请求单列。清理不会删除收藏。')),
+    cacheStatus, cacheStatsButton, cacheStats,
+    h('div', { class: 'hghub-admin-cache-settings' },
+      h('label', { class: 'hghub-admin-check' }, cacheEnabled, '启用普通缓存'),
+      h('label', {}, '磁盘限额（MB）', cacheDisk),
+      h('label', {}, '内存限额（MB）', cacheMemory),
+      h('label', {}, '封面缓存 TTL（小时）', cacheCoverHours),
+      cacheSave),
+    cacheRetentionSettings,
+    h('div', { class: 'hghub-admin-cache-actions' }, cacheClearExpired, cacheClearAll, cachePlugin, cacheClearPlugin));
   const importBox = h('section', { class: 'hghub-admin-import' },
     h('h3', {}, '导入插件'),
     h('p', { class: 'hghub-admin-muted' }, '可以先留空域名，仅浏览目录。尝试播放后，刷新本页，在「管理播放域名」中核对自动发现的入口。'),
@@ -137,7 +169,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
       onError: error => setFeedback(errorText(error,'订阅读取失败。'),true),
     });
   };
-  panel.append(heading, guide, privateUnlockBox, distribution, feedback, importBox, toolbar, filters, list);
+  panel.append(heading, guide, privateUnlockBox, distribution, feedback, cachePanel, importBox, toolbar, filters, list);
   root.replaceChildren(panel);
 
   const setFeedback = (message, error = false) => { feedback.textContent = message; feedback.dataset.hghubAdminTone = error ? 'error' : 'success'; };
@@ -146,6 +178,8 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     normalButton.disabled = !privateMode; privateButton.disabled = privateMode;
     rating.value = privateMode ? 'adult' : 'normal'; rating.disabled = privateMode;
     importBox.hidden = toolbar.hidden = filters.hidden = list.hidden = privateMode && !privateAuthorized;
+    cachePanel.hidden = privateMode;
+    if (privateMode) clearCacheStatsDisplay();
     autoRefreshLabel.hidden = privateMode;
     privateUnlockBox.hidden = !privateMode || privateAuthorized;
     guide.textContent = privateMode
@@ -192,6 +226,94 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     const confirmFn = canConfirm(root);
     if (!confirmFn) { setFeedback('当前环境无法弹出确认框，操作已取消。', true); return false; }
     return confirmFn(message);
+  };
+  const formatCacheBytes = value => {
+    const bytes = Number(value);
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return '未知';
+    if (bytes < 1024) return bytes + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let amount = bytes; let unit = 'B';
+    for (const next of units) { amount /= 1024; unit = next; if (amount < 1024 || next === 'TB') break; }
+    return amount.toFixed(amount < 10 && !Number.isInteger(amount) ? 1 : 0) + ' ' + unit + '（' + bytes + ' B）';
+  };
+  const clearCacheStatsDisplay = () => {
+    cacheRequestSeq++;
+    cacheStats.replaceChildren();
+    cacheStatus.textContent = '统计尚未获取。';
+    cacheEnabled.checked = false; cacheDisk.value = ''; cacheMemory.value = ''; cacheCoverHours.value = '';
+    cacheRetentionSettings.hidden = true;
+    cacheSearchHours.value = ''; cacheHomeHours.value = ''; cacheDetailMinutes.value = '';
+  };
+  const renderCacheStats = stats => {
+    const rows = [
+      ['缓存开关', stats.enabled ? '已启用' : '已停用'],
+      ['磁盘限额', stats.diskMB + ' MB'], ['内存限额', stats.memoryMB + ' MB'],
+      ['封面缓存 TTL', stats.coverHours + ' 小时'], ['命中', String(stats.hits)],
+      ['元数据命中率', stats.hits + stats.misses ? (100 * stats.hits / (stats.hits + stats.misses)).toFixed(1) + '%' : '暂无请求'],
+      ['未命中', String(stats.misses)], ['条目数', String(stats.entries)],
+      ['磁盘占用', formatCacheBytes(stats.bytes)], ['内存占用', formatCacheBytes(stats.memoryBytes)],
+      ['刷新次数', String(stats.refreshes)], ['合并请求数', String(stats.coalesced)],
+    ];
+    cacheStats.replaceChildren(...rows.flatMap(([label, value]) => [h('dt', {}, label), h('dd', {}, value)]));
+    cacheEnabled.checked = stats.enabled;
+    cacheDisk.value = String(stats.diskMB); cacheMemory.value = String(stats.memoryMB); cacheCoverHours.value = String(stats.coverHours);
+    const retentionValues = [stats.searchHours, stats.homeHours, stats.detailMinutes];
+    const hasRetentionSettings = Number.isInteger(retentionValues[0]) && retentionValues[0] >= 1 && retentionValues[0] <= 24
+      && Number.isInteger(retentionValues[1]) && retentionValues[1] >= 1 && retentionValues[1] <= 24
+      && Number.isInteger(retentionValues[2]) && retentionValues[2] >= 5 && retentionValues[2] <= 1440;
+    cacheRetentionSettings.hidden = !hasRetentionSettings;
+    cacheSearchHours.value = hasRetentionSettings ? String(stats.searchHours) : '';
+    cacheHomeHours.value = hasRetentionSettings ? String(stats.homeHours) : '';
+    cacheDetailMinutes.value = hasRetentionSettings ? String(stats.detailMinutes) : '';
+  };
+  const refreshCachePluginOptions = () => {
+    const selected = cachePlugin.value;
+    cachePlugin.replaceChildren(h('option', { value: '' }, '选择普通插件'), ...plugins
+      .filter(plugin => plugin.grade === 'normal' && !plugin.private)
+      .map(plugin => h('option', { value: plugin.id }, (plugin.name || plugin.id) + '（' + plugin.id + '）')));
+    if (plugins.some(plugin => plugin.id === selected && plugin.grade === 'normal' && !plugin.private)) cachePlugin.value = selected;
+  };
+  const runCacheAction = async (action, body = {}, { confirmMessage = '', successMessage = '缓存操作完成。' } = {}) => {
+    if (privateMode || cacheBusy) return;
+    if (confirmMessage && !confirmAction(confirmMessage, action)) return;
+    const seq = ++cacheRequestSeq;
+    cacheBusy = true;
+    for (const button of [cacheStatsButton, cacheClearExpired, cacheClearAll, cacheClearPlugin, cacheSave]) button.disabled = true;
+    try {
+      const stats = await request(action, body);
+      if (!alive() || privateMode || seq !== cacheRequestSeq) return;
+      renderCacheStats(stats);
+      cacheStatus.textContent = successMessage;
+    } catch (error) {
+      if (alive() && !privateMode && seq === cacheRequestSeq) cacheStatus.textContent = errorText(error, '缓存操作失败。');
+    } finally {
+      cacheBusy = false;
+      if (alive()) for (const button of [cacheStatsButton, cacheClearExpired, cacheClearAll, cacheClearPlugin, cacheSave]) button.disabled = false;
+    }
+  };
+  const saveCacheConfig = () => {
+    const diskMB = Number(cacheDisk.value); const memoryMB = Number(cacheMemory.value); const coverHours = Number(cacheCoverHours.value);
+    if (!Number.isInteger(diskMB) || diskMB < 32 || diskMB > 2048
+        || !Number.isInteger(memoryMB) || memoryMB < 1 || memoryMB > 64
+        || !Number.isInteger(coverHours) || coverHours < 1 || coverHours > 168) {
+      cacheStatus.textContent = '请填写有效限额。磁盘 32–2048 MB，内存 1–64 MB，封面 TTL 1–168 小时。';
+      return;
+    }
+    const body = { enabled: Boolean(cacheEnabled.checked), diskMB, memoryMB, coverHours };
+    if (!cacheRetentionSettings.hidden) {
+      const searchHours = Number(cacheSearchHours.value); const homeHours = Number(cacheHomeHours.value); const detailMinutes = Number(cacheDetailMinutes.value);
+      if (!Number.isInteger(searchHours) || searchHours < 1 || searchHours > 24
+          || !Number.isInteger(homeHours) || homeHours < 1 || homeHours > 24
+          || !Number.isInteger(detailMinutes) || detailMinutes < 5 || detailMinutes > 1440) {
+        cacheStatus.textContent = '请填写有效缓存时长。搜索和首页为 1–24 小时，详情为 5–1440 分钟。';
+        return;
+      }
+      Object.assign(body, { searchHours, homeHours, detailMinutes });
+    }
+    void runCacheAction('cacheConfig', body, {
+      confirmMessage: '确认保存普通缓存开关、限额和封面 TTL' + (cacheRetentionSettings.hidden ? '？' : '及搜索、首页、详情缓存时长？'),
+      successMessage: '缓存设置已保存。',
+    });
   };
   const renderPreview = () => {
     if (!preview) { clearPreview(); return; }
@@ -421,6 +543,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
         if (nextRevisions.get(id) !== revision) selectedCandidates.delete(key);
       }
       plugins = nextPlugins;
+      refreshCachePluginOptions();
       for (const [id, r] of health) if (!plugins.some(p => p.id === id && p.revision === r.revision)) health.delete(id);
       if (force || !editingPermissions() || pluginStateChanged) renderList({ force: force || pluginStateChanged });
       if (!auto) resetDistribution();
@@ -556,6 +679,15 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     else if (name === 'health') void requestHealth(plugins.find(plugin => plugin.id === button.getAttribute('data-id')));
     else if (name === 'health-all') void runHealthChecks();
     else if (name === 'health-stop') stopHealthChecks();
+    else if (name === 'cache-stats') void runCacheAction('cacheStats');
+    else if (name === 'cache-clear-expired') void runCacheAction('cacheClear', { expired: true }, { confirmMessage: '确认清理所有过期的普通缓存条目？', successMessage: '过期缓存已清理。' });
+    else if (name === 'cache-clear-all') void runCacheAction('cacheClear', {}, { confirmMessage: '确认清理全部普通缓存？', successMessage: '普通缓存已全部清理。' });
+    else if (name === 'cache-clear-plugin') {
+      const id = cachePlugin.value;
+      if (!id || !plugins.some(plugin => plugin.id === id && plugin.grade === 'normal' && !plugin.private)) cacheStatus.textContent = '请先选择一个普通插件。';
+      else void runCacheAction('cacheClear', { id }, { confirmMessage: '确认清理插件“' + id + '”的普通缓存？', successMessage: '指定插件缓存已清理。' });
+    }
+    else if (name === 'cache-save') saveCacheConfig();
     else if (name === 'manage') {
       const detail = findDescendant(list, node => node?.getAttribute?.('data-hghub-admin-detail-id') === button.getAttribute('data-id'));
       if (detail) {

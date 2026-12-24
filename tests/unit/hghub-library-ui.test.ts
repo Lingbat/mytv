@@ -36,9 +36,10 @@ describe("HGhub 插件目录管理扩展", () => {
     const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
     expect(root.textContent).toContain("来源 ID：real-a.source"); expect(root.textContent).toContain("重复 ID 来源：old-a"); expect(root.textContent).toContain("首次启用验证：待验证"); expect(root.textContent).toContain("摘要：" + "a".repeat(64));
     field(root, "search").value = "beta"; (root.children[0] as Node).fire("input", field(root, "search"));
-    expect(root.textContent).toContain("Beta"); expect(root.textContent).not.toContain("Alpha");
+    const pluginList = () => all(root, node => node.getAttribute("data-hghub-admin-role") === "list")[0].textContent;
+    expect(pluginList()).toContain("Beta"); expect(pluginList()).not.toContain("Alpha");
     field(root, "search").value = ""; field(root, "repository").value = "repo-a"; (root.children[0] as Node).fire("input", field(root, "repository"));
-    expect(root.textContent).toContain("Alpha"); expect(root.textContent).not.toContain("Beta");
+    expect(pluginList()).toContain("Alpha"); expect(pluginList()).not.toContain("Beta");
     cleanup();
   });
 

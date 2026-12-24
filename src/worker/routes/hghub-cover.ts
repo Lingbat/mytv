@@ -5,6 +5,13 @@ import { requirePrivateGrant } from "../lib/privacy";
 import { derivePrivacyGrantBinding } from "../lib/privacy-binding";
 import { assertSafeUrl } from "../lib/safe-fetch";
 import { fetchPrivateImage } from "../lib/private-image";
+import {
+  hghubCoverCacheRequest,
+  hghubCoverCacheTtlSeconds,
+  isHghubCoverCacheKey,
+  matchHghubCover,
+  storeHghubCover,
+} from "../lib/hghub-cover-cache";
 
 const PATH = "/api/hghub/cover";
 const BRIDGE_URL = "https://hghub.internal/v1/cover";
@@ -93,6 +100,15 @@ function imageResponse(response: Response): Response {
   });
 }
 
+function coverCache(): Cache | undefined {
+  try {
+    if (typeof caches === "undefined") return undefined;
+    return (caches as unknown as { default?: Cache }).default;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function hghubCoverRoutes(request: Request, env: Env, path: string): Promise<Response | null> {
   if (path !== PATH) return null;
   requireMethod(request, ["GET"]);
@@ -125,9 +141,26 @@ export async function hghubCoverRoutes(request: Request, env: Env, path: string)
   }
 
   const result = asRecord(await readBoundedJson(upstream));
-  if (Object.keys(result).length !== 1 || typeof result.url !== "string") throw invalidResponse();
+  if (
+    typeof result.url !== "string" ||
+    Object.keys(result).some((key) => key !== "url" && key !== "cacheKey" && key !== "coverHours")
+  ) throw invalidResponse();
   const url = await coverUrl(result.url);
+  const ttlSeconds = hghubCoverCacheTtlSeconds(result.coverHours);
+  const cacheKey = !privateSpace && ttlSeconds !== null && isHghubCoverCacheKey(result.cacheKey)
+    ? result.cacheKey
+    : undefined;
+  const cache = cacheKey ? coverCache() : undefined;
+  const keyRequest = cacheKey
+    ? await hghubCoverCacheRequest(request, auth.user.id, cacheKey)
+    : null;
+  if (keyRequest) {
+    const cached = await matchHghubCover(cache, keyRequest);
+    if (cached?.status === 200 && cached.body) return imageResponse(cached);
+  }
+
   const image = await fetchPrivateImage({ url });
   if (grant !== undefined) await requirePrivateGrant(env, auth, grant);
+  if (keyRequest && ttlSeconds !== null) await storeHghubCover(cache, keyRequest, image.clone(), ttlSeconds);
   return imageResponse(image);
 }

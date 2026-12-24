@@ -1,5 +1,7 @@
 # MyTV 从 0.7.0 到 1.0.0
 
+[0.13.4 影视资料与封面缓存](0.13.4-cache.md)
+
 [0.12.4 点播体验统一与旧接口清理](0.12.4-local.md)
 
 [0.11.0 本地验收](hghub-0.11-acceptance.md) · [HGhub 0.11 开发路线](hghub-0.11-roadmap.md) · [原版与 ECS 源码对照](hghub-0.11-source-review.md)

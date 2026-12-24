@@ -470,6 +470,13 @@ async function apiRequest(path, options = {}) {
       !PUBLIC_AUTH_PATHS.has(path) && authState.csrfToken) {
     headers['X-CSRF-Token'] = authState.csrfToken;
   }
+  if (method === 'POST' && /^\/api\/hghub\/(?:home|categories|detail)$/.test(path)) {
+    try {
+      if (new Headers(options.headers || {}).get('X-MyTV-Refresh') === '1') {
+        headers['X-MyTV-Refresh'] = '1';
+      }
+    } catch { /* Ignore caller headers that cannot be parsed. */ }
+  }
 
   let response;
   try {

@@ -17,6 +17,8 @@ const METHOD_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const HOST_PATTERN = /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
 const CANDIDATE_TICKET_PATTERN = /^[A-Za-z0-9_-]{32}$/;
 const GRADE_VALUES = new Set(["normal", "missing", "adult"]);
+const CACHE_STATS_KEYS = ["enabled", "diskMB", "memoryMB", "coverHours", "hits", "misses", "entries", "bytes", "memoryBytes", "refreshes", "coalesced"] as const;
+const CACHE_RETENTION_KEYS = ["searchHours", "homeHours", "detailMinutes"] as const;
 
 type Body = Record<string, unknown>;
 
@@ -129,6 +131,27 @@ function responseStringList(value: unknown, maxItems: number, maxLength: number)
   return out;
 }
 
+function cacheStatsResponse(value: unknown): Record<string, unknown> {
+  const stats = asRecord(value);
+  exactKeys(stats, CACHE_STATS_KEYS, CACHE_RETENTION_KEYS);
+  if (typeof stats.enabled !== "boolean"
+      || !Number.isInteger(stats.diskMB) || Number(stats.diskMB) < 32 || Number(stats.diskMB) > 2048
+      || !Number.isInteger(stats.memoryMB) || Number(stats.memoryMB) < 1 || Number(stats.memoryMB) > 64
+      || !Number.isInteger(stats.coverHours) || Number(stats.coverHours) < 1 || Number(stats.coverHours) > 168) {
+    throw invalidResponse();
+  }
+  for (const key of ["hits", "misses", "entries", "bytes", "memoryBytes", "refreshes", "coalesced"] as const) {
+    if (!Number.isSafeInteger(stats[key]) || Number(stats[key]) < 0) throw invalidResponse();
+  }
+  for (const [key, minimum, maximum] of [["searchHours", 1, 24], ["homeHours", 1, 24], ["detailMinutes", 5, 1440]] as const) {
+    if (Object.hasOwn(stats, key) && (!Number.isInteger(stats[key]) || Number(stats[key]) < minimum || Number(stats[key]) > maximum)) throw invalidResponse();
+  }
+  return {
+    ...Object.fromEntries(CACHE_STATS_KEYS.map((key) => [key, stats[key]])),
+    ...Object.fromEntries(CACHE_RETENTION_KEYS.filter((key) => Object.hasOwn(stats, key)).map((key) => [key, stats[key]])),
+  };
+}
+
 function originAddress(value: unknown, error: () => HttpError): string {
   if (typeof value !== "string" || value.length > 2048 || /[?#\\\s]/.test(value)) throw error();
   try {
@@ -187,6 +210,7 @@ function responsePlugin(value: unknown): Record<string, unknown> {
 
 function filterResponse(action: string, value: unknown, privateSpace: boolean, expectedKind?: string): Record<string, unknown> {
   const obj = asRecord(value);
+  if (["cacheStats", "cacheClear", "cacheConfig"].includes(action)) return cacheStatsResponse(obj);
   if (action === "list") {
     exactKeys(obj, ["plugins"]);
     const plugins = boundedArray(obj.plugins, 256).map((plugin) => {
@@ -222,8 +246,33 @@ function filterResponse(action: string, value: unknown, privateSpace: boolean, e
 }
 
 function validateRequest(action: unknown, value: unknown): { action: string; body: Body; privateSpace: boolean } {
-  if (typeof action !== "string" || !["list", "preview", "install", "permissions", "enable", "disable", "remove", "rollback", "approveCandidate"].includes(action)) throw invalidRequest();
+  if (typeof action !== "string" || !["list", "preview", "install", "permissions", "enable", "disable", "remove", "rollback", "approveCandidate", "cacheStats", "cacheClear", "cacheConfig"].includes(action)) throw invalidRequest();
   const body = asRecord(value);
+  if (action === "cacheStats") {
+    requestExactKeys(body, ["action"]);
+    return { action, body, privateSpace: false };
+  }
+  if (action === "cacheClear") {
+    requestExactKeys(body, ["action"], ["id", "expired"]);
+    if (Object.hasOwn(body, "id") && Object.hasOwn(body, "expired")) throw invalidRequest();
+    if (Object.hasOwn(body, "id")) {
+      const id = requestString(body.id, 64);
+      if (!ID_PATTERN.test(id)) throw invalidRequest();
+    }
+    if (Object.hasOwn(body, "expired") && body.expired !== true) throw invalidRequest();
+    return { action, body, privateSpace: false };
+  }
+  if (action === "cacheConfig") {
+    requestExactKeys(body, ["action", "enabled", "diskMB", "memoryMB", "coverHours"], CACHE_RETENTION_KEYS);
+    if (typeof body.enabled !== "boolean"
+        || !Number.isInteger(body.diskMB) || Number(body.diskMB) < 32 || Number(body.diskMB) > 2048
+        || !Number.isInteger(body.memoryMB) || Number(body.memoryMB) < 1 || Number(body.memoryMB) > 64
+        || !Number.isInteger(body.coverHours) || Number(body.coverHours) < 1 || Number(body.coverHours) > 168) throw invalidRequest();
+    for (const [key, minimum, maximum] of [["searchHours", 1, 24], ["homeHours", 1, 24], ["detailMinutes", 5, 1440]] as const) {
+      if (Object.hasOwn(body, key) && (!Number.isInteger(body[key]) || Number(body[key]) < minimum || Number(body[key]) > maximum)) throw invalidRequest();
+    }
+    return { action, body, privateSpace: false };
+  }
   const privateSpace = body.space === "private";
   if (body.space !== undefined && body.space !== "private") throw invalidRequest();
   const optional = privateSpace ? ["space"] : [];
@@ -347,7 +396,8 @@ export async function hghubAdminRoutes(request: Request, env: Env, path: string)
   }
   const formatted = filterResponse(action, await readBoundedJson(upstream), privateSpace, action === "approveCandidate" ? String(body.kind) : undefined);
   if (grant !== undefined) await requirePrivateGrant(env, auth, grant);
-  const targetId = privateSpace || action === "list" || action === "preview" || action === "approveCandidate" ? null : String(body.id);
+  const targetId = privateSpace || action === "list" || action === "preview" || action === "approveCandidate"
+    || typeof body.id !== "string" ? null : String(body.id);
   await writeAudit(env, auth.user.id, `hghub.${action}`, "hghub_plugin", targetId, {
     space: privateSpace ? "private" : "normal",
   });

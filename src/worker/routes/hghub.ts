@@ -343,6 +343,9 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
     let destination: URL;
     if (bridge) {
       headers.set("x-mytv-catalog","2");
+      if (["home", "categories", "detail"].includes(op) && request.headers.get("x-mytv-refresh") === "1") {
+        headers.set("x-mytv-refresh", "1");
+      }
       if (op === "observe" || (op === "resolve" && auth.user.role === "admin")) {
         headers.set("x-mytv-admin", "1");
         headers.set("x-mytv-observe", "1");
