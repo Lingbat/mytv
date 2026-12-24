@@ -22,7 +22,10 @@ UPSTREAM_ORIGIN = "https://upstream-fixture.example.com"
 HTML = """<!doctype html>
 <meta charset="utf-8">
 <title>HGhub managed player fixture</title>
-<main id="root"></main>
+<link rel="stylesheet" href="/assets/hghub-panel.css">
+<section class="hghub-stage" id="stage"></section>
+<button id="choose" disabled>选择测试来源</button>
+<main id="root"></main><div style="height:250vh"></div>
 <script type="module" src="/test-harness.js"></script>
 """
 
@@ -71,7 +74,15 @@ const apiRequest = async (path, options = {}) => {
 };
 window.__hghubFixture = {
   calls, frameLoads,
-  dispose: mountHgHubPanel(document.querySelector('#root'), { h, apiRequest })
+  dispose: mountHgHubPanel(document.querySelector('#root'), {
+    h, apiRequest, stageRoot: document.querySelector('#stage'),
+    registerBack(fn) { window.fixtureBack = fn; },
+    onProviders(items, select) {
+      const button = document.querySelector('#choose');
+      button.disabled = false;
+      button.onclick = () => select(items[0].id);
+    }
+  })
 };
 """
 
@@ -107,7 +118,10 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/":
             body, content_type = HTML.encode(), "text/html; charset=utf-8"
-            headers = {"content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self'; frame-src 'self'; child-src 'self'"}
+            headers = {"content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self'; frame-src 'self'; child-src 'self'"}
+        elif path == "/assets/hghub-panel.css":
+            body, content_type = PANEL.with_suffix(".css").read_bytes(), "text/css"
+            headers = {}
         elif path == "/assets/hghub-panel.js":
             body, content_type = PANEL.read_bytes(), "text/javascript; charset=utf-8"
             headers = {}
@@ -204,9 +218,10 @@ console.log(JSON.stringify({html:await r.text(),policy:r.headers.get('content-se
 
                 page.route("**/*", route_request)
                 page.goto(origin + "/")
-                page.locator(".hghub-summary").click()
-                page.get_by_role("button", name="托管播放器测试片", exact=True).wait_for()
-                page.get_by_role("button", name="托管播放器测试片", exact=True).click()
+                page.locator("#choose").click()
+                assert page.locator("#root select:visible").count() == 0 or page.locator("#root select[aria-label='点播来源']:visible").count() == 0
+                page.get_by_role("button", name="托管播放器测试片").wait_for()
+                page.get_by_role("button", name="托管播放器测试片").click()
                 page.get_by_role("heading", name="托管播放器测试片").wait_for()
                 episodes = page.locator('[data-hghub-action="episode"]')
                 assert episodes.count() == 2
@@ -233,7 +248,25 @@ console.log(JSON.stringify({html:await r.text(),policy:r.headers.get('content-se
                 first_time = video.evaluate("v => v.currentTime")
                 evidence["events"].append({"event": "first_frame_and_30_seconds", "start": first_start, "end": first_time})
 
+                assert page.locator("#stage iframe").count() == 1
                 first_frame = iframe.element_handle()
+                assert page.locator("#stage").evaluate("s => getComputedStyle(s).display === 'grid'")
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                dock = page.locator('.hghub-player[data-docked="true"]')
+                dock.wait_for(timeout=5000)
+                assert dock.evaluate("p => getComputedStyle(p).position === 'fixed'")
+                dock.locator('[data-hghub-action="restore-player"]').click()
+                wait_until(page, "() => Math.abs(document.querySelector('.hghub-player-anchor').getBoundingClientRect().top) < 2")
+                page.set_viewport_size({"width": 390, "height": 800})
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                bar = page.locator('.hghub-player[data-docked="true"][data-compact="true"]')
+                bar.wait_for(timeout=5000)
+                assert bar.bounding_box()["height"] <= 64, bar.bounding_box()
+                bar.locator('[data-hghub-action="expand-dock"]').click()
+                page.locator('[data-hghub-action="restore-player"]').click(timeout=4000)
+                assert first_frame.evaluate("frame => frame === document.querySelector('#stage iframe')")
+                page.set_viewport_size({"width": 1280, "height": 800})
+                evidence["events"].append({"event": "compact_restore_same_frame"})
                 page.evaluate("window.previousVideo=document.querySelector('iframe').contentDocument.querySelector('video')")
                 episodes.nth(1).click()
                 wait_until(page, "() => document.querySelectorAll('.hghub-player iframe').length === 1", 10000)
@@ -247,6 +280,10 @@ console.log(JSON.stringify({html:await r.text(),policy:r.headers.get('content-se
 
                 second_frame = page.locator(".hghub-player iframe").element_handle()
                 page.evaluate("window.previousVideo=document.querySelector('iframe').contentDocument.querySelector('video')")
+                assert page.evaluate("window.fixtureBack()")
+                assert page.locator("#stage iframe").count() == 0
+                assert page.evaluate("window.fixtureBack()")
+                assert not page.evaluate("window.fixtureBack()")
                 page.evaluate("window.__hghubFixture.dispose()")
                 wait_until(page, "() => document.querySelector('#root').children.length === 0")
                 assert second_frame.evaluate("frame => !frame.isConnected")

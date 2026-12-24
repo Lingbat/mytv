@@ -25,23 +25,79 @@ async function settle() { for (let i = 0; i < 10; i++) await Promise.resolve(); 
 afterEach(() => vi.restoreAllMocks());
 
 describe("HGhub 健康检测管理", () => {
-  it("对单个已启用来源发送 Bridge 健康协议，并过滤完整 URL 候选", async () => {
-    const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } };
+  it("把线路解析标为未实播，并逐项确认入口与分片候选后再保存", async () => {
+    const confirm = vi.fn((_message: string) => true);
+    const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm } };
     const calls: any[] = [];
     const api = vi.fn(async (path: string, options: any) => {
       calls.push([path, options]);
-      if (options.body.action === "list") return { plugins: [{ id: "p", revision: "r1", name: "P", enabled: true, grade: "normal" }] };
-      return { stage: "ready", code: "ok", elapsedMs: 321, items: 4, playlists: 2, steps: [{ stage: "home", ms: 30 }], candidates: ["media.example.com", "https://private.example/secret", "cdn.example.com/path"] };
+      if (options.body.action === "list") return { plugins: [{
+        id: "p", revision: "r1", name: "P", enabled: true, grade: "normal",
+        mediaHosts: ["old-entry.example.com"], segmentHosts: [],
+        candidates: ["media.example.com", "other.example.com"], segmentCandidates: ["cdn.example.com"],
+      }] };
+      if (path === "/api/admin/hghub/health") return {
+        stage: "ready", code: "ok", elapsedMs: 321, items: 4, playlists: 2,
+        steps: [{ stage: "home", ms: 30 }, { stage: "resolve", ms: 210 }], candidates: ["health.example.com"],
+      };
+      return { ok: true };
     });
     const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
-    (root.children[0] as Node).fire("click", action(root, "health")[0]); await settle();
+    const panel = root.children[0] as Node;
+    expect(all(root, node => node.getAttribute("class") === "hghub-admin-plugin-card")).toHaveLength(1);
+    panel.fire("click", action(root, "health")[0]); await settle();
     const health = calls.find(call => call[0] === "/api/admin/hghub/health");
     expect(health?.[1]).toMatchObject({ method: "POST", body: { id: "p", revision: "r1" } });
     expect(health?.[1].headers).toBeUndefined();
-    expect(root.textContent).toContain("已解析，未验证播放");
-    (root.children[0] as Node).fire("click", action(root, "adopt-candidates")[0]);
+    expect(root.textContent).toContain("线路解析完成 · 未实播");
+    expect(root.textContent).not.toMatch(/播放成功|已播放|播放通过/);
+
+    panel.fire("click", action(root, "manage")[0]);
+    const entryChecks = all(root, node => node.getAttribute("data-hghub-candidate-kind") === "entry");
+    const segmentChecks = all(root, node => node.getAttribute("data-hghub-candidate-kind") === "segment");
+    expect(entryChecks.map(node => node.getAttribute("data-hghub-candidate-host"))).toEqual([
+      "media.example.com", "other.example.com", "health.example.com",
+    ]);
+    expect(segmentChecks.map(node => node.getAttribute("data-hghub-candidate-host"))).toEqual(["cdn.example.com"]);
+    entryChecks[0].checked = true;
+    segmentChecks[0].checked = true;
+    panel.fire("change", entryChecks[0]);
+    panel.fire("change", segmentChecks[0]);
+    panel.fire("click", action(root, "merge-candidates")[0]);
     const media = all(root, node => node.getAttribute("data-hghub-permissions-field") === "media")[0];
-    expect(media.value).toBe("media.example.com");
+    const segment = all(root, node => node.getAttribute("data-hghub-permissions-field") === "segment")[0];
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toContain("1 个入口、1 个分片");
+    expect(confirm.mock.calls[0][0]).toContain("不会保存或授权");
+    expect(media.value).toBe("old-entry.example.com\nmedia.example.com");
+    expect(segment.value).toBe("cdn.example.com");
+
+    panel.fire("click", action(root, "permissions")[0]); await settle();
+    const permissionCall = calls.find(call => call[1].body.action === "permissions");
+    expect(permissionCall?.[1].body).toEqual({
+      action: "permissions", id: "p", revision: "r1",
+      mediaHosts: ["old-entry.example.com", "media.example.com"], segmentHosts: ["cdn.example.com"],
+    });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    cleanup();
+  });
+
+  it("labels directory checks separately from line resolution and never claims playback", async () => {
+    const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } };
+    const api = vi.fn(async (_path: string, options: any) => options.body.action === "list"
+      ? { plugins: [
+        { id: "dir", revision: "r1", name: "Directory", enabled: true, grade: "normal" },
+        { id: "parse", revision: "r1", name: "Parse", enabled: true, grade: "normal" },
+      ] }
+      : options.body.id === "dir"
+        ? { stage: "detail", code: "ok", elapsedMs: 20, items: 3, playlists: 1, steps: [{ stage: "detail", ms: 20 }], candidates: [] }
+        : { stage: "resolve", code: "ok", elapsedMs: 30, items: 1, playlists: 1, steps: [{ stage: "resolve", ms: 30 }], candidates: [] });
+    const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
+    const panel = root.children[0] as Node;
+    panel.fire("click", action(root, "health-all")[0]); await settle();
+    expect(root.textContent).toContain("目录检测完成 · 未实播");
+    expect(root.textContent).toContain("线路解析完成 · 未实播");
+    expect(root.textContent).not.toMatch(/播放成功|已播放|播放通过/);
     cleanup();
   });
 
@@ -57,7 +113,7 @@ describe("HGhub 健康检测管理", () => {
   });
 });
 
-it("syncs candidates only while the ordinary table is visible and idle", async () => {
+it("syncs candidates only while the ordinary plugin list is visible and idle", async () => {
   vi.useFakeTimers();
   const root = new Node("div");
   const doc = {defaultView:{},visibilityState:"visible"};
@@ -73,5 +129,69 @@ it("syncs candidates only while the ordinary table is visible and idle", async (
     (root.children[0] as Node).fire("click",action(root,"manage")[0]);
     await vi.advanceTimersByTimeAsync(60000); expect(api).toHaveBeenCalledTimes(2);
     expect(action(root,"disable")).toHaveLength(1); expect(action(root,"remove")).toHaveLength(1);
+  } finally {cleanup(); vi.useRealTimers();}
+});
+
+it("preserves a same-revision draft but clears draft and candidate checks after revision changes", async () => {
+  vi.useFakeTimers();
+  const root = new Node("div");
+  const doc = {defaultView:{},visibilityState:"visible"};
+  (root as any).ownerDocument = doc;
+  let listCalls = 0;
+  let releasePoll!: (value: unknown) => void;
+  let releaseRevisionPoll!: (value: unknown) => void;
+  const pollResponse = new Promise(resolve => { releasePoll = resolve; });
+  const revisionPollResponse = new Promise(resolve => { releaseRevisionPoll = resolve; });
+  const plugin = (revision: string, mediaHosts: string[], candidates: string[]) => ({
+    id: "p", name: "Test", grade: "normal", enabled: true, revision,
+    mediaHosts, segmentHosts: [], candidates,
+  });
+  const api = vi.fn(async (_path: string, options: any) => {
+    if (options.body.action !== "list") return { ok: true };
+    listCalls++;
+    if (listCalls === 1) return { plugins: [plugin("r1", ["old.example.org"], ["old-candidate.example.org"])] };
+    if (listCalls === 2) return pollResponse;
+    if (listCalls === 3) return revisionPollResponse;
+    return { plugins: [plugin("r2", ["fresh.example.org"], ["fresh-candidate.example.org"])] };
+  });
+  const cleanup = mountHgHubAdmin(root, { h, apiRequest: api });
+  try {
+    await settle();
+    await vi.advanceTimersByTimeAsync(60000);
+    await settle();
+    expect(listCalls).toBe(2);
+
+    const panel = root.children[0] as Node;
+    panel.fire("click", action(root, "manage")[0]);
+    const media = all(root, node => node.getAttribute("data-hghub-permissions-field") === "media")[0];
+    const oldCandidate = all(root, node => node.getAttribute("data-hghub-candidate-kind") === "entry")[0];
+    oldCandidate.checked = true;
+    panel.fire("change", oldCandidate);
+    media.value = "manual.example.org";
+    panel.fire("input", media);
+
+    releasePoll({ plugins: [plugin("r1", ["poll.example.org"], ["poll-candidate.example.org"])] });
+    await settle();
+    expect(media.value).toBe("manual.example.org");
+    expect(oldCandidate.checked).toBe(true);
+
+    panel.fire("click", action(root, "manage")[0]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(60000);
+    await settle();
+    expect(listCalls).toBe(3);
+    panel.fire("click", action(root, "manage")[0]);
+    const revisionMedia = all(root, node => node.getAttribute("data-hghub-permissions-field") === "media")[0];
+    expect(revisionMedia.value).toBe("manual.example.org");
+
+    releaseRevisionPoll({ plugins: [plugin("r2", ["fresh.example.org"], ["fresh-candidate.example.org"])] });
+    await settle();
+    panel.fire("click", action(root, "manage")[0]);
+    const refreshedMedia = all(root, node => node.getAttribute("data-hghub-permissions-field") === "media")[0];
+    expect(refreshedMedia.value).toBe("fresh.example.org");
+    expect(all(root, node => node.getAttribute("data-hghub-candidate-host") === "old-candidate.example.org")).toHaveLength(0);
+    const freshCandidate = all(root, node => node.getAttribute("data-hghub-candidate-kind") === "entry")[0];
+    expect(freshCandidate.getAttribute("data-hghub-candidate-host")).toBe("fresh-candidate.example.org");
+    expect(freshCandidate.checked).toBe(false);
   } finally {cleanup(); vi.useRealTimers();}
 });

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -26,6 +27,36 @@ async function settle() { for (let i = 0; i < 6; i++) await Promise.resolve(); }
 afterEach(() => vi.restoreAllMocks());
 
 describe("HGhub 管理页", () => {
+  it("uses one combined plugin card and expands technical details on demand", async () => {
+    const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } };
+    const api = vi.fn(async (_path: string, options: any) => options.body.action === "list" ? {
+      plugins: [
+        { id: "p", name: "Plugin", version: "2.0", enabled: true, grade: "normal", revision: "r1", methods: ["catalog.list", "search.search"], capabilities: [], repositories: ["https://repo.example/index.json"], mediaHosts: ["media.example.com"], segmentHosts: ["chunk.example.com"], duplicateIdSources: ["repo-two"], digest: "a".repeat(64), canRollback: true },
+        { id: "q", name: "Other", version: "1.0", enabled: false, grade: "normal", revision: "r2", methods: [], mediaHosts: [], canRollback: false },
+      ],
+    } : { ok: true });
+    const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
+
+    expect(all(root, node => node.getAttribute("class") === "hghub-admin-plugin-card")).toHaveLength(2);
+    expect(all(root, node => node.tagName === "TABLE")).toHaveLength(0);
+    const panel = root.children[0] as Node;
+    const manage = action(root, "manage").find(node => node.getAttribute("data-id") === "p")!;
+    panel.fire("click", manage);
+    const details = all(root, node => node.getAttribute("data-hghub-admin-detail-id") === "p")[0];
+    expect(details.hidden).toBe(false);
+    expect(details.textContent).toContain("仓库：https://repo.example/index.json");
+    expect(details.textContent).toContain("重复 ID 来源：repo-two");
+    expect(details.textContent).toContain("摘要：" + "a".repeat(64));
+    cleanup();
+  });
+
+  it("uses stacked plugin cards on narrow screens without a wide table", () => {
+    const styles = readFileSync("public/assets/hghub-admin.css", "utf8");
+    expect(styles).toContain(".hghub-admin-plugin-card");
+    expect(styles).toMatch(/@media \(max-width:\s*700px\)[\s\S]*\.hghub-admin-plugin-row\{grid-template-columns:minmax\(0,1fr\)/);
+    expect(styles).not.toContain(".hghub-admin-table");
+  });
+
   it("统一使用 POST JSON，支持预览、人工审核安装和精确媒体域名", async () => {
     const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } }; const calls: any[] = [];
     const api = vi.fn(async (path: string, options: any) => { calls.push([path, options]); if (options.body.action === "list") return { plugins: [] }; if (options.body.action === "preview") return { id: "demo", name: "Demo", version: "1.0.0", mature: false, sha256: "sha" }; return { ok: true }; });

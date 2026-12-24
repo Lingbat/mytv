@@ -6,7 +6,6 @@ import { hghubHealthRoutes } from "./routes/hghub-health";
 import { hghubRoutes } from "./routes/hghub";
 import { hppRoutes } from "./routes/hpp";
 import { vodAdminRoutes } from "./routes/vod-admin";
-import { vodDiagnostics } from "./routes/vod-diagnostics";
 import {epgRoutes} from "./routes/epg";
 import {remoteRoutes} from "./routes/remote";
 import {syncRoutes} from "./routes/sync";
@@ -51,7 +50,6 @@ const API_ROUTES: RouteHandler[] = [
   adminUsersRoutes,
   adminIntegrationsRoutes,
   subscriptionsRoutes,
-  vodDiagnostics,
   vodAdminRoutes,
   sourcesRoutes,
   v1SourcesRoutes,

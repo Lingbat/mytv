@@ -18,6 +18,15 @@
 .hghub-item{display:grid;text-align:left;align-content:start;gap:4px;min-width:0}
 .hghub-item span,.hghub-description{color:var(--text-muted);font-size:.84rem;line-height:1.55}
 .hghub-item strong{overflow-wrap:anywhere}
+.hghub-source-badge,.hghub-meta-tag{display:inline-flex;align-items:center;width:max-content;max-width:100%;padding:3px 8px;border:1px solid var(--border);border-radius:999px;font-size:.76rem;line-height:1.35;overflow-wrap:anywhere}
+.hghub-source-badge{background:var(--surface-2);color:var(--accent)}
+.hghub-detail-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hghub-meta-tag{color:var(--text-muted)}
+.hghub-artwork-frame{display:block;width:100%;aspect-ratio:2/3;overflow:hidden;border-radius:7px;background:var(--surface-2)}
+.hghub-artwork{width:100%;height:100%;display:block;object-fit:cover;background:var(--surface)}
+.hghub-artwork-fallback{width:100%;height:100%;display:grid;place-content:center;justify-items:center;gap:8px;color:var(--text-muted);background:linear-gradient(145deg,var(--surface-2),var(--surface))}
+.hghub-artwork-icon{font-size:2rem;line-height:1;opacity:.72}
+.hghub-loading{grid-column:1/-1;margin:0;padding:12px;border:1px dashed var(--border-strong);border-radius:10px;color:var(--text-muted);text-align:center}
 .hghub-detail{display:grid;gap:9px;padding-top:12px;border-top:1px solid var(--border);scroll-margin-top:16px}
 .hghub-detail h3,.hghub-detail h4{margin:0}
 .hghub-detail-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -28,6 +37,7 @@
 .hghub-episode-pages{border-top:1px solid var(--border);background:var(--surface-2)}
 .hghub-episode-list{max-height:260px;overflow:auto;align-content:start}
 .hghub-episode[data-current="true"]{border-color:var(--accent);outline:2px solid color-mix(in srgb,var(--accent) 35%,transparent)}
+.hghub-detail-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .hghub-detail-actions:empty{display:none}
 .hghub-player{display:grid;gap:8px}
 .hghub-player-anchor{height:1px;visibility:hidden;pointer-events:none}
@@ -45,11 +55,37 @@
 .hghub-media-frame{display:block;width:100%;aspect-ratio:16/9;max-height:75vh;border:0;background:#000}
 .hghub-list>.hghub-section{grid-column:1/-1}.hghub-panel [hidden],.hghub-detail[hidden],.hghub-player[hidden]{display:none!important}
 
-.hghub-artwork{width:100%;aspect-ratio:2/3;display:block;object-fit:cover;border-radius:7px;background:var(--surface)}
-.hghub-item:has(.hghub-artwork){display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:.45rem}
-.hghub-detail>.hghub-artwork{max-width:138px;float:left;margin:0 1rem .8rem 0}
+.hghub-item:has(.hghub-artwork-frame){display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:.45rem}
+.hghub-detail>.hghub-artwork-frame{max-width:138px;float:left;margin:0 1rem .8rem 0}
 .hghub-playlist{clear:both}
 .hghub-blurb{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 @media(prefers-reduced-motion:reduce){.hghub-panel *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
 .hghub-candidate-approval{display:grid;gap:8px;padding:10px;border:1px solid var(--warning,#f59e0b);border-radius:10px;background:var(--surface-2)}
 .hghub-candidate-approval p{margin:0;overflow-wrap:anywhere}
+
+@media(min-width:701px){
+  .hghub-stage[data-hghub-layout="watch"]{display:grid;grid-template-columns:minmax(0,2fr) minmax(280px,1fr);align-items:start;gap:16px}
+  .hghub-stage[data-hghub-layout="watch"]>.hghub-detail{grid-column:2;grid-row:1;max-height:calc(100vh - 48px);overflow:auto;padding:0 8px 12px}
+  .hghub-stage[data-hghub-layout="watch"]>.hghub-player:not([data-docked="true"]){grid-column:1;grid-row:1;position:sticky;top:16px;min-width:0}
+  .hghub-stage[data-hghub-layout="watch"]>.hghub-player-anchor{grid-column:1;grid-row:1;align-self:start;justify-self:start}
+  .hghub-stage[data-hghub-layout="watch"] .hghub-episode-list{max-height:52vh}
+  .hghub-player[data-docked="true"]{width:min(300px,calc(100vw - 24px));max-height:230px;padding:8px}
+  .hghub-player[data-docked="true"]>.hghub-player-status,.hghub-player[data-docked="true"]>[data-hghub-action="retry-play"],.hghub-player[data-docked="true"]>[data-hghub-action="refresh-play"],.hghub-player[data-docked="true"]>[data-hghub-action="switch-line"]{display:none!important}
+  .hghub-player[data-docked="true"] video,.hghub-player[data-docked="true"] .hghub-media-frame{width:100%;height:auto;max-height:168px;aspect-ratio:16/9}
+  .hghub-player[data-docked="true"] .hghub-dock-controls{gap:5px}
+  .hghub-player[data-docked="true"] .hghub-dock-controls button{min-height:30px;padding:4px 7px;font-size:.82rem}
+  .hghub-player[data-docked="true"] [data-hghub-action="expand-dock"]{display:none}
+}
+@media(max-width:700px){
+  .hghub-stage[data-hghub-layout="watch"]{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+  .hghub-stage[data-hghub-layout="watch"]>.hghub-player{grid-row:1;min-width:0}
+  .hghub-stage[data-hghub-layout="watch"]>.hghub-detail{grid-row:2;min-width:0}
+  .hghub-stage[data-hghub-layout="watch"]>.hghub-player-anchor{grid-column:1;grid-row:1;align-self:start;justify-self:start}
+  .hghub-player[data-compact="true"]{right:max(8px,env(safe-area-inset-right));bottom:max(8px,env(safe-area-inset-bottom));width:calc(100vw - 16px);max-width:calc(100vw - 16px);display:flex;align-items:center;justify-content:center;box-sizing:border-box;height:56px;min-height:56px;max-height:56px;padding:4px 10px;overflow:hidden}
+  .hghub-player[data-compact="true"] video,.hghub-player[data-compact="true"] .hghub-media-frame{position:absolute;inset:0;width:100%;height:56px;max-height:56px;opacity:.01;pointer-events:none}
+  .hghub-player[data-compact="true"]>.hghub-player-status,.hghub-player[data-compact="true"]>[data-hghub-action="retry-play"],.hghub-player[data-compact="true"]>[data-hghub-action="refresh-play"],.hghub-player[data-compact="true"]>[data-hghub-action="switch-line"]{display:none!important}
+  .hghub-player[data-compact="true"] .hghub-dock-controls{position:relative;z-index:1;display:flex;flex:1;justify-content:flex-end;gap:6px}
+  .hghub-player[data-compact="true"] .hghub-dock-controls [data-hghub-action="expand-dock"]{margin-right:auto}
+  .hghub-player[data-compact="true"] .hghub-dock-controls [data-hghub-action="restore-player"],.hghub-player[data-compact="true"] .hghub-dock-controls [data-hghub-action="cancel-pin"]{display:none}
+  .hghub-player[data-docked="true"]:not([data-compact="true"]) [data-hghub-action="expand-dock"]{display:none}
+}

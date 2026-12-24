@@ -48,10 +48,6 @@ function hostOf(value) {
   }
 }
 
-function valueOf(input) {
-  return input && typeof input.value === 'string' ? input.value.trim() : '';
-}
-
 function ratingOf(value) {
   return Object.prototype.hasOwnProperty.call(RATINGS, value) ? value : 'unknown';
 }
@@ -76,30 +72,7 @@ function capabilityOf(entry) {
   return capability;
 }
 
-/** Fill the dynamic VOD form without granting any host or enabling a source. */
-export function fillVodCandidate(root, candidate = {}) {
-  const find = id => root && typeof root.querySelector === 'function' ? root.querySelector('#' + id) : null;
-  const form = find('vod-source-form');
-  const name = find('vod-source-name');
-  const url = find('vod-source-url');
-  const mediaHost = find('vod-source-media-host');
-  const keyword = find('vod-source-keyword');
-  const rating = find('vod-source-rating');
-  if (![form, name, url, mediaHost, keyword, rating].every(Boolean)) {
-    return '当前页面模板不支持点播源表单，请刷新后重试。';
-  }
-  name.value = String(candidate.name || '').slice(0, 80);
-  url.value = String(candidate.url || '');
-  mediaHost.value = '';
-  keyword.value = '';
-  rating.value = 'unknown';
-  form.dispatchEvent(new Event('input'));
-  if (typeof form.scrollIntoView === 'function') form.scrollIntoView({ block: 'center' });
-  if (typeof url.focus === 'function') url.focus({ preventScroll: true });
-  return '';
-}
-
-function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugin }) {
+function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
   const el = id => root.querySelector('#inspect-' + id);
   const form = el('form'), input = el('input'), submit = el('submit');
   const back = el('back'), error = el('error'), result = el('result');
@@ -158,7 +131,7 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
           }
         }
         if (entry.manualConfirmation === true) {
-          flags.push(h('span', { class: 'badge badge-muted' }, '需手动确认检测'));
+          flags.push(h('span', { class: 'badge badge-muted' }, '静态提取候选'));
         }
         if (entry.mature === true) {
           flags.push(h('span', { class: 'badge is-off' }, '成人标记'));
@@ -199,10 +172,6 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
             const url = raw ? data.rawUrl || inspectionInput(value).remoteUrl || '' : entry.url;
             message(fillLive({ name: entry.name, url, text: url ? '' : value }));
           });
-        } else if (entry.kind === 'cms') {
-          action('填入点播表单', () => {
-            message(fillVod({ name: entry.name, url: entry.url }));
-          });
         }
         return row;
       }));
@@ -220,7 +189,6 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
     show('');
     const hasLive = data.entries.some(entry => entry.kind === 'live');
     const hasCms = data.entries.some(entry => entry.kind === 'cms');
-    const hasManualCandidates = data.entries.some(entry => entry.manualConfirmation === true);
     const hasBlocked = data.entries.some(entry => {
       const capability = capabilityOf(entry);
       return (capability && capability.supported === false)
@@ -229,8 +197,7 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
     });
     const note = '只读预览：不执行插件脚本，不安装或保存。仅检查格式，未测试播放'
       + (hasLive ? '；直播源填入后仍需预览并确认保存。' : '。')
-      + (hasCms ? ' 点播候选可填入下方表单，仍须检测并手动确认媒体主机。' : '')
-      + (hasManualCandidates ? ' 静态提取的 CMS 地址仅作候选，须由管理员手动确认后检测。' : '')
+      + (hasCms ? ' MacCMS 候选仅展示识别结果；新增点播源入口已关闭，已添加来源仍可管理。' : '')
       + (hasBlocked ? ' 运行受阻条目仅展示能力与阻塞原因，主页面不会执行外部代码。' : '');
     result.replaceChildren(
       h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, data.name),
@@ -274,42 +241,30 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugi
     render();
   });
   panel.hidden = false;
+  return value => {
+    panel.scrollIntoView?.({block:'start'});
+    if (submit.disabled) return;
+    if (input.value.trim() && !trail.length && input.value.trim() !== value) {
+      message('上方有尚未分析的输入，请先分析或清空，再打开快照条目。');
+      return;
+    }
+    void inspect(value, trail.length > 0);
+  };
 }
 
-/** Manage dynamic MacCMS sources. Every media request requires explicit host approval. */
+/** Manage existing dynamic VOD sources without mounting source creation or checks. */
 export function mountVodSources(root, { h, apiRequest }) {
   const find = id => root && typeof root.querySelector === 'function' ? root.querySelector('#' + id) : null;
-  const form = find('vod-source-form');
-  const nameInput = find('vod-source-name');
-  const urlInput = find('vod-source-url');
-  const mediaHostInput = find('vod-source-media-host');
-  const keywordInput = find('vod-source-keyword');
-  const ratingInput = find('vod-source-rating');
-  const checkBtn = find('vod-source-check');
-  const saveBtn = find('vod-source-save');
-  const error = find('vod-source-error');
-  const result = find('vod-source-check-result');
   const list = find('vod-source-list');
   const refreshBtn = find('vod-source-refresh');
   const feedback = find('vod-source-feedback');
-  const hint = find('vod-source-hint');
-  if (![form, nameInput, urlInput, mediaHostInput, keywordInput, ratingInput,
-    checkBtn, saveBtn, error, result, list, refreshBtn, feedback, hint].every(Boolean)) return;
+  if (![list, refreshBtn, feedback].every(Boolean)) return;
 
-  let checkSeq = 0;
   let listSeq = 0;
-  let currentCheck = null;
-  let checking = false;
-  let saving = false;
   let actionBusy = false;
   let sources = [];
   let privacyUnlocked = isPrivacyStatusValid(getPrivacySnapshot());
   let privacyUnsubscribe = null;
-
-  function setError(message = '') {
-    error.textContent = message;
-    error.hidden = !message;
-  }
 
   function setFeedback(message = '', kind = 'info') {
     feedback.textContent = message;
@@ -479,196 +434,6 @@ export function mountVodSources(root, { h, apiRequest }) {
     privacyUnsubscribe = unsubscribe;
   }
 
-  function signature() {
-    return JSON.stringify({
-      url: urlInput.value.trim(),
-      mediaHost: mediaHostInput.value.trim(),
-      keyword: keywordInput.value.trim(),
-    });
-  }
-
-  function updateButtons() {
-    const sig = signature();
-    const checkAccepted = Boolean(currentCheck) && currentCheck.signature === sig &&
-      currentCheck.ok && mediaHostInput.value.trim() !== '';
-    checkBtn.disabled = checking || saving;
-    checkBtn.textContent = checking ? '检测中…' : '检测点播源';
-    saveBtn.disabled = checking || saving || !checkAccepted || nameInput.value.trim() === '';
-    saveBtn.textContent = saving ? '保存中…' : '保存点播源';
-    if (checking) hint.textContent = '正在检测搜索、详情、播放地址、HLS 清单和首分片…';
-    else if (saving) hint.textContent = '正在保存点播源…';
-    else if (!currentCheck) hint.textContent = '填写接口和关键词后先检测。可留空媒体主机获取建议。';
-    else if (currentCheck.signature !== sig) hint.textContent = '输入已更改，本次检测结果已失效，请重新检测。';
-    else if (!currentCheck.ok) hint.textContent = '检测仍有未通过项，请修正后重新检测。';
-    else if (!mediaHostInput.value.trim()) hint.textContent = '请采用建议媒体主机或填写已授权主机，然后重新检测。';
-    else if (!nameInput.value.trim()) hint.textContent = '请填写点播源名称。';
-    else hint.textContent = '检测通过，可以保存；新源默认停用。';
-  }
-
-  function invalidate() {
-    checkSeq++;
-    checking = false;
-    currentCheck = null;
-    setError('');
-    result.hidden = true;
-    result.replaceChildren();
-    updateButtons();
-  }
-
-  function clearForm() {
-    nameInput.value = '';
-    urlInput.value = '';
-    mediaHostInput.value = '';
-    keywordInput.value = '';
-    ratingInput.value = 'unknown';
-    invalidate();
-  }
-
-  function renderCheck(data) {
-    const allOk = data.ok;
-    const container = h('div', { class: 'vod-check-steps' });
-    for (const step of data.steps) {
-      const ok = Boolean(step && step.ok);
-      container.append(h('div', { class: 'inspection-row' },
-        h('span', { class: 'badge ' + (ok ? 'is-on' : 'is-off') }, ok ? '通过' : '未通过'),
-        h('div', { class: 'inspection-info' },
-          h('strong', {}, String(step && step.name || '检测步骤')),
-          h('p', { class: 'field-hint' }, String(step && step.message || '未返回说明')))));
-    }
-
-    const nodes = [
-      h('div', { class: 'preview-head' },
-        h('h4', { class: 'preview-title' }, '检测结果'),
-        h('span', { class: 'badge ' + (allOk ? 'is-on' : 'is-off') }, allOk ? '检测通过' : '需要处理')),
-      container,
-    ];
-    if (data.suggestedHost) {
-      const adopt = h('button', {
-        type: 'button',
-        class: 'btn btn-soft btn-sm',
-        on: {
-          click: () => {
-            mediaHostInput.value = data.suggestedHost;
-            invalidate();
-            void detect();
-          },
-        },
-      }, '采用建议主机并重新检测');
-      nodes.push(h('div', { class: 'vod-suggestion' },
-        h('div', {},
-          h('strong', {}, '检测建议媒体主机'),
-          h('p', { class: 'field-hint' }, '尚未授权。请核对后手动采用，或填写你自己的精确主机。'),
-          h('code', { class: 'inline-code' }, data.suggestedHost)),
-        adopt));
-    }
-    nodes.push(h('p', { class: 'field-hint' }, '以上仅为接口与媒体格式检测，不执行插件，也不代表所有影片均可播放。'));
-    result.replaceChildren(...nodes);
-    result.hidden = false;
-  }
-
-  async function detect() {
-    if (checking || saving) return;
-    setError('');
-    const url = valueOf(urlInput);
-    const keyword = valueOf(keywordInput);
-    const mediaHost = valueOf(mediaHostInput);
-    if (!url) {
-      setError('请填写 MacCMS JSON 或 XML 基础接口。');
-      if (typeof urlInput.focus === 'function') urlInput.focus();
-      return;
-    }
-    if (!/^https:\/\//i.test(url)) {
-      setError('点播源接口只接受 HTTPS 地址。');
-      return;
-    }
-    if (!keyword) {
-      setError('请填写检测关键词，例如一部该站可搜索到的影片。');
-      if (typeof keywordInput.focus === 'function') keywordInput.focus();
-      return;
-    }
-    const seq = ++checkSeq;
-    const sig = signature();
-    const body = { url, keyword };
-    if (mediaHost) body.mediaHost = mediaHost;
-    checking = true;
-    currentCheck = null;
-    result.hidden = true;
-    result.replaceChildren();
-    updateButtons();
-    try {
-      const data = await apiRequest('/api/admin/vod-sources/check', { method: 'POST', body });
-      if (!root.isConnected || seq !== checkSeq) return;
-      const steps = Array.isArray(data && data.steps) ? data.steps : [];
-      const ok = steps.length > 0 && steps.every(step => step && step.ok === true);
-      currentCheck = {
-        signature: sig,
-        ok,
-        steps,
-        suggestedHost: data && typeof data.suggestedHost === 'string' ? data.suggestedHost : '',
-      };
-      renderCheck(currentCheck);
-    } catch (err) {
-      if (!root.isConnected || seq !== checkSeq) return;
-      if (err && err.status === 401) return;
-      currentCheck = null;
-      setError((err && err.message) || '检测失败，请稍后重试。');
-    } finally {
-      if (seq === checkSeq) {
-        checking = false;
-        updateButtons();
-      }
-    }
-  }
-
-  async function save() {
-    if (checking || saving) return;
-    const sig = signature();
-    const name = valueOf(nameInput);
-    const mediaHost = valueOf(mediaHostInput);
-    if (!currentCheck || currentCheck.signature !== sig || !currentCheck.ok) {
-      setError('请先完成检测并确认媒体主机。');
-      return;
-    }
-    if (!name) {
-      setError('请填写点播源名称。');
-      if (typeof nameInput.focus === 'function') nameInput.focus();
-      return;
-    }
-    if (!mediaHost) {
-      setError('请采用检测建议或填写已授权的媒体主机，并重新检测。');
-      return;
-    }
-    saving = true;
-    setError('');
-    updateButtons();
-    try {
-      const data = await apiRequest('/api/admin/vod-sources', {
-        method: 'POST',
-        body: {
-          name,
-          url: valueOf(urlInput),
-          mediaHost,
-          rating: ratingOf(ratingInput.value),
-        },
-      });
-      if (!root.isConnected) return;
-      const saved = data && data.source ? data.source : null;
-      const savedName = saved && saved.name ? saved.name : name;
-      clearForm();
-      setFeedback('已保存点播源“' + savedName + '”。新源默认停用；普通源可在列表手动启用。', 'success');
-      await loadSources();
-    } catch (err) {
-      if (!root.isConnected) return;
-      if (err && err.status === 401) return;
-      setError((err && err.message) || '保存点播源失败，请稍后重试。');
-    } finally {
-      if (root.isConnected) {
-        saving = false;
-        updateButtons();
-      }
-    }
-  }
-
   async function updateSource(source, patch, control) {
     if (actionBusy || !source || !source.id) return;
     actionBusy = true;
@@ -804,7 +569,7 @@ export function mountVodSources(root, { h, apiRequest }) {
   function renderSources() {
     if (!sources.length) {
       list.replaceChildren(h('p', { class: 'field-hint' },
-        '还没有自定义点播源。可先分析订阅并填入表单，或手工添加 MacCMS JSON / XML 接口。'));
+        '当前没有已添加的自定义点播源。'));
       return;
     }
     list.replaceChildren(...sources.map(buildSourceCard));
@@ -836,25 +601,8 @@ export function mountVodSources(root, { h, apiRequest }) {
     }
   }
 
-  function onEdit(event) {
-    if (event.target === nameInput || event.target === ratingInput) updateButtons();
-    else invalidate();
-  }
-  form.addEventListener('input', onEdit);
-  form.addEventListener('change', onEdit);
-  form.addEventListener('reset', event => {
-    event.preventDefault();
-    clearForm();
-  });
-  form.addEventListener('submit', event => {
-    event.preventDefault();
-    if (!saveBtn.disabled) void save();
-  });
-  checkBtn.addEventListener('click', () => { void detect(); });
   refreshBtn.addEventListener('click', () => { if (!actionBusy) void loadSources(); });
 
-  ratingInput.value = ratingOf(ratingInput.value);
-  updateButtons();
   mountPrivacyAdminPanel();
   void loadSources();
   return () => {
@@ -865,12 +613,9 @@ export function mountVodSources(root, { h, apiRequest }) {
 
 export function mountSourceInspector(root, options = {}) {
   const { h, apiRequest, fillLive } = options;
-  const fillVod = typeof options.fillVod === 'function'
-    ? options.fillVod
-    : candidate => fillVodCandidate(root, candidate);
   const {fillPlugin} = options;
-  mountInspectorPanel(root, { h, apiRequest, fillLive, fillVod, fillPlugin });
+  const inspectSaved = mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin });
   const dispose = mountVodSources(root, { h, apiRequest });
-  const subscriptions = mountSubscriptions(root, { h, apiRequest, fillVod, fillLive, fillPlugin });
+  const subscriptions = mountSubscriptions(root, { h, apiRequest, fillLive, fillPlugin, inspectSaved });
   return () => { dispose?.(); if (typeof subscriptions === 'function') subscriptions(); };
 }

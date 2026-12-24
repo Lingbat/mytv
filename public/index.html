@@ -401,7 +401,7 @@
         <div class="card-head">
           <div>
             <h3 class="card-title" id="vod-admin-title">点播源</h3>
-            <p class="section-sub">管理 MacCMS JSON / XML 动态点播源。新源保存后默认停用，媒体主机需要逐项确认；非普通分级在 PIN 功能完成前保持停用。</p>
+            <p class="section-sub">管理已添加的动态点播源，可调整分级、启停状态和隐私专区设置。</p>
           </div>
           <span class="badge badge-muted">动态注册表</span>
         </div>
@@ -415,48 +415,6 @@
             <p class="field-hint">正在加载点播源…</p>
           </div>
         </div>
-        <form id="vod-source-form" data-testid="vod-source-form" novalidate autocomplete="off">
-          <div class="form-grid-2">
-            <div class="field">
-              <label for="vod-source-name">名称</label>
-              <input id="vod-source-name" name="name" type="text" maxlength="80" placeholder="例如：备用点播源" autocomplete="off" required>
-            </div>
-            <div class="field">
-              <label for="vod-source-rating">内容分级</label>
-              <select id="vod-source-rating" name="rating">
-                <option value="unknown" selected>未分级（默认停用）</option>
-                <option value="general">普通</option>
-                <option value="mixed">混合分级</option>
-                <option value="adult">成人</option>
-              </select>
-            </div>
-          </div>
-          <div class="field">
-            <label for="vod-source-url">MacCMS JSON / XML 基础接口</label>
-            <input id="vod-source-url" name="url" type="url" inputmode="url" placeholder="https://example.com/api.php/provide/vod/" spellcheck="false" autocomplete="off" required>
-            <p class="field-hint">只接受 HTTPS 默认端口的 MacCMS JSON / XML 基础地址（以 /provide/vod/ 结尾，可含自定义前缀或显式 /at/json/、/at/xml/ 路径），不附带查询参数、凭据或其他路径。</p>
-          </div>
-          <div class="form-grid-2">
-            <div class="field">
-              <label for="vod-source-media-host">媒体主机白名单</label>
-              <input id="vod-source-media-host" name="mediaHost" type="text" maxlength="253" placeholder="例如：cdn.example.com" spellcheck="false" autocomplete="off">
-              <p class="field-hint">只填写精确媒体域名，不带协议、路径或端口。检测建议需要手动采用，保存和播放都只允许该主机。</p>
-            </div>
-            <div class="field">
-              <label for="vod-source-keyword">检测关键词</label>
-              <input id="vod-source-keyword" name="keyword" type="search" maxlength="50" placeholder="例如：流浪地球" autocomplete="off">
-              <p class="field-hint">检测会依次核对搜索、详情、HLS 清单和首分片，不执行插件。</p>
-            </div>
-          </div>
-          <p class="form-error" id="vod-source-error" role="alert" hidden></p>
-          <div class="form-actions">
-            <button type="button" class="btn btn-soft" id="vod-source-check">检测点播源</button>
-            <button type="submit" class="btn btn-primary" id="vod-source-save" disabled>保存点播源</button>
-            <button type="reset" class="btn btn-ghost">清空</button>
-            <span class="field-hint" id="vod-source-hint">填写接口、媒体主机和关键词后先检测；保存后默认停用。</span>
-          </div>
-        </form>
-        <section class="preview-result" id="vod-source-check-result" data-testid="vod-source-check-result" aria-live="polite" hidden></section>
       </section>
 
       <section class="card hpp-center" id="hpp-admin-panel" aria-label="HPP 插件中心"></section>

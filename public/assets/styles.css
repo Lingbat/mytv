@@ -3436,7 +3436,6 @@ input[type="range"]::-moz-range-thumb {
 .inspection-filter[aria-pressed="true"] { color: #99f6e4; border-color: #2dd4bf; background: rgba(45,212,191,.1); }
 
 /* 管理端动态点播源 */
-#vod-source-form { display: grid; gap: 12px; min-width: 0; }
 .vod-source-manager { display: grid; gap: 10px; min-width: 0; }
 .vod-source-list-head {
   display: flex;
@@ -3465,27 +3464,10 @@ input[type="range"]::-moz-range-thumb {
 .vod-source-rating { display: flex; align-items: center; gap: 6px; }
 .vod-source-rating > span { white-space: nowrap; }
 .vod-source-rating select { min-width: 116px; padding-top: 7px; padding-bottom: 7px; }
-.vod-check-steps { display: grid; gap: 0; }
-.vod-check-steps .inspection-row:first-child { border-top: 0; }
-.vod-suggestion {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 14px;
-  padding: 11px 12px;
-  border: 1px dashed rgba(251, 191, 36, 0.34);
-  border-radius: 10px;
-  background: rgba(251, 191, 36, 0.05);
-}
-.vod-suggestion > div { display: grid; gap: 4px; min-width: 0; }
-.vod-suggestion code { justify-self: start; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .vod-source-actions { width: 100%; }
   .vod-source-rating { flex: 1 1 150px; }
   .vod-source-rating select { flex: 1; min-width: 0; }
-  .vod-suggestion { align-items: stretch; }
-  .vod-suggestion .btn { width: 100%; }
 }
 
 .player-status-row,.live-mini-status { flex-wrap:wrap; align-items:center }

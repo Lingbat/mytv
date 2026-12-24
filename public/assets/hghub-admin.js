@@ -73,6 +73,8 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   let unlockInFlight = false;
   const health = new Map();
   const healthControllers = new Map();
+  const permissionDrafts = new Map();
+  const selectedCandidates = new Set();
   let healthBulk = false;
   let autoRefresh = true;
   let autoRefreshTimer;
@@ -122,7 +124,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     h('label', {class:'hghub-admin-hosts'}, '仅用于分片或跳转的域名（可选，勿重复填写入口）', segmentHosts),
     installButton
   );
-  const toolbar = h('div', { class: 'hghub-admin-toolbar' }, h('div', {}, h('h3', {}, '插件健康检测中心'), h('p', { class: 'hghub-admin-muted' }, '检测抽查一个条目的首条线路，不播放视频。刷新只同步候选，不会自动授权。')), h('div', { class: 'hghub-admin-toolbar-actions' }, autoRefreshLabel, healthAll, healthStop, refresh));
+  const toolbar = h('div', { class: 'hghub-admin-toolbar' }, h('div', {}, h('h3', {}, '插件状态与健康'), h('p', { class: 'hghub-admin-muted' }, '健康检测覆盖目录与线路解析，所有结果均未实播。候选逐项勾选并确认后只进入草稿，保存权限还需再次确认。')), h('div', { class: 'hghub-admin-toolbar-actions' }, autoRefreshLabel, healthAll, healthStop, refresh));
   const distribution = h('div', {});
   let releaseDistribution;
   const resetDistribution = () => {
@@ -169,6 +171,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     pinInput.value = '';
     plugins = []; searchInput.value = ''; repositoryInput.value = ''; gradeFilter.value = ''; statusFilter.value = '';
     health.clear();
+    permissionDrafts.clear(); selectedCandidates.clear();
     releaseDistribution?.(); releaseDistribution = null;
     renderList({ force: true });
     setMode();
@@ -233,9 +236,15 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     };
   };
   const statusText = plugin => plugin.enabled ? '已启用' : '已停用';
-  const healthCodeLabels = { ok: '已解析，未验证播放', timeout: '超时', busy: '繁忙，稍后重试', empty: '无内容', unsupported: '不支持', host_not_allowed: '主机未允许', unsafe_address: '地址不安全', dns_failed: 'DNS 失败', source_failed: '来源失败', no_home: '无首页', stale: '结果过期' };
-  const healthStageLabels = { home: '首页', categories: '分类', list: '列表', detail: '详情', resolve: '解析', ready: '就绪' };
-  const healthText = result => result ? (healthCodeLabels[result.code] || '检测失败') : '未检测';
+  const healthCodeLabels = { ok: '通过', timeout: '超时', busy: '繁忙，稍后重试', empty: '无内容', unsupported: '不支持', host_not_allowed: '主机未允许', unsafe_address: '地址不安全', dns_failed: 'DNS 失败', source_failed: '来源失败', no_home: '无首页', stale: '结果过期' };
+  const healthStageLabels = { home: '首页', categories: '分类', list: '列表', detail: '详情', resolve: '线路解析', ready: '线路解析' };
+  const healthPhase = result => ['resolve', 'ready'].includes(result?.stage) ? '线路解析' : '目录检测';
+  const healthText = result => {
+    if (!result) return '未检测';
+    if (result.pending) return '检测中 · 未实播';
+    const outcome = healthCodeLabels[result.code] || '检测失败';
+    return (result.code === 'ok' ? healthPhase(result) + '完成' : healthPhase(result) + ' · ' + outcome) + ' · 未实播';
+  };
   const healthStageText = result => result ? (healthStageLabels[result.stage] || result.stage) : '—';
   const healthSummary = result => {
     if (!result || result.pending) return result?.pending ? '检测中…' : '—';
@@ -282,56 +291,94 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     healthBulk = false;
     if (!healthControllers.size) { healthStop.disabled = true; healthAll.disabled = false; }
   };
-  const permissionDraft = plugin => h('div', { class: 'hghub-admin-permissions' },
-    h('label', {}, '入口域名', h('textarea', { rows: '2', 'data-hghub-permissions-field': 'media', 'data-id': plugin.id }, plugin.mediaHosts.join('\n'))),
-    h('label', {}, '分片域名（可选）', h('textarea', { rows: '2', 'data-hghub-permissions-field': 'segment', 'data-id': plugin.id }, plugin.segmentHosts.join('\n'))),
-    h('button', { type: 'button', 'data-hghub-admin-action': 'permissions', 'data-id': plugin.id }, '保存域名权限'),
-    plugin.candidates.length ? h('button', { type: 'button', 'data-hghub-admin-action': 'adopt-candidates', 'data-id': plugin.id }, '带入入口候选') : null,
-    plugin.segmentCandidates.length ? h('button', { type: 'button', 'data-hghub-admin-action': 'adopt-segment-candidates', 'data-id': plugin.id }, '带入分片候选') : null
-  );
+  const revisionKey = (id, revision) => id + '\u0000' + (revision || '');
+  const candidateKey = (id, revision, kind, host) => revisionKey(id, revision) + '\u0000' + kind + '\u0000' + host;
+  const permissionDraft = plugin => {
+    const draft = permissionDrafts.get(revisionKey(plugin.id, plugin.revision)) || {};
+    const mediaField = h('textarea', {
+      rows: '2', 'data-hghub-permissions-field': 'media', 'data-id': plugin.id, 'data-revision': plugin.revision || '',
+    });
+    const segmentField = h('textarea', {
+      rows: '2', placeholder: 'cdn.example.com', 'data-hghub-permissions-field': 'segment', 'data-id': plugin.id, 'data-revision': plugin.revision || '',
+    });
+    mediaField.value = draft.mediaHosts ?? plugin.mediaHosts.join('\n');
+    segmentField.value = draft.segmentHosts ?? plugin.segmentHosts.join('\n');
+    const candidateGroup = (kind, label, candidates) => candidates.length
+      ? h('fieldset', { class: 'hghub-admin-candidate-group' },
+        h('legend', {}, label),
+        ...candidates.map(host => h('label', { class: 'hghub-admin-candidate' },
+          h('input', {
+            type: 'checkbox',
+            'data-hghub-candidate-kind': kind,
+            'data-hghub-candidate-host': host,
+            'data-id': plugin.id,
+            'data-revision': plugin.revision || '',
+            checked: selectedCandidates.has(candidateKey(plugin.id, plugin.revision, kind, host)),
+          }), h('span', {}, host))))
+      : null;
+    const hasCandidates = plugin.candidates.length || plugin.segmentCandidates.length;
+    return h('div', { class: 'hghub-admin-permissions' },
+      h('label', {}, '入口域名', mediaField),
+      h('label', {}, '分片域名（可选）', segmentField),
+      hasCandidates ? h('div', { class: 'hghub-admin-candidates' },
+        candidateGroup('entry', '入口候选', plugin.candidates),
+        candidateGroup('segment', '分片候选', plugin.segmentCandidates),
+        h('button', { type: 'button', 'data-hghub-admin-action': 'merge-candidates', 'data-id': plugin.id }, '合并已选候选到草稿')) : null,
+      h('button', { type: 'button', 'data-hghub-admin-action': 'permissions', 'data-id': plugin.id }, '保存域名权限'));
+  };
   const renderList = ({ force = false } = {}) => {
     if (!force && editingPermissions()) return;
     list.replaceChildren();
     const rows = visiblePlugins().sort((a,b)=>Number(b.enabled)-Number(a.enabled)||a.name.localeCompare(b.name,'zh-CN'));
     count.textContent = '显示 ' + rows.length + ' / ' + plugins.length + ' · 已启用 ' + plugins.filter(p=>p.enabled).length;
     if (!rows.length) { list.append(h('p', { class: 'hghub-admin-muted' }, plugins.length ? '没有符合当前筛选条件的插件。' : '暂无插件。')); return; }
-    const table = h('table', { class: 'hghub-admin-table' }, h('thead', {}, h('tr', {}, h('th', {}, '插件/版本'), h('th', {}, '状态'), h('th', {}, '阶段'), h('th', {}, '耗时'), h('th', {}, '域名待核对数'), h('th', {}, '检测/管理'))), h('tbody', {}));
-    const body = table.children[1];
     for (const plugin of rows) {
       const result = health.get(plugin.id);
       const pendingCandidates = plugin.candidates.length + plugin.segmentCandidates.length;
-      const details = h('div', { class: 'hghub-admin-plugin-details' },
-        h('p', { class: 'hghub-admin-plugin-meta' },
-        plugin.id + ' · ' + (plugin.enabled ? '已启用' : '已停用'),
-        plugin.sourceId && plugin.sourceId !== plugin.id ? ' · 真实 ID ' + plugin.sourceId : '',
-        plugin.origin ? ' · 已关联订阅' : '',
-        plugin.duplicateIdSources.length ? ' · 重复 ID 来源 ' + plugin.duplicateIdSources.join('、') : '',
-        plugin.capabilities.length ? ' · 能力 ' + plugin.capabilities.map(item => capabilityLabels[item] || item).join('、') : '',
-        plugin.capabilityGaps.length ? ' · 未识别到 ' + plugin.capabilityGaps.map(item => capabilityLabels[item] || item).join('、') : '',
-        plugin.repositories.length ? ' · 仓库 ' + plugin.repositories.join('、') : '', plugin.digest ? ' · SHA-256 ' + plugin.digest : '', plugin.pending ? ' · 首次启用待验证' : '',
-        plugin.rotatingParent ? ' · 已审核动态一级子域 '+plugin.rotatingParent+'，每次仅授权实际播放主机。保存精确权限将关闭动态授权。' : '',
-        plugin.mediaHosts.length ? ' · 媒体域名 ' + plugin.mediaHosts.join('、') : ' · 仅浏览（未配置入口域名）', plugin.segmentHosts?.length ? ' · 分片 ' + plugin.segmentHosts.join(', ') : ''),
-        h('p', { class: 'hghub-admin-plugin-meta' }, healthSummary(result)), permissionDraft(plugin));
-      const actions = h('div', { class: 'hghub-admin-plugin-actions' });
-      actions.append(h('button', { type: 'button', 'data-hghub-admin-action': plugin.enabled ? 'disable' : 'enable', 'data-id': plugin.id }, plugin.enabled ? '停用' : '启用'));
-
-      if (plugin.canRollback) actions.append(h('button', { type: 'button', 'data-hghub-admin-action': 'rollback', 'data-id': plugin.id }, '回滚'));
-      actions.append(h('button', { type: 'button', 'data-hghub-admin-action': 'remove', 'data-id': plugin.id }, '删除'));
       const detect = h('button', { type: 'button', 'data-hghub-admin-action': 'health', 'data-id': plugin.id, disabled: !plugin.enabled }, result?.pending ? '检测中…' : '检测');
-      const manage = h('button', { type: 'button', 'data-hghub-admin-action': 'manage', 'data-id': plugin.id }, '管理');
-      details.append(actions);
-      const detailRow = h('tr', { class: 'hghub-admin-detail-row', 'data-hghub-admin-detail-id': plugin.id, hidden: true }, h('td', { colspan: '6' }, details));
-      body.append(h('tr', { class: 'hghub-admin-row', 'data-id': plugin.id },
-        h('td', {}, h('strong', {}, plugin.name || plugin.id), h('span', { class: 'hghub-admin-table-sub' }, 'v' + (plugin.version || '未知'))),
-        h('td', {}, statusText(plugin), result ? ' · ' + healthText(result) : '', plugin.grade === 'adult' ? ' · 成人' : plugin.grade === 'missing' ? ' · 未分级' : ''),
-        h('td', {}, result?.pending ? '检测中' : healthStageText(result)),
-        h('td', {}, result?.pending ? '—' : result?.elapsedMs !== undefined ? result.elapsedMs + ' ms' : '—'),
-        h('td', {}, String(pendingCandidates)),
-        h('td', {}, h('div', { class: 'hghub-admin-plugin-actions' }, detect, manage))
-      ));
-      body.append(detailRow);
+      const healthBadge = h('span', { class: 'hghub-admin-health-status', 'data-health-code': result?.code || '' }, healthText(result));
+      const toggleDetails = h('button', {
+        type: 'button', 'data-hghub-admin-action': 'manage', 'data-id': plugin.id, 'aria-expanded': 'false',
+      }, '技术详情');
+      const summary = h('div', { class: 'hghub-admin-plugin-row' },
+        h('div', { class: 'hghub-admin-plugin-identity' },
+          h('strong', {}, plugin.name || plugin.id),
+          h('span', { class: 'hghub-admin-plugin-meta' }, plugin.id + ' · v' + (plugin.version || '未知'))),
+        h('div', { class: 'hghub-admin-plugin-status' },
+          h('span', { class: 'hghub-admin-badge' }, statusText(plugin)),
+          h('span', { class: 'hghub-admin-badge' }, plugin.grade === 'adult' ? '成人' : plugin.grade === 'missing' ? '未分级' : '普通'),
+          healthBadge),
+        h('div', { class: 'hghub-admin-plugin-health' },
+          h('span', {}, result?.pending ? '检测进行中' : healthStageText(result)),
+          h('span', {}, result?.elapsedMs !== undefined && !result.pending ? result.elapsedMs + ' ms' : '未实播'),
+          h('span', {}, '待核候选 ' + pendingCandidates)),
+        h('div', { class: 'hghub-admin-plugin-actions' },
+          detect,
+          h('button', { type: 'button', 'data-hghub-admin-action': plugin.enabled ? 'disable' : 'enable', 'data-id': plugin.id }, plugin.enabled ? '停用' : '启用'),
+          toggleDetails));
+      const technical = h('div', { class: 'hghub-admin-plugin-details' },
+        h('div', { class: 'hghub-admin-technical-grid' },
+          h('p', { class: 'hghub-admin-plugin-meta' }, '来源 ID：' + (plugin.sourceId || plugin.id)),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '修订：' + (plugin.revision || '未提供')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '仓库：' + (plugin.repositories.join('、') || '未提供')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '方法：' + (plugin.methods.join('、') || '未声明')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '能力：' + (plugin.capabilities.map(item => capabilityLabels[item] || item).join('、') || '未声明')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '未识别能力：' + (plugin.capabilityGaps.map(item => capabilityLabels[item] || item).join('、') || '无')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '摘要：' + (plugin.digest || '未提供')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '订阅关联：' + (plugin.origin || '无')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '重复 ID 来源：' + (plugin.duplicateIdSources.join('、') || '无')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '首次启用验证：' + (plugin.pending ? '待验证' : '无待验证标记')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '当前域名：入口 ' + (plugin.mediaHosts.join('、') || '无') + '；分片 ' + (plugin.segmentHosts.join('、') || '无')),
+          h('p', { class: 'hghub-admin-plugin-meta' }, '健康详情：' + healthSummary(result)),
+          plugin.rotatingParent ? h('p', { class: 'hghub-admin-plugin-meta' }, '动态域名：已审核一级子域 ' + plugin.rotatingParent + '。保存精确权限会关闭动态授权。') : null),
+        permissionDraft(plugin),
+        h('div', { class: 'hghub-admin-plugin-actions hghub-admin-plugin-secondary-actions' },
+          plugin.canRollback ? h('button', { type: 'button', 'data-hghub-admin-action': 'rollback', 'data-id': plugin.id }, '回滚') : null,
+          h('button', { type: 'button', 'data-hghub-admin-action': 'remove', 'data-id': plugin.id }, '删除')));
+      list.append(h('article', { class: 'hghub-admin-plugin-card', 'data-hghub-admin-plugin-id': plugin.id },
+        summary,
+        h('section', { class: 'hghub-admin-plugin-detail', 'data-hghub-admin-detail-id': plugin.id, hidden: true }, technical)));
     }
-    list.append(table);
   };
   const unlockPrivate = async () => {
     if (busy || !privateMode) return;
@@ -359,10 +406,23 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     if (privateMode && !privateAuthorized) { renderList(); return false; }
     const seq = ++requestSeq; busy = true; refresh.disabled = true; setFeedback('正在刷新…');
     try {
-      const result = await request('list'); if (!alive() || seq !== requestSeq || (auto && editingPermissions())) return;
-      plugins = Array.isArray(result?.plugins) ? result.plugins.filter(Boolean).map(plugin => normalizePlugin(plugin, privateMode)).filter(plugin => plugin.id && plugin.private === privateMode && (privateMode || plugin.grade === 'normal')) : [];
+      const result = await request('list'); if (!alive() || seq !== requestSeq) return;
+      const nextPlugins = Array.isArray(result?.plugins) ? result.plugins.filter(Boolean).map(plugin => normalizePlugin(plugin, privateMode)).filter(plugin => plugin.id && plugin.private === privateMode && (privateMode || plugin.grade === 'normal')) : [];
+      const nextRevisions = new Map(nextPlugins.map(plugin => [plugin.id, plugin.revision || '']));
+      const pluginStateChanged = plugins.some(plugin => !nextRevisions.has(plugin.id)
+        || nextRevisions.get(plugin.id) !== (plugin.revision || ''));
+      if (auto && editingPermissions() && !pluginStateChanged) return;
+      for (const key of permissionDrafts.keys()) {
+        const [id, revision] = key.split('\u0000');
+        if (nextRevisions.get(id) !== revision) permissionDrafts.delete(key);
+      }
+      for (const key of selectedCandidates) {
+        const [id, revision] = key.split('\u0000');
+        if (nextRevisions.get(id) !== revision) selectedCandidates.delete(key);
+      }
+      plugins = nextPlugins;
       for (const [id, r] of health) if (!plugins.some(p => p.id === id && p.revision === r.revision)) health.delete(id);
-      if (force || !editingPermissions()) renderList({force});
+      if (force || !editingPermissions() || pluginStateChanged) renderList({ force: force || pluginStateChanged });
       if (!auto) resetDistribution();
       setFeedback(auto ? '候选域名已刷新。' : '列表已刷新。');
     } catch (error) { if (alive() && seq === requestSeq && !auto) { list.replaceChildren(h('p', { class: 'hghub-admin-error', role: 'alert' }, errorText(error, '无法加载插件列表。'))); setFeedback('刷新失败。', true); } }
@@ -430,9 +490,50 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     busy = true;
     try {
       await request('permissions', { id: plugin.id, revision: plugin.revision || '', mediaHosts: mediaResult.value, ...(segmentResult.value.length ? { segmentHosts: segmentResult.value } : {}) });
+      permissionDrafts.delete(revisionKey(plugin.id, plugin.revision));
+      for (const key of selectedCandidates) if (key.startsWith(revisionKey(plugin.id, plugin.revision) + '\u0000')) selectedCandidates.delete(key);
       await loadList({ force: true }); if (alive()) setFeedback('域名权限已保存。');
     } catch (error) { if (alive()) setFeedback(errorText(error, '域名权限保存失败。'), true); }
     finally { busy = false; }
+  };
+  const mergeCandidateDraft = plugin => {
+    if (!plugin) return;
+    const card = findDescendant(list, node => node?.getAttribute?.('data-hghub-admin-detail-id') === plugin.id);
+    const media = findDescendant(card, node => node?.getAttribute?.('data-hghub-permissions-field') === 'media');
+    const segment = findDescendant(card, node => node?.getAttribute?.('data-hghub-permissions-field') === 'segment');
+    if (!media || !segment) return;
+    const entryHosts = plugin.candidates.filter(host => selectedCandidates.has(candidateKey(plugin.id, plugin.revision, 'entry', host)));
+    const segmentHostsSelected = plugin.segmentCandidates.filter(host => selectedCandidates.has(candidateKey(plugin.id, plugin.revision, 'segment', host)));
+    if (!entryHosts.length && !segmentHostsSelected.length) {
+      setFeedback('请先逐项勾选入口或分片候选。', true);
+      return;
+    }
+    const counts = [];
+    if (entryHosts.length) counts.push(entryHosts.length + ' 个入口');
+    if (segmentHostsSelected.length) counts.push(segmentHostsSelected.length + ' 个分片');
+    if (!confirmAction('确认将' + counts.join('、') + '候选合并到草稿？此操作不会保存或授权域名。', 'merge-candidates')) return;
+    const mergeInto = (current, values) => {
+      const raw = String(current || '');
+      const known = new Set(raw.split(/[\n,]+/).map(value => value.trim().toLowerCase()).filter(Boolean));
+      const additions = values.filter(value => !known.has(value.toLowerCase()));
+      return additions.length ? raw + (raw && !/\n$/.test(raw) ? '\n' : '') + additions.join('\n') : raw;
+    };
+    media.value = mergeInto(media.value, entryHosts);
+    segment.value = mergeInto(segment.value, segmentHostsSelected);
+    permissionDrafts.set(revisionKey(plugin.id, plugin.revision), { mediaHosts: media.value, segmentHosts: segment.value });
+    for (const host of entryHosts) {
+      selectedCandidates.delete(candidateKey(plugin.id, plugin.revision, 'entry', host));
+      const checkbox = findDescendant(card, node => node?.getAttribute?.('data-hghub-candidate-kind') === 'entry'
+        && node?.getAttribute?.('data-hghub-candidate-host') === host);
+      if (checkbox) checkbox.checked = false;
+    }
+    for (const host of segmentHostsSelected) {
+      selectedCandidates.delete(candidateKey(plugin.id, plugin.revision, 'segment', host));
+      const checkbox = findDescendant(card, node => node?.getAttribute?.('data-hghub-candidate-kind') === 'segment'
+        && node?.getAttribute?.('data-hghub-candidate-host') === host);
+      if (checkbox) checkbox.checked = false;
+    }
+    setFeedback('所选候选已合并到草稿。请人工核对后另行确认保存。');
   };
   const onClick = event => {
     const button = event.target?.closest?.('[data-hghub-admin-action]'); if (!button || !panel.contains(button)) return;
@@ -457,25 +558,38 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     else if (name === 'health-stop') stopHealthChecks();
     else if (name === 'manage') {
       const detail = findDescendant(list, node => node?.getAttribute?.('data-hghub-admin-detail-id') === button.getAttribute('data-id'));
-      if (detail) { detail.hidden = !detail.hidden; if (detail.hidden && !editingPermissions()) renderList(); }
+      if (detail) {
+        detail.hidden = !detail.hidden;
+        button.setAttribute('aria-expanded', String(!detail.hidden));
+        button.textContent = detail.hidden ? '技术详情' : '收起详情';
+        if (detail.hidden && !editingPermissions()) renderList();
+      }
     }
     else if (name === 'preview') void previewFile();
     else if (name === 'install') void install();
     else if (['enable', 'disable', 'remove', 'rollback'].includes(name)) void action(name, plugins.find(plugin => plugin.id === button.getAttribute('data-id')));
     else if (name === 'permissions') void savePermissions(plugins.find(plugin => plugin.id === button.getAttribute('data-id')));
-    else if (name === 'adopt-candidates') {
-      const plugin = plugins.find(item => item.id === button.getAttribute('data-id')); const card = findDescendant(list, node => node?.getAttribute?.('data-hghub-admin-detail-id') === plugin?.id);
-      const media = findDescendant(card, node => node?.getAttribute?.('data-hghub-permissions-field') === 'media');
-      if (plugin && media) { media.value = stringList([...hostList(media.value),...plugin.candidates]).join('\n'); setFeedback('候选域名已带入，请人工确认后保存。'); }
-    }
-    else if (name === 'adopt-segment-candidates') {
-      const plugin = plugins.find(item => item.id === button.getAttribute('data-id')); const card = findDescendant(list, node => node?.getAttribute?.('data-hghub-admin-detail-id') === plugin?.id);
-      const segment = findDescendant(card, node => node?.getAttribute?.('data-hghub-permissions-field') === 'segment');
-      if (plugin && segment) { segment.value = stringList([...hostList(segment.value), ...plugin.segmentCandidates]).join('\n'); setFeedback('分片候选域名已带入，请人工确认后保存。'); }
-    }
+    else if (name === 'merge-candidates') mergeCandidateDraft(plugins.find(plugin => plugin.id === button.getAttribute('data-id')));
   };
   const onChange = event => {
     if (event.target === fileInput) { clearPreview({ clearFile: false }); setFeedback('已选择文件，请点击预览。'); }
+    else if (event.target?.getAttribute?.('data-hghub-permissions-field')) {
+      const fieldName = event.target.getAttribute('data-hghub-permissions-field');
+      const id = event.target.getAttribute('data-id');
+      const revision = event.target.getAttribute('data-revision') || '';
+      const key = revisionKey(id, revision);
+      const previous = permissionDrafts.get(key) || {};
+      permissionDrafts.set(key, { ...previous, [fieldName === 'media' ? 'mediaHosts' : 'segmentHosts']: event.target.value });
+    }
+    else if (event.target?.getAttribute?.('data-hghub-candidate-kind')) {
+      const key = candidateKey(
+        event.target.getAttribute('data-id'),
+        event.target.getAttribute('data-revision') || '',
+        event.target.getAttribute('data-hghub-candidate-kind'),
+        event.target.getAttribute('data-hghub-candidate-host'));
+      if (event.target.checked) selectedCandidates.add(key);
+      else selectedCandidates.delete(key);
+    }
     else if (event.target === segmentHosts || event.target === review || event.target === mediaHosts || event.target === rating) renderPreview();
     else if (event.target === autoRefreshInput) { autoRefresh = Boolean(autoRefreshInput.checked); scheduleAutoRefresh(); }
     else if ([searchInput, repositoryInput, gradeFilter, statusFilter].includes(event.target)) renderList();

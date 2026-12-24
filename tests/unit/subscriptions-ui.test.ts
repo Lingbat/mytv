@@ -351,6 +351,7 @@ describe("saved subscription UI", () => {
     }
     const inspection = makeInspection({
       entries: [
+        { kind: "subscription", name: "内层", url: "https://child.example/list.json", reason: "子订阅" },
         { kind: "cms", name: "接线点播", url: "https://cms.example/provide/vod/at/xml/", reason: "MacCMS XML 候选" },
         { kind: "live", name: "接线路由", url: "https://live.example/list.m3u", reason: "直播列表候选" },
       ],
@@ -360,13 +361,13 @@ describe("saved subscription UI", () => {
       "GET /api/admin/subscriptions": () => ({
         subscriptions: [makeSummary({ id: "sub_wire", version: 1, format: "tvbox" })],
       }),
+      "POST /api/admin/sources/inspect": () => inspection,
       "GET /api/admin/subscriptions/sub_wire": () => makeDetail({
         name: "接线订阅", version: 1, versions: [{ version: 1, createdAt: 1760000001000 }], inspection,
       }),
     });
-    const fillVod = vi.fn(() => "");
     const fillLive = vi.fn(() => "");
-    mountSourceInspector(root, { h: fakeH, apiRequest, fillVod, fillLive });
+    mountSourceInspector(root, { h: fakeH, apiRequest, fillLive });
     await settle();
 
     expect(apiRequest).toHaveBeenCalledWith("/api/admin/subscriptions");
@@ -376,16 +377,24 @@ describe("saved subscription UI", () => {
 
     buttonByText(card(), "展开快照")!.dispatchEvent(new Event("click"));
     await settle();
-    buttonByText(card(), "填入点播表单")!.dispatchEvent(new Event("click"));
-    await settle();
-    expect(fillVod).toHaveBeenCalledWith({
-      name: "接线点播", url: "https://cms.example/provide/vod/at/xml/",
-    });
+    expect(buttonByText(card(), "填入点播表单")).toBeUndefined();
     buttonByText(card(), "填入直播表单")!.dispatchEvent(new Event("click"));
     await settle();
     expect(fillLive).toHaveBeenCalledWith({
       name: "接线路由", url: "https://live.example/list.m3u", text: "",
     });
+    const child = buttonByText(card(), "分析此仓")!;
+    ids["inspect-input"].value = "draft";
+    child.dispatchEvent(new Event("click"));
+    expect(ids["inspect-input"].value).toBe("draft");
+    expect(ids["inspect-error"].textContent).toContain("尚未分析");
+    ids["inspect-input"].value = "";
+    child.dispatchEvent(new Event("click"));
+    await settle();
+    expect(apiRequest).toHaveBeenCalledWith("/api/admin/sources/inspect", {
+      method: "POST", body: {inputKind: "url", remoteUrl: "https://child.example/list.json"},
+    });
+    expect(ids["inspect-input"].value).toBe("https://child.example/list.json");
   });
 
   it("saves named URL or text snapshots with the backend payload and validates locally", async () => {
@@ -679,25 +688,19 @@ describe("saved subscription UI", () => {
     expect(ui.card()!.textContent).toContain("已删除订阅");
   });
 
-  it("fills VOD/live forms and exposes the optional plugin callback only when provided", async () => {
+  it("fills saved live/HPP entries and keeps CMS snapshots read-only", async () => {
     const apiRequest = apiRouter({
       "GET /api/admin/subscriptions": () => ({ subscriptions: [makeSummary()] }),
       "GET /api/admin/subscriptions/sub_1": () => makeDetail(),
     });
-    const fillVod = vi.fn(() => "");
     const fillLive = vi.fn(() => "");
     const fillPlugin = vi.fn(() => "");
-    const ui = createUi(apiRequest, { fillVod, fillLive, fillPlugin });
+    const ui = createUi(apiRequest, { fillLive, fillPlugin });
     await settle();
     buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
     await settle();
 
-    buttonByText(ui.card()!, "填入点播表单")!.dispatchEvent(new Event("click"));
-    await settle();
-    expect(fillVod).toHaveBeenCalledWith({
-      name: "点播甲",
-      url: "https://cms.example/api.php/provide/vod/",
-    });
+    expect(buttonByText(ui.card()!, "填入点播表单")).toBeUndefined();
 
     buttonByText(ui.card()!, "填入直播表单")!.dispatchEvent(new Event("click"));
     await settle();
@@ -981,7 +984,7 @@ describe("saved subscription UI", () => {
     buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
     await settle();
     expect(buttonByText(ui.card()!, "填入点播表单")).toBeUndefined();
-    expect(ui.card()!.textContent).toContain("不符合表单契约，未提供填入");
+    expect(ui.card()!.textContent).toContain("带查询旧快照");
   });
 
   it("keeps DOM rendering text-only and matches the subscription route contract", () => {
@@ -1063,7 +1066,7 @@ describe("订阅快照中的 TVBox 能力与阻塞提示", () => {
     expect(text).toContain("不执行外部代码");
     expect(text).toContain("HPP 1 隔离 Worker");
     expect(checkboxesIn(ui.card()!).map(box => box.getAttribute("data-entry-index"))).toEqual(["0"]);
-    expect(buttonByText(ui.card()!, "填入点播表单")).toBeTruthy();
+    expect(buttonByText(ui.card()!, "填入点播表单")).toBeUndefined();
     expect(buttonByText(ui.card()!, "填入插件表单")).toBeUndefined();
     expect(buttonByText(ui.card()!, "填入直播表单")).toBeUndefined();
     const chips = findAll(ui.card()!, node => node.className.split(/\s+/).includes("chip"));

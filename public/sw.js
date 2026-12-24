@@ -11,7 +11,7 @@
  * 页面通过 postMessage({type:'SKIP_WAITING'}) 触发激活，避免自动刷新打断播放。
  * ========================================================================== */
 
-const PWA_VERSION = '0.11.0';
+const PWA_VERSION = '0.12.4';
 const CACHE_PREFIX = 'mytv-shell-';
 const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r12';
 

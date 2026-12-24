@@ -34,7 +34,7 @@ describe("HGhub 插件目录管理扩展", () => {
       { id: "hidden", name: "未分级", enabled: false, grade: "missing" },
     ] } : { ok: true });
     const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
-    expect(root.textContent).toContain("真实 ID real-a.source"); expect(root.textContent).toContain("重复 ID 来源 old-a"); expect(root.textContent).toContain("首次启用待验证"); expect(root.textContent).toContain("SHA-256");
+    expect(root.textContent).toContain("来源 ID：real-a.source"); expect(root.textContent).toContain("重复 ID 来源：old-a"); expect(root.textContent).toContain("首次启用验证：待验证"); expect(root.textContent).toContain("摘要：" + "a".repeat(64));
     field(root, "search").value = "beta"; (root.children[0] as Node).fire("input", field(root, "search"));
     expect(root.textContent).toContain("Beta"); expect(root.textContent).not.toContain("Alpha");
     field(root, "search").value = ""; field(root, "repository").value = "repo-a"; (root.children[0] as Node).fire("input", field(root, "repository"));
@@ -42,25 +42,44 @@ describe("HGhub 插件目录管理扩展", () => {
     cleanup();
   });
 
-  it("候选域名只带入草稿，保存时发送 permissions 且允许空入口域名", async () => {
+  it("逐项确认合并候选到草稿，保存时发送 permissions 且允许空入口域名", async () => {
     const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } }; const bodies: any[] = [];
     const api = vi.fn(async (_path: string, options: any) => { bodies.push(options.body); return options.body.action === "list" ? { plugins: [{ id: "p", name: "P", grade: "normal", revision: "r1", candidates: ["media.example.com"], mediaHosts: ["old.example.com"], enabled: false }] } : { ok: true }; });
     const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
+    const confirm = vi.fn((_message: string) => true);
+    (root as any).ownerDocument.defaultView.confirm = confirm;
     (root.children[0] as Node).fire("click", action(root, "manage")[0]);
     const detail = all(root, node => node.getAttribute("data-hghub-admin-detail-id") === "p")[0]; expect(detail.hidden).toBe(false);
-    const panel = root.children[0] as Node; panel.fire("click", action(root, "adopt-candidates")[0]);
-    const media = all(root, node => node.getAttribute("data-hghub-permissions-field") === "media")[0]; expect(media.value).toBe("media.example.com");
-    media.value = ""; panel.fire("click", action(root, "permissions")[0]); await settle();
+    const panel = root.children[0] as Node;
+    const candidate = all(root, node => node.getAttribute("data-hghub-candidate-kind") === "entry")[0];
+    expect(candidate.getAttribute("data-hghub-candidate-host")).toBe("media.example.com");
+    candidate.checked = true;
+    panel.fire("change", candidate);
+    panel.fire("click", action(root, "merge-candidates")[0]);
+    const media = all(root, node => node.getAttribute("data-hghub-permissions-field") === "media")[0]; expect(media.value).toBe("old.example.com\nmedia.example.com");
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toContain("不会保存或授权");
+    expect(bodies.some(body => body.action === "permissions")).toBe(false);
+    media.value = ""; panel.fire("input", media); panel.fire("click", action(root, "permissions")[0]); await settle();
     expect(bodies).toContainEqual({ action: "permissions", id: "p", revision: "r1", mediaHosts: [] });
+    expect(confirm).toHaveBeenCalledTimes(2);
     cleanup();
   });
 
-  it("以紧凑表格展示版本和健康摘要，并把分片候选与入口候选分开", async () => {
+  it("以单插件卡片合并健康状态，并把分片候选与入口候选分别呈现", async () => {
     const root = new Node("div"); (root as any).ownerDocument = { defaultView: { confirm: () => true } };
     const api = vi.fn(async (_path: string, options: any) => options.body.action === "list" ? { plugins: [{ id: "p", name: "P", version: "3.1", enabled: true, grade: "normal", candidates: ["media.example.com"], segmentCandidates: ["cdn.example.com"] }] } : { ok: true });
     const cleanup = mountHgHubAdmin(root, { h, apiRequest: api }); await settle();
-    expect(root.textContent).toContain("插件/版本"); expect(root.textContent).toContain("域名待核对数");
-    expect(action(root, "adopt-candidates")).toHaveLength(1); expect(action(root, "adopt-segment-candidates")).toHaveLength(1);
+    expect(all(root, node => node.getAttribute("class") === "hghub-admin-plugin-card")).toHaveLength(1);
+    expect(all(root, node => node.tagName === "TABLE")).toHaveLength(0);
+    expect(root.textContent).toContain("待核候选 2");
+    expect(action(root, "merge-candidates")).toHaveLength(1);
+    expect(action(root, "adopt-candidates")).toHaveLength(0);
+    expect(action(root, "adopt-segment-candidates")).toHaveLength(0);
+    expect(all(root, node => node.getAttribute("data-hghub-candidate-kind") === "entry")
+      .map(node => node.getAttribute("data-hghub-candidate-host"))).toEqual(["media.example.com"]);
+    expect(all(root, node => node.getAttribute("data-hghub-candidate-kind") === "segment")
+      .map(node => node.getAttribute("data-hghub-candidate-host"))).toEqual(["cdn.example.com"]);
     cleanup();
   });
 });

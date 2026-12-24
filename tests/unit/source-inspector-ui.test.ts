@@ -87,7 +87,6 @@ function findAll(root: FakeNode, predicate: (node: FakeNode) => boolean): FakeNo
 function createInspector(
   apiRequest: ReturnType<typeof vi.fn>,
   fillLive = vi.fn(() => ""),
-  fillVod = vi.fn(() => ""),
 ) {
   const fields: Record<string, FakeNode> = {
     form: new FakeNode("form"),
@@ -105,7 +104,7 @@ function createInspector(
     isConnected: true,
     querySelector: (selector: string) => fields[selector.slice("#inspect-".length)] || null,
   };
-  mountSourceInspector(root, { h: fakeH, apiRequest, fillLive, fillVod });
+  mountSourceInspector(root, { h: fakeH, apiRequest, fillLive });
   return {
     root,
     form: fields.form,
@@ -115,7 +114,6 @@ function createInspector(
     error: fields.error,
     result: fields.result,
     panel: fields.panel,
-    fillVod,
   };
 }
 
@@ -143,8 +141,10 @@ describe("admin source inspector", () => {
     expect(html).toContain("plugins/_index.json");
     expect(html).toContain("单个 HGhub JS");
     expect(html).toContain("不安装或保存插件");
+    expect(html).not.toContain("vod-source-form");
     expect(readFileSync("public/assets/app.js", "utf8")).toContain("import('./source-inspector.js')");
     expect(readFileSync("public/assets/source-inspector.js", "utf8")).not.toMatch(/innerHTML|insertAdjacentHTML/);
+    expect(readFileSync("public/assets/source-inspector.js", "utf8")).not.toContain("fillVod");
   });
 
   it("ignores a late response after the administrator edits the input", async () => {
@@ -363,7 +363,7 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
     }
   });
 
-  it("JS rule 提取的静态 CMS 候选只展示手动确认入口，不自动检测", async () => {
+  it("renders static CMS declarations without a form-fill action", async () => {
     const cmsUrl = "https://cms.example/api.php/provide/vod/";
     const apiRequest = vi.fn().mockResolvedValue({
       format: "tvbox",
@@ -391,7 +391,7 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
           manualConfirmation: true,
         },
       ],
-      warnings: ["静态提取到 1 个 MacCMS 候选，须手动确认后检测；主页面不会执行外部代码"],
+      warnings: ["静态提取到 1 个 MacCMS 候选；主页面不会执行外部代码"],
     });
     const ui = createInspector(apiRequest);
     ui.input.value = "var rule = { host: 'https://cms.example', url: '/api.php/provide/vod/' };";
@@ -399,15 +399,11 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
     await settle();
 
     expect(apiRequest).toHaveBeenCalledTimes(1);
-    expect(ui.result.textContent).toContain("需手动确认检测");
-    expect(ui.result.textContent).toContain("静态提取的 CMS 地址仅作候选，须由管理员手动确认后检测");
-    expect(ui.result.textContent).toContain("须手动确认后再检测");
-    const fillButton = findAll(ui.result, node =>
-      node.tagName === "BUTTON" && node.textContent === "填入点播表单")[0];
-    expect(fillButton).toBeTruthy();
-    fillButton.dispatchEvent(new Event("click"));
-    await settle();
-    expect(ui.fillVod).toHaveBeenCalledWith({ name: "静态 CMS 候选 1", url: cmsUrl });
+    expect(ui.result.textContent).toContain("静态 CMS 候选 1");
+    expect(ui.result.textContent).toContain("静态提取候选");
+    expect(ui.result.textContent).toContain("MacCMS 候选仅展示识别结果");
+    expect(findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === "填入点播表单")).toHaveLength(0);
     expect(apiRequest).toHaveBeenCalledTimes(1);
   });
 });

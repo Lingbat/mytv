@@ -1477,23 +1477,10 @@ describe("VOD content and privacy", () => {
 
   it("lets an admin set or reset the PIN and toggles private sources only after unlock", async () => {
     const nodes: Record<string, FakeNode> = {
-      "vod-source-form": new FakeNode("form"),
-      "vod-source-name": new FakeNode("input"),
-      "vod-source-url": new FakeNode("input"),
-      "vod-source-media-host": new FakeNode("input"),
-      "vod-source-keyword": new FakeNode("input"),
-      "vod-source-rating": new FakeNode("select"),
-      "vod-source-check": new FakeNode("button"),
-      "vod-source-save": new FakeNode("button"),
-      "vod-source-error": new FakeNode("p"),
-      "vod-source-check-result": new FakeNode("section"),
       "vod-source-list": new FakeNode("div"),
       "vod-source-refresh": new FakeNode("button"),
       "vod-source-feedback": new FakeNode("p"),
-      "vod-source-hint": new FakeNode("span"),
     };
-    nodes["vod-source-rating"].value = "unknown";
-    nodes["vod-source-save"].disabled = true;
     const host = new FakeNode("div");
     host.append(nodes["vod-source-list"]);
     const root = new FakeNode("section");
@@ -2983,10 +2970,22 @@ describe("0.9.1.3 private independent space UI", () => {
   });
 });
 
-it("loads private HGhub on demand and clears its catalog on lock", async () => {
+it("loads private HGhub immediately after unlock and clears its catalog on lock", async () => {
   const base = baseApi();
   const api = vi.fn(async (path: string, init: any) => {
-    if (path === "/api/hghub/providers") return {providers:[{id:"example", name:"独立测试源"}]};
+    if (path === "/api/hghub/providers") return {providers:[{
+      id:"example", name:"独立测试源",
+      methods:["home.getSections","catalog.getCategories","media.getDetail","media.resolvePlayback"],
+    }]};
+    if (path === "/api/hghub/home") return {items:[{id:"media_handle_123456",title:"隐私 Hub 影片"}]};
+    if (path === "/api/hghub/categories") return {items:[]};
+    if (path === "/api/hghub/detail") return {
+      id:"media_handle_123456",title:"隐私 Hub 影片",
+      playlists:[{id:"playlist_handle_123456",episodes:[{id:"episode_handle_123456",label:"第 1 集"}]}],
+    };
+    if (path === "/api/hghub/resolve") return {
+      mode:"direct",format:"progressive",url:"https://media.example/private.mp4",
+    };
     return base(path, init);
   });
   const {view, normalList, normalSearch} = createPrivateView(api as any);
@@ -2996,13 +2995,31 @@ it("loads private HGhub on demand and clears its catalog on lock", async () => {
   pin.value = "123456";
   pin.closest("form")!.dispatchEvent(new Event("submit", {cancelable:true}));
   await flush();
-  expect(api.mock.calls.some(([p]) => p.includes("hghub"))).toBe(false);
-  findButton(view.zone, "加载 HGhub 隐私来源")!.dispatchEvent(new Event("click"));
-  await flush();
   expect(api).toHaveBeenCalledWith("/api/hghub/providers",expect.objectContaining({body:{space:"private"}}));
   expect(view.zone.textContent).toContain("独立测试源");
+  expect(findButton(view.zone, "加载 HGhub 隐私来源")).toBeUndefined();
+  await flush(30);
+  const privateHubPanel = findClass(view.zone, "hghub-panel")[0];
+  const hubItem = findAll(privateHubPanel, node => node.getAttribute("data-hghub-action") === "detail")[0];
+  const detailEvent = new Event("click");
+  Object.defineProperty(detailEvent, "target", {value:hubItem});
+  privateHubPanel.dispatchEvent(detailEvent);
+  await flush();
+  expect(api.mock.calls.map(([path]) => path)).toContain("/api/hghub/detail");
+  expect(view.zone.textContent).toContain("隐私 Hub 影片");
+  const hubPlayer = findClass(privateHubPanel, "hghub-player")[0];
+  const hubDetail = findClass(privateHubPanel, "hghub-detail")[0];
+  expect(hubDetail.hidden).toBe(false);
+  hubPlayer.hidden = false;
+  expect(hubPlayer.hidden).toBe(false);
+  expect(view.handleHubBack()).toBe(true);
+  expect(hubPlayer.hidden).toBe(true);
+  expect(hubDetail.hidden).toBe(false);
+  expect(view.handleHubBack()).toBe(true);
+  expect(hubDetail.hidden).toBe(true);
   view.lock({notify:false,broadcast:false,reason:"manual"});
   expect(view.zone.textContent + normalList.textContent + normalSearch.textContent).not.toContain("独立测试源");
+  expect(view.handleHubBack()).toBe(false);
   view.destroy();
 });
 
@@ -3024,9 +3041,23 @@ it("shows ordinary HGhub favorites in favorites and tracking views and reopens b
     }
     return base.api(path, init);
   });
-  const catalog: Record<string, any> = {};
+  const openOrder: string[] = [];
+  const catalog: Record<string, any> = {
+    showHub: vi.fn((visible: boolean) => openOrder.push(visible ? "show" : "hide")),
+    stopHub: vi.fn(),
+  };
   const harness = createVodHistoryHarness(api, {catalog});
-  catalog.hgReopen = vi.fn(async () => ({id: "fresh-detail-handle"}));
+  const {win} = harness;
+  catalog.setHubProviders([{id: "ordinary.source", name: "常规 HGhub"}], vi.fn());
+  let failReopen = true;
+  catalog.hgReopen = vi.fn(async () => {
+    openOrder.push("reopen");
+    if (failReopen) {
+      failReopen = false;
+      throw new Error("offline");
+    }
+    return {id: "fresh-detail-handle"};
+  });
   await flush(40);
   expect(typeof catalog.hgActions).toBe("function");
 
@@ -3034,12 +3065,55 @@ it("shows ordinary HGhub favorites in favorites and tracking views and reopens b
   await flush(20);
   expect(harness.root.textContent).toContain("HGhub 收藏 · 1");
   expect(harness.root.textContent).toContain("HGhub 追剧测试");
+  expect(harness.root.textContent).not.toContain("ordinary.source");
   const favoriteCard = findClass(harness.root, "hg-library-card")[0];
   expect(favoriteCard).toBeTruthy();
+  win.scrollY = 276;
   findAll(favoriteCard, node => node.tagName === "BUTTON" && node.dataset.hgLibraryKey === "c".repeat(64))[0]!
     .dispatchEvent(new Event("click"));
   await flush(10);
+  let sourceTrigger = findAll(harness.root, node => node.tagName === "BUTTON" && node.className === "vod-picker-select")[0];
+  expect(sourceTrigger.textContent).toContain("全部来源");
+  expect(findClass(harness.root, "vbody")[0].hidden).toBe(false);
+  expect(win.scrollTo).toHaveBeenCalledWith(0, 276);
+  expect(openOrder.slice(-3)).toEqual(["show", "reopen", "hide"]);
+
+  findAll(favoriteCard, node => node.tagName === "BUTTON" && node.dataset.hgLibraryKey === "c".repeat(64))[0]!
+    .dispatchEvent(new Event("click"));
+  await flush(10);
+  sourceTrigger = findAll(harness.root, node => node.tagName === "BUTTON" && node.className === "vod-picker-select")[0];
+  expect(sourceTrigger.textContent).toContain("常规 HGhub");
+  expect(catalog.showHub).toHaveBeenCalledWith(true);
+  expect(findClass(harness.root, "vbody")[0].hidden).toBe(true);
+  expect(findClass(harness.root, "vtabs")[0].hidden).toBe(false);
+  expect(openOrder.slice(-2)).toEqual(["show", "reopen"]);
+  expect(catalog.returnToLibrary()).toBe(true);
+  expect(sourceTrigger.textContent).toContain("全部来源");
+  expect(findClass(harness.root, "vbody")[0].hidden).toBe(false);
+  expect(openOrder.at(-1)).toBe("hide");
   expect(catalog.hgReopen).toHaveBeenCalledWith("ordinary.source", "c".repeat(64));
+
+  findAll(favoriteCard, node => node.tagName === "BUTTON" && node.dataset.hgLibraryKey === "c".repeat(64))[0]!
+    .dispatchEvent(new Event("click"));
+  await flush(10);
+  sourceTrigger = findAll(harness.root, node => node.tagName === "BUTTON" && node.className === "vod-picker-select")[0];
+  sourceTrigger.dispatchEvent(new Event("click"));
+  const pickerMenu = findClass(harness.root, "source-menu")[0];
+  findAll(pickerMenu, node => node.tagName === "BUTTON" && node.textContent === "爱奇资源")[0]!
+    .dispatchEvent(new Event("click"));
+  await flush(20);
+  expect(sourceTrigger.textContent).toContain("爱奇资源");
+  expect(catalog.stopHub).toHaveBeenCalled();
+  sourceTrigger.dispatchEvent(new Event("click"));
+  const pickerSearch = findClass(harness.root, "vod-picker-search")[0];
+  pickerSearch.value = "常规 HGhub";
+  pickerSearch.dispatchEvent(new Event("input"));
+  expect(pickerMenu.textContent).toContain("常规 HGhub");
+  sourceTrigger.dispatchEvent(new Event("click"));
+  findButton(harness.root, "全部来源")!.dispatchEvent(new Event("click"));
+  await flush(20);
+  findButton(harness.root, "收藏")!.dispatchEvent(new Event("click"));
+  await flush(20);
 
   rows = rows.map(row => ({...row, available: false}));
   findButton(harness.root, "刷新 HGhub")!.dispatchEvent(new Event("click"));
@@ -3048,7 +3122,7 @@ it("shows ordinary HGhub favorites in favorites and tracking views and reopens b
   const unavailableOpen = findAll(refreshedCard, node => node.tagName === "BUTTON" && node.dataset.hgLibraryKey === "c".repeat(64))[0]!;
   expect(unavailableOpen.disabled).toBe(true);
   unavailableOpen.dispatchEvent(new Event("click"));
-  expect(catalog.hgReopen).toHaveBeenCalledTimes(1);
+  expect(catalog.hgReopen).toHaveBeenCalledTimes(3);
 
   findButton(refreshedCard, "加入追剧")!.dispatchEvent(new Event("click"));
   await flush(20);
@@ -3064,6 +3138,7 @@ it("shows ordinary HGhub favorites in favorites and tracking views and reopens b
   harness.cleanup();
   expect(catalog.hgActions).toBeUndefined();
   expect(catalog.stopVodForHub).toBeUndefined();
+  expect(catalog.returnToLibrary).toBeUndefined();
 });
 
 it("aborts the HGhub list request and releases catalog hooks when VOD unmounts", async () => {

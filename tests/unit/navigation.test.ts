@@ -422,6 +422,8 @@ describe("app navigation wiring", () => {
 
   it("exposes closeOverlay from the VOD picker for back handling", () => {
     expect(picker).toContain("function closeOverlay()");
-    expect(picker).toContain("return { element, reset, closeOverlay, destroy");
+    expect(picker).toMatch(/return\s*\{\s*element, reset, closeOverlay, destroy/);
+    expect(app).toContain("registerBack:fn => register('backHub')(() => hubVisible && !stageRoot.hidden && fn())");
+    expect(app).toContain("vodNavigation?.backHub?.()");
   });
 });

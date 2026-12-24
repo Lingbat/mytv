@@ -121,6 +121,7 @@ function captureAppStep() {
 
 function backAppOverlay() {
   if(vodNavigation?.backOverlay())return true;
+  if(vodNavigation?.backHub?.())return true;
   const fullscreen = document.fullscreenElement || document.webkitFullscreenElement;
   if (fullscreen) {
     const exit = document.exitFullscreen || document.webkitExitFullscreen;
@@ -665,6 +666,12 @@ function renderRoute(options = {}) {
     const main = h('main', {class:'cinema',id:'main-content'});
     appRoot.replaceChildren(renderTopbar('vod'), main);
     const catalog = {steps:ensureStepHistory(), isAdmin:authState.user.role === 'admin'};
+    let hubVisible = false;
+    let syncHubVisibility = () => {};
+    catalog.showHub = visible => {
+      hubVisible = Boolean(visible);
+      syncHubVisibility();
+    };
     vodNavigation=catalog;
     const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync,catalog);
     const hppRoot = h('section', {class:'hpp-center hpp-vod-entry',id:'hpp-vod-panel'});
@@ -686,17 +693,21 @@ function renderRoute(options = {}) {
       return () => { if (catalog[key] === fn) delete catalog[key]; };
     };
     let releaseRemote = null;
+    syncHubVisibility = () => {
+      stageRoot.hidden = remoteCatalog.hidden = !hubVisible || Boolean(privateZone && !privateZone.hidden);
+    };
     const hideHpp = () => {
       const privateActive = Boolean(privateZone && !privateZone.hidden);
-      stageRoot.hidden = remoteCatalog.hidden = privateActive;
+      syncHubVisibility();
       if (privateActive) {
         releaseRemote?.();
         releaseRemote = null;
       } else if (!releaseRemote) {
         releaseRemote = mountHgHubPanel(remoteCatalog, {
           h, apiRequest, stageRoot, isAdmin:catalog.isAdmin,
-          onDetailActions:catalog.hgActions,
-          registerOpen:register('hgReopen'), registerStop:register('stopHub'),
+          onProviders:(providers, select) => catalog.setHubProviders?.(providers, select),
+          onDetailActions:catalog.hgActions, onLibraryBack:() => catalog.returnToLibrary?.(),
+          registerBack:fn => register('backHub')(() => hubVisible && !stageRoot.hidden && fn()), registerOpen:register('hgReopen'), registerStop:register('stopHub'),
           onStart:() => { hppPlayer.destroy(); catalog.stopVodForHub?.(); }
         });
       }

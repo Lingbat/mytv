@@ -69,7 +69,7 @@ function makeEnv(database: DatabaseSync): Env {
 
 function adminRequest(
   path: string,
-  method: "GET" | "POST" | "PATCH",
+  method: "GET" | "PATCH",
   body?: unknown,
   options: { token?: string | null; csrf?: string | null } = {},
 ): Request {
@@ -90,7 +90,7 @@ function adminRequest(
 
 async function callAdmin(
   path: string,
-  method: "GET" | "POST" | "PATCH",
+  method: "GET" | "PATCH",
   body?: unknown,
   options?: { token?: string | null; csrf?: string | null },
 ): Promise<Response | null> {
@@ -373,94 +373,54 @@ describe("动态源存储与迁移约束", () => {
 
 describe("管理员动态片源路由", () => {
   it("要求管理员会话和写操作 CSRF", async () => {
+    const source = await createDynamic(env, {
+      name: "存量来源",
+      ...CANDIDATE,
+      rating: "unknown",
+    });
     await expect(callAdmin("/api/admin/vod-sources", "GET", undefined, { token: null }))
       .rejects.toMatchObject({ status: 401 });
     await expect(callAdmin("/api/admin/vod-sources", "GET", undefined, { token: "member-token" }))
       .rejects.toMatchObject({ status: 403 });
-    await expect(callAdmin("/api/admin/vod-sources/aa", "PATCH", {}, { token: null }))
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", {}, { token: null }))
       .rejects.toMatchObject({ status: 401 });
-
-    const created = await callAdmin("/api/admin/vod-sources", "POST", {
-      name: "自建源",
-      url: CANDIDATE.url,
-      mediaHost: CANDIDATE.mediaHost,
-    });
-    expect(created?.status).toBe(201);
-    await expect(created?.json()).resolves.toEqual({
-      source: {
-        id: "xa",
-        name: "自建源",
-        url: CANDIDATE.url,
-        mediaHost: CANDIDATE.mediaHost,
-        rating: "unknown",
-        enabled: false,
-        privateEnabled: false,
-      },
-    });
-
-    await expect(callAdmin("/api/admin/vod-sources", "POST", {
-      name: "无令牌",
-      url: "https://other.example/api.php/provide/vod/",
-      mediaHost: "other.example",
-    }, { csrf: null })).rejects.toMatchObject({ status: 403, code: "csrf_failed" });
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", {}, { csrf: null }))
+      .rejects.toMatchObject({ status: 403, code: "csrf_failed" });
 
     const listed = await callAdmin("/api/admin/vod-sources", "GET");
     expect(listed?.status).toBe(200);
     await expect(listed?.json()).resolves.toMatchObject({
-      sources: [{ id: "xa", rating: "unknown", enabled: false }],
+      sources: [{ id: source.id, rating: "unknown", enabled: false }],
     });
   });
 
-  it("POST 默认未知且停用，即使显式给出 general 也不会直接启用", async () => {
-    const response = await callAdmin("/api/admin/vod-sources", "POST", {
-      name: "  普通源  ",
-      url: "https://general.example/api.php/provide/vod",
-      mediaHost: "Video.General.Example",
-      rating: "general",
-      enabled: true,
-    });
-    expect(response?.status).toBe(201);
-    await expect(response?.json()).resolves.toEqual({
-      source: {
-        id: "xa",
-        name: "普通源",
-        url: "https://general.example/api.php/provide/vod/",
-        mediaHost: "video.general.example",
-        rating: "general",
-        enabled: false,
-        privateEnabled: false,
-      },
-    });
-  });
-
-  it("只有 general 可以启用；降级自动停用，非法组合被拒绝并保持原状态", async () => {
-    await callAdmin("/api/admin/vod-sources", "POST", {
+  it("保留存量来源分级与启用 PATCH 约束", async () => {
+    const source = await createDynamic(env, {
       name: "待分类",
-      url: CANDIDATE.url,
-      mediaHost: CANDIDATE.mediaHost,
+      ...CANDIDATE,
       rating: "unknown",
     });
 
-    await expect(callAdmin("/api/admin/vod-sources/xa", "PATCH", { enabled: true }))
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", { enabled: true }))
       .rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
-    await expect(callAdmin("/api/admin/vod-sources/xa", "PATCH", {
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", {
       rating: "general",
       enabled: true,
     })).resolves.toMatchObject({ status: 200 });
 
-    const downgraded = await callAdmin("/api/admin/vod-sources/xa", "PATCH", { rating: "mixed" });
+    const downgraded = await callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", { rating: "mixed" });
     await expect(downgraded?.json()).resolves.toMatchObject({
-      source: { id: "xa", rating: "mixed", enabled: false },
+      source: { id: source.id, rating: "mixed", enabled: false },
     });
-    expect(db.prepare("SELECT rating, enabled FROM vod_sources WHERE id = 'xa'").get())
+    expect(db.prepare("SELECT rating, enabled FROM vod_sources WHERE id = ?").get(source.id))
       .toEqual({ rating: "mixed", enabled: 0 });
 
-    await callAdmin("/api/admin/vod-sources/xa", "PATCH", { rating: "general", enabled: true });
-    await expect(callAdmin("/api/admin/vod-sources/xa", "PATCH", {
+    await callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", { rating: "general", enabled: true });
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", {
       rating: "adult",
       enabled: true,
     })).rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
-    expect(db.prepare("SELECT rating, enabled FROM vod_sources WHERE id = 'xa'").get())
+    expect(db.prepare("SELECT rating, enabled FROM vod_sources WHERE id = ?").get(source.id))
       .toEqual({ rating: "general", enabled: 1 });
   });
 
@@ -471,28 +431,18 @@ describe("管理员动态片源路由", () => {
     await expect(callAdmin("/api/admin/vod-sources/aa", "PATCH", {})).rejects.toMatchObject({
       status: 400,
     });
-    await expect(callAdmin("/api/admin/vod-sources/xa", "PATCH", { enabled: "yes" }))
+    const source = await createDynamic(env, {
+      name: "字段校验来源",
+      ...CANDIDATE,
+      rating: "unknown",
+    });
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", { enabled: "yes" }))
       .rejects.toMatchObject({ status: 400, code: "invalid_enabled" });
-    await expect(callAdmin("/api/admin/vod-sources/xa", "PATCH", { rating: "other" }))
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", { rating: "other" }))
       .rejects.toMatchObject({ status: 400, code: "invalid_rating" });
-    await expect(callAdmin("/api/admin/vod-sources/xa", "PATCH", { enabled: false }))
+    await expect(callAdmin("/api/admin/vod-sources/xb", "PATCH", { enabled: false }))
       .rejects.toMatchObject({ status: 404, code: "vod_source_not_found" });
-    await expect(callAdmin("/api/admin/vod-sources/xa/extra", "PATCH", {}))
+    await expect(callAdmin(`/api/admin/vod-sources/${source.id}/extra`, "PATCH", {}))
       .resolves.toBeNull();
-  });
-
-  it("POST 校验名称、分级、接口与媒体域", async () => {
-    const base = { name: "合法", ...CANDIDATE };
-    for (const body of [
-      { ...base, name: "" },
-      { ...base, name: "x".repeat(81) },
-      { ...base, name: "bad\nname" },
-      { ...base, rating: "mature" },
-      { ...base, url: "http://cms.example/api.php/provide/vod/" },
-      { ...base, mediaHost: "*.cdn.example" },
-    ]) {
-      await expect(callAdmin("/api/admin/vod-sources", "POST", body))
-        .rejects.toBeInstanceOf(HttpError);
-    }
   });
 });

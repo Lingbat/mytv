@@ -14,16 +14,29 @@
 .hghub-admin-import{gap:12px}.hghub-admin-preview{padding:11px;border-radius:9px;background:var(--surface-2)}
 .hghub-admin-preview dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin:10px 0;font-size:.88rem}.hghub-admin-preview dt{color:var(--text-muted)}.hghub-admin-preview dd{margin:0;overflow-wrap:anywhere}
 .hghub-admin-warning{margin:0;color:var(--warning,#fbbf24);font-size:.86rem}.hghub-admin-check{display:flex;align-items:center;gap:7px}.hghub-admin-hosts{display:grid;gap:6px}.hghub-admin-hosts textarea{width:100%;box-sizing:border-box;resize:vertical}
-.hghub-admin-list{display:block;min-width:0;overflow-x:auto}.hghub-admin-plugin-title span{padding:3px 7px;border-radius:999px;background:var(--surface-2);color:var(--text-muted);font-size:.78rem}.hghub-admin-plugin-actions{justify-content:flex-start}
+.hghub-admin-list{display:grid;gap:10px;min-width:0}.hghub-admin-plugin-actions{display:flex;align-items:center;justify-content:flex-start;gap:7px;flex-wrap:wrap}
 .hghub-admin-auto-refresh{display:flex;align-items:center;gap:6px;color:var(--text-muted);font-size:.82rem;white-space:nowrap}.hghub-admin-auto-refresh input{min-height:0}
-.hghub-admin-table{width:100%;border-collapse:collapse;min-width:760px;font-size:.88rem}.hghub-admin-table th,.hghub-admin-table td{padding:9px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}.hghub-admin-table th{color:var(--text-muted);font-weight:600;white-space:nowrap}.hghub-admin-table-sub{display:block;margin-top:3px;color:var(--text-muted);font-size:.8rem}.hghub-admin-table td:nth-child(2),.hghub-admin-table td:nth-child(3),.hghub-admin-table td:nth-child(4),.hghub-admin-table td:nth-child(5){white-space:nowrap}.hghub-admin-plugin-details{display:grid;gap:8px;margin-top:8px;padding:10px;border-radius:9px;background:var(--surface-2)}
-.hghub-admin-detail-row td{padding:0 8px 10px}.hghub-admin-detail-row[hidden]{display:none}.hghub-admin-detail-row .hghub-admin-plugin-actions{margin-top:2px}
+.hghub-admin-plugin-card{display:grid;min-width:0;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);overflow:hidden}
+.hghub-admin-plugin-row{display:grid;grid-template-columns:minmax(150px,1.1fr) minmax(190px,1fr) minmax(150px,.9fr) auto;align-items:center;gap:12px;padding:12px}
+.hghub-admin-plugin-identity{display:grid;gap:4px;min-width:0}.hghub-admin-plugin-identity strong{overflow-wrap:anywhere}
+.hghub-admin-plugin-status,.hghub-admin-plugin-health{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;font-size:.82rem;color:var(--text-muted)}
+.hghub-admin-badge,.hghub-admin-health-status{display:inline-flex;align-items:center;border:1px solid var(--border);border-radius:999px;padding:3px 8px;background:var(--surface);font-size:.78rem;line-height:1.35}
+.hghub-admin-health-status[data-health-code="ok"]{color:var(--success,#4ade80)}.hghub-admin-health-status[data-health-code="timeout"],.hghub-admin-health-status[data-health-code="source_failed"],.hghub-admin-health-status[data-health-code="unsafe_address"],.hghub-admin-health-status[data-health-code="dns_failed"]{color:var(--warning,#fbbf24)}
+.hghub-admin-plugin-detail{min-width:0;padding:12px;border-top:1px solid var(--border)}
+.hghub-admin-plugin-details{display:grid;gap:12px;min-width:0}
+.hghub-admin-technical-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 14px}
+.hghub-admin-secondary-actions{padding-top:10px;border-top:1px solid var(--border)}
 .hghub-admin-filters{display:grid;grid-template-columns:minmax(180px,2fr) minmax(150px,1.4fr) repeat(2,minmax(110px,1fr));gap:8px}
 .hghub-admin-filters input,.hghub-admin-filters select{min-width:0;width:100%;box-sizing:border-box}
 .hghub-admin-permissions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:end;padding:10px;border-radius:9px;background:var(--surface-2)}
 .hghub-admin-permissions label{display:grid;gap:5px;font-size:.82rem;color:var(--text-muted)}
 .hghub-admin-permissions textarea{width:100%;box-sizing:border-box;resize:vertical}
 .hghub-admin-permissions button{justify-self:start}
+.hghub-admin-candidates{display:grid;grid-column:1/-1;gap:8px;min-width:0}
+.hghub-admin-candidate-group{display:flex;gap:7px;flex-wrap:wrap;min-width:0;margin:0;padding:9px;border:1px solid var(--border);border-radius:9px}
+.hghub-admin-candidate-group legend{padding:0 5px;color:var(--text-muted);font-size:.8rem}
+.hghub-admin-candidate{display:flex!important;align-items:flex-start;gap:6px!important;max-width:100%;padding:4px 7px;border-radius:7px;background:var(--surface)}
+.hghub-admin-candidate input{flex:none;min-height:0;margin-top:3px}.hghub-admin-candidate span{overflow-wrap:anywhere}
 .hghub-admin-error{margin:0;color:var(--danger,#f87171)}
 .hghub-admin [hidden]{display:none!important}
 .hghub-admin-plugin-meta,.hghub-admin-preview dd,.hghub-distribution{overflow-wrap:anywhere;min-width:0}
@@ -33,6 +46,6 @@
 .hghub-distribution input,.hghub-distribution select,.hghub-admin input[type=file]{min-width:0;max-width:100%;box-sizing:border-box}
 .hghub-distribution-hint,.hghub-distribution-feedback{font-size:.86rem;color:var(--text-muted);margin:0}
 .hghub-admin [data-hghub-distribution-tone=error]{color:var(--danger,#f87171)}
-@media (max-width:700px){.hghub-admin-filters,.hghub-admin-permissions{grid-template-columns:1fr}.hghub-admin-toolbar-actions{align-items:stretch}.hghub-admin-toolbar-actions>*{flex:1 1 auto}}
+@media (max-width:700px){.hghub-admin{padding:12px}.hghub-admin-toolbar{align-items:flex-start}.hghub-admin-toolbar-actions{align-items:stretch}.hghub-admin-toolbar-actions>*{flex:1 1 auto}.hghub-admin-filters,.hghub-admin-permissions,.hghub-admin-technical-grid{grid-template-columns:minmax(0,1fr)}.hghub-admin-plugin-row{grid-template-columns:minmax(0,1fr);align-items:start}.hghub-admin-plugin-status,.hghub-admin-plugin-health{justify-content:flex-start}.hghub-admin-plugin-actions{width:100%}.hghub-admin-plugin-actions button{flex:1 1 auto}}
 
 .hghub-permission-box summary{cursor:pointer;color:var(--accent);padding:5px 0}.hghub-permission-box[open]{display:grid;gap:10px}.hghub-admin-plugin{min-width:0}.hghub-admin-plugin-meta{overflow-wrap:anywhere}

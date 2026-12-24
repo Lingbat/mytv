@@ -241,22 +241,6 @@ function kindLabel(entry) {
   return KIND_LABELS[entry && entry.kind] || KIND_LABELS.unsupported;
 }
 
-function isFillableCmsUrl(value) {
-  if (typeof value !== 'string' || !value) return false;
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:'
-      && !url.username
-      && !url.password
-      && !url.port
-      && !url.search
-      && !url.hash
-      && /\/provide\/vod(?:\/at\/(?:json|xml))?\/?$/i.test(url.pathname);
-  } catch {
-    return false;
-  }
-}
-
 function makeIdempotencyKey() {
   try {
     if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
@@ -289,29 +273,6 @@ function createButton(h, label, className, attrs, click) {
   const button = h('button', options, label);
   if (attrs && attrs.disabled === true) button.disabled = true;
   return button;
-}
-
-function fillVodFallback(root, candidate = {}) {
-  const form = findByDomId(root, 'vod-source-form');
-  const name = findByDomId(root, 'vod-source-name');
-  const url = findByDomId(root, 'vod-source-url');
-  const mediaHost = findByDomId(root, 'vod-source-media-host');
-  const keyword = findByDomId(root, 'vod-source-keyword');
-  const rating = findByDomId(root, 'vod-source-rating');
-  if (![form, name, url, mediaHost, keyword, rating].every(Boolean)) {
-    return '当前页面模板不支持点播源表单，请刷新后重试。';
-  }
-  name.value = String(candidate.name || '').slice(0, MAX_NAME_LENGTH);
-  url.value = String(candidate.url || '');
-  mediaHost.value = '';
-  keyword.value = '';
-  rating.value = 'unknown';
-  if (typeof form.dispatchEvent === 'function' && typeof Event !== 'undefined') {
-    form.dispatchEvent(new Event('input'));
-  }
-  if (typeof form.scrollIntoView === 'function') form.scrollIntoView({ block: 'center' });
-  if (typeof url.focus === 'function') url.focus({ preventScroll: true });
-  return '';
 }
 
 function fillLiveFallback(root, candidate = {}) {
@@ -430,9 +391,6 @@ export function mountSubscriptions(root, options = {}) {
     return;
   }
 
-  const fillVod = typeof options.fillVod === 'function'
-    ? options.fillVod
-    : candidate => fillVodFallback(root, candidate);
   const fillLive = typeof options.fillLive === 'function'
     ? options.fillLive
     : candidate => fillLiveFallback(root, candidate);
@@ -684,21 +642,10 @@ export function mountSubscriptions(root, options = {}) {
     if (checkbox) rowChildren.push(checkbox);
     rowChildren.push(h('span', { class: 'chip' }, kindLabel(entry)), info);
 
-    if (entry.kind === 'cms') {
-      if (isFillableCmsUrl(entry.url)) {
-        rowChildren.push(createButton(h, '填入点播表单', 'btn btn-soft btn-sm', {}, () => {
-          void invokeFill(
-            fillVod,
-            { name: entry.name, url: entry.url },
-            '已填入点播表单“' + entry.name + '”，请确认媒体主机后再保存。',
-            '填入点播表单失败');
-        }));
-      } else {
-        rowChildren.push(h('span', {
-          class: 'badge badge-muted',
-          title: '仅支持 HTTPS 默认端口、/provide/vod/ 路径且不含查询参数',
-        }, '不符合表单契约，未提供填入'));
-      }
+    if (entry.kind === 'subscription' && typeof options.inspectSaved === 'function'
+        && /^https:\/\/[^\s]+$/i.test(entry.url)) {
+      rowChildren.push(createButton(h, '分析此仓', 'btn btn-soft btn-sm',
+        { 'aria-label': '分析此仓：' + entry.name }, () => options.inspectSaved(entry.url)));
     } else if (entry.kind === 'live') {
       rowChildren.push(createButton(h, '填入直播表单', 'btn btn-soft btn-sm', {}, () => {
         const candidate = liveCandidate(summary, inspection, entry);

@@ -38,6 +38,10 @@ function cleanText(value, limit = 160) {
   return String(value).trim().slice(0, limit);
 }
 
+function searchText(value) {
+  return typeof value === 'string' ? value.trim().normalize('NFKC').toLocaleLowerCase() : '';
+}
+
 function normalizeCapabilities(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const result = {};
@@ -137,6 +141,7 @@ export function createVodPicker(h, api, onChange, options = {}) {
     hidden: true,
     on: { click: () => { void load(); } },
   }, '重试');
+  const scopeHint = h('small', {class: 'vod-picker-scope', 'aria-live': 'polite'}, '搜索范围：普通来源聚合');
   const select = h('select', {
     class: 'vod-picker-select',
     'aria-label': '选择点播片源',
@@ -160,11 +165,12 @@ export function createVodPicker(h, api, onChange, options = {}) {
       h('span', { class: 'vod-picker-label' }, hasSettings ? '来源' : '片源'),
       select,
       ...(manageButton ? [manageButton] : [])),
+    scopeHint,
     status,
     retry);
 
   // Keep the native picker as a fallback for standalone consumers.
-  let plugins = [], trigger, menu, reload, currentInfoButton, popover;
+  let plugins = [], hubProviders = [], hubSelect = null, trigger, menu, menuSearch, reload, currentInfoButton, popover;
   let currentEntry = null, chooseButtons = [], infoButtons = [];
   let activeInfo = null, pinnedInfoKey = '';
   let outsideDocument = null, resizeView = null;
@@ -194,6 +200,20 @@ export function createVodPicker(h, api, onChange, options = {}) {
         apiHost: cleanText(raw.apiHost, 253),
         mediaHost: cleanText(raw.mediaHost, 253),
       });
+    }
+    return result;
+  }
+
+  function normalizeHubProviders(list) {
+    const result = [];
+    const seen = new Set();
+    if (!Array.isArray(list)) return result;
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rawId = cleanText(raw.id, 160).replace(/^hub:/, '');
+      if (!rawId || seen.has(rawId)) continue;
+      seen.add(rawId);
+      result.push({id: 'hub:' + rawId, name: cleanLabel(raw.name, 'HGhub 来源')});
     }
     return result;
   }
@@ -228,20 +248,39 @@ export function createVodPicker(h, api, onChange, options = {}) {
         plugin,
       });
     }
+    for (const provider of hubProviders) {
+      list.push({
+        key: provider.id,
+        id: provider.id,
+        name: provider.name,
+        kind: 'hub',
+        provider,
+      });
+    }
     return list;
+  }
+
+  function entryScope(entry) {
+    if (!entry) return '普通来源聚合';
+    if (entry.kind === 'plugin') return 'HPP 插件';
+    if (entry.kind === 'hub') return 'HGhub 来源';
+    if (entry.kind === 'source') return '单一普通片源';
+    if (entry.kind === 'favorites') return '我的常用来源';
+    return '普通来源聚合';
   }
 
   function entryMetadata(entry) {
     const details = [];
     if (entry.kind === 'all') {
       return {
-        summary: hasSettings ? '按搜索范围设置聚合已启用的来源' : '聚合普通片源，不调用插件',
+        summary: hasSettings ? '按搜索范围设置聚合已启用的普通片源' : '聚合普通片源，不调用插件',
         details,
       };
     }
     if (entry.kind === 'favorites') {
       return { summary: '聚合标记为常用的来源', details };
     }
+    if (entry.kind === 'hub') return { summary: 'HGhub 片源', details };
     const kind=entry.kind==='source'?'vod':'hpp';
     const health=getAggregateHealth()[kind+':'+entry.id];
     if(health){
@@ -380,7 +419,13 @@ export function createVodPicker(h, api, onChange, options = {}) {
   function closeMenu() {
     if (!menu || !trigger) return;
     menu.hidden = true;
+    if (menuSearch) {
+      menuSearch.hidden = true;
+      menuSearch.value = '';
+    }
+    element.dataset.menuOpen = 'false';
     trigger.setAttribute('aria-expanded', 'false');
+    renderMenu();
   }
 
   function toggle(open) {
@@ -392,6 +437,8 @@ export function createVodPicker(h, api, onChange, options = {}) {
     }
     if (activeInfo) closeInfo();
     menu.hidden = false;
+    if (menuSearch) menuSearch.hidden = false;
+    element.dataset.menuOpen = 'true';
     trigger.setAttribute('aria-expanded', 'true');
   }
 
@@ -422,12 +469,14 @@ export function createVodPicker(h, api, onChange, options = {}) {
     if (destroyed || !entry) return;
     toggle(false);
     focusNode(trigger);
-    if (selected === entry.id && entry.kind !== 'plugin' && entry.kind !== 'favorites') return;
+    if (selected === entry.id && !['plugin', 'hub', 'favorites'].includes(entry.kind)) return;
     pendingSelection = '';
     selected = entry.id;
     select.value = entry.id;
     draw();
-    if (typeof onChange === 'function') onChange(entry.id);
+    if (entry.kind === 'hub') {
+      try { hubSelect?.(entry.provider.id.slice(4)); } catch { /* The host owns provider selection errors. */ }
+    } else if (typeof onChange === 'function') onChange(entry.id);
   }
 
   function enhance() {
@@ -441,6 +490,15 @@ export function createVodPicker(h, api, onChange, options = {}) {
       on: { click: () => toggle(menu.hidden) },
     });
     menu = h('div', { class: 'source-menu', hidden: true });
+    menuSearch = h('input', {
+      type: 'search',
+      class: 'vod-picker-search',
+      placeholder: '搜索普通片源、HPP、HGhub',
+      'aria-label': '搜索片源和插件',
+      autocomplete: 'off',
+      hidden: true,
+      on: { input: renderMenu },
+    });
     currentInfoButton = h('button', {
       type: 'button',
       class: 'vod-source-info-trigger vod-source-info-current',
@@ -470,6 +528,7 @@ export function createVodPicker(h, api, onChange, options = {}) {
       trigger,
       currentInfoButton,
       ...(manageButton ? [manageButton] : []),
+      menuSearch,
       menu,
       popover));
 
@@ -524,26 +583,16 @@ export function createVodPicker(h, api, onChange, options = {}) {
     draw();
   }
 
-  function draw() {
-    if (!trigger) return;
+  function renderMenu() {
+    if (!menu) return;
     closeInfo();
     const entries = buildEntries();
-    const byId = new Map(entries.map(entry => [entry.id, entry]));
-    currentEntry = byId.get(selected) || null;
-    trigger.textContent = (currentEntry ? currentEntry.name : cleanLabel(selected, allSourcesLabel)) + ' ▾';
-
-    if (currentEntry) {
-      currentInfoButton.hidden = false;
-      currentInfoButton.disabled = false;
-      currentInfoButton.dataset.infoKey = currentEntry.key;
-      currentInfoButton.setAttribute('aria-label', '当前片源 ' + currentEntry.name + ' 的信息');
-    } else {
-      currentInfoButton.hidden = true;
-      currentInfoButton.disabled = true;
-      currentInfoButton.dataset.infoKey = '';
-      currentInfoButton.setAttribute('aria-label', '当前片源信息');
-    }
-
+    const needle = searchText(menuSearch?.value || '');
+    const matches = entries.filter(entry => {
+      if (!needle) return true;
+      return [entry.name, entry.id, entryScope(entry), entry.groupLabel || '', entry.provider?.id || '']
+        .some(value => searchText(value).includes(needle));
+    });
     chooseButtons = [];
     infoButtons = [];
     const nodes = [];
@@ -585,20 +634,48 @@ export function createVodPicker(h, api, onChange, options = {}) {
       return option;
     }
 
-    nodes.push(optionFor(entries[0]));
-    const favoriteEntry = entries.find(entry => entry.kind === 'favorites');
+    const allEntry = matches.find(entry => entry.kind === 'all');
+    if (allEntry) nodes.push(optionFor(allEntry));
+    const favoriteEntry = matches.find(entry => entry.kind === 'favorites');
     if (favoriteEntry) nodes.push(optionFor(favoriteEntry));
     for (const group of SOURCE_GROUPS) {
-      const list = entries.filter(entry => entry.kind === 'source' && entry.row.builtin === group.builtin);
+      const list = matches.filter(entry => entry.kind === 'source' && entry.row.builtin === group.builtin);
       if (list.length) nodes.push(h('strong', {}, group.label));
       for (const entry of list) nodes.push(optionFor(entry));
     }
-    const pluginEntries = entries.filter(entry => entry.kind === 'plugin');
+    const pluginEntries = matches.filter(entry => entry.kind === 'plugin');
     if (pluginEntries.length) nodes.push(h('strong', {}, hasSettings?'扩展来源':'HPP 插件'));
     for (const entry of pluginEntries) nodes.push(optionFor(entry));
+    const hubEntries = matches.filter(entry => entry.kind === 'hub');
+    if (hubEntries.length) nodes.push(h('strong', {}, 'HGhub 来源'));
+    for (const entry of hubEntries) nodes.push(optionFor(entry));
+    if (!nodes.length) nodes.push(h('p', {class: 'vod-picker-empty'}, '没有匹配的来源。'));
     if (reload) nodes.push(h('button', { type: 'button', class: 'vod-picker-retry', on: { click: reload } }, '插件列表加载失败，重试'));
     menu.replaceChildren(...nodes);
     syncInfoButtons();
+  }
+
+  function draw() {
+    if (!trigger) return;
+    closeInfo();
+    const entries = buildEntries();
+    const byId = new Map(entries.map(entry => [entry.id, entry]));
+    currentEntry = byId.get(selected) || null;
+    trigger.textContent = (currentEntry ? currentEntry.name : cleanLabel(selected, allSourcesLabel)) + ' ▾';
+    scopeHint.textContent = '搜索范围：' + entryScope(currentEntry);
+
+    if (currentEntry) {
+      currentInfoButton.hidden = false;
+      currentInfoButton.disabled = false;
+      currentInfoButton.dataset.infoKey = currentEntry.key;
+      currentInfoButton.setAttribute('aria-label', '当前片源 ' + currentEntry.name + ' 的信息');
+    } else {
+      currentInfoButton.hidden = true;
+      currentInfoButton.disabled = true;
+      currentInfoButton.dataset.infoKey = '';
+      currentInfoButton.setAttribute('aria-label', '当前片源信息');
+    }
+    renderMenu();
   }
 
   function currentSettingsSources() {
@@ -903,7 +980,23 @@ export function createVodPicker(h, api, onChange, options = {}) {
     plugins = normalizePlugins(list);
     if(hasSettings)selectAggregateSources(uid,currentSettingsSources(),'');
     enhance();
-    draw();
+    renderOptions();
+  }
+
+  function setHubProviders(list, onSelect) {
+    if (destroyed) return;
+    const next = normalizeHubProviders(list);
+    hubProviders = next;
+    hubSelect = typeof onSelect === 'function' ? onSelect : null;
+    const ids = new Set(hubProviders.map(provider => provider.id));
+    if (ids.has(pendingSelection)) {
+      selected = pendingSelection;
+      pendingSelection = '';
+    }
+    if (!hubProviders.length && pendingSelection.startsWith('hub:')) pendingSelection = '';
+    if (selected.startsWith('hub:') && !ids.has(selected)) selected = ALL_SOURCES;
+    enhance();
+    renderOptions();
   }
 
   function showStatus(message = '', error = false) {
@@ -920,7 +1013,8 @@ export function createVodPicker(h, api, onChange, options = {}) {
   }
 
   function renderOptions() {
-    if (selected && selected !== FAVORITE_SOURCES && !selected.startsWith('hpp:') && !known.has(selected)) {
+    const knownHub = hubProviders.some(provider => provider.id === selected);
+    if (selected && selected !== FAVORITE_SOURCES && !selected.startsWith('hpp:') && !knownHub && !known.has(selected)) {
       selected = ALL_SOURCES;
     }
     const options = [
@@ -941,6 +1035,10 @@ export function createVodPicker(h, api, onChange, options = {}) {
           selected: row.id === selected,
         }, row.name))));
     }
+    if (plugins.length) options.push(h('optgroup', {label: 'HPP 插件'},
+      ...plugins.map(plugin => h('option', {value: plugin.id, selected: plugin.id === selected}, plugin.name))));
+    if (hubProviders.length) options.push(h('optgroup', {label: 'HGhub 来源'},
+      ...hubProviders.map(provider => h('option', {value: provider.id, selected: provider.id === selected}, provider.name))));
     select.replaceChildren(...options);
     select.value = selected;
     draw();
@@ -949,9 +1047,14 @@ export function createVodPicker(h, api, onChange, options = {}) {
   function handleSelection() {
     if (destroyed) return;
     const raw = typeof select.value === 'string' ? select.value : ALL_SOURCES;
-    selected = raw === ALL_SOURCES || raw === FAVORITE_SOURCES || known.has(raw) ? raw : ALL_SOURCES;
+    const knownPlugin = plugins.some(plugin => plugin.id === raw);
+    const knownHub = hubProviders.some(provider => provider.id === raw);
+    selected = raw === ALL_SOURCES || raw === FAVORITE_SOURCES || known.has(raw) || knownPlugin || knownHub ? raw : ALL_SOURCES;
     if (select.value !== selected) select.value = selected;
-    if (typeof onChange === 'function') onChange(selected);
+    const hub = hubProviders.find(provider => provider.id === selected);
+    if (hub) {
+      try { hubSelect?.(hub.id.slice(4)); } catch { /* The host owns provider selection errors. */ }
+    } else if (typeof onChange === 'function') onChange(selected);
   }
 
   async function load() {
@@ -970,8 +1073,12 @@ export function createVodPicker(h, api, onChange, options = {}) {
       rows = nextRows;
       known = new Set(rows.map(row => row.id));
       rowsResolved = true;
-      if (known.has(pendingSelection)) selected = pendingSelection;
-      pendingSelection = '';
+      if (known.has(pendingSelection)) {
+        selected = pendingSelection;
+        pendingSelection = '';
+      } else if (pendingSelection && !pendingSelection.startsWith('hub:')) {
+        pendingSelection = '';
+      }
 
       renderOptions();
       element.dataset.state = 'ready';
@@ -997,6 +1104,21 @@ export function createVodPicker(h, api, onChange, options = {}) {
       pendingSelection = '';
       selected = id;
       renderOptions();
+      return true;
+    }
+    if (id.startsWith('hub:')) {
+      if (!hubProviders.some(provider => provider.id === id)) {
+        if (!rowsResolved) {
+          pendingSelection = id;
+          return true;
+        }
+        pendingSelection = '';
+        return false;
+      }
+      pendingSelection = '';
+      selected = id;
+      select.value = id;
+      draw();
       return true;
     }
     if (id && !id.startsWith('hpp:') && !known.has(id)) {
@@ -1039,6 +1161,8 @@ export function createVodPicker(h, api, onChange, options = {}) {
     }
     closeInfo();
     if (menu) menu.hidden = true;
+    hubProviders = [];
+    hubSelect = null;
     if (trigger) {
       trigger.disabled = true;
       trigger.setAttribute('aria-expanded', 'false');
@@ -1064,7 +1188,10 @@ export function createVodPicker(h, api, onChange, options = {}) {
       }
     });
   }
-  return { element, reset, closeOverlay, destroy, setPlugins, restoreSelection };
+  return {
+    element, reset, closeOverlay, destroy, setPlugins, setHubProviders, restoreSelection,
+    getSelection: () => destroyed ? ALL_SOURCES : selected,
+  };
 }
 
 /**

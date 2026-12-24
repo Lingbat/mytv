@@ -5,14 +5,10 @@ import { writeAudit } from "../lib/audit";
 import { requireAdmin, requireCsrf } from "../lib/session";
 import { requirePrivateGrant } from "../lib/privacy";
 import {
-  createDynamic,
   getDynamic,
   listDynamic,
-  normalizeCandidate,
   normalizeRating,
-  normalizeVodSourceName,
   patchDynamic,
-  type DynamicSourceInput,
   type VodRating,
 } from "../lib/vod-registry";
 
@@ -50,25 +46,6 @@ function asRecord(value: unknown): Record<string, unknown> {
     throw new HttpError(400, "invalid_body", "请求内容格式错误");
   }
   return value as Record<string, unknown>;
-}
-
-async function createSource(request: Request, env: Env, actorId: string) {
-  const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
-  const normalized = normalizeCandidate({ url: body.url, mediaHost: body.mediaHost });
-  const input: DynamicSourceInput = {
-    name: normalizeVodSourceName(body.name),
-    url: normalized.url,
-    mediaHost: normalized.mediaHost,
-    rating: normalizeRating(body.rating, "unknown"),
-  };
-  const source = await createDynamic(env, input);
-  await writeAudit(env, actorId, "vod_source.create", "vod_source", source.id, {
-    name: source.name,
-    mediaHost: source.mediaHost,
-    rating: source.rating,
-    enabled: source.enabled,
-  });
-  return json({ source }, 201);
 }
 
 async function updateSource(request: Request, env: Env, auth: AuthContext, id: string) {
@@ -113,7 +90,7 @@ export async function vodAdminRoutes(
   if (!route) return null;
 
   const method = request.method.toUpperCase();
-  const allowed = route.kind === "collection" ? ["GET", "POST"] : ["PATCH"];
+  const allowed = route.kind === "collection" ? ["GET"] : ["PATCH"];
   if (!allowed.includes(method)) {
     throw new HttpError(405, "method_not_allowed", "请求方法不支持");
   }
@@ -122,14 +99,11 @@ export async function vodAdminRoutes(
   if (method !== "GET") await requireCsrf(request, auth);
 
   if (route.kind === "collection") {
-    if (method === "GET") {
-      const sources = (await listDynamic(env)).map(source => ({
-        ...source,
-        privateEnabled: source.privateEnabled === true,
-      }));
-      return json({ sources });
-    }
-    return createSource(request, env, auth.user.id);
+    const sources = (await listDynamic(env)).map(source => ({
+      ...source,
+      privateEnabled: source.privateEnabled === true,
+    }));
+    return json({ sources });
   }
   return updateSource(request, env, auth, decodeSourceId(route.rawId));
 }

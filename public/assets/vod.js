@@ -2106,11 +2106,13 @@ export function mountPrivateVod(options = {}) {
 
   let releasePrivateHub = null;
   let privateHubRoot = null;
+  let privateHubBack = null;
 
   function clearPrivateDom() {
     releasePrivateHub?.();
     releasePrivateHub = null;
     privateHubRoot = null;
+    privateHubBack = null;
     suppressPrivateWrites = true;
     stopMedia({keepEnhancer: false, removeVideo: true, release: false});
     clearSystemMediaSession();
@@ -2808,16 +2810,15 @@ export function mountPrivateVod(options = {}) {
     buildZoneSkeleton(gen);
     const privateHub = h('section', {class: 'hghub-entry'});
     privateHubRoot = privateHub;
-    const openHub = h('button', {type: 'button'}, '加载 HGhub 隐私来源');
-    openHub.addEventListener('click', () => {
-      if (!privateActive || destroyed || !isAuthorized() || releasePrivateHub || !zone.contains(openHub)) return;
-      releasePrivateHub = mountHgHubPanel(privateHub, {
-        h, privateSpace: true, isAdmin:options.isAdmin === true,
-        apiRequest: (path, init) => privateRequest(path, init, generation),
-        onStart: () => stopMedia({keepEnhancer: true, removeVideo: false, release: false}),
-      });
+    releasePrivateHub = mountHgHubPanel(privateHub, {
+      h, privateSpace: true, isAdmin:options.isAdmin === true,
+      apiRequest: (path, init) => privateRequest(path, init, generation),
+      registerBack: fn => {
+        privateHubBack = fn;
+        return () => { if (privateHubBack === fn) privateHubBack = null; };
+      },
+      onStart: () => stopMedia({keepEnhancer: true, removeVideo: false, release: false}),
     });
-    privateHub.append(openHub);
     zone.append(privateHub);
     renderBar();
     setRemoteGate();
@@ -2959,6 +2960,10 @@ export function mountPrivateVod(options = {}) {
     bar,
     zone,
     entry: entryButton,
+    handleHubBack: () => {
+      if (typeof privateHubBack !== 'function') return false;
+      try { return privateHubBack() === true; } catch { return false; }
+    },
     get dialog() { return dialogEl; },
     refresh: refreshStatus,
     enter: enterPrivate,
@@ -3003,8 +3008,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   let prefetch=null,prefetchAbort=null,prefetchTask=0,playingCache=null;
   let group='',sort='added',batch=false,inDetail=false,dialog=null;
   let filter={},rankKey='hits',followView='all',detachPlayer=null,changeEpisode=null;
-  let privateView=null,detailContext=null,catalogSource='',stepHistory=null;
-  let restoreEpoch=0,restoringNavigation=false;
+  let privateView=null,detailContext=null,catalogSource='',stepHistory=null,hubActive=false,hubUiState=null;
+  let restoreEpoch=0,restoringNavigation=false,hubLibraryReturn=null;
   const chosen=new Set(),checked=new Set();
   let hgLibraryItems=[],hgLibraryLoaded=false,hgLibraryLoading=false,hgLibraryError='',hgLibraryTask=null,hgLibraryController=null;
   const box=(cls,...kids)=>h('div',{class:cls},kids);
@@ -3108,6 +3113,64 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   catalog.invalidateResults=()=>{aggregate.stop(true);invalidateCandidates();paintNav();};
   catalog.uid=uid;
   catalog.setPlugins=picker.setPlugins;
+  const previousSetHubProviders=catalog.setHubProviders;
+  const setPickerHubProviders=(providers,select)=>{
+    const selectHub=id=>{
+      showHub(true);
+      return typeof select==='function'?select(id):undefined;
+    };
+    picker.setHubProviders(providers,typeof select==='function'?selectHub:null);
+    if(typeof previousSetHubProviders==='function')return previousSetHubProviders.call(catalog,providers,selectHub);
+  };
+  catalog.setHubProviders=setPickerHubProviders;
+  const previousReturnToLibrary=catalog.returnToLibrary;
+  function showHub(visible,{restoreUi=true}={}){
+    const next=Boolean(visible);
+    if(next&&!hubActive){
+      hubActive=true;
+      hubUiState={
+        form:form.hidden,recent:recent.hidden,body:body.hidden,
+        peopleEntry:peopleView.elements?.entry?.hidden,peoplePanel:peopleView.elements?.panel?.hidden,
+      };
+      aggregate.stop(true);invalidateCandidates();interruptRestore();
+      listingController.abort();listingController=new AbortController();seq++;
+      stop();
+      if(catalog.active){
+        catalog.active=false;catalogSource='';catalog.choose?.('');catalog.update?.();
+      }
+      form.hidden=true;recent.hidden=true;body.hidden=true;
+      if(peopleView.elements?.entry)peopleView.elements.entry.hidden=true;
+      if(peopleView.elements?.panel)peopleView.elements.panel.hidden=true;
+      try{search.blur?.();}catch{}
+    }else if(!next&&hubActive){
+      try{catalog.stopHub?.();}catch{}
+      const previous=hubUiState;
+      hubActive=false;hubUiState=null;
+      if(previous&&restoreUi){
+        form.hidden=previous.form;recent.hidden=previous.recent;body.hidden=previous.body;
+        if(peopleView.elements?.entry)peopleView.elements.entry.hidden=Boolean(previous.peopleEntry);
+        if(peopleView.elements?.panel)peopleView.elements.panel.hidden=Boolean(previous.peoplePanel);
+      }
+    }
+    try{catalog.showHub?.(next);}catch{}
+  }
+  function clearHubProviders(){
+    hubLibraryReturn=null;
+    setPickerHubProviders([],null);
+    showHub(false);
+  }
+  function returnToLibrary(){
+    const snapshot=hubLibraryReturn;
+    if(!snapshot)return false;
+    hubLibraryReturn=null;
+    showHub(false);
+    picker.restoreSelection(snapshot.source);
+    active=snapshot.active;sub=snapshot.sub;page=snapshot.page;
+    paintNav();
+    try{window.scrollTo(0,snapshot.scrollY);}catch{}
+    return true;
+  }
+  catalog.returnToLibrary=returnToLibrary;
   catalog.setQuery=value=>{if(catalog.active&&!privateView?.isActive())search.value=value;};
   let listingController=new AbortController();
 
@@ -3175,6 +3238,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         try{privateDialog.dispatchEvent(new Event('cancel',{cancelable:true}));}catch{}
         return true;
       }
+      if(privateView?.handleHubBack?.())return true;
       if(peopleView?.isOpen?.()){
         const peopleState=peopleView.getState?.();
         if(peopleState?.mode==='detail'&&typeof peopleView.goBack==='function'){
@@ -3209,6 +3273,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   }
   function changeSource(next,libraryRecord=null,resume=false,candidate=null){
     if(privateView?.isActive())return Promise.resolve();
+    hubLibraryReturn=null;
+    showHub(false);
     const target=text(next)?next:'';
     interruptRestore();
     stepHistory?.replace();
@@ -3304,6 +3370,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     stopHub:()=>catalog.stopHub?.(),
     normalNodes:[form,recent,picker.element,body,peopleView.elements?.entry,peopleView.elements?.panel].filter(Boolean),
     onEnterPrivate:()=>{
+      hubLibraryReturn=null;
+      showHub(false,{restoreUi:false});
       aggregate.stop(true);invalidateCandidates();
       if(dialog){dialog.close();dialog.remove();dialog=null;}
       picker.closeOverlay?.();
@@ -3331,7 +3399,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       seq++;
       paintNav();
     },
-    onLeavePrivate:()=>{if(!closed){
+    onLeavePrivate:()=>{clearHubProviders();if(!closed){
       body.hidden=false;
       if(peopleView.elements?.entry)peopleView.elements.entry.hidden=false;
       inDetail=false;detailContext=null;
@@ -3343,6 +3411,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       });
     }},
     onLocked:()=>{
+      clearHubProviders();
       interruptRestore();
       stepHistory?.reset();
       detailContext=null;
@@ -3402,6 +3471,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   catalog.stopVodForHub=stopVodForHubHook;
   function go(tab,index=0,pg=1,nextFilter={},options={}){
     if(privateView?.isActive())return Promise.resolve();
+    hubLibraryReturn=null;
+    showHub(false);
     const record=options.record!==false;
     if(record){
       interruptRestore();
@@ -3495,13 +3566,17 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     const status=h('span',{class:'vhint hg-library-card-status',role:'status','aria-live':'polite'},
       item.available?'':'此来源暂不可用');
     const open=button([poster({name:item.title}),h('strong',{},item.title),
-      h('span',{class:'vhint'},[item.provider,item.episodeCount+' 集'].join(' · '))],async()=>{
+      h('span',{class:'vhint'},item.episodeCount+' 集')],async()=>{
       if(busy||!item.available)return;
       busy=true;open.disabled=true;status.textContent='正在打开…';
       try{
         if(typeof catalog.hgReopen!=='function')throw new Error('HGhub 收藏打开功能尚未接线');
+        hubLibraryReturn={source:picker.getSelection(),active,sub,page,scrollY:scrollSnapshot()};
+        picker.restoreSelection('hub:'+item.provider);
+        showHub(true);
         await catalog.hgReopen(item.provider,item.key);
       }catch(error){
+        returnToLibrary();
         status.textContent=error?.message==='HGhub 收藏打开功能尚未接线'
           ?error.message:'暂时无法打开，请稍后重试。';
       }finally{busy=false;open.disabled=!item.available;}
@@ -4787,6 +4862,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   render();
   return ()=>{
     if(closed)return;
+    if(hubActive)showHub(false);
     closed=true;
     window.removeEventListener('mytv:remote',remote);
     document.removeEventListener('visibilitychange',visibility);
@@ -4796,6 +4872,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     hgLibraryController?.abort();hgLibraryController=null;hgLibraryTask=null;
     if(catalog.hgActions===hgActionsHook)delete catalog.hgActions;
     if(catalog.stopVodForHub===stopVodForHubHook)delete catalog.stopVodForHub;
+    if(catalog.setHubProviders===setPickerHubProviders){
+      if(previousSetHubProviders===undefined)delete catalog.setHubProviders;
+      else catalog.setHubProviders=previousSetHubProviders;
+    }
+    if(catalog.returnToLibrary===returnToLibrary){
+      if(previousReturnToLibrary===undefined)delete catalog.returnToLibrary;
+      else catalog.returnToLibrary=previousReturnToLibrary;
+    }
     aggregate.stop(true);interruptRestore();
     if(!catalog.steps)stepHistory?.destroy();
     listingController.abort();privateView?.destroy();privateView=null;seq++;stop();picker.destroy();peopleView.destroy();void sync.flush();
