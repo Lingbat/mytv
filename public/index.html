@@ -285,8 +285,8 @@
               <span class="admin-tab-text"><span class="admin-tab-label">AI 与 TMDB</span><span class="admin-tab-desc">供应商与资料凭据</span></span>
             </button>
             <button type="button" class="admin-tab" role="tab" id="admin-nav-audit" data-testid="admin-nav-audit" data-admin-tab="audit" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
-              <span class="admin-tab-icon" aria-hidden="true">审</span>
-              <span class="admin-tab-text"><span class="admin-tab-label">审计</span><span class="admin-tab-desc">最近操作记录</span></span>
+              <span class="admin-tab-icon" aria-hidden="true">操</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">操作日志</span><span class="admin-tab-desc">查看各用户操作</span></span>
             </button>
           </nav>
           <section class="admin-content" id="admin-panel" role="tabpanel" aria-labelledby="admin-nav-users" tabindex="-1"></section>
@@ -739,20 +739,54 @@
     </div>
   </template>
 
-  <!-- ============================ 管理 · 审计 ============================ -->
+  <!-- ============================ 管理 · 操作日志 ============================ -->
   <template id="tpl-admin-audit">
     <div class="tab-view">
       <div class="section-head">
         <div>
-          <h2>审计</h2>
-          <p class="section-sub">最近 50 条管理与登录相关操作记录。详情按原文显示，已做安全转义。</p>
+          <h2>操作日志</h2>
+          <p class="section-sub">管理员可查看所有用户的操作记录。播放记录来自普通播放器的起播上报，不含私密播放、片名和搜索词。</p>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" id="audit-refresh-btn">刷新</button>
       </div>
       <section class="card card-list">
+        <form class="audit-filters" id="audit-filter-form" aria-label="筛选操作日志">
+          <label class="audit-filter-field" for="audit-category-filter">
+            <span>类别</span>
+            <select id="audit-category-filter" name="category">
+              <option value="">全部类别</option>
+              <option value="admin">管理操作</option>
+              <option value="user">用户操作</option>
+              <option value="playback">播放记录</option>
+            </select>
+          </label>
+          <label class="audit-filter-field audit-filter-search" for="audit-query">
+            <span>用户或动作</span>
+            <input id="audit-query" name="q" type="search" maxlength="120" placeholder="搜索用户名或动作">
+          </label>
+          <label class="audit-filter-field" for="audit-from">
+            <span>开始时间</span>
+            <input id="audit-from" name="from" type="datetime-local">
+          </label>
+          <label class="audit-filter-field" for="audit-to">
+            <span>结束时间</span>
+            <input id="audit-to" name="to" type="datetime-local">
+          </label>
+          <div class="audit-filter-actions">
+            <button type="submit" class="btn btn-primary btn-sm">筛选</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="audit-reset-btn">重置</button>
+          </div>
+        </form>
         <div id="audit-list" data-testid="audit-list" class="data-area" aria-live="polite">
-          <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载审计记录…</p></div>
+          <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载操作日志…</p></div>
         </div>
+        <nav class="audit-pagination" aria-label="操作日志分页">
+          <span id="audit-page-status" aria-live="polite">等待加载</span>
+          <div>
+            <button type="button" class="btn btn-ghost btn-sm" id="audit-prev-btn" disabled>上一页</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="audit-next-btn" disabled>下一页</button>
+          </div>
+        </nav>
       </section>
     </div>
   </template>

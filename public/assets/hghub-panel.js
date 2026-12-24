@@ -25,7 +25,7 @@ function classifyHlsFailure(data, HlsCtor) {
 }
 
 /** Mount the independent HGhub direct-play catalog panel. */
-export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, stageRoot, onDetailActions, onLibraryBack, registerOpen, registerStop, registerBack, onStart, onProviders, isAdmin = false } = {}) {
+export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, stageRoot, onDetailActions, onLibraryBack, registerOpen, registerStop, registerBack, onStart, onPlaying, onProviders, isAdmin = false } = {}) {
   if (!root || typeof h !== 'function' || typeof apiRequest !== 'function') throw new TypeError('需要 root、h 和 apiRequest');
   let disposed = false;
   let generation = 0;
@@ -36,6 +36,14 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
   let provider = '';
   let providerMethods = null;
   let providerCatalog = new Map();
+  let privateAggregateEnabled = false;
+  let privateAggregateSelected = new Set();
+  let privateAggregateSnapshot = null;
+  let privateSearchActive = false;
+  let detailReturnProvider = '';
+  const PRIVATE_SEARCH_TIMEOUT_MS = 12_000;
+  const PRIVATE_SEARCH_CONCURRENCY = 3;
+  const PRIVATE_SEARCH_SOURCE_LIMIT = 8;
   const externalProviderSelection = !privateSpace && typeof onProviders === 'function';
   let pendingCandidate = null;
   let playableEpisodes = [];
@@ -53,6 +61,9 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     resolve: 'media.resolvePlayback',
   };
   const supports = method => !providerMethods || providerMethods.has(nativeMethods[method] || method);
+  const privateSearchProviders = () => [...providerCatalog.values()].filter(item =>
+    Array.isArray(item?.methods) && item.methods.includes('search.search') &&
+      item.methods.includes('media.getDetail') && item.methods.includes('media.resolvePlayback'));
   let media = null;
   let playlist = null;
   let episode = null;
@@ -83,7 +94,16 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
   toolbar.append(...(externalProviderSelection ? [] : [sourceSelect]), homeButton, categorySelect, refreshButton);
   const searchForm = h('form', { class: 'hghub-search', 'data-hghub-action': 'search' });
   const query = h('input', { type: 'search', ...(privateSpace ? {autocomplete: 'off', spellcheck: 'false'} : {}), maxlength: '80', placeholder: '搜索点播内容', 'aria-label': '搜索点播内容' });
-  searchForm.append(query, h('button', { type: 'submit' }, '搜索'));
+  const searchButton = h('button', { type: 'submit' }, '搜索');
+  const privateAggregateToggle = privateSpace ? h('input', { type: 'checkbox', 'data-hghub-action': 'aggregate-toggle' }) : null;
+  const privateAggregateSources = privateSpace ? h('fieldset', { class: 'hghub-private-sources', hidden: true }) : null;
+  const privateSearchNote = privateSpace ? h('p', { class: 'hghub-private-search-note' },
+    '默认只向当前来源发送搜索词。启用多源搜索后，搜索词会发送给下方勾选的来源及 HGhub 服务处理。本次结果只在当前页面内存显示，不写入搜索历史或持久化记录，锁定时清除。') : null;
+  const privateAggregateControl = privateSpace ? h('label', { class: 'hghub-private-aggregate-toggle' },
+    privateAggregateToggle, h('span', {}, '自愿启用多源搜索')) : null;
+  const privateAggregateCancel = privateSpace ? h('button', { type: 'button', hidden: true, 'data-hghub-action': 'cancel-private-search' }, '取消搜索') : null;
+  searchForm.append(query, searchButton);
+  if (privateSpace) searchForm.append(privateSearchNote, privateAggregateControl, privateAggregateSources, privateAggregateCancel);
   const listing = h('div', { class: 'hghub-list', 'data-hghub-role': 'listing', 'aria-live': 'polite' });
   const detail = h('section', { class: 'hghub-detail', 'data-hghub-role': 'detail', hidden: true });
   const playerAnchor = h('div', { class: 'hghub-player-anchor', 'aria-hidden': 'true' });
@@ -152,11 +172,39 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     stopPlayer();
     clearCandidatePrompt();
   };
-  const request = async (op, payload = {}) => {
+  const request = async (op, payload = {}, { timeoutMs = 0 } = {}) => {
     const controller = new AbortController(); controllers.add(controller);
     const body = privateSpace ? { ...payload, space: 'private' } : payload;
-    try { return await apiRequest('/api/hghub/' + op, { method: 'POST', body, signal: controller.signal }); }
-    finally { controllers.delete(controller); }
+    const init = { method: 'POST', body, signal: controller.signal };
+    if (timeoutMs <= 0) {
+      try { return await apiRequest('/api/hghub/' + op, init); }
+      finally { controllers.delete(controller); }
+    }
+    let timer;
+    let timedOut = false;
+    let rejectAbort;
+    const aborted = new Promise((_, reject) => { rejectAbort = reject; });
+    const onAbort = () => rejectAbort(controller.signal.reason || Object.assign(new Error('请求已取消'), {name: 'AbortError'}));
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const operation = Promise.resolve().then(() => apiRequest('/api/hghub/' + op, init));
+      const pending = [operation, aborted];
+      if (timeoutMs > 0) pending.push(new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          reject(Object.assign(new Error('私密搜索超时'), {code: 'private_search_timeout'}));
+        }, timeoutMs);
+      }));
+      return await Promise.race(pending);
+    } catch (error) {
+      if (timedOut) throw Object.assign(new Error('私密搜索超时'), {code: 'private_search_timeout'});
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      controller.signal.removeEventListener('abort', onAbort);
+      controllers.delete(controller);
+    }
   };
   const current = token => !disposed && token === generation;
   const clearListing = () => listing.replaceChildren();
@@ -282,11 +330,105 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     return h('span', { class: 'hghub-artwork-frame' }, image, fallback);
   };
   const sourceBadge = providerId => h('span', { class: 'hghub-source-badge', 'data-hghub-role': 'source-badge' }, label(providerCatalog.get(providerId)?.name, 'HGhub'));
-  const itemButton = item => h('button', { type: 'button', class: 'hghub-item', 'data-hghub-action': 'detail', 'data-id': item.id },
-    artwork(item), sourceBadge(provider), h('strong', {}, label(item.title, '未命名内容')),
+  const itemButton = (item, sourceProvider = provider) => h('button', {
+    type: 'button', class: 'hghub-item', 'data-hghub-action': 'detail', 'data-id': item.id, 'data-provider': sourceProvider,
+  }, artwork(item), sourceBadge(sourceProvider), h('strong', {}, label(item.title, '未命名内容')),
     item.year || item.subtitle ? h('span', { class: 'hghub-card-meta' }, [item.year, item.subtitle].filter(Boolean).join(' · ')) : null,
     item.summary ? h('span', { class: 'hghub-blurb' }, item.summary) : null);
   const pageButton = (action, textValue, attrs = {}) => h('button', { type: 'button', 'data-hghub-action': action, ...attrs }, textValue);
+  const renderPrivateAggregateChoices = () => {
+    if (!privateSpace) return;
+    const eligible = privateSearchProviders();
+    privateAggregateControl.hidden = eligible.length < 2;
+    privateAggregateSources.hidden = !privateAggregateEnabled || eligible.length < 2;
+    privateAggregateSources.replaceChildren(h('legend', {}, '本次搜索来源（最多 8 个）'));
+    for (const source of eligible) {
+      const input = h('input', { type: 'checkbox', 'data-hghub-action': 'aggregate-source', 'data-provider': source.id });
+      input.checked = privateAggregateSelected.has(source.id);
+      privateAggregateSources.append(h('label', { class: 'hghub-private-source-option' }, input, h('span', {}, source.name)));
+    }
+  };
+  const updatePrivateAggregateChoiceLimits = () => {
+    if (!privateSpace) return;
+    const choices = privateAggregateSources.querySelectorAll?.('[data-hghub-action="aggregate-source"]') || [];
+    for (const choice of choices) {
+      choice.checked = privateAggregateSelected.has(choice.getAttribute('data-provider'));
+      choice.disabled = !choice.checked && privateAggregateSelected.size >= PRIVATE_SEARCH_SOURCE_LIMIT;
+    }
+  };
+  const renderPrivateAggregateGroup = group => {
+    if (!group?.node) return;
+    const source = providerCatalog.get(group.providerId);
+    const status = group.status === 'searching' ? '搜索中…'
+      : group.status === 'cancelled' ? '已取消'
+        : group.status === 'timeout' ? '搜索超时'
+          : group.status === 'error' ? '此来源搜索失败'
+            : group.items.length ? '找到 ' + group.items.length + ' 条结果'
+              : '没有匹配内容';
+    const count = h('span', { class: 'hghub-aggregate-count', 'aria-live': 'polite' }, status);
+    const heading = h('div', { class: 'hghub-section-heading' }, h('h3', {}, label(source?.name, '私密来源')), count);
+    group.countNode = count;
+    group.node.replaceChildren(heading);
+    for (const item of group.items) if (item && text(item.id)) group.node.append(itemButton(item, group.providerId));
+    if (!group.items.length) group.node.append(h('p', {
+      class: group.status === 'error' || group.status === 'timeout' ? 'hghub-error' : 'hghub-empty', role: 'status',
+    }, status));
+  };
+  const renderPrivateAggregateGroups = () => {
+    if (!privateAggregateSnapshot) return;
+    for (const group of privateAggregateSnapshot.groups) renderPrivateAggregateGroup(group);
+  };
+  const cancelPrivateSearch = () => {
+    if (!privateSearchActive || !privateAggregateSnapshot) return false;
+    for (const group of privateAggregateSnapshot.groups) if (group.status === 'searching') group.status = 'cancelled';
+    privateSearchActive = false;
+    privateAggregateCancel.hidden = true;
+    cancel();
+    renderPrivateAggregateGroups();
+    setStatus('多源搜索已取消');
+    return true;
+  };
+  const searchPrivateAggregate = async (searchTerm, sourceIds) => {
+    clearDetailActions();
+    cancel();
+    const token = generation;
+    detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null;
+    sectionStates.clear(); browse = null; pruneStageContent();
+    privateAggregateSnapshot = {
+      primaryProvider: provider,
+      groups: sourceIds.map(providerId => ({ providerId, status: 'searching', items: [], node: h('section', {
+        class: 'hghub-section hghub-private-aggregate-source', 'data-provider': providerId,
+      }) })),
+    };
+    listing.replaceChildren(...privateAggregateSnapshot.groups.map(group => group.node));
+    renderPrivateAggregateGroups();
+    privateSearchActive = true;
+    privateAggregateCancel.hidden = false;
+    setStatus('正在搜索 ' + sourceIds.length + ' 个私密来源…');
+    let nextIndex = 0;
+    const worker = async () => {
+      while (current(token)) {
+        const index = nextIndex++;
+        if (index >= privateAggregateSnapshot.groups.length) return;
+        const group = privateAggregateSnapshot.groups[index];
+        try {
+          const result = await request('search', { provider: group.providerId, query: searchTerm }, { timeoutMs: PRIVATE_SEARCH_TIMEOUT_MS });
+          if (!current(token)) return;
+          group.items = Array.isArray(result?.items) ? result.items.slice(0, 40) : [];
+          group.status = 'done';
+        } catch (error) {
+          if (!current(token)) return;
+          group.status = error?.code === 'private_search_timeout' ? 'timeout' : 'error';
+        }
+        renderPrivateAggregateGroup(group);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PRIVATE_SEARCH_CONCURRENCY, sourceIds.length) }, () => worker()));
+    if (!current(token)) return;
+    privateSearchActive = false;
+    privateAggregateCancel.hidden = true;
+    setStatus('多源搜索完成');
+  };
   const renderSection = state => {
     state.node.replaceChildren(h('div', { class: 'hghub-section-heading' }, h('h3', {}, state.title)));
     for (const item of state.items) state.node.append(itemButton(item));
@@ -333,6 +475,9 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
   const loadItems = async (op, payload = {}) => {
     if (!supports(op)) return;
     openedFromLibrary = false;
+    privateAggregateSnapshot = null;
+    privateSearchActive = false;
+    if (privateAggregateCancel) privateAggregateCancel.hidden = true;
     clearDetailActions();
     cancel(); const token = generation; setStatus(op === 'search' ? '正在搜索…' : '正在加载…'); clearListing();
     showListingState(op === 'search' ? '正在搜索…' : '正在加载来源内容…', 'loading'); detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null; sectionStates.clear();
@@ -369,7 +514,24 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       setStatus('');
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
-  const showDetail = async (id, existingResult = null) => {
+  const showDetail = async (id, existingResult = null, providerId = provider) => {
+    if (providerCatalog.has(providerId)) {
+      detailReturnProvider = provider;
+      provider = providerId;
+      sourceSelect.value = providerId;
+      const selectedMeta = providerCatalog.get(providerId);
+      providerMethods = Array.isArray(selectedMeta?.methods) ? new Set(selectedMeta.methods.filter(method => typeof method === 'string' && method)) : null;
+      if (privateSearchActive && privateAggregateSnapshot) {
+        for (const group of privateAggregateSnapshot.groups) {
+          if (group.status === 'searching') {
+            group.status = 'cancelled';
+            if (group.countNode) group.countNode.textContent = '已取消';
+          }
+        }
+        privateSearchActive = false;
+        privateAggregateCancel.hidden = true;
+      }
+    }
     if (!supports('detail')) return;
     clearDetailActions();
     cancel(); const token = generation; detailLoading = true; setStatus('正在加载详情…'); detail.hidden = false;
@@ -579,6 +741,9 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       video.addEventListener('loadedmetadata', restoreProgress);
       video.addEventListener('playing', () => {
         if (!current(token)) return;
+        if (!privateSpace && !started) {
+          try { onPlaying?.(); } catch { /* Host notification is optional. */ }
+        }
         restoreProgress();
         clearWatchdog();
         started = true; playerStatus.textContent = '正在播放'; setStatus('播放中');
@@ -677,6 +842,13 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     if (detailLoading) cancel();
     clearDetailActions(); clearCandidatePrompt(); detail.hidden = true; detail.replaceChildren(); detailActionContainer = null;
     pruneStageContent({ keepPlayer: true });
+    if (detailReturnProvider && providerCatalog.has(detailReturnProvider)) {
+      provider = detailReturnProvider;
+      sourceSelect.value = provider;
+      const selectedMeta = providerCatalog.get(provider);
+      providerMethods = Array.isArray(selectedMeta?.methods) ? new Set(selectedMeta.methods.filter(method => typeof method === 'string' && method)) : null;
+      detailReturnProvider = '';
+    }
     if (fromLibrary) {
       try { onLibraryBack?.(); } catch { /* Host navigation must not break panel cleanup. */ }
       return;
@@ -717,7 +889,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       selectedItem = button;
       savedListScroll = Number.isFinite(globalThis.window?.scrollY) ? globalThis.window.scrollY : null;
       savedListItemTop = Number.isFinite(button.getBoundingClientRect?.().top) ? button.getBoundingClientRect().top : null;
-      void showDetail(button.getAttribute('data-id') || '');
+      void showDetail(button.getAttribute('data-id') || '', null, button.getAttribute('data-provider') || provider);
     }
     else if (action === 'episode') void play(button.getAttribute('data-list') || '', button.getAttribute('data-episode') || '');
     else if (action === 'switch-line') {
@@ -739,6 +911,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     else if (action === 'restore-player') undockPlayer({ returnToPlayer: true });
     else if (action === 'cancel-pin') undockPlayer({ returnToPlayer: true, cancelPin: true });
     else if (action === 'close-dock') { cancel(); pruneStageContent({ keepDetail: true }); }
+    else if (action === 'cancel-private-search') cancelPrivateSearch();
     else if (action === 'approve-candidate') void approveCandidate(button);
     else if (action === 'retry') void (browse ? loadItems(browse.op, browse.payload) : loadItems('home'));
     else if (action === 'retry-play') void play(playlist, episode, 'play');
@@ -748,8 +921,34 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
   const onChange = event => {
     if (event.target === sourceSelect) void selectProvider(sourceSelect.value);
     else if (event.target === categorySelect) void (categorySelect.value ? loadItems('list', { categoryId: categorySelect.value }) : loadItems('home'));
+    else if (privateSpace && event.target === privateAggregateToggle) {
+      privateAggregateEnabled = privateAggregateToggle.checked === true;
+      if (!privateAggregateEnabled) {
+        privateAggregateSelected = new Set(provider && privateSearchProviders().some(item => item.id === provider) ? [provider] : []);
+      }
+      renderPrivateAggregateChoices();
+      updatePrivateAggregateChoiceLimits();
+    }
+    else if (privateSpace && event.target?.getAttribute?.('data-hghub-action') === 'aggregate-source') {
+      const providerId = event.target.getAttribute('data-provider');
+      if (!providerCatalog.has(providerId) || !privateSearchProviders().some(item => item.id === providerId)) return;
+      if (event.target.checked) {
+        if (!privateAggregateSelected.has(providerId) && privateAggregateSelected.size >= PRIVATE_SEARCH_SOURCE_LIMIT) {
+          event.target.checked = false;
+          setStatus('最多选择 8 个私密来源');
+          return;
+        }
+        privateAggregateSelected.add(providerId);
+      } else privateAggregateSelected.delete(providerId);
+      updatePrivateAggregateChoiceLimits();
+    }
   };
   const loadSourceView = async () => {
+    if (privateSpace) {
+      privateAggregateSnapshot = null;
+      privateSearchActive = false;
+      privateAggregateCancel.hidden = true;
+    }
     clearDetailActions();
     cancel(); const token = generation; setStatus('正在加载…'); clearListing(); categorySelect.replaceChildren(h('option', { value: '' }, '全部分类'));
     detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null;
@@ -760,7 +959,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     providerMethods = Array.isArray(selectedMeta?.methods) ? new Set(selectedMeta.methods.filter(method => typeof method === 'string' && method)) : null;
     homeButton.hidden = !supports('home');
     categorySelect.hidden = !supports('categories') || !supports('list');
-    searchForm.hidden = !supports('search');
+    searchForm.hidden = !supports('search') && !(privateSpace && privateSearchProviders().length >= 2);
     if (supports('categories')) void request('categories', { provider: selectedProvider }).then(result => {
       if (!current(token) || provider !== selectedProvider) return;
       for (const item of (Array.isArray(result?.items) ? result.items : []).slice(0, 40)) {
@@ -788,8 +987,15 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
   const selectProvider = async providerId => {
     if (disposed || !providerCatalog.has(providerId)) return false;
     openedFromLibrary = false;
+    privateAggregateSnapshot = null;
+    privateSearchActive = false;
+    if (privateAggregateCancel) privateAggregateCancel.hidden = true;
     provider = providerId;
     sourceSelect.value = providerId;
+    if (privateSpace && !privateAggregateEnabled) {
+      privateAggregateSelected = new Set(privateSearchProviders().some(item => item.id === providerId) ? [providerId] : []);
+      renderPrivateAggregateChoices();
+    }
     if (externalProviderSelection) {
       panel.open = true;
       loaded = true;
@@ -811,7 +1017,21 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
     }
     if (!loaded) { loaded = true; void loadSourceView(); }
   };
-  const onSubmit = event => { if (event.target !== searchForm) return; event.preventDefault(); const value = query.value.trim(); if (value.length < 1 || value.length > 80) { setStatus('请输入 1–80 个字符'); return; } if (supports('search')) void loadItems('search', { query: value }); };
+  const onSubmit = event => {
+    if (event.target !== searchForm) return;
+    event.preventDefault();
+    const value = query.value.trim();
+    if (value.length < 1 || value.length > 80) { setStatus('请输入 1–80 个字符'); return; }
+    if (privateSpace && privateAggregateEnabled) {
+      const eligible = new Set(privateSearchProviders().map(item => item.id));
+      const sources = [...privateAggregateSelected].filter(id => eligible.has(id));
+      if (sources.length < 2) { setStatus('多源搜索至少需要勾选两个支持搜索与播放的来源'); return; }
+      void searchPrivateAggregate(value, sources);
+      return;
+    }
+    privateAggregateSnapshot = null;
+    if (supports('search')) void loadItems('search', { query: value });
+  };
   let loaded = false;
   let readyStatus = '';
   let initialization = Promise.resolve();
@@ -820,6 +1040,15 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
   async function init(refresh = false) {
     openedFromLibrary = false;
     const previousProvider = provider;
+    if (privateSpace && refresh) {
+      query.value = '';
+      privateAggregateEnabled = false;
+      privateAggregateToggle.checked = false;
+      privateAggregateSelected.clear();
+      privateAggregateSnapshot = null;
+      privateSearchActive = false;
+      privateAggregateCancel.hidden = true;
+    }
     cancel(); const token = generation; panel.hidden = true; setStatus('正在检查来源…');
     try {
       const result = await request('providers'); if (!current(token)) return;
@@ -847,10 +1076,16 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
       sourceSelect.value = provider;
       const selected = providers.find(p => p.id === provider);
       providerMethods = Array.isArray(selected?.methods) ? new Set(selected.methods.filter(method => typeof method === 'string' && method)) : null;
+      if (privateSpace) {
+        privateAggregateEnabled = false;
+        privateAggregateToggle.checked = false;
+        privateAggregateSelected = new Set(provider && privateSearchProviders().some(item => item.id === provider) ? [provider] : []);
+        renderPrivateAggregateChoices();
+      }
       readyStatus = '已加载 ' + providers.length + ' 个来源';
       homeButton.hidden = !provider || !supports('home');
       categorySelect.hidden = !provider || !supports('categories') || !supports('list');
-      searchForm.hidden = !provider || !supports('search');
+      searchForm.hidden = !provider || (!supports('search') && !(privateSpace && privateSearchProviders().length >= 2));
       setStatus(externalProviderSelection && !provider ? '请选择 HGhub 来源' : readyStatus);
       loaded = false;
       if (externalProviderSelection) {
@@ -926,6 +1161,20 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false, sta
   }
   return () => {
     if (disposed) return; disposed = true; cancel();
+    if (privateSpace) {
+      query.value = '';
+      privateAggregateEnabled = false;
+      privateAggregateToggle.checked = false;
+      privateAggregateSelected.clear();
+      privateAggregateSnapshot = null;
+      privateSearchActive = false;
+      provider = '';
+      providerCatalog.clear();
+      sourceSelect.replaceChildren();
+      privateAggregateSources.replaceChildren();
+      listing.replaceChildren();
+      detail.replaceChildren();
+    }
     pruneStageContent();
     clearDetailActions();
     try { unregisterOpen?.(); } catch { /* Host cleanup must not prevent panel teardown. */ }

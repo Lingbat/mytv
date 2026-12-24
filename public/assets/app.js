@@ -452,6 +452,10 @@ function abortedRequestError(signal) {
   }
 }
 
+function reportPlaybackStart(kind) {
+  void apiRequest('/api/play/started', {method:'POST', body:{kind}, redirectOn401:false}).catch(() => {});
+}
+
 async function apiRequest(path, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   const redirectOn401 = options.redirectOn401 !== false;
@@ -672,6 +676,7 @@ function renderRoute(options = {}) {
       hubVisible = Boolean(visible);
       syncHubVisibility();
     };
+    catalog.reportVodStart = () => reportPlaybackStart('vod');
     vodNavigation=catalog;
     const vodCleanup = mountVod(main,h,apiRequest,authState.user.id,accountSync,catalog);
     const hppRoot = h('section', {class:'hpp-center hpp-vod-entry',id:'hpp-vod-panel'});
@@ -681,6 +686,7 @@ function renderRoute(options = {}) {
     if (picker) (main.querySelector('.vtabs') || picker).after(hppPlayerRoot, hppRoot);
     else main.append(hppRoot, hppPlayerRoot);
     const hppPlayer = createHppVodPlayer(hppPlayerRoot, h, {
+      onPlaying: () => reportPlaybackStart('hpp'),
       onProgress: (context, progress) => catalog.library?.recordPlayback?.(context, progress),
     });
     const privateZone = main.querySelector('.vprivate');
@@ -705,6 +711,7 @@ function renderRoute(options = {}) {
       } else if (!releaseRemote) {
         releaseRemote = mountHgHubPanel(remoteCatalog, {
           h, apiRequest, stageRoot, isAdmin:catalog.isAdmin,
+          onPlaying:() => reportPlaybackStart('hghub'),
           onProviders:(providers, select) => catalog.setHubProviders?.(providers, select),
           onDetailActions:catalog.hgActions, onLibraryBack:() => catalog.returnToLibrary?.(),
           registerBack:fn => register('backHub')(() => hubVisible && !stageRoot.hidden && fn()), registerOpen:register('hgReopen'), registerStop:register('stopHub'),
@@ -1321,6 +1328,7 @@ function createHppVodPlayer(root, h) {
       });
       element.addEventListener('playing', () => {
         if (!current()) return;
+        if (!started) options?.onPlaying?.();
         started = true;
         endedHandled = false;
         cancelWatch();
@@ -2258,6 +2266,7 @@ function createPlaybackController(options) {
     if (disposed || finished || !mediaActive || !channel) return;
     if (lastSuccess !== attempt) {
       lastSuccess = attempt;
+      reportPlaybackStart('live');
       noteLine(true);
       // Only a confirmed playback writes the global preference. The key is the
       // stable group::title (not the per-source channel id), and the value is
@@ -5438,9 +5447,14 @@ function renderSettingsTab(panel) {
   void loadSettingsData();
 }
 
-/* ------------------------------- 管理 · 审计 ------------------------------- */
+/* ------------------------------- 管理 · 操作日志 ------------------------------- */
 
 const AUDIT_ACTION_LABELS = {
+  'auth.login': '登录成功',
+  'playback.live': '直播开始播放（客户端上报）',
+  'playback.vod': '点播开始播放（客户端上报）',
+  'playback.hpp': 'HPP 开始播放（客户端上报）',
+  'playback.hghub': 'HGhub 开始播放（客户端上报）',
   'auth.setup': '初始化管理员',
   'auth.logout': '退出登录',
   'user.create': '创建用户',
@@ -5472,11 +5486,46 @@ function formatAuditDetail(detail) {
   return String(detail);
 }
 
+// <audit-ui-pure>
+function auditUnixSeconds(value) {
+  if (!value) return '';
+  const milliseconds = Date.parse(String(value));
+  return Number.isFinite(milliseconds) ? String(Math.floor(milliseconds / 1000)) : '';
+}
+
+function buildAuditQuery(filters = {}) {
+  const params = new URLSearchParams();
+  params.set('limit', '50');
+  const category = ['admin', 'user', 'playback'].includes(filters.category) ? filters.category : '';
+  const query = String(filters.q || '').trim().slice(0, 120);
+  const from = auditUnixSeconds(filters.from);
+  const to = auditUnixSeconds(filters.to);
+  const offset = Math.max(0, Math.floor(Number(filters.offset) || 0));
+  if (category) params.set('category', category);
+  if (query) params.set('q', query);
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  if (category || query || from || to || offset > 0) params.set('offset', String(offset));
+  return '/api/admin/audit?' + params.toString();
+}
+// </audit-ui-pure>
+
 function renderAuditTab(panel) {
   const root = fromTemplate('tpl-admin-audit');
   panel.append(root);
   const listEl = byId('audit-list', root);
   const refreshBtn = byId('audit-refresh-btn', root);
+  const filterForm = byId('audit-filter-form', root);
+  const categoryInput = byId('audit-category-filter', root);
+  const queryInput = byId('audit-query', root);
+  const fromInput = byId('audit-from', root);
+  const toInput = byId('audit-to', root);
+  const resetBtn = byId('audit-reset-btn', root);
+  const prevBtn = byId('audit-prev-btn', root);
+  const nextBtn = byId('audit-next-btn', root);
+  const pageStatus = byId('audit-page-status', root);
+  const pageSize = 50;
+  let offset = 0;
   let seq = 0;
 
   function renderAuditTable(entries) {
@@ -5484,43 +5533,43 @@ function renderAuditTab(panel) {
     if (!rows.length) {
       listEl.replaceChildren(makeStatePanel({
         kind: 'empty',
-        title: '暂无审计记录',
-        detail: '还没有可显示的管理操作记录。',
+        title: '暂无操作记录',
+        detail: '当前条件下没有操作记录。',
       }));
       return;
     }
     const tbody = h('tbody', {});
     for (const entry of rows) {
       const actor = entry.actorName || entry.actorId || '系统';
-      const actorCell = h('td', {}, h('span', { class: 'cell-strong' }, String(actor)));
+      const actorCell = h('td', { 'data-label': '用户' }, h('span', { class: 'cell-strong' }, String(actor)));
       if (entry.actorName && entry.actorId) actorCell.append(h('span', { class: 'cell-sub' }, String(entry.actorId)));
 
       const actionCode = String(entry.action || '未知动作');
-      const actionCell = h('td', {}, h('code', { class: 'inline-code' }, actionCode));
+      const actionCell = h('td', { 'data-label': '动作' }, h('code', { class: 'inline-code' }, actionCode));
       const actionLabel = AUDIT_ACTION_LABELS[actionCode];
       if (actionLabel) actionCell.append(h('span', { class: 'action-label' }, actionLabel));
 
       const targetParts = [entry.targetType, entry.targetId]
         .filter((value) => value !== null && value !== undefined && value !== '')
         .map((value) => String(value));
-      const targetCell = h('td', {}, targetParts.length ? targetParts.join(' · ') : '—');
+      const targetCell = h('td', { 'data-label': '对象' }, targetParts.length ? targetParts.join(' · ') : '—');
 
       const detailText = formatAuditDetail(entry.detail);
       let detailCell;
       if (!detailText) {
-        detailCell = h('td', {}, '—');
+        detailCell = h('td', { 'data-label': '详情' }, '—');
       } else if (detailText.length <= 160) {
-        detailCell = h('td', {}, h('span', { class: 'audit-detail-preview' }, detailText));
+        detailCell = h('td', { 'data-label': '详情' }, h('span', { class: 'audit-detail-preview' }, detailText));
       } else {
         const pre = h('pre', {});
         pre.textContent = detailText;
-        detailCell = h('td', {},
+        detailCell = h('td', { 'data-label': '详情' },
           h('p', { class: 'audit-detail-preview' }, detailText.slice(0, 140) + '…'),
           h('details', { class: 'audit-full' }, h('summary', {}, '查看完整详情'), pre));
       }
 
       tbody.append(h('tr', {},
-        h('td', {}, formatDateTime(entry.createdAt)),
+        h('td', { 'data-label': '时间' }, formatDateTime(entry.createdAt)),
         actorCell,
         actionCell,
         targetCell,
@@ -5538,30 +5587,79 @@ function renderAuditTab(panel) {
     listEl.replaceChildren(h('div', { class: 'table-scroll' }, table));
   }
 
+  function updatePager(entries, hasMore) {
+    const count = entries.length;
+    const first = count ? offset + 1 : offset;
+    const last = offset + count;
+    pageStatus.textContent = count
+      ? `第 ${first}–${last} 条${hasMore ? '，还有更多' : ''}`
+      : (offset ? `第 ${Math.floor(offset / pageSize) + 1} 页，无记录` : '暂无记录');
+    prevBtn.disabled = offset === 0;
+    nextBtn.disabled = !hasMore;
+  }
+
   async function loadAudit() {
     const my = ++seq;
     refreshBtn.disabled = true;
+    for (const control of filterForm.elements) control.disabled = true;
+    prevBtn.disabled = true;
+    nextBtn.disabled = true;
     listEl.setAttribute('aria-busy', 'true');
-    listEl.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载审计记录…' }));
+    listEl.replaceChildren(makeStatePanel({ kind: 'loading', title: '正在加载操作日志…' }));
     try {
-      const data = await apiRequest('/api/admin/audit?limit=50');
+      const data = await apiRequest(buildAuditQuery({
+        category: categoryInput.value,
+        q: queryInput.value,
+        from: fromInput.value,
+        to: toInput.value,
+        offset,
+      }));
       if (my !== seq || !listEl.isConnected) return;
-      renderAuditTable(Array.isArray(data && data.entries) ? data.entries : []);
+      const entries = Array.isArray(data && data.entries) ? data.entries : [];
+      renderAuditTable(entries);
+      updatePager(entries, data && data.hasMore === true);
     } catch (err) {
       if (my !== seq || !listEl.isConnected) return;
       if (err instanceof ApiError && err.status === 401) return;
       listEl.replaceChildren(makeStatePanel({
         kind: 'error',
-        title: '无法加载审计记录',
+        title: '无法加载操作日志',
         detail: (err && err.message) || '请稍后重试。',
         retry: () => { void loadAudit(); },
       }));
     } finally {
-      listEl.removeAttribute('aria-busy');
-      if (refreshBtn.isConnected) refreshBtn.disabled = false;
+      if (my === seq) {
+        listEl.removeAttribute('aria-busy');
+        if (refreshBtn.isConnected) refreshBtn.disabled = false;
+        for (const control of filterForm.elements) control.disabled = false;
+        prevBtn.disabled = offset === 0;
+      }
     }
   }
 
+  filterForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    offset = 0;
+    void loadAudit();
+  });
+  resetBtn.addEventListener('click', () => {
+    categoryInput.value = '';
+    queryInput.value = '';
+    fromInput.value = '';
+    toInput.value = '';
+    offset = 0;
+    void loadAudit();
+  });
+  prevBtn.addEventListener('click', () => {
+    if (offset === 0) return;
+    offset = Math.max(0, offset - pageSize);
+    void loadAudit();
+  });
+  nextBtn.addEventListener('click', () => {
+    if (nextBtn.disabled) return;
+    offset += pageSize;
+    void loadAudit();
+  });
   refreshBtn.addEventListener('click', () => { void loadAudit(); });
   void loadAudit();
 }

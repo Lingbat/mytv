@@ -1,3 +1,4 @@
+import { auditStatement } from "../lib/audit";
 import { extraLiveLines } from "../lib/extra-live";
 import {vodRow} from "./vod";
 import type { Env } from "../env";
@@ -330,6 +331,23 @@ export async function playbackRoutes(
   env: Env,
   pathname: string,
 ): Promise<Response | null> {
+  if (pathname === "/api/play/started") {
+    requireMethod(request, ["POST"]);
+    const auth = await requireAuth(request, env);
+    await requireCsrf(request, auth);
+    const body = await readJson<{ kind?: unknown }>(request, 128);
+    const kind = body?.kind;
+    if (typeof kind !== "string" || !["live", "vod", "hpp", "hghub"].includes(kind) || Object.keys(body).length !== 1) {
+      throw new HttpError(400, "invalid_playback_event", "播放类型无效");
+    }
+    const action = "playback." + kind;
+    // Only the authenticated account and a fixed event type are stored.
+    await auditStatement(env, auth.user.id, action, "player", null, undefined, {
+      sql: "NOT EXISTS (SELECT 1 FROM audit_log WHERE created_at >= ? AND actor_id = ? AND action = ?)",
+      params: [Date.now() - 3000, auth.user.id, action],
+    }).run();
+    return json({ ok: true });
+  }
   if (pathname !== "/api/play" && pathname !== "/api/play/stop") return null;
   requireMethod(request, ["POST"]);
   if (pathname === "/api/play/stop") return handleStop(request, env);

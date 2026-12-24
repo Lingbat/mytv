@@ -35,6 +35,7 @@ describe("HGhub 独立点播面板", () => {
   });
   it("收起时不加载目录，展开后并行请求分类和首页，再进入详情并解析直连", async () => {
     const root = new Node("div"); const calls: Array<[string, any]> = [];
+    const onPlaying = vi.fn();
     const api = vi.fn(async (path: string, options: any) => { calls.push([path, options.body]);
       if (path.endsWith("providers")) return { providers: [{ id: "normal.one", name: "来源甲" }] };
       if (path.endsWith("categories")) return { items: [{ id: "category_handle_123456", title: "电影" }] };
@@ -42,7 +43,7 @@ describe("HGhub 独立点播面板", () => {
       if (path.endsWith("detail")) return { id: "media_handle_123456", title: "示例影片", playlists: [{ id: "empty_playlist_handle", label: "空线路", episodes: [] }, { id: "playlist_handle_123456", label: "正片", episodes: [{ id: "episode_handle_123456", label: "" }, { id: "episode_handle_123457", label: "" }] }] };
       return { mode: "direct", format: "progressive", url: "https://media.example/video.mp4" };
     });
-    const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle();
+    const cleanup = mountHgHubPanel(root, { h, apiRequest: api, onPlaying }); await settle();
     expect(calls.map(c => c[0])).toEqual(["/api/hghub/providers"]);
     expect(root.textContent).toContain("已加载 1 个来源");
     expect(root.textContent).not.toContain("正在检查来源");
@@ -59,9 +60,11 @@ describe("HGhub 独立点播面板", () => {
     const refreshedVideo = root.querySelector("video")!; refreshedVideo.fire("loadedmetadata"); expect(refreshedVideo.currentTime).toBe(81);
     refreshedVideo.error = { code: 2 }; refreshedVideo.fire("error"); expect(root.textContent).toContain("媒体网络加载失败");
     expect(byAction(root, "retry-play")).toHaveLength(1); expect(byAction(root, "refresh-play")).toHaveLength(1);
-    refreshedVideo.fire("playing"); expect(root.textContent).toContain("播放中");
+    refreshedVideo.fire("playing"); refreshedVideo.fire("playing");
+    expect(onPlaying).toHaveBeenCalledTimes(1); expect(root.textContent).toContain("播放中");
     refreshedVideo.currentTime = 93; panel.fire("click", byAction(root, "episode")[1]); await settle();
     expect(calls.at(-1)?.[1].episodeId).toBe("episode_handle_123457"); expect(root.querySelector("video")?.currentTime).toBe(0);
+    root.querySelector("video")!.fire("playing"); expect(onPlaying).toHaveBeenCalledTimes(2);
     cleanup(); expect(root.children).toHaveLength(0);
   });
   it("私有空间为所有请求增加 space，普通空间保持原请求体", async () => {

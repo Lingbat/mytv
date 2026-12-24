@@ -205,6 +205,7 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
   await clearLoginFailures(env, key);
 
   const session = await createSession(env, request, user.id);
+  await writeAudit(env, user.id, "auth.login", "user", user.id).catch(() => {});
   const publicUser = toPublicUser({ ...user, last_login_at: loginAt });
   return json(
     { user: publicUser, csrfToken: session.csrfToken, expiresAt: session.expiresAt },
@@ -218,6 +219,7 @@ async function handleLogout(request: Request, env: Env): Promise<Response> {
   const auth = await requireAuth(request, env);
   await requireCsrf(request, auth);
   await revokeCurrentSession(env, auth);
+  await writeAudit(env, auth.user.id, "auth.logout", "user", auth.user.id).catch(() => {});
   return json({ ok: true }, 200, { "set-cookie": clearSessionCookieResponse(request) });
 }
 

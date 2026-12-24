@@ -143,3 +143,19 @@ describe("0.12.4 retires legacy MacCMS admin POST routes", () => {
       .toEqual({ rating: "adult", enabled: 0 });
   });
 });
+
+describe("Ordinary playback operation log", () => {
+  it("records only the session actor and fixed type and suppresses repeats", async () => {
+    const path = "/api/play/started";
+    for (const kind of ["vod","vod","live","hghub","hpp"]) {
+      expect((await postLegacy(path,{kind})).status).toBe(200);
+    }
+    for (const body of [{kind:"private"},{kind:"vod",private:true},{kind:"live",actorId:"other"}]) {
+      expect((await postLegacy(path,body)).status).toBe(400);
+    }
+    const entries = db.prepare("SELECT actor_id,action,detail FROM audit_log ORDER BY action").all();
+    expect(entries).toEqual(["hghub","hpp","live","vod"].map(kind => ({
+      actor_id:"admin",action:"playback."+kind,detail:null
+    })));
+  });
+});

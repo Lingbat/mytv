@@ -17,6 +17,7 @@ import {
   type AppSettings,
 } from "../lib/settings";
 import { hashPassword } from "../lib/password";
+import { buildAuditWhere, readAuditQuery } from "../lib/admin-audit-query";
 import {
   isPlainObject,
   isUniqueConstraintError,
@@ -36,15 +37,12 @@ import type { AuthContext } from "../types";
  *   POST  /api/admin/users/:id/reset-password
  *   GET   /api/admin/settings
  *   PATCH /api/admin/settings
- *   GET   /api/admin/audit?limit=50
+ *   GET   /api/admin/audit?category=admin|user|playback&q=...&from=...&to=...&offset=0&limit=50
  *
  * Unknown paths return null; wrong methods on an owned path throw 405.
  */
 
 const ADMIN_BODY_LIMIT = 16_384;
-const AUDIT_DEFAULT_LIMIT = 50;
-const AUDIT_MAX_LIMIT = 200;
-
 type AdminMatch =
   | { kind: "users" }
   | { kind: "user"; id: string }
@@ -398,36 +396,27 @@ function parseAuditDetail(value: string | null): unknown {
   }
 }
 
-function readAuditLimit(request: Request): number {
-  const raw = new URL(request.url).searchParams.get("limit");
-  if (raw === null || raw.trim() === "") return AUDIT_DEFAULT_LIMIT;
-  const trimmed = raw.trim();
-  if (!/^[0-9]+$/.test(trimmed)) {
-    throw new HttpError(400, "invalid_limit", "limit 必须为正整数");
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new HttpError(400, "invalid_limit", "limit 必须为正整数");
-  }
-  return Math.min(AUDIT_MAX_LIMIT, Math.max(1, parsed));
-}
-
 async function handleListAudit(request: Request, env: Env): Promise<Response> {
-  const limit = readAuditLimit(request);
+  const query = readAuditQuery(new URL(request.url));
+  const where = buildAuditWhere(query);
   const result = await env.DB.prepare(
-    `SELECT a.id AS id, a.actor_id AS actorId, u.username AS actorName,
+    `SELECT a.id AS id, a.actor_id AS actorId, actor.username AS actorName,
             a.action AS action, a.target_type AS targetType,
             a.target_id AS targetId, a.detail AS detail,
             a.created_at AS createdAt
        FROM audit_log a
-       LEFT JOIN users u ON u.id = a.actor_id
+       LEFT JOIN users actor ON actor.id = a.actor_id
+       LEFT JOIN users target ON a.target_type = 'user' AND target.id = a.target_id
+       ${where.sql}
       ORDER BY a.created_at DESC, a.rowid DESC
-      LIMIT ?`,
+      LIMIT ? OFFSET ?`,
   )
-    .bind(limit)
+    .bind(...where.params, query.limit + 1, query.offset)
     .all<AuditRow>();
 
-  const entries = (result.results ?? []).map((row) => {
+  const rows = result.results ?? [];
+  const hasMore = rows.length > query.limit;
+  const entries = rows.slice(0, query.limit).map((row) => {
     const entry: {
       id: string;
       actorId: string | null;
@@ -452,7 +441,7 @@ async function handleListAudit(request: Request, env: Env): Promise<Response> {
     return entry;
   });
 
-  return json({ entries });
+  return json({ entries, hasMore });
 }
 
 /* -------------------------------------------------------------------------- */

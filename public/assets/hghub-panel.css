@@ -10,6 +10,16 @@
 .hghub-panel button,.hghub-detail button,.hghub-player button{cursor:pointer}
 .hghub-panel button:hover,.hghub-detail button:hover,.hghub-player button:hover{border-color:var(--accent)}
 .hghub-search input{flex:1;min-width:150px}
+.hghub-private-search-note{flex:1 0 100%;margin:0;color:var(--text-muted);font-size:.84rem;line-height:1.55}
+.hghub-private-aggregate-toggle{display:flex;align-items:center;gap:8px;min-height:36px;color:var(--text);font-size:.9rem}
+.hghub-private-aggregate-toggle input,.hghub-private-source-option input{min-height:0!important;padding:0!important;accent-color:var(--accent)}
+.hghub-private-sources{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1 0 100%;min-width:0;margin:0;padding:8px 10px;border:1px solid var(--border);border-radius:9px}
+.hghub-private-sources legend{padding:0 5px;color:var(--text-muted);font-size:.84rem}
+.hghub-private-source-option{display:flex;align-items:center;gap:6px;min-height:34px;padding:4px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);font-size:.88rem}
+.hghub-private-source-option:has(input:disabled){opacity:.55}
+.hghub-private-aggregate-source{grid-template-columns:repeat(auto-fill,minmax(min(100%,190px),1fr))}
+.hghub-private-aggregate-source .hghub-section-heading{grid-column:1/-1}
+.hghub-aggregate-count{color:var(--text-muted);font-size:.84rem;font-weight:400}
 .hghub-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,190px),1fr));gap:8px}
 .hghub-section{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,190px),1fr));gap:8px;padding:10px 0;border-top:1px solid var(--border)}
 .hghub-section-heading{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px}

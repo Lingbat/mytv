@@ -2352,7 +2352,7 @@ export function mountPrivateVod(options = {}) {
       h('div', {class: 'vprivate-head'},
         h('div', {},
           zoneTitleEl,
-          h('p', {class: 'field-hint'}, '仅浏览当前所选的单一来源。分类、搜索、详情与播放都不会合并其他来源；独立收藏与同步默认与普通数据隔离。'))),
+          h('p', {class: 'field-hint'}, '隐私目录默认按单一来源浏览。HGhub 搜索默认只发给当前来源；你可自愿勾选多个支持搜索与播放的私密来源。多源搜索词会发送给所选来源及 HGhub 服务处理，结果仅暂存在当前页面内存，不写入搜索历史或持久化记录；锁定时清除。独立收藏与同步默认与普通数据隔离。'))),
       spaceTabsEl,
       h('div', {class: 'vprivate-source'},
         h('label', {class: 'vod-picker-field'},
@@ -4709,9 +4709,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
           if(!reported)scheduleStartup();else if(video.readyState<3)scheduleStall();
         };
+        let startReported=false;
         video.onplaying=()=>{
           if(!current())return;
           if(handled)return;
+          if(!startReported){startReported=true;catalog.reportVodStart?.();}
           discardProbe();failedSegment=null;
           pausedByUser=false;clearTimers();mediaReady=true;
           if(Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
