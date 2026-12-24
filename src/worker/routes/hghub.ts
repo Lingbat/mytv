@@ -12,10 +12,18 @@ const RESPONSE_LIMIT = 256 * 1024;
 const GATEWAY_TIMEOUT_MS = 18_000;
 const HANDLE = /^[A-Za-z0-9_-]{16,96}$/;
 const PROVIDER = /^[A-Za-z0-9._-]{1,64}$/;
-const OPS: Record<string, readonly string[]> = {
-  providers: [], home: ["provider"], search: ["provider", "query"],
-  categories: ["provider"], list: ["provider", "categoryId"],
-  detail: ["provider", "id"], resolve: ["provider", "mediaId", "playlistId", "episodeId", "reason"], health: [],
+const METHOD = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+type Operation = { required: readonly string[]; optional: readonly string[] };
+const OPS: Record<string, Operation> = {
+  providers: { required: [], optional: [] },
+  home: { required: ["provider"], optional: ["cursor"] },
+  search: { required: ["provider", "query"], optional: ["cursor"] },
+  categories: { required: ["provider"], optional: [] },
+  list: { required: ["provider", "categoryId"], optional: ["cursor"] },
+  section: { required: ["provider", "sectionId"], optional: ["cursor"] },
+  detail: { required: ["provider", "id"], optional: [] },
+  resolve: { required: ["provider", "mediaId", "playlistId", "episodeId"], optional: ["reason"] },
+  health: { required: [], optional: [] },
 };
 const RESOLVE_422_ERRORS: Record<string, { code: string; message: string }> = {
   host_not_allowed: { code: "hghub_host_not_allowed", message: "视频地址的域名未获允许，无法直连播放" },
@@ -48,29 +56,79 @@ function array(value: unknown, max: number): unknown[] {
   if (!Array.isArray(value) || value.length > max) throw badResponse();
   return value;
 }
+function nextCursor(value: Record<string, unknown>): string | undefined {
+  if (value.next === undefined) return undefined;
+  return handle(value.next);
+}
+function catalogItem(value: unknown): { id: string; title: string; subtitle?: string } {
+  const item = record(value);
+  exactKeys(item, ["id", "title"], ["subtitle"]);
+  const subtitle = item.subtitle === undefined ? undefined : text(item.subtitle, 160, true);
+  return { id: handle(item.id), title: text(item.title, 160), ...(subtitle ? { subtitle } : {}) };
+}
+function formatPagedItems(value: Record<string, unknown>, max = 40): Record<string, unknown> {
+  exactKeys(value, ["items"], ["next"]);
+  const items = array(value.items, max).map(catalogItem);
+  const next = nextCursor(value);
+  return { items, ...(next === undefined ? {} : { next }) };
+}
 async function formatResponse(op: string, input: Record<string, unknown>, value: unknown, signal: AbortSignal): Promise<Record<string, unknown>> {
   const obj = record(value);
   if (op === "detail" && obj.id !== input.id) throw badResponse();
   if (op === "providers") {
     exactKeys(obj, ["providers"]);
     return { providers: array(obj.providers, 40).map((entry) => {
-      const p = record(entry); exactKeys(p, ["id", "name", "version"]);
+      const p = record(entry); exactKeys(p, ["id", "name", "version"], ["methods"]);
       const id = text(p.id, 64); if (!PROVIDER.test(id)) throw badResponse();
-      return { id, name: text(p.name, 120), version: text(p.version, 40) };
+      let methods: string[] | undefined;
+      if (p.methods !== undefined) {
+        const rawMethods = array(p.methods, 32);
+        methods = rawMethods.map((method) => {
+          if (typeof method !== "string" || !METHOD.test(method)) throw badResponse();
+          return method;
+        });
+        if (new Set(methods).size !== methods.length) throw badResponse();
+      }
+      return { id, name: text(p.name, 120), version: text(p.version, 40), ...(methods === undefined ? {} : { methods }) };
     }) };
   }
   if (op === "health") {
     exactKeys(obj, ["ok", "version"]); if (obj.ok !== true) throw badResponse();
     return { ok: true, version: text(obj.version, 40) };
   }
-  if (op === "home" || op === "search" || op === "categories" || op === "list") {
+  if (op === "home") {
+    exactKeys(obj, ["items"], ["sections", "next"]);
+    const items = array(obj.items, 40).map(catalogItem);
+    let total = items.length;
+    let sections: Array<{ id: string; title: string; items: Array<{ id: string; title: string; subtitle?: string }>; more: boolean }> | undefined;
+    if (obj.sections !== undefined) {
+      sections = array(obj.sections, 20).map((entry) => {
+        const section = record(entry);
+        exactKeys(section, ["id", "title", "items", "more"]);
+        const sectionItems = array(section.items, 40).map(catalogItem);
+        total += sectionItems.length;
+        if (section.more !== true && section.more !== false) throw badResponse();
+        return { id: handle(section.id), title: text(section.title, 160), items: sectionItems, more: section.more };
+      });
+    }
+    if (total > 400) throw badResponse();
+    const next = nextCursor(obj);
+    return { items, ...(sections === undefined ? {} : { sections }), ...(next === undefined ? {} : { next }) };
+  }
+  if (op === "search" || op === "list" || op === "section") return formatPagedItems(obj);
+  if (op === "categories") {
     exactKeys(obj, ["items"]);
     return { items: array(obj.items, 40).map((entry) => {
-      const item = record(entry);
-      const detail = op === "categories";
-      exactKeys(item, ["id", "title"], detail ? [] : ["subtitle"]);
-      const subtitle = item.subtitle === undefined ? undefined : text(item.subtitle, 160, true);
-      return { id: handle(item.id), title: text(item.title, 160), ...(subtitle ? { subtitle } : {}) };
+      const category = record(entry);
+      exactKeys(category, ["id", "title"], ["children"]);
+      let children: Array<{ id: string; title: string }> | undefined;
+      if (category.children !== undefined) {
+        children = array(category.children, 40).map((child) => {
+          const item = record(child); exactKeys(item, ["id", "title"]);
+          return { id: handle(item.id), title: text(item.title, 160) };
+        });
+      }
+      return { id: handle(category.id), title: text(category.title, 160), ...(children === undefined ? {} : { children }) };
     }) };
   }
   if (op === "detail") {
@@ -86,14 +144,14 @@ async function formatResponse(op: string, input: Record<string, unknown>, value:
       }) };
   }
   if (op === "resolve") {
-    exactKeys(obj, ["mode", "url", "format"]);
+    exactKeys(obj, ["mode", "url", "format"], ["frameTicket"]);
     if (obj.mode !== "direct" || (obj.format !== "hls" && obj.format !== "progressive") || typeof obj.url !== "string") throw badResponse();
     let url: URL;
     try { url = validateSourceUrl(obj.url); } catch { throw badResponse(); }
     if (url.protocol !== "https:" || url.port || url.hash) throw badResponse();
     const resolution = await checkHppHostResolution(url.hostname, { signal });
     if (resolution !== "allowed") throw badResponse();
-    return { mode: "direct", url: url.href, format: obj.format };
+    return { mode: "direct", url: url.href, format: obj.format, ...(obj.frameTicket === undefined ? {} : {frameTicket: handle(obj.frameTicket)}) };
   }
   throw badResponse();
 }
@@ -133,10 +191,11 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw badRequest();
   const body = parsed as Record<string, unknown>;
   const privateSpace = body.space === "private";
-  const allowed = new Set(OPS[op]);
+  const spec = OPS[op];
+  const allowed = new Set([...spec.required, ...spec.optional]);
   if (privateSpace && op !== "health") allowed.add("space");
-  if (Object.keys(body).some((key) => !allowed.has(key)) || OPS[op].some((key) => key !== "reason" && !Object.hasOwn(body, key))) throw badRequest();
-  for (const key of ["provider", "categoryId", "id", "mediaId", "playlistId", "episodeId"]) {
+  if (Object.keys(body).some((key) => !allowed.has(key)) || spec.required.some((key) => !Object.hasOwn(body, key))) throw badRequest();
+  for (const key of ["provider", "categoryId", "id", "mediaId", "playlistId", "episodeId", "cursor", "sectionId"]) {
     if (Object.hasOwn(body, key)) {
       if (key === "provider") { if (typeof body[key] !== "string" || !PROVIDER.test(body[key])) throw badRequest(); }
       else if (typeof body[key] !== "string" || !HANDLE.test(body[key])) throw badRequest();
@@ -178,6 +237,7 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
     if (grant !== undefined) headers.set("x-mytv-private-binding", await derivePrivacyGrantBinding(env, grant));
     let destination: URL;
     if (bridge) {
+      headers.set("x-mytv-catalog","2");
       destination = new URL(`/v1/${op}`, "https://hghub.internal");
     } else {
       destination = new URL(`/v1/${op}`, legacyBase!);

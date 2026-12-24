@@ -22,11 +22,28 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   const clearWatchdog = () => { clearTimeout(watchdog); watchdog = undefined; };
   let cspHandler = null;
   let provider = '';
+  let providerMethods = null;
+  let providerCatalog = new Map();
+  const nativeMethods = {
+    home: 'home.getSections',
+    section: 'home.listSection',
+    categories: 'catalog.getCategories',
+    list: 'catalog.list',
+    search: 'search.search',
+    detail: 'media.getDetail',
+    resolve: 'media.resolvePlayback',
+  };
+  const supports = method => !providerMethods || providerMethods.has(nativeMethods[method] || method);
   let media = null;
   let playlist = null;
   let episode = null;
   let controllers = new Set();
-  const activeVideo = () => player.querySelector ? player.querySelector('video') : player.children?.find?.(n => n?.tagName === 'VIDEO');
+  let browse = null;
+  const sectionStates = new Map();
+  let frameVideo = null;
+  let cancelFrame = null;
+  let cspDocument = null;
+  const activeVideo = () => frameVideo || (player.querySelector ? player.querySelector('video') : player.children?.find?.(n => n?.tagName === 'VIDEO'));
   const panel = h('details', { class: 'hghub-panel', 'data-hghub-role': 'panel' });
   const summary = h('summary', { class: 'hghub-summary' }, h('strong', {}, 'HGhub 点播'), h('span', { class: 'hghub-status', 'data-hghub-role': 'status', 'aria-live': 'polite' }, '正在检查来源…'));
   const body = h('div', { class: 'hghub-body' });
@@ -53,12 +70,13 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   };
   const stopPlayer = () => {
     clearWatchdog();
-    if (cspHandler && typeof document !== 'undefined') document.removeEventListener('securitypolicyviolation', cspHandler);
-    cspHandler = null;
+    cancelFrame?.(); cancelFrame = null;
+    if (cspHandler && cspDocument) cspDocument.removeEventListener('securitypolicyviolation', cspHandler);
+    cspHandler = null; cspDocument = null;
     if (hls) { try { hls.destroy(); } catch {} hls = null; }
     const video = activeVideo();
     if (video) { try { video.pause(); } catch {} video.removeAttribute?.('src'); video.load?.(); }
-    player.replaceChildren(); player.hidden = true;
+    frameVideo = null; player.replaceChildren(); player.hidden = true;
   };
   const cancel = () => {
     generation += 1;
@@ -81,23 +99,92 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     if (allowAddressRefresh) listing.append(h('button', { type: 'button', 'data-hghub-action': 'refresh-play' }, '刷新地址'));
     setStatus(msg);
   };
-  const itemsView = (items, token) => {
-    clearListing();
+  const appendItems = (target, items) => {
     const rows = Array.isArray(items) ? items : [];
-    if (!rows.length) { listing.append(h('p', { class: 'hghub-empty' }, '没有找到内容。')); return; }
     for (const item of rows.slice(0, 40)) {
-      if (!item || !text(item.id)) continue;
-      const button = h('button', { type: 'button', class: 'hghub-item', 'data-hghub-action': 'detail', 'data-id': item.id },
-        h('strong', {}, label(item.title, '未命名内容')), item.subtitle ? h('span', {}, text(item.subtitle)) : null);
-      listing.append(button);
+      if (!item || !text(item.id) || target.seen.has(item.id) || target.items.length >= 400) continue;
+      target.seen.add(item.id); target.items.push(item);
     }
   };
+  const itemButton = item => h('button', { type: 'button', class: 'hghub-item', 'data-hghub-action': 'detail', 'data-id': item.id },
+    h('strong', {}, label(item.title, '未命名内容')), item.subtitle ? h('span', {}, text(item.subtitle)) : null);
+  const pageButton = (action, textValue, attrs = {}) => h('button', { type: 'button', 'data-hghub-action': action, ...attrs }, textValue);
+  const renderSection = state => {
+    state.node.replaceChildren(h('div', { class: 'hghub-section-heading' }, h('h3', {}, state.title)));
+    for (const item of state.items) state.node.append(itemButton(item));
+    if (state.next) state.node.append(pageButton('section-next', '更多', { 'data-section': state.id }));
+  };
+  const renderItems = (items, next = null, clear = true) => {
+    if (clear) clearListing();
+    const rows = Array.isArray(items) ? items : [];
+    if (!rows.length && clear) listing.append(h('p', { class: 'hghub-empty' }, '没有找到内容。'));
+    for (const item of rows) if (item && text(item.id)) listing.append(itemButton(item));
+    if (text(next)) listing.append(pageButton('page-next', '加载更多', { 'data-cursor': next }));
+  };
+  const pageCursor = (state, result) => {
+    state.consumed ||= new Set();
+    if (state.next) state.consumed.add(state.next);
+    const next = text(result?.next);
+    return next && !state.consumed.has(next) && state.items.length < 400 ? next : null;
+  };
+  const renderHome = (result, append = false) => {
+    if (!append) sectionStates.clear();
+    clearListing();
+    for (const section of (Array.isArray(result?.sections) ? result.sections : []).slice(0,20)) {
+      if (!text(section?.id)) continue;
+      let state = sectionStates.get(section.id);
+      if (!state) {
+        if (sectionStates.size >= 100) break;
+        state = {
+          id: section.id, title: label(section.title, '分区'), items: [], seen: new Set(),
+          next: section.more === true && supports('section') ? '__more__' : null,
+          node: h('section', { class: 'hghub-section', 'data-section-id': section.id }),
+        };
+        sectionStates.set(section.id,state);
+      }
+      appendItems(state,section.items);
+      renderSection(state);
+    }
+    for (const state of sectionStates.values()) listing.append(state.node);
+    appendItems(browse,result?.items);
+    if (browse.items.length) renderItems(browse.items,null,false);
+    browse.next = pageCursor(browse,result);
+    if (browse.next) listing.append(pageButton('page-next','加载更多'));
+    if (!sectionStates.size && !browse.items.length) listing.append(h('p',{class:'hghub-empty'},'没有找到内容。'));
+  };
   const loadItems = async (op, payload = {}) => {
-    cancel(); const token = generation; setStatus('正在加载…'); clearListing(); detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null;
-    try { const result = await request(op, { provider, ...payload }); if (!current(token)) return; itemsView(result?.items, token); setStatus(''); }
-    catch (error) { if (current(token)) showError(error, 'retry'); }
+    if (!supports(op)) return;
+    cancel(); const token = generation; setStatus('正在加载…'); clearListing(); detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null; sectionStates.clear();
+    browse = { op, payload: { ...payload }, items: [], seen: new Set(), next: null };
+    try {
+      const result = await request(op, { provider, ...payload }); if (!current(token)) return;
+      if (op === 'home') renderHome(result);
+      else { appendItems(browse, result?.items); browse.next = text(result?.next) || null; renderItems(browse.items, browse.next); }
+      setStatus('');
+    } catch (error) { if (current(token)) showError(error, 'retry'); }
+  };
+  const loadNextPage = async () => {
+    if (!browse?.next || !supports(browse.op)) return;
+    cancel(); const token = generation; setStatus('正在加载更多…');
+    try {
+      const result = await request(browse.op, { provider, ...browse.payload, cursor: browse.next }); if (!current(token)) return;
+      if (browse.op === 'home') renderHome(result,true);
+      else { appendItems(browse,result?.items); browse.next = pageCursor(browse,result); renderItems(browse.items,browse.next); }
+      setStatus('');
+    } catch (error) { if (current(token)) showError(error, 'retry'); }
+  };
+  const loadSectionPage = async sectionId => {
+    const state = sectionStates.get(sectionId); if (!state || !supports('section')) return;
+    const cursor = state.next === '__more__' ? undefined : state.next;
+    cancel(); const token = generation; setStatus('正在加载分区…');
+    try {
+      const result = await request('section', { provider, sectionId, ...(cursor ? { cursor } : {}) }); if (!current(token)) return;
+      appendItems(state, result?.items); state.next = pageCursor(state,result); renderSection(state);
+      setStatus('');
+    } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
   const showDetail = async id => {
+    if (!supports('detail')) return;
     cancel(); const token = generation; setStatus('正在加载详情…'); detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null;
     try {
       const result = await request('detail', { provider, id }); if (!current(token)) return;
@@ -127,6 +214,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
   const play = async (listId, episodeId, reason = 'play', recovered = false) => {
+    if (!supports('resolve') || !media) return;
     const oldVideo = activeVideo();
     const resumeAt = reason === 'refresh' && Number.isFinite(oldVideo?.currentTime) ? Math.max(0, oldVideo.currentTime) : 0;
     cancel(); const token = generation; playlist = listId; episode = episodeId; setStatus('正在解析播放地址…');
@@ -138,11 +226,36 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
       if (parsed.protocol !== 'https:' || (url.startsWith('/') || !/^https:\/\//i.test(url))) throw new Error('仅支持 HTTPS 直连地址');
       const format = result?.format;
       if (result?.mode !== 'direct' || (format !== 'hls' && format !== 'progressive')) throw new Error('播放响应格式不受支持');
-      const video = h('video', { controls: true, playsinline: true, preload: 'metadata' });
+      const ticket = result.frameTicket;
+      let video;
+      let mediaWindow = globalThis.window;
+      if (ticket !== undefined) {
+        if (!/^[a-zA-Z0-9_-]{16,96}$/.test(ticket)) throw new Error('播放凭证无效');
+        const frame = h('iframe', {class:'hghub-media-frame', title:'HGhub 播放器',
+          allow:'autoplay; fullscreen; picture-in-picture', allowfullscreen:true, referrerpolicy:'no-referrer'});
+        const ready = new Promise((resolve,reject) => {
+          const timer = setTimeout(() => reject(new Error('播放页加载超时')),12000);
+          cancelFrame = () => { clearTimeout(timer); reject(new Error('已取消')); };
+          frame.addEventListener('load', () => {
+            clearTimeout(timer);
+            const target = frame.contentDocument?.querySelector('video');
+            if (!target) reject(new Error('播放凭证已失效，请刷新地址'));
+            else resolve(target);
+          }, {once:true});
+        });
+        frame.src = '/api/hghub/frame?ticket=' + ticket + (privateSpace ? '&space=private' : '');
+        player.replaceChildren(frame); player.hidden = false;
+        video = await ready;
+        if (!current(token)) return;
+        cancelFrame = null; frameVideo = video; mediaWindow = frame.contentWindow;
+      } else {
+        video = h('video', { controls:true, playsinline:true, preload:'metadata' });
+        player.replaceChildren(video);
+      }
       const retry = h('button', { type: 'button', 'data-hghub-action': 'retry-play' }, '重试');
       const refresh = h('button', { type: 'button', 'data-hghub-action': 'refresh-play' }, '刷新地址');
       const playerStatus = h('p', { class: 'hghub-player-status', role: 'status' }, '正在连接直连媒体…');
-      player.replaceChildren(video, playerStatus, retry, refresh); player.hidden = false;
+      player.append(playerStatus, retry, refresh); player.hidden = false;
       let started = false;
       let failed = false;
       let cspBlocked = false;
@@ -181,7 +294,7 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
         const reason = code === 1 ? '播放请求已中止' : code === 2 ? '媒体网络加载失败' : code === 3 ? '媒体解码失败' : code === 4 ? '媒体格式不受支持' : '媒体播放失败';
         playerStatus.textContent = reason + '，可重试或刷新地址。'; setStatus('播放失败');
       });
-      const HlsCtor = globalThis.window?.Hls;
+      const HlsCtor = mediaWindow?.Hls;
       const useHls = format === 'hls' && HlsCtor?.isSupported?.();
       const resourceOrigins = new Set([parsed.origin]);
       if (typeof document !== 'undefined') {
@@ -194,7 +307,8 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
           cspBlocked = true; clearWatchdog(); failed = true;
           playerStatus.textContent = '内容安全策略阻止了播放器加载媒体，请检查站点媒体或连接策略。'; setStatus('播放受站点安全策略限制');
         };
-        document.addEventListener('securitypolicyviolation', cspHandler);
+        cspDocument = video.ownerDocument || document;
+        cspDocument.addEventListener('securitypolicyviolation', cspHandler);
       }
       if (useHls) {
         const instance = new HlsCtor(); hls = instance;
@@ -242,9 +356,11 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
     const button = event.target?.closest?.('[data-hghub-action]'); if (!button || !panel.contains(button)) return;
     const action = button.getAttribute('data-hghub-action');
     if (action === 'home') void loadItems('home');
+    else if (action === 'page-next') void loadNextPage();
+    else if (action === 'section-next') void loadSectionPage(button.getAttribute('data-section') || '');
     else if (action === 'detail') void showDetail(button.getAttribute('data-id') || '');
     else if (action === 'episode') void play(button.getAttribute('data-list') || '', button.getAttribute('data-episode') || '');
-    else if (action === 'retry') void loadItems('home');
+    else if (action === 'retry') void (browse ? loadItems(browse.op, browse.payload) : loadItems('home'));
     else if (action === 'retry-play') void play(playlist, episode, 'play');
     else if (action === 'refresh') void init(true);
     else if (action === 'refresh-play') void play(playlist, episode, 'refresh');
@@ -256,22 +372,38 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
   const loadSourceView = async () => {
     cancel(); const token = generation; setStatus('正在加载…'); clearListing(); categorySelect.replaceChildren(h('option', { value: '' }, '全部分类'));
     detail.hidden = true; detail.replaceChildren(); media = null; playlist = null; episode = null;
+    browse = null; sectionStates.clear();
     const selectedProvider = provider;
-    void request('categories', { provider: selectedProvider }).then(result => {
+    const selectedMeta = providerCatalog.get(selectedProvider);
+    providerMethods = Array.isArray(selectedMeta?.methods) ? new Set(selectedMeta.methods.filter(method => typeof method === 'string' && method)) : null;
+    homeButton.hidden = !supports('home');
+    categorySelect.hidden = !supports('categories') || !supports('list');
+    searchForm.hidden = !supports('search');
+    if (supports('categories')) void request('categories', { provider: selectedProvider }).then(result => {
       if (!current(token) || provider !== selectedProvider) return;
-      for (const item of (Array.isArray(result?.items) ? result.items : []).slice(0, 40)) if (item && text(item.id)) categorySelect.append(h('option', { value: item.id }, label(item.title, '未命名分类')));
+      for (const item of (Array.isArray(result?.items) ? result.items : []).slice(0, 40)) {
+        if (!item || !text(item.id)) continue;
+        categorySelect.append(h('option', { value: item.id }, label(item.title, '未命名分类')));
+        for (const child of (Array.isArray(item.children) ? item.children : []).slice(0, 40)) if (child && text(child.id)) categorySelect.append(h('option', { value: child.id }, '　' + label(child.title, '未命名子分类')));
+      }
     }).catch(() => { /* Categories are optional; keep the all categories option. */ });
+    if (!supports('home')) {
+      if (supports('search')) { setStatus('请输入关键词搜索'); clearListing(); }
+      else { clearListing(); setStatus(supports('categories') && supports('list') ? '请选择分类' : '此来源不支持浏览。'); }
+      return;
+    }
     try {
+      browse = { op: 'home', payload: {}, items: [], seen: new Set(), next: null };
       const homeResult = await request('home', { provider: selectedProvider });
       if (!current(token)) return;
-      itemsView(homeResult?.items, token); setStatus('');
+      renderHome(homeResult); setStatus('');
     } catch (error) { if (current(token)) showError(error, 'retry'); }
   };
   const onToggle = () => {
     if (!panel.open) { loaded = false; cancel(); setStatus(readyStatus); return; }
     if (!loaded) { loaded = true; void loadSourceView(); }
   };
-  const onSubmit = event => { if (event.target !== searchForm) return; event.preventDefault(); const value = query.value.trim(); if (value.length < 1 || value.length > 80) { setStatus('请输入 1–80 个字符'); return; } void loadItems('search', { query: value }); };
+  const onSubmit = event => { if (event.target !== searchForm) return; event.preventDefault(); const value = query.value.trim(); if (value.length < 1 || value.length > 80) { setStatus('请输入 1–80 个字符'); return; } if (supports('search')) void loadItems('search', { query: value }); };
   let loaded = false;
   let readyStatus = '';
   panel.addEventListener('click', onClick); panel.addEventListener('change', onChange); panel.addEventListener('toggle', onToggle); searchForm.addEventListener('submit', onSubmit);
@@ -286,8 +418,14 @@ export function mountHgHubPanel(root, { h, apiRequest, privateSpace = false } = 
         return;
       }
       panel.hidden = false; sourceSelect.replaceChildren(...providers.map(p => h('option', { value: p.id }, p.name)));
+      providerCatalog = new Map(providers.map(p => [p.id, p]));
       provider = providers.some(p => p.id === provider) ? provider : providers[0].id; sourceSelect.value = provider;
+      const selected = providers.find(p => p.id === provider);
+      providerMethods = Array.isArray(selected?.methods) ? new Set(selected.methods.filter(method => typeof method === 'string' && method)) : null;
       readyStatus = '已加载 ' + providers.length + ' 个来源';
+      homeButton.hidden = !supports('home');
+      categorySelect.hidden = !supports('categories') || !supports('list');
+      searchForm.hidden = !supports('search');
       setStatus(readyStatus);
       loaded = false;
       if (panel.open) { loaded = true; await loadSourceView(); }

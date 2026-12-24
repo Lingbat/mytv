@@ -414,7 +414,7 @@ describe("HPP app.js 接线与同源播放契约", () => {
     ]) {
       expect(swSource, asset).toContain(`'${asset}'`);
     }
-    expect(swSource).toContain("SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r7'");
+    expect(swSource).toContain("SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r8'");
   });
 
   it("HPP 播放器恢复续播时间并把进度回调交给 app 片库接线", async () => {

@@ -208,9 +208,24 @@ export async function revokePrivacyGrantForSession(
   env: Env,
   auth: AuthContext,
 ): Promise<void> {
-  await env.DB.prepare("DELETE FROM privacy_grants WHERE session_hash = ?")
-    .bind(auth.sessionHash)
-    .run();
+  const sql = "DELETE FROM privacy_grants WHERE session_hash = ?";
+  if (!env.HGHUB_BRIDGE) {
+    await env.DB.prepare(sql).bind(auth.sessionHash).run();
+    return;
+  }
+  // Commit the lock first. A slow or offline runtime must not keep a grant valid.
+  const old = await env.DB.prepare(sql + " RETURNING grant_id").bind(auth.sessionHash)
+    .first<{ grant_id: string }>();
+  if (!old || !isValidPrivacyGrantId(old.grant_id)) return;
+  try {
+    const binding = await derivePrivacyGrantBinding(env, old.grant_id);
+    const result = await env.HGHUB_BRIDGE.fetch("https://hghub.internal/v1/revoke", {
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(1500),
+      headers: { "content-type":"application/json", "x-mytv-user":auth.user.id, "x-mytv-private-binding":binding },
+      body: JSON.stringify({space:"private"}),
+    });
+    await result.body?.cancel();
+  } catch { /* Retired grants cannot be used again. Idle eviction reclaims the runtime. */ }
 }
 
 /**

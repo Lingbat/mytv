@@ -8,6 +8,7 @@ let remoteControl=null;
 import {openSync} from './sync.js';
 import {recordHealth,initHealth,renderHealth} from './health.js';
 let accountSync=null;
+import {mountHgHubAdmin} from './hghub-admin.js';
 import {mountHgHubPanel} from './hghub-panel.js';
 import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
@@ -3906,6 +3907,7 @@ function renderAdminPage() {
     panel.replaceChildren();
     if (tab === 'users') renderUsersTab(panel);
     else if (tab === 'sources') tabCleanup = renderSourcesTab(panel);
+    else if (tab === 'hghub') tabCleanup = mountHgHubAdmin(panel,{h,apiRequest});
     else if (tab === 'health') renderHealth(panel,h);
     else if (tab === 'settings') renderSettingsTab(panel);
     else if (tab === 'integrations') renderIntegrationsTab(panel, { selectTab });
@@ -5575,13 +5577,13 @@ function integrationTrim(value) {
 }
 
 function adminTabPath(tab) {
-  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations'];
+  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations', 'hghub'];
   if (tabs.indexOf(tab) < 0 || tab === 'users') return '/admin';
   return '/admin?tab=' + tab;
 }
 
 function adminInitialTab(search) {
-  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations'];
+  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations', 'hghub'];
   try {
     const tab = new URLSearchParams(typeof search === 'string' ? search : '').get('tab');
     return tab && tabs.indexOf(tab) >= 0 ? tab : 'users';

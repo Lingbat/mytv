@@ -11,6 +11,10 @@
 .hghub-panel button:hover{border-color:var(--accent)}
 .hghub-search input{flex:1;min-width:150px}
 .hghub-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,190px),1fr));gap:8px}
+.hghub-section{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,190px),1fr));gap:8px;padding:10px 0;border-top:1px solid var(--border)}
+.hghub-section-heading{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.hghub-section-heading h3{margin:0;font-size:1rem}
+.hghub-section-heading+button,.hghub-section>[data-hghub-action="section-next"]{justify-self:start}
 .hghub-item{display:grid;text-align:left;align-content:start;gap:4px;min-width:0}
 .hghub-item span,.hghub-description{color:var(--text-muted);font-size:.84rem;line-height:1.55}
 .hghub-item strong{overflow-wrap:anywhere}
@@ -23,3 +27,6 @@
 .hghub-player-status,.hghub-error,.hghub-empty{margin:0;color:var(--text-muted);font-size:.88rem}
 .hghub-error{color:var(--danger,#f87171)}
 @media(max-width:600px){.hghub-summary{padding:11px 12px}.hghub-body{padding:0 12px 12px}.hghub-toolbar>*{flex:1}.hghub-playlist h4{width:100%}}
+
+.hghub-media-frame{display:block;width:100%;aspect-ratio:16/9;max-height:75vh;border:0;background:#000}
+.hghub-list>.hghub-section{grid-column:1/-1}.hghub-panel [hidden]{display:none!important}

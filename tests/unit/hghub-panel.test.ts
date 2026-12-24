@@ -226,3 +226,71 @@ it("片库隐藏外部平台选集，卡住只刷新一次", async () => {
     expect(root.textContent).toContain("加载超时");
   } finally { cleanup(); vi.useRealTimers(); }
 });
+
+it("按来源能力裁剪请求，纯搜索源不请求首页并支持父子分类和分页去重", async () => {
+  const root = new Node("div"); const calls: Array<[string, any]> = [];
+  const api = vi.fn(async (path: string, options: any) => {
+    calls.push([path, options.body]);
+    if (path.endsWith("providers")) return { providers: [{ id: "search-only", name: "搜索源", methods: ["catalog.getCategories", "catalog.list", "search.search"] }] };
+    if (path.endsWith("categories")) return { items: [{ id: "parent", title: "父类", children: [{ id: "child", title: "子类" }] }] };
+    if (path.endsWith("search") && options.body.cursor) return { items: [{ id: "a", title: "重复" }, { id: "b", title: "第二页" }] };
+    if (path.endsWith("search")) return { items: [{ id: "a", title: "第一页" }], next: "opaque-search-cursor" };
+    return { items: [] };
+  });
+  const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle();
+  const panel = root.children[0] as Node; panel.open = true; panel.fire("toggle", panel); await settle();
+  expect(calls.map(call => call[0])).toEqual(["/api/hghub/providers", "/api/hghub/categories"]);
+  expect(calls.some(call => call[0].endsWith("home"))).toBe(false);
+  const search = (() => { const walk = (n: Node): Node | undefined => { if (n.attrs.get("data-hghub-action") === "search") return n; for (const x of n.children) if (x instanceof Node) { const found = walk(x); if (found) return found; } return undefined; }; return walk(root)!; })();
+  const input = (() => { const walk = (n: Node): Node | undefined => { if (n.tagName === "INPUT") return n; for (const x of n.children) if (x instanceof Node) { const found = walk(x); if (found) return found; } return undefined; }; return walk(root)!; })();
+  input.value = "关键词"; search.fire("submit", search); await settle();
+  expect(calls.at(-1)).toEqual(["/api/hghub/search", { provider: "search-only", query: "关键词" }]);
+  panel.fire("click", byAction(root, "page-next")[0]); await settle();
+  expect(calls.at(-1)).toEqual(["/api/hghub/search", { provider: "search-only", query: "关键词", cursor: "opaque-search-cursor" }]);
+  expect(byAction(root, "detail").map(node => node.getAttribute("data-id"))).toEqual(["a", "b"]);
+  const category = (() => { const walk = (n: Node): Node | undefined => { if (n.tagName === "SELECT" && n.getAttribute("aria-label") === "分类") return n; for (const x of n.children) if (x instanceof Node) { const found = walk(x); if (found) return found; } return undefined; }; return walk(root)!; })();
+  category.value = "child"; panel.fire("change", category); await settle();
+  expect(calls.at(-1)).toEqual(["/api/hghub/list", { provider: "search-only", categoryId: "child" }]);
+  cleanup();
+});
+
+it("渲染首页分区并使用不透明分区句柄分页去重", async () => {
+  const root = new Node("div"); const calls: Array<[string, any]> = [];
+  const api = vi.fn(async (path: string, options: any) => {
+    calls.push([path, options.body]);
+    if (path.endsWith("providers")) return { providers: [{ id: "section-source", name: "分区源", methods: ["home.getSections", "home.listSection"] }] };
+    if (path.endsWith("home")) return { items: [], sections: [{ id: "section-handle", title: "精选", items: [{ id: "a", title: "第一条" }], more: true }] };
+    if (path.endsWith("section") && options.body.cursor) return { items: [{ id: "a", title: "重复" }, { id: "c", title: "第三条" }] };
+    if (path.endsWith("section")) return { items: [{ id: "b", title: "第二条" }], next: "opaque-section-cursor" };
+    return { items: [] };
+  });
+  const cleanup = mountHgHubPanel(root, { h, apiRequest: api }); await settle();
+  const panel = root.children[0] as Node; panel.open = true; panel.fire("toggle", panel); await settle();
+  expect(calls.map(call => call[0])).toEqual(["/api/hghub/providers", "/api/hghub/home"]);
+  panel.fire("click", byAction(root, "section-next")[0]); await settle();
+  expect(calls.at(-1)).toEqual(["/api/hghub/section", { provider: "section-source", sectionId: "section-handle" }]);
+  panel.fire("click", byAction(root, "section-next")[0]); await settle();
+  expect(calls.at(-1)).toEqual(["/api/hghub/section", { provider: "section-source", sectionId: "section-handle", cursor: "opaque-section-cursor" }]);
+  expect(byAction(root, "detail").map(node => node.getAttribute("data-id"))).toEqual(["a", "b", "c"]);
+  cleanup();
+});
+
+it("翻页保留原分区且能看到第41条，重复游标停止", async () => {
+  const root = new Node("div");
+  const api = async (path: string, options: any) => {
+    if (path.endsWith("providers")) return {providers:[{id:"demo",name:"demo",methods:["home.getSections","home.listSection","media.getDetail"]}]};
+    if (path.endsWith("home") && options.body.cursor) return {items:[],sections:[{id:"s2",title:"第二组",items:[{id:"other",title:"另一条"}]}],next:"again"};
+    if (path.endsWith("home")) return {items:[],sections:[{id:"s1",title:"第一组",more:true,items:Array.from({length:40},(_,i)=>({id:String(i),title:String(i)}))}],next:"again"};
+    return {items:[{id:"0",title:"0"},{id:"40",title:"第41条"}]};
+  };
+  const cleanup = mountHgHubPanel(root,{h,apiRequest:api}); await settle();
+  const panel=root.children[0] as Node; panel.open=true; panel.fire("toggle"); await settle();
+  panel.fire("click",byAction(root,"section-next")[0]); await settle();
+  expect(byAction(root,"detail")).toHaveLength(41);
+  panel.fire("click",byAction(root,"page-next")[0]); await settle();
+  expect(byAction(root,"detail")).toHaveLength(42);
+  expect(root.textContent).toContain("第41条");
+  expect(root.textContent).toContain("第二组");
+  expect(byAction(root,"page-next")).toHaveLength(0);
+  cleanup();
+});

@@ -1,0 +1,330 @@
+import { mountDistribution } from './hghub-distribution.js';
+import { getPrivacySnapshot, unlockPrivacyPin, sendPrivacyLock, broadcastPrivacyLock, subscribePrivacy } from './vod.js';
+
+const asText = (value, fallback = '') => typeof value === 'string' ? value : fallback;
+const asVersion = value => typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+const errorText = (error, fallback) => asText(error?.message, fallback).replace(/https?:\/\/[^\s"'<>]+/gi, '地址').replace(/\b\d{6}\b/g, 'PIN');
+
+function hostList(value) {
+  const values = Array.isArray(value) ? value : String(value || '').split(/[\n,]+/);
+  return [...new Set(values.map(item => String(item).trim().toLowerCase()).filter(Boolean))];
+}
+
+function validHosts(value) {
+  const hosts = hostList(value);
+  if (!hosts.length) return { ok: false, message: '请填写至少一个精确媒体域名。' };
+  if (hosts.some(host => host.length > 253 || host.includes('*') || host.includes('/') || host.includes(':') || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(host))) {
+    return { ok: false, message: '媒体域名必须是精确主机名，不含协议、路径、端口或通配符。' };
+  }
+  return { ok: true, value: hosts };
+}
+
+function canConfirm(root) {
+  const view = root?.ownerDocument?.defaultView;
+  if (typeof view?.confirm === 'function') return view.confirm.bind(view);
+  if (typeof globalThis.confirm === 'function') return globalThis.confirm.bind(globalThis);
+  return null;
+}
+
+/** Mount the independent HGhub plugin administration panel. */
+export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
+  if (!root || typeof h !== 'function' || typeof apiRequest !== 'function') return () => {};
+  let disposed = false;
+  let privateMode = false;
+  let plugins = [];
+  let preview = null;
+  let previewSeq = 0;
+  let busy = false;
+  let requestSeq = 0;
+  let privateAuthorized = false;
+  let unlockController = null;
+  let unlockInFlight = false;
+  const alive = () => !disposed && root.isConnected !== false;
+  const controllers = new Set();
+
+  const panel = h('section', { class: 'hghub-admin', 'data-hghub-admin-role': 'panel' });
+  const heading = h('div', { class: 'hghub-admin-heading' }, h('div', {}, h('h2', {}, 'HGhub 插件管理'), h('p', { class: 'hghub-admin-muted' }, '安装前请完成人工审核，媒体域名必须逐项确认。')));
+  const mode = h('div', { class: 'hghub-admin-mode' });
+  const normalButton = h('button', { type: 'button', 'data-hghub-admin-action': 'normal' }, '普通目录');
+  const privateButton = h('button', { type: 'button', 'data-hghub-admin-action': 'private' }, '私密目录');
+  mode.append(normalButton, privateButton); heading.append(mode);
+  const guide = h('p', { class: 'hghub-admin-guide', role: 'note' });
+  const feedback = h('p', { class: 'hghub-admin-feedback', role: 'status', 'data-hghub-admin-role': 'feedback' });
+  const list = h('div', { class: 'hghub-admin-list', 'data-hghub-admin-role': 'list' });
+  const pinInput = h('input', { type: 'password', inputmode: 'numeric', maxlength: '6', autocomplete: 'off', placeholder: '六位数字 PIN', 'data-hghub-admin-field': 'pin' });
+  const unlockButton = h('button', { type: 'button', 'data-hghub-admin-action': 'unlock' }, '解锁私密目录');
+  const privateUnlockBox = h('div', { class: 'hghub-admin-unlock', hidden: true }, pinInput, unlockButton);
+  const refresh = h('button', { type: 'button', 'data-hghub-admin-action': 'refresh' }, '刷新');
+  const fileInput = h('input', { type: 'file', accept: '.js,text/javascript,application/javascript', 'data-hghub-admin-field': 'file' });
+  const previewButton = h('button', { type: 'button', 'data-hghub-admin-action': 'preview' }, '预览文件');
+  const previewBox = h('section', { class: 'hghub-admin-preview', 'data-hghub-admin-role': 'preview', hidden: true });
+  const review = h('input', { type: 'checkbox', 'data-hghub-admin-field': 'review' });
+  const rating = h('select', { 'data-hghub-admin-field': 'rating', 'aria-label': '分级' }, h('option', { value: 'normal' }, '普通'), h('option', { value: 'adult' }, '成人'));
+  const mediaHosts = h('textarea', { rows: '3', placeholder: 'media.example.com\ncdn.example.com', 'data-hghub-admin-field': 'media-hosts' });
+  const segmentHosts = h('textarea', {rows:'2', placeholder:'cdn.example.com', 'data-hghub-admin-field':'segment-hosts'});
+  const installButton = h('button', { type: 'button', 'data-hghub-admin-action': 'install', disabled: true }, '确认人工审核并安装');
+  const importBox = h('section', { class: 'hghub-admin-import' },
+    h('h3', {}, '导入插件'),
+    h('p', { class: 'hghub-admin-muted' }, '选择本地单文件插件后先预览摘要。预览由隔离宿主读取元数据，不启用插件。'),
+    h('div', { class: 'hghub-admin-import-row' }, fileInput, previewButton),
+    previewBox,
+    h('label', { class: 'hghub-admin-check' }, review, '我已人工审核插件来源、分级和媒体域名。'),
+    h('label', {}, '分级 ', rating),
+    h('label', { class: 'hghub-admin-hosts' }, '媒体入口域名（每行一个）', mediaHosts),
+    h('label', {class:'hghub-admin-hosts'}, '仅用于分片或跳转的域名（可选，勿重复填写入口）', segmentHosts),
+    installButton
+  );
+  const toolbar = h('div', { class: 'hghub-admin-toolbar' }, h('h3', {}, '已安装插件'), refresh);
+  const distribution = h('div', {});
+  let releaseDistribution;
+  const resetDistribution = () => {
+    releaseDistribution?.();
+    releaseDistribution = null;
+    if (disposed || (privateMode && !privateAuthorized)) return;
+    releaseDistribution = mountDistribution(distribution, {
+      h,apiRequest,privateSpace:privateMode,plugins,
+      onCode: file => void previewFile(file),
+      onError: error => setFeedback(errorText(error,'订阅读取失败。'),true),
+    });
+  };
+  panel.append(heading, guide, privateUnlockBox, distribution, feedback, importBox, toolbar, list);
+  root.replaceChildren(panel);
+
+  const setFeedback = (message, error = false) => { feedback.textContent = message; feedback.dataset.hghubAdminTone = error ? 'error' : 'success'; };
+  const isAuthorizedSnapshot = snapshot => Boolean(snapshot?.unlocked && Number(snapshot.expiresAt) > Date.now());
+  const setMode = () => {
+    normalButton.disabled = !privateMode; privateButton.disabled = privateMode;
+    rating.value = privateMode ? 'adult' : 'normal'; rating.disabled = privateMode;
+    importBox.hidden = toolbar.hidden = list.hidden = privateMode && !privateAuthorized;
+    privateUnlockBox.hidden = !privateMode || privateAuthorized;
+    guide.textContent = privateMode
+      ? (privateAuthorized ? '私密目录已解锁。Worker 会对每次管理操作实时验证授权，离开或锁定后立即清空私密内容。' : '私密目录需要六位数字 PIN。PIN 只用于本次解锁，不会保存或显示。')
+      : '当前为普通目录。私密目录需要主动点击切换并单独输入 PIN。';
+  };
+  const clearPreview = ({ clearFile = true } = {}) => {
+    previewSeq++;
+    preview = null; previewBox.replaceChildren(); previewBox.hidden = true; review.checked = false; mediaHosts.value = ''; segmentHosts.value = ''; installButton.disabled = true;
+    if (clearFile) fileInput.value = '';
+  };
+  const abortPrivateWork = () => {
+    unlockController?.abort?.(); unlockController = null;
+    for (const controller of controllers) controller.abort();
+    controllers.clear();
+    busy = false;
+  };
+  const clearPrivateState = () => {
+    requestSeq++;
+    abortPrivateWork();
+    clearPreview();
+    pinInput.value = '';
+    plugins = [];
+    releaseDistribution?.(); releaseDistribution = null;
+    renderList();
+    setMode();
+  };
+  const request = async (action, body = {}) => {
+    if (privateMode && !privateAuthorized) throw new Error('私密目录尚未解锁。');
+    const controller = new AbortController(); controllers.add(controller);
+    const payload = { action, ...body, ...(privateMode ? { space: 'private' } : {}) };
+    try { return await apiRequest('/api/admin/hghub', { method: 'POST', body: payload, signal: controller.signal }); }
+    catch (error) {
+      if (privateMode && (error?.status === 401 || error?.status === 403)) {
+        privateAuthorized = false; clearPrivateState();
+      }
+      throw error;
+    } finally { controllers.delete(controller); }
+  };
+  const confirmAction = (message, action) => {
+    const confirmFn = canConfirm(root);
+    if (!confirmFn) { setFeedback('当前环境无法弹出确认框，操作已取消。', true); return false; }
+    return confirmFn(message);
+  };
+  const renderPreview = () => {
+    if (!preview) { clearPreview(); return; }
+    previewBox.hidden = false; previewBox.replaceChildren(
+      h('h4', {}, '人工审核摘要'),
+      h('dl', {},
+        h('dt', {}, 'ID'), h('dd', {}, preview.id || '未识别'),
+        h('dt', {}, '名称'), h('dd', {}, preview.name || '未命名'),
+        h('dt', {}, '版本'), h('dd', {}, preview.version || '未识别'),
+        h('dt', {}, '分级'), h('dd', {}, preview.mature ? '成人' : '普通'),
+        h('dt', {}, 'SHA-256'), h('dd', {}, preview.sha256 || '未返回')
+      ),
+      h('p', { class: 'hghub-admin-warning' }, '请人工核对插件来源、源码用途、分级和全部媒体域名，再勾选确认安装。')
+    );
+    installButton.disabled = !(preview.id && preview.sha256 && review.checked && validHosts(mediaHosts.value).ok && (!privateMode || rating.value === 'adult'));
+  };
+  const renderList = () => {
+    list.replaceChildren();
+    if (!plugins.length) { list.append(h('p', { class: 'hghub-admin-muted' }, '暂无插件。')); return; }
+    for (const plugin of plugins) {
+      const title = h('div', { class: 'hghub-admin-plugin-title' }, h('strong', {}, plugin.name || plugin.id), h('span', {}, plugin.private ? '私密' : '普通'));
+      const hosts = Array.isArray(plugin.mediaHosts) ? plugin.mediaHosts.join('、') : '';
+      const details = h('p', { class: 'hghub-admin-plugin-meta' },
+        plugin.id + ' · v' + (plugin.version || '未知') + ' · ' + (plugin.enabled ? '已启用' : '已停用'),
+        plugin.origin ? ' · 已关联订阅' : '',
+        plugin.methods?.length ? ' · ' + plugin.methods.map(method => ({
+          'home.getSections':'首页','home.listSection':'分区','catalog.list':'分类浏览',
+          'catalog.getCategories':'分类树','search.search':'搜索','media.getDetail':'详情','media.resolvePlayback':'取流'
+        })[method]).filter(Boolean).join(' / ') : '',
+        hosts ? ' · 媒体域名 ' + hosts : '', plugin.segmentHosts?.length ? ' · 分片 ' + plugin.segmentHosts.join(', ') : '');
+      const actions = h('div', { class: 'hghub-admin-plugin-actions' });
+      actions.append(h('button', { type: 'button', 'data-hghub-admin-action': plugin.enabled ? 'disable' : 'enable', 'data-id': plugin.id }, plugin.enabled ? '停用' : '启用'));
+      if (plugin.canRollback) actions.append(h('button', { type: 'button', 'data-hghub-admin-action': 'rollback', 'data-id': plugin.id }, '回滚'));
+      actions.append(h('button', { type: 'button', 'data-hghub-admin-action': 'remove', 'data-id': plugin.id }, '删除'));
+      list.append(h('article', { class: 'hghub-admin-plugin', 'data-id': plugin.id }, title, details, actions));
+    }
+  };
+  const unlockPrivate = async () => {
+    if (busy || !privateMode) return;
+    const pin = String(pinInput.value || '').trim();
+    pinInput.value = '';
+    if (!/^\d{6}$/.test(pin)) { setFeedback('请输入六位数字 PIN。', true); return; }
+    const controller = new AbortController(); unlockController?.abort?.(); unlockController = controller; unlockInFlight = true;
+    busy = true; unlockButton.disabled = true; setFeedback('正在解锁私密目录…');
+    try {
+      const snapshot = await unlockPrivacyPin(apiRequest, pin, {signal: controller.signal});
+      if (!alive() || controller.signal.aborted || !privateMode) return;
+      privateAuthorized = isAuthorizedSnapshot(snapshot); setMode();
+      if (!privateAuthorized) throw new Error('解锁状态无效，请重试。');
+      unlockInFlight = false;
+      await loadList();
+    } catch (error) {
+      if (alive() && !controller.signal.aborted) setFeedback(errorText(error, '私密目录解锁失败。'), true);
+    } finally {
+      if (unlockController === controller) unlockController = null;
+      unlockInFlight = false;
+      busy = false; pinInput.value = ''; if (alive()) { unlockButton.disabled = false; setMode(); }
+    }
+  };
+  const loadList = async () => {
+    if (privateMode && !privateAuthorized) { renderList(); return false; }
+    const seq = ++requestSeq; busy = true; refresh.disabled = true; setFeedback('正在刷新…');
+    try {
+      const result = await request('list'); if (!alive() || seq !== requestSeq) return;
+      plugins = Array.isArray(result?.plugins) ? result.plugins.filter(Boolean).map(plugin => ({ ...plugin, id: asText(plugin.id), name: asText(plugin.name), version: asVersion(plugin.version), revision: asText(plugin.revision), mediaHosts: Array.isArray(plugin.mediaHosts) ? plugin.mediaHosts.map(String) : [], segmentHosts: Array.isArray(plugin.segmentHosts) ? plugin.segmentHosts.map(String) : [] })).filter(plugin => plugin.id && plugin.private === privateMode) : [];
+      renderList(); resetDistribution(); setFeedback('列表已刷新。');
+    } catch (error) { if (alive() && seq === requestSeq) { list.replaceChildren(h('p', { class: 'hghub-admin-error', role: 'alert' }, errorText(error, '无法加载插件列表。'))); setFeedback('刷新失败。', true); } }
+    finally { busy = false; if (alive()) refresh.disabled = false; }
+  };
+  const previewFile = async (remote) => {
+    if (busy) return;
+    const file = remote ? {name:'subscription.js',text:async()=>remote.code} : fileInput.files?.[0];
+    if (!file) { setFeedback('请先选择一个插件文件。', true); return; }
+    if (!/\.js$/i.test(file.name || '')) { setFeedback('只支持 .js 插件文件。', true); return; }
+    clearPreview({clearFile:false});
+    const seq = ++previewSeq; const scope = privateMode; busy = true; previewButton.disabled = true; setFeedback('正在预览…');
+    try {
+      const code = typeof file.text === 'function' ? await file.text() : '';
+      if (!code) throw new Error('无法读取插件文件。');
+      const result = await request('preview', { code });
+      if (!alive() || seq !== previewSeq || scope !== privateMode) return;
+      if (remote?.expectedId && (remote.expectedId !== result.id || remote.expectedVersion !== result.version)) {
+        throw new Error('文件标识或版本与订阅清单不一致，已停止导入。');
+      }
+      const current = plugins.find(p => p.id === result.id);
+      mediaHosts.value = current?.mediaHosts.join('\n') || '';
+      segmentHosts.value = current?.segmentHosts.join('\n') || '';
+      preview = { ...result, code, origin:remote?.origin, revision:current?.revision || '' }; rating.value = privateMode ? 'adult' : (result?.mature ? 'adult' : 'normal'); fileInput.value = ''; renderPreview(); setFeedback('预览完成，请完成人工审核。');
+    } catch (error) { if (alive()) { clearPreview(); setFeedback(errorText(error, '插件预览失败。'), true); } }
+    finally { busy = false; if (alive()) previewButton.disabled = false; }
+  };
+  const install = async () => {
+    if (!preview || busy) return;
+    const hosts = validHosts(mediaHosts.value);
+    const segments = segmentHosts.value.trim() ? validHosts(segmentHosts.value) : {ok:true,value:[]};
+    if (!segments.ok) { setFeedback(segments.message,true); return; }
+    if (!review.checked) { setFeedback('请先勾选人工审核确认。', true); return; }
+    if (!hosts.ok) { setFeedback(hosts.message, true); return; }
+    if (!privateMode && rating.value !== 'normal') { setFeedback('请先进入私密目录并重新预览。',true); return; }
+    if (Boolean(preview.mature) !== privateMode) { setFeedback('作者分级与当前目录不一致，请核实来源。',true); return; }
+    if (privateMode && rating.value !== 'adult') { setFeedback('私密目录只能安装成人分级插件。', true); return; }
+    if (!confirmAction('确认安装此插件吗？安装前请再次核对分级和全部媒体域名。', 'install')) return;
+    busy = true; installButton.disabled = true;
+    try {
+      const current = plugins.find(plugin => plugin.id === preview.id);
+      await request('install', { id: preview.id, code: preview.code, sha256: preview.sha256, rating: rating.value === 'adult' ? 'adult' : 'normal', mediaHosts: hosts.value, ...(segments.value.length ? {segmentHosts:segments.value} : {}), revision: preview.revision, ...(preview.origin ? {origin:preview.origin} : {}) });
+      clearPreview(); await loadList(); if (alive()) setFeedback(current?.enabled ? '插件已更新并切换到新版本。' : '插件已安装，默认停用，请手动启用。');
+    } catch (error) { if (alive()) setFeedback(errorText(error, '插件安装失败。'), true); }
+    finally { busy = false; renderPreview(); }
+  };
+  const action = async (name, plugin) => {
+    if (!plugin || busy) return;
+    const label = plugin.name || plugin.id;
+    if (!confirmAction(name === 'remove' ? `确认删除插件“${label}”吗？` : name === 'rollback' ? `确认回滚插件“${label}”吗？` : `确认${name === 'enable' ? '启用' : '停用'}插件“${label}”吗？`, name)) return;
+    busy = true;
+    try { await request(name, { id: plugin.id, revision: plugin.revision || '' }); await loadList(); if (alive()) setFeedback('操作已完成。'); }
+    catch (error) { if (alive()) setFeedback(errorText(error, '插件操作失败。'), true); }
+    finally { busy = false; }
+  };
+  const onClick = event => {
+    const button = event.target?.closest?.('[data-hghub-admin-action]'); if (!button || !panel.contains(button)) return;
+    const name = button.getAttribute('data-hghub-admin-action');
+    if (name === 'normal' && privateMode) {
+      const shouldLock = privateAuthorized;
+      privateMode = false; privateAuthorized = false; clearPrivateState();
+      if (shouldLock) { void sendPrivacyLock(apiRequest, {keepalive: true}); broadcastPrivacyLock(); }
+      void loadList();
+    }
+    else if (name === 'private' && !privateMode) {
+      privateMode = true; clearPrivateState();
+      privateAuthorized = isAuthorizedSnapshot(getPrivacySnapshot()); setMode();
+      if (privateAuthorized) void loadList();
+    }
+    else if (name === 'unlock') void unlockPrivate();
+    else if (name === 'refresh') void loadList();
+    else if (name === 'preview') void previewFile();
+    else if (name === 'install') void install();
+    else if (['enable', 'disable', 'remove', 'rollback'].includes(name)) void action(name, plugins.find(plugin => plugin.id === button.getAttribute('data-id')));
+  };
+  const onChange = event => {
+    if (event.target === fileInput) { clearPreview({ clearFile: false }); setFeedback('已选择文件，请点击预览。'); }
+    else if (event.target === segmentHosts || event.target === review || event.target === mediaHosts || event.target === rating) renderPreview();
+  };
+  panel.addEventListener('click', onClick); panel.addEventListener('change', onChange); panel.addEventListener('input', onChange);
+  privateAuthorized = isAuthorizedSnapshot(getPrivacySnapshot());
+  let expiry;
+  const expire = () => {
+    if (disposed || !privateMode || !privateAuthorized) return;
+    privateAuthorized = false; clearPrivateState();
+    void sendPrivacyLock(apiRequest,{keepalive:true}); broadcastPrivacyLock();
+  };
+  const onStorage = event => {
+    if (event.key === 'mytv.privacy.events.v1' && event.newValue && privateMode && privateAuthorized) {
+      privateAuthorized = false; clearPrivateState();
+    }
+  };
+  const win = root.ownerDocument?.defaultView;
+  win?.addEventListener?.('pagehide',expire);
+  win?.addEventListener?.('storage',onStorage);
+  const scheduleExpiry = snapshot => {
+    clearTimeout(expiry);
+    if (isAuthorizedSnapshot(snapshot)) expiry = setTimeout(expire,Math.max(0,snapshot.expiresAt-Date.now()));
+  };
+  scheduleExpiry(getPrivacySnapshot());
+  const unsubscribePrivacy = subscribePrivacy(snapshot => {
+    scheduleExpiry(snapshot);
+    const nextAuthorized = isAuthorizedSnapshot(snapshot);
+    if (!nextAuthorized) {
+      const hadPrivateState = privateAuthorized || privateMode;
+      privateAuthorized = false;
+      if (hadPrivateState) clearPrivateState(); else setMode();
+      return;
+    }
+    const wasAuthorized = privateAuthorized;
+    privateAuthorized = true; setMode();
+    if (privateMode && !wasAuthorized && !unlockInFlight) void loadList();
+  });
+  setMode(); renderList(); void loadList();
+  return () => {
+    if (disposed) return; disposed = true; requestSeq++;
+    const shouldLock = privateMode && privateAuthorized;
+    abortPrivateWork();
+    if (shouldLock) { void sendPrivacyLock(apiRequest, {keepalive: true}); broadcastPrivacyLock(); }
+    unsubscribePrivacy(); releaseDistribution?.(); clearTimeout(expiry);
+    win?.removeEventListener?.('pagehide',expire);
+    win?.removeEventListener?.('storage',onStorage);
+    preview = null; plugins = []; root.replaceChildren();
+    panel.removeEventListener('click', onClick); panel.removeEventListener('change', onChange); panel.removeEventListener('input', onChange);
+  };
+}

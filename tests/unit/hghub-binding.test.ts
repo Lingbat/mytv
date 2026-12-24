@@ -40,7 +40,7 @@ describe("HGhub Service Binding", () => {
         expect(init?.redirect).toBe("manual");
         expect(JSON.parse(String(init?.body))).toEqual({});
         const headers = new Headers(init?.headers);
-        expect([...headers.keys()].sort()).toEqual(["accept", "content-type", "x-mytv-user"]);
+        expect([...headers.keys()].sort()).toEqual(["accept", "content-type", "x-mytv-catalog", "x-mytv-user"]);
         expect(headers.get("x-mytv-user")).toBe("binding-user");
         return providersResponse();
       }),
