@@ -160,6 +160,19 @@ function selectedStreamId(state, current, streams) {
   return streams[0]?.id || '';
 }
 
+function isNodeWithin(container, node) {
+  if (!container || !node) return false;
+  if (typeof container.contains === 'function') {
+    try { return container.contains(node); } catch { /* fall back to parent walk */ }
+  }
+  let cursor = node;
+  while (cursor) {
+    if (cursor === container) return true;
+    cursor = cursor.parentNode || null;
+  }
+  return false;
+}
+
 function setAttr(node, name, value) {
   if (!node || typeof node.setAttribute !== 'function') return;
   node.setAttribute(name, String(value));
@@ -289,7 +302,10 @@ function setSessionVolume(session, value) {
 export function mountAudioDock(root, h, session, options = {}) {
   if (!root || typeof h !== 'function') return { destroy() {} };
 
-  const detailsId = 'audio-dock-details-' + (++dockSequence);
+  const dockSequenceNumber = ++dockSequence;
+  const detailsId = 'audio-dock-details-' + dockSequenceNumber;
+  const barId = 'audio-dock-bar-' + dockSequenceNumber;
+  const surfaceId = 'audio-dock-surface-' + dockSequenceNumber;
   const doc = options && options.document ? options.document : (typeof document !== 'undefined' ? document : null);
   const win = options && options.window
     ? options.window
@@ -312,6 +328,11 @@ export function mountAudioDock(root, h, session, options = {}) {
   let latestState = {};
   let miniPlayer = null;
   let miniOpening = false;
+  let stoppedPinned = false;
+  let stoppedKeyboard = false;
+  let hoveringDock = false;
+  let surfaceGuard = false;
+  let lastRenderedStatus = '';
   const disposers = [];
   const ownedTimers = new Set();
 
@@ -342,6 +363,23 @@ export function mountAudioDock(root, h, session, options = {}) {
         title: '打开电台页面',
       }, ...infoChildren)
     : h('div', { class: 'audio-dock-info' }, ...infoChildren);
+
+  const launcherGlyph = h('span', {
+    class: 'audio-dock-launcher-glyph',
+    'aria-hidden': 'true',
+  }, '音');
+  const launcherLabel = h('span', { class: 'audio-dock-launcher-label' }, '已停止');
+  const launcherDot = h('span', { class: 'audio-dock-launcher-dot', 'aria-hidden': 'true' });
+  const launcher = h('button', {
+    type: 'button',
+    class: 'audio-dock-launcher',
+    'data-audio-action': 'restore',
+    'aria-label': '展开已停止的音频播放器',
+    'aria-expanded': 'false',
+    'aria-controls': barId + ' ' + detailsId,
+    title: '展开已停止的音频播放器',
+    hidden: true,
+  }, launcherGlyph, launcherLabel, launcherDot);
 
   const playButton = h('button', {
     type: 'button',
@@ -443,15 +481,18 @@ export function mountAudioDock(root, h, session, options = {}) {
   if (!expanded) detailsAttrs.hidden = true;
   const details = h('div', detailsAttrs, detailRow, detailMeta);
 
-  const bar = h('div', { class: 'audio-dock-bar' }, artwork, info, actions);
+  const bar = h('div', { class: 'audio-dock-bar', id: barId }, artwork, info, actions);
   const dock = h('aside', {
     class: 'audio-dock',
+    id: surfaceId,
     'data-audio-dock': 'true',
     'data-status': 'idle',
+    'data-surface': 'full',
+    'data-stopped-open': 'false',
     'data-expanded': String(expanded),
     'aria-label': '全局音频播放器',
     hidden: true,
-  }, bar, details);
+  }, launcher, bar, details);
   const spacer = h('div', {
     class: 'audio-dock-spacer',
     'data-expanded': String(expanded),
@@ -494,6 +535,36 @@ export function mountAudioDock(root, h, session, options = {}) {
     setAttr(expandButton, 'aria-label', label);
     setAttr(expandButton, 'title', label);
     setText(expandButton, expanded ? '⌄' : '⌃');
+    applySurfaceState();
+  }
+
+  function isStoppedSurface() {
+    return isObject(latestState.current) && normalizeStatus(latestState.status) === 'idle';
+  }
+
+  function resetStoppedSurface() {
+    stoppedPinned = false;
+    stoppedKeyboard = false;
+    hoveringDock = false;
+  }
+
+  function applySurfaceState() {
+    if (!isStoppedSurface()) {
+      setAttr(dock, 'data-surface', 'full');
+      setAttr(dock, 'data-stopped-open', 'false');
+      setHidden(launcher, true);
+      setHidden(bar, false);
+      setHidden(details, !expanded);
+      setAttr(launcher, 'aria-expanded', 'false');
+      return;
+    }
+    const open = stoppedPinned || hoveringDock;
+    setAttr(dock, 'data-surface', 'stopped');
+    setAttr(dock, 'data-stopped-open', open ? 'true' : 'false');
+    setHidden(launcher, open);
+    setHidden(bar, !open);
+    setHidden(details, !open);
+    setAttr(launcher, 'aria-expanded', open ? 'true' : 'false');
   }
 
   function updateVolumeUi(volume, muted) {
@@ -738,17 +809,28 @@ export function mountAudioDock(root, h, session, options = {}) {
     latestState = isObject(state) ? state : {};
     const current = latestState.current;
     if (!isObject(current)) {
+      resetStoppedSurface();
+      lastRenderedStatus = '';
       setHidden(dock, true);
       setHidden(spacer, true);
+      setHidden(launcher, true);
       setAttr(dock, 'data-status', 'idle');
+      setAttr(dock, 'data-surface', 'full');
+      setAttr(dock, 'data-stopped-open', 'false');
       if (miniPlayer) closeMiniPlayer();
       return;
     }
 
-    setHidden(dock, false);
-    setHidden(spacer, false);
-
     const status = normalizeStatus(latestState.status);
+    if (status === 'idle') {
+      if (lastRenderedStatus !== 'idle') resetStoppedSurface();
+    } else {
+      resetStoppedSurface();
+    }
+    lastRenderedStatus = status;
+
+    setHidden(dock, false);
+    setHidden(spacer, status === 'idle');
     const title = asText(current.title ?? current.name, '未命名电台');
     setAttr(dock, 'data-status', status);
     setText(titleNode, title);
@@ -852,6 +934,13 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (volumeDraft === null) updateVolumeUi(latestState.volume, latestState.muted === true);
     if (miniPlayer) miniPlayer.update(latestState);
     setAttr(miniButton, 'aria-pressed', miniPlayer ? 'true' : 'false');
+
+    setText(launcherGlyph, firstGlyph(title));
+    setText(launcherLabel, title);
+    const launcherLabelText = '展开已停止的音频播放器：' + title;
+    setAttr(launcher, 'aria-label', launcherLabelText);
+    setAttr(launcher, 'title', launcherLabelText);
+    applySurfaceState();
   }
 
   function sendVolume(value, source) {
@@ -877,9 +966,9 @@ export function mountAudioDock(root, h, session, options = {}) {
   listen(nextButton, 'click', () => invokeSession(session, 'next'));
   listen(miniButton, 'click', () => { void openMiniPlayer(); });
   if (doc && typeof doc.addEventListener === 'function') {
-    doc.addEventListener('keydown', handleSpaceShortcut);
+    doc.addEventListener('keydown', handleDockKeydown);
     disposers.push(() => {
-      try { doc.removeEventListener('keydown', handleSpaceShortcut); } catch { /* ignore */ }
+      try { doc.removeEventListener('keydown', handleDockKeydown); } catch { /* ignore */ }
     });
   }
   if (onOpen) {
@@ -922,8 +1011,87 @@ export function mountAudioDock(root, h, session, options = {}) {
       : volumeInput.value;
     sendVolume(raw, 'change');
   });
+  function handleDockKeydown(event) {
+    if (event && event.key === 'Escape' && isStoppedSurface() && (stoppedPinned || hoveringDock)) {
+      const focusInside = Boolean(doc && doc.activeElement && isNodeWithin(dock, doc.activeElement));
+      closeStoppedSurface({ restoreFocus: focusInside });
+      return;
+    }
+    handleSpaceShortcut(event, doc);
+  }
+
+  function closeStoppedSurface(options = {}) {
+    if (!isStoppedSurface()) return;
+    surfaceGuard = true;
+    try {
+      stoppedPinned = false;
+      stoppedKeyboard = false;
+      hoveringDock = false;
+      applySurfaceState();
+      if (options.restoreFocus && typeof launcher.focus === 'function') launcher.focus();
+    } finally {
+      surfaceGuard = false;
+    }
+  }
+
+  function openStoppedSurface(options = {}) {
+    if (!isStoppedSurface()) return;
+    surfaceGuard = true;
+    try {
+      stoppedPinned = true;
+      stoppedKeyboard = Boolean(options.keyboard);
+      applySurfaceState();
+      if (typeof playButton.focus === 'function') playButton.focus();
+    } finally {
+      surfaceGuard = false;
+    }
+  }
+
+  listen(launcher, 'click', event => {
+    if (!isStoppedSurface()) return;
+    const open = stoppedPinned || hoveringDock;
+    if (open) closeStoppedSurface({ restoreFocus: true });
+    else openStoppedSurface({ keyboard: !event || event.detail === 0 });
+  });
+  function allowsHoverExpansion() {
+    if (!win || typeof win.matchMedia !== 'function') return true;
+    try { return !win.matchMedia('(hover: none)').matches; } catch { return true; }
+  }
+  listen(dock, 'mouseenter', () => {
+    if (!isStoppedSurface() || hoveringDock || !allowsHoverExpansion()) return;
+    hoveringDock = true;
+    applySurfaceState();
+  });
+  listen(dock, 'mouseleave', () => {
+    if (!hoveringDock) return;
+    hoveringDock = false;
+    if (!stoppedPinned) applySurfaceState();
+  });
+  listen(dock, 'focusout', event => {
+    if (surfaceGuard || !isStoppedSurface() || !stoppedPinned || !stoppedKeyboard) return;
+    const next = event && event.relatedTarget;
+    if (next && isNodeWithin(dock, next)) return;
+    closeStoppedSurface();
+  });
+  if (doc && typeof doc.addEventListener === 'function') {
+    const handleOutsidePointer = event => {
+      if (!isStoppedSurface()) return;
+      const target = event && event.target;
+      if (target && isNodeWithin(dock, target)) return;
+      if (stoppedPinned || hoveringDock) closeStoppedSurface();
+    };
+    doc.addEventListener('pointerdown', handleOutsidePointer);
+    disposers.push(() => {
+      try { doc.removeEventListener('pointerdown', handleOutsidePointer); } catch { /* ignore */ }
+    });
+  }
   listen(dock, 'keydown', event => {
-    if (expanded && event && event.key === 'Escape') {
+    if (!event || event.key !== 'Escape') return;
+    if (isStoppedSurface() && (stoppedPinned || hoveringDock)) {
+      closeStoppedSurface({ restoreFocus: true });
+      return;
+    }
+    if (expanded) {
       expanded = false;
       applyExpanded();
       if (typeof expandButton.focus === 'function') expandButton.focus();

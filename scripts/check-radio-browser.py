@@ -339,16 +339,28 @@ def check_browser(engine):
     assert page.locator("#video-player").evaluate("v => v.paused && !v.getAttribute('src')")
     page.locator('[data-audio-action="stop"]').click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'idle'")
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.surface === 'stopped'")
     print("PASS starting audio on live page stops video and releases its lease first")
 
     page.locator("#nav-radio").click()
     page.locator(".radio-station-card").first.wait_for()
-    assert "本地 HLS 对照台" in page.locator('[data-audio-dock="true"]').inner_text()
+    dock = page.locator('[data-audio-dock="true"]')
+    assert dock.is_visible()
+    assert dock.locator(".audio-dock-launcher").is_visible()
+    assert not dock.locator(".audio-dock-bar").is_visible()
+    # Hovering the floating pill expands the compact control surface.
+    dock.locator(".audio-dock-launcher").hover()
+    dock.locator(".audio-dock-bar").wait_for(state="visible")
+    assert "本地 HLS 对照台" in dock.inner_text()
     page.locator('[data-audio-action="play"]').click()
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 1 && !document.querySelector('audio[data-mytv-audio]').paused")
+    assert dock.get_attribute("data-surface") == "full"
     page.locator('[data-audio-action="stop"]').click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'idle'")
-    assert page.locator('[data-audio-dock="true"]').is_visible()
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.surface === 'stopped'")
+    assert dock.is_visible()
+    assert dock.locator(".audio-dock-launcher").is_visible()
+    assert not dock.locator(".audio-dock-bar").is_visible()
     assert page.locator("audio[data-mytv-audio]").evaluate("a => a.paused && !a.getAttribute('src')")
     assert sum(1 for e in events if e["type"] == "stop") >= 2
     print("PASS back to radio, resume with fresh resolve, stop clears media and releases")
@@ -365,6 +377,9 @@ def check_browser(engine):
     page.wait_for_function("navigator.mediaSession.metadata && navigator.mediaSession.metadata.title === '在线搜索台'")
     page.locator('[data-audio-action="stop"]').click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'idle'")
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.surface === 'stopped'")
+    assert page.locator('[data-audio-dock="true"] .audio-dock-launcher').is_visible()
+    assert not page.locator('[data-audio-dock="true"] .audio-dock-bar').is_visible()
     print("PASS on-demand online search, artwork proxy, stale-free result playback and no initial external request")
 
     page.set_viewport_size({"width": 390, "height": 844})
@@ -395,6 +410,12 @@ def check_browser(engine):
     assert page.locator('[data-audio-action="expand"]').get_attribute("aria-expanded") == "false"
     page.locator('[data-audio-action="expand"]').click()
     assert page.locator('[data-audio-action="expand"]').get_attribute("aria-expanded") == "true"
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    # Stopping on mobile collapses the wide bar into the corner pill without overflowing.
+    page.locator('[data-audio-action="stop"]').click()
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.surface === 'stopped'")
+    assert page.locator(".audio-dock-launcher").is_visible()
+    assert not page.locator(".audio-dock-bar").is_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     no_sensitive_storage(page)
     print("PASS mobile radio layout, expandable dock and no sensitive browser state")

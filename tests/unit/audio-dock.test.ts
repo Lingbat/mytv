@@ -356,6 +356,118 @@ describe("mountAudioDock", () => {
     }
   });
 
+  it("collapses a stopped station into a floating launcher with hover, pinned and outside-click states", async () => {
+    const fakeDoc = new FakeDocument();
+    const { dock, spacer, fake, mounted } = mount(state(), { document: fakeDoc }, { immediate: true });
+    try {
+      const launcher = byAction(dock, "restore");
+      const bar = one(dock, node => node.getAttribute("class") === "audio-dock-bar");
+      const details = one(dock, node => node.getAttribute("class") === "audio-dock-details");
+      let launcherFocused = 0;
+      let playFocused = 0;
+      launcher.addEventListener("focus", () => { launcherFocused += 1; });
+      byAction(dock, "play").addEventListener("focus", () => { playFocused += 1; });
+
+      // Playing keeps the familiar full-width dock.
+      expect(dock.getAttribute("data-surface")).toBe("full");
+      expect(launcher.hidden).toBe(true);
+      expect(bar.hidden).toBe(false);
+      expect(spacer.hidden).toBe(false);
+
+      fake.emit({ status: "idle" });
+      expect(dock.hidden).toBe(false);
+      expect(dock.getAttribute("data-status")).toBe("idle");
+      expect(dock.getAttribute("data-surface")).toBe("stopped");
+      expect(dock.getAttribute("data-stopped-open")).toBe("false");
+      expect(launcher.hidden).toBe(false);
+      expect(launcher.getAttribute("aria-expanded")).toBe("false");
+      expect(bar.hidden).toBe(true);
+      expect(details.hidden).toBe(true);
+      expect(spacer.hidden).toBe(true);
+      expect(one(dock, node => node.getAttribute("role") === "status").textContent).toBe("已停止");
+
+      // Hover expands the compact surface; leaving collapses it again.
+      dock.fire("mouseenter");
+      expect(dock.getAttribute("data-stopped-open")).toBe("true");
+      expect(launcher.hidden).toBe(true);
+      expect(bar.hidden).toBe(false);
+      expect(details.hidden).toBe(false);
+      dock.fire("mouseleave");
+      expect(dock.getAttribute("data-stopped-open")).toBe("false");
+      expect(launcher.hidden).toBe(false);
+      expect(bar.hidden).toBe(true);
+
+      // Clicking the launcher pins the panel open and moves focus to Play.
+      launcher.click();
+      expect(dock.getAttribute("data-stopped-open")).toBe("true");
+      expect(launcher.getAttribute("aria-expanded")).toBe("true");
+      expect(playFocused).toBe(1);
+
+      // Escape closes it and returns focus to the launcher.
+      dock.fire("keydown", { key: "Escape" });
+      expect(dock.getAttribute("data-stopped-open")).toBe("false");
+      expect(launcher.hidden).toBe(false);
+      expect(launcherFocused).toBeGreaterThanOrEqual(1);
+
+      // Keyboard-opened panels stay open while focus moves inside the dock, then close on focus exit.
+      launcher.fire("click", { detail: 0 });
+      expect(dock.getAttribute("data-stopped-open")).toBe("true");
+      dock.fire("focusout", { relatedTarget: byAction(dock, "play") });
+      expect(dock.getAttribute("data-stopped-open")).toBe("true");
+      dock.fire("focusout", { relatedTarget: new FakeNode("button") });
+      expect(dock.getAttribute("data-stopped-open")).toBe("false");
+
+      // An outside pointer press also dismisses a pinned panel.
+      launcher.click();
+      expect(dock.getAttribute("data-stopped-open")).toBe("true");
+      fakeDoc.fire("pointerdown", { target: new FakeNode("div") });
+      expect(dock.getAttribute("data-stopped-open")).toBe("false");
+
+      // Escape on the document collapses a hover-opened panel even without focus inside.
+      dock.fire("mouseenter");
+      expect(dock.getAttribute("data-stopped-open")).toBe("true");
+      fakeDoc.fire("keydown", { key: "Escape" });
+      expect(dock.getAttribute("data-stopped-open")).toBe("false");
+
+      // Clicking Play inside the stopped panel resumes the full bar.
+      launcher.click();
+      byAction(dock, "play").click();
+      expect(fake.api.play).toHaveBeenCalled();
+      fake.emit({ status: "playing" });
+      expect(dock.getAttribute("data-surface")).toBe("full");
+      expect(launcher.hidden).toBe(true);
+      expect(bar.hidden).toBe(false);
+      expect(spacer.hidden).toBe(false);
+
+      // Stopping again starts collapsed rather than remembering the pinned state.
+      fake.emit({ status: "idle" });
+      expect(dock.getAttribute("data-stopped-open")).toBe("false");
+      expect(launcher.hidden).toBe(false);
+
+      const css = await readFile(resolve("public/assets/audio-dock.css"), "utf8");
+      expect(css).toContain('.audio-dock[data-surface="stopped"]');
+      expect(css).toContain('.audio-dock-launcher');
+      expect(css).toContain('data-stopped-open="true"');
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("stops reserving dock space and fully hides when the queue is cleared from idle", () => {
+    const { dock, spacer, fake, mounted } = mount(state(), {}, { immediate: true });
+    try {
+      fake.emit({ status: "idle" });
+      expect(spacer.hidden).toBe(true);
+      expect(dock.getAttribute("data-surface")).toBe("stopped");
+      fake.emit({ status: "idle", current: null, queue: [], index: -1 });
+      expect(dock.hidden).toBe(true);
+      expect(spacer.hidden).toBe(true);
+      expect(byAction(dock, "restore").hidden).toBe(true);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
   it("shows previous and next controls in the collapsed bar only when the unified queue has multiple items", () => {
     const first = radio();
     const second = radio({ id: "rst_2", title: "第二台" });
