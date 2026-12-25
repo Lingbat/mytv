@@ -129,6 +129,8 @@ async function insertTrack(input: {
   title: string;
   artist?: string;
   album?: string;
+  scriptId?: string;
+  meta?: Record<string, unknown>;
 }): Promise<string> {
   const protocol = input.protocol ?? "musicfree";
   const id = await expectedTrackId(protocol, input.platform, input.platformId);
@@ -137,16 +139,18 @@ async function insertTrack(input: {
     `INSERT INTO music_tracks
        (id, protocol, platform, platform_id, script_id, title, artist, album, album_id,
         artwork, duration_ms, qualities_json, meta_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'script-1', ?, ?, ?, 'album-1', 'https://img.example/cover.jpg',
-             269000, '["auto","320k"]', '{"songId":"private-meta"}', ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'album-1', 'https://img.example/cover.jpg',
+             269000, '["auto","320k"]', ?, ?, ?)`,
   ).run(
     id,
     protocol,
     input.platform,
     input.platformId,
+    input.scriptId ?? "script-1",
     input.title,
     input.artist ?? "周杰伦",
     input.album ?? "叶惠美",
+    JSON.stringify(input.meta ?? { songId: "private-meta" }),
     now,
     now,
   );
@@ -520,6 +524,329 @@ describe("music search and resolver client", () => {
     expect(globalFetch).toHaveBeenCalledTimes(1);
     const bindingInit = resolverFetch.mock.calls[0][1] as RequestInit;
     expect(new Headers(bindingInit.headers).get("authorization")).toBe("Bearer url-token");
+  });
+});
+
+describe("music lyrics", () => {
+  it("authenticates, calls /lyric with preserved musicInfo, and caches for seven days", async () => {
+    const trackId = await insertTrack({
+      protocol: "musicfree",
+      platform: "qishui",
+      platformId: "lyric-1",
+      title: "晴天",
+      artist: "周杰伦",
+      album: "叶惠美",
+      scriptId: "lyric-script",
+      meta: {
+        id: 123456,
+        artist: ["周杰伦", "组合"],
+        album: { id: "album-original", name: "叶惠美" },
+        songmid: "MID-LYR",
+        internalToken: "must-not-leak",
+      },
+    });
+
+    const unauthorized = await api(`/api/music/lyric/${trackId}`, { token: null });
+    expect(unauthorized.status).toBe(401);
+    expect(resolverFetch).not.toHaveBeenCalled();
+    expect(cache.puts).toHaveLength(0);
+
+    mockResolver((url, init) => {
+      expect(url.href).toBe("https://lx-resolver.internal/v1/lyric");
+      expect(init.method).toBe("POST");
+      const headers = init.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer resolver-token");
+      expect(headers["x-mytv-user"]).toBe("member");
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      expect(body).toMatchObject({
+        protocol: "musicfree",
+        platform: "qishui",
+        scriptId: "lyric-script",
+      });
+      expect(body.musicInfo).toMatchObject({
+        id: 123456,
+        artist: ["周杰伦", "组合"],
+        album: { id: "album-original", name: "叶惠美" },
+        songmid: "MID-LYR",
+        internalToken: "must-not-leak",
+        protocol: "musicfree",
+        platform: "qishui",
+        platformId: "lyric-1",
+        title: "晴天",
+        albumId: "album-1",
+        artwork: "https://img.example/cover.jpg",
+        durationMs: 269000,
+        duration: 269000,
+      });
+      return resolverJson({
+        ok: true,
+        lyric: "[00:00.00]晴天",
+        tlyric: "[00:00.00]Sunny Day",
+        scriptId: "leak-script",
+        meta: { secret: "must-not-leak" },
+        url: "https://upstream.example/secret-lyric-url",
+        musicInfo: { internalToken: "must-not-leak" },
+      });
+    });
+
+    const first = await api(`/api/music/lyric/${trackId}`);
+    expect(first.status).toBe(200);
+    const payload = await first.json() as any;
+    expect(payload).toEqual({
+      lyric: "[00:00.00]晴天",
+      tlyric: "[00:00.00]Sunny Day",
+      available: true,
+    });
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain("scriptId");
+    expect(serialized).not.toContain("leak-script");
+    expect(serialized).not.toContain("meta");
+    expect(serialized).not.toContain("must-not-leak");
+    expect(serialized).not.toContain("upstream.example");
+
+    expect(cache.puts).toHaveLength(1);
+    const cacheKey = cache.puts[0];
+    expect(cacheKey).toBe(`https://mytv.test/__mytv_internal/music/lyric/${trackId}`);
+    expect(cacheKey).not.toContain("member");
+    expect(cacheKey).not.toContain(MEMBER_TOKEN);
+    const cachedEntry = cache.entries.get(cacheKey)!;
+    expect(cachedEntry.headers.get("cache-control")).toBe("public, max-age=604800");
+    const envelope = await cachedEntry.clone().json() as { expiresAt: number; payload: any };
+    expect(envelope.expiresAt).toBeGreaterThan(Date.now() + 6 * 24 * 60 * 60 * 1000);
+    expect(envelope.expiresAt).toBeLessThanOrEqual(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    expect(envelope.payload).toEqual(payload);
+
+    const second = await api(`/api/music/lyric/${trackId}`);
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual(payload);
+
+    // The cache key is user-independent, so another signed-in user reuses it.
+    const otherUser = await api(`/api/music/lyric/${trackId}`, { token: ADMIN_TOKEN });
+    expect(otherUser.status).toBe(200);
+    expect(await otherUser.json()).toEqual(payload);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect(cache.puts).toHaveLength(1);
+  });
+
+  it("returns an empty available:false payload for not_supported and no_source", async () => {
+    const unsupportedId = await insertTrack({
+      protocol: "lx",
+      platform: "kw",
+      platformId: "lyric-unsupported",
+      title: "不支持歌词",
+    });
+    const noSourceId = await insertTrack({
+      protocol: "musicfree",
+      platform: "qishui",
+      platformId: "lyric-no-source",
+      title: "无歌词源",
+    });
+
+    mockResolver((_url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      if (body.protocol === "lx") {
+        expect(body).not.toHaveProperty("scriptId");
+        return resolverJson({ ok: false, code: "not_supported" });
+      }
+      return resolverJson({ ok: false, code: "no_source" }, 404);
+    });
+
+    const unsupported = await api(`/api/music/lyric/${unsupportedId}`);
+    expect(unsupported.status).toBe(200);
+    expect(await unsupported.json()).toEqual({ lyric: "", tlyric: "", available: false });
+
+    const noSource = await api(`/api/music/lyric/${noSourceId}`);
+    expect(noSource.status).toBe(200);
+    expect(await noSource.json()).toEqual({ lyric: "", tlyric: "", available: false });
+
+    // Unavailable results are cached as well, so the second request does not
+    // call the resolver again.
+    const unsupportedAgain = await api(`/api/music/lyric/${unsupportedId}`);
+    expect(unsupportedAgain.status).toBe(200);
+    expect(await unsupportedAgain.json()).toEqual({ lyric: "", tlyric: "", available: false });
+    expect(resolverFetch).toHaveBeenCalledTimes(2);
+    expect(cache.puts).toHaveLength(2);
+  });
+
+  it("uses LX_RESOLVER_URL + /lyric when no service binding is configured", async () => {
+    const trackId = await insertTrack({
+      protocol: "lx",
+      platform: "kw",
+      platformId: "lyric-direct-url",
+      title: "直连歌词",
+    });
+    const globalFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("https://resolver.example/api/lyric");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("authorization")).toBe("Bearer url-token");
+      expect(headers.get("x-mytv-user")).toBeNull();
+      const body = JSON.parse(String(init?.body)) as Record<string, any>;
+      expect(body).toMatchObject({ protocol: "lx", platform: "kw" });
+      expect(body.musicInfo.platformId).toBe("lyric-direct-url");
+      return resolverJson({ ok: true, lyric: "[00:00.00]直连" });
+    });
+    vi.stubGlobal("fetch", globalFetch);
+    delete env.LX_RESOLVER;
+    env.LX_RESOLVER_URL = "https://resolver.example/api/";
+    env.LX_RESOLVER_TOKEN = "url-token";
+
+    const response = await api(`/api/music/lyric/${trackId}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      lyric: "[00:00.00]直连",
+      tlyric: "",
+      available: true,
+    });
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps resolver unavailable, timeout, and other failures to 503/504/502", async () => {
+    const unavailableId = await insertTrack({
+      platform: "qishui",
+      platformId: "lyric-unavailable",
+      title: "解析服务不可用",
+    });
+    const timeoutId = await insertTrack({
+      platform: "qishui",
+      platformId: "lyric-timeout",
+      title: "解析服务超时",
+    });
+    const failedId = await insertTrack({
+      platform: "qishui",
+      platformId: "lyric-failed",
+      title: "歌词解析失败",
+    });
+
+    mockResolver((_url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      const platformId = body.musicInfo.platformId as string;
+      if (platformId === "lyric-unavailable") {
+        return resolverJson({ ok: false, code: "resolver_unavailable" }, 503);
+      }
+      if (platformId === "lyric-timeout") {
+        return resolverJson({ ok: false, code: "timeout" }, 504);
+      }
+      return resolverJson({ ok: false, code: "upstream_unreachable" }, 502);
+    });
+
+    const unavailable = await api(`/api/music/lyric/${unavailableId}`);
+    expect(unavailable.status).toBe(503);
+    expect((await unavailable.json() as any).error.code).toBe("music_resolver_unavailable");
+
+    const timeout = await api(`/api/music/lyric/${timeoutId}`);
+    expect(timeout.status).toBe(504);
+    expect((await timeout.json() as any).error.code).toBe("music_resolver_timeout");
+
+    const failed = await api(`/api/music/lyric/${failedId}`);
+    expect(failed.status).toBe(502);
+    expect((await failed.json() as any).error.code).toBe("music_lyric_failed");
+
+    expect(cache.puts).toHaveLength(0);
+  });
+
+  it("returns 404 for missing/invalid tracks and rejects oversized lyric payloads", async () => {
+    mockResolver(() => resolverJson({
+      ok: true,
+      lyric: "x".repeat(256 * 1024 + 1),
+      tlyric: "",
+    }));
+
+    const missingId = await expectedTrackId("musicfree", "qishui", "lyric-missing");
+    const missing = await api(`/api/music/lyric/${missingId}`);
+    expect(missing.status).toBe(404);
+    expect((await missing.json() as any).error.code).toBe("music_track_not_found");
+    expect(resolverFetch).not.toHaveBeenCalled();
+    expect(cache.puts).toHaveLength(0);
+
+    const invalid = await api("/api/music/lyric/not-a-track");
+    expect(invalid.status).toBe(404);
+    expect((await invalid.json() as any).error.code).toBe("music_track_not_found");
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    const trackId = await insertTrack({
+      platform: "qishui",
+      platformId: "lyric-oversized",
+      title: "歌词过大",
+    });
+    const oversized = await api(`/api/music/lyric/${trackId}`);
+    expect(oversized.status).toBe(502);
+    expect((await oversized.json() as any).error.code).toBe("music_lyric_invalid_response");
+    expect(cache.puts).toHaveLength(0);
+
+    const wrongMethod = await api(`/api/music/lyric/${trackId}`, { method: "POST", body: {} });
+    expect(wrongMethod.status).toBe(405);
+  });
+});
+
+describe("music batch tracks", () => {
+  it("requires auth, preserves request order, deduplicates, and skips missing ids", async () => {
+    const t1 = await insertTrack({ platform: "qishui", platformId: "batch-1", title: "晴天" });
+    const t2 = await insertTrack({ platform: "qishui", platformId: "batch-2", title: "七里香" });
+    const t3 = await insertTrack({ platform: "qishui", platformId: "batch-3", title: "稻香" });
+    const missing = await expectedTrackId("musicfree", "qishui", "batch-missing");
+
+    const unauthorized = await api(`/api/music/tracks?ids=${t1}`, { token: null });
+    expect(unauthorized.status).toBe(401);
+
+    const response = await api(
+      `/api/music/tracks?ids=${t3},${missing},${t1},${t3},${t2}`,
+    );
+    expect(response.status).toBe(200);
+    const payload = await response.json() as any;
+    expect(payload.tracks.map((track: any) => track.id)).toEqual([t3, t1, t2]);
+    expect(payload.tracks[0]).toEqual({
+      id: t3,
+      protocol: "musicfree",
+      platform: "qishui",
+      trackId: "batch-3",
+      title: "稻香",
+      artist: "周杰伦",
+      album: "叶惠美",
+      artwork: "https://img.example/cover.jpg",
+      durationMs: 269000,
+      qualities: ["auto", "320k"],
+    });
+    expect(JSON.stringify(payload)).not.toContain("private-meta");
+
+    const missingOnly = await api(`/api/music/tracks?ids=${missing}`);
+    expect(missingOnly.status).toBe(200);
+    expect(await missingOnly.json()).toEqual({ tracks: [] });
+
+    const hundredIds = Array.from(
+      { length: 100 },
+      (_, index) => `mu_${index.toString(16).padStart(32, "0")}`,
+    );
+    hundredIds[17] = t2;
+    const hundred = await api(`/api/music/tracks?ids=${hundredIds.join(",")}`);
+    expect(hundred.status).toBe(200);
+    expect((await hundred.json() as any).tracks.map((track: any) => track.id)).toEqual([t2]);
+  });
+
+  it("rejects missing, empty, malformed, and over-100 id lists with 400", async () => {
+    const trackId = await insertTrack({ platform: "qishui", platformId: "batch-invalid-1", title: "晴天" });
+    const overLimit = Array.from(
+      { length: 101 },
+      (_, index) => `mu_${index.toString(16).padStart(32, "0")}`,
+    ).join(",");
+    const invalidQueries = [
+      "",
+      "?ids=",
+      `?ids=${trackId},`,
+      "?ids=mu_not_a_valid_track",
+      `?ids=${trackId.toUpperCase()}`,
+      `?ids=${overLimit}`,
+    ];
+    for (const query of invalidQueries) {
+      const response = await api(`/api/music/tracks${query}`);
+      expect(response.status).toBe(400);
+      expect((await response.json() as any).error.code).toBe("invalid_music_track_ids");
+    }
+
+    const wrongMethod = await api(`/api/music/tracks?ids=${trackId}`, {
+      method: "POST",
+      body: {},
+    });
+    expect(wrongMethod.status).toBe(405);
   });
 });
 

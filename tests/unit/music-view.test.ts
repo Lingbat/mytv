@@ -6,11 +6,15 @@ import { pathToFileURL } from "node:url";
 const { mountMusic, buildMusicItem, formatMusicDuration } = await import(
   pathToFileURL(resolve("public/assets/music.js")).href
 );
+const { createMusicCollections } = await import(
+  pathToFileURL(resolve("public/assets/music-collections.js")).href
+);
 
 const read = (path: string) => readFileSync(resolve(path), "utf8");
 const index = read("public/index.html");
 const app = read("public/assets/app.js");
 const musicSource = read("public/assets/music.js");
+const musicCollectionsSource = read("public/assets/music-collections.js");
 const musicCss = read("public/assets/music.css");
 const radioIntegration = read("tests/unit/radio-integration.test.ts");
 
@@ -28,6 +32,7 @@ class FakeNode extends EventTarget {
   disabled = false;
   value = "";
   focused = false;
+  scrollIntoView: ((options?: any) => void) | null = null;
   private text = "";
 
   constructor(tag: string) {
@@ -182,6 +187,18 @@ function byAction(root: FakeNode, action: string) {
   return byAttr(root, "data-music-action", action)[0];
 }
 
+function lyricsButton(root: FakeNode) {
+  return byAction(root, "lyrics");
+}
+
+function lyricsPanel(root: FakeNode) {
+  return byAttr(root, "data-music-lyrics-panel")[0];
+}
+
+function lyricRows(root: FakeNode) {
+  return byAttr(root, "data-music-lyric-line");
+}
+
 function fire(node: FakeNode, type: string, props: Record<string, unknown> = {}) {
   const event = new Event(type, { bubbles: true, cancelable: true });
   for (const [key, value] of Object.entries(props)) {
@@ -222,6 +239,11 @@ const TRACKS = [
   },
 ];
 
+const HEX_TRACKS = [
+  { ...TRACKS[0], id: "mu_" + "1".repeat(32) },
+  { ...TRACKS[1], id: "mu_" + "2".repeat(32) },
+];
+
 function requestInfo(path: string, init?: any) {
   const url = new URL(String(path), "https://mytv.test");
   return { path: url.pathname, params: url.searchParams, raw: String(path), init };
@@ -238,9 +260,10 @@ function createSession(initial: any = null) {
   let current: any = initial;
   let queue: any[] = initial ? [initial] : [];
   let index = initial ? 0 : -1;
+  let currentTime = 0;
   const listeners = new Set<(state: any) => void>();
   const unsubscribe = vi.fn();
-  const snapshot = () => ({ status, current, queue, index });
+  const snapshot = () => ({ status, current, queue, index, currentTime });
   const emit = () => {
     for (const listener of [...listeners]) listener(snapshot());
   };
@@ -278,7 +301,11 @@ function createSession(initial: any = null) {
     status = next;
     emit();
   };
-  return { getState, subscribe, setQueue, playItem, pause, play, setStatus, emit, unsubscribe, listeners };
+  const setCurrentTime = (next: number) => {
+    currentTime = Number(next) || 0;
+    emit();
+  };
+  return { getState, subscribe, setQueue, playItem, pause, play, setStatus, setCurrentTime, emit, unsubscribe, listeners };
 }
 
 function createLibrary(initial: { favorites?: any[]; recents?: any[]; available?: boolean } = {}) {
@@ -347,6 +374,23 @@ function makeApi(overrides: any = {}) {
         },
       };
     }
+    if (pathname.startsWith("/api/music/lyric/")) {
+      const trackId = decodeURIComponent(pathname.slice("/api/music/lyric/".length));
+      const error = typeof overrides.lyricsError === "function"
+        ? overrides.lyricsError(trackId)
+        : overrides.lyricsError;
+      if (error) throw error;
+      if (typeof overrides.lyrics === "function") return overrides.lyrics(trackId, init);
+      return overrides.lyrics ?? { lyric: "", tlyric: "", available: false };
+    }
+    if (pathname === "/api/music/tracks") {
+      if (overrides.tracksError) throw overrides.tracksError;
+      const raw = params.get("ids") || "";
+      const ids = raw.split(",").filter(Boolean);
+      const catalog = Array.isArray(overrides.trackCatalog) ? overrides.trackCatalog : TRACKS;
+      const byId = new Map(catalog.map((track: any) => [track.id, track]));
+      return { tracks: ids.map(id => byId.get(id)).filter(Boolean) };
+    }
     throw new Error("unexpected request " + path);
   });
 }
@@ -359,8 +403,55 @@ function mountWith(options: any = {}) {
   const view = mountMusic(root as any, fakeH as any, api as any, session as any, {
     initial: options.initial || null,
     library,
+    collections: "collections" in options ? options.collections : null,
   });
   return { root, api, session, library, view };
+}
+
+function createCollectionsSync() {
+  const data = new Map<string, Map<string, any>>();
+  const listeners = new Set<(kinds: Set<string>) => void>();
+  const table = (kind: string) => {
+    if (!data.has(kind)) data.set(kind, new Map());
+    return data.get(kind)!;
+  };
+  const sync: any = {
+    data,
+    listeners,
+    list: vi.fn((kind: string) => [...table(kind).values()].map(item => JSON.parse(JSON.stringify(item)))),
+    put: vi.fn((kind: string, value: any) => {
+      if (!value || typeof value.id !== "string" || !value.id) return false;
+      table(kind).set(value.id, JSON.parse(JSON.stringify(value)));
+      return true;
+    }),
+    remove: vi.fn((kind: string, id: string) => {
+      data.get(kind)?.delete(id);
+      return true;
+    }),
+    subscribe: vi.fn((listener: (kinds: Set<string>) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }),
+    emit(kind: string) {
+      for (const listener of [...listeners]) listener(new Set([kind]));
+    },
+  };
+  return sync;
+}
+
+function mountCollections(options: any = {}) {
+  const sync = options.sync || createCollectionsSync();
+  const catalog = options.catalog || HEX_TRACKS;
+  const api = options.api || makeApi({
+    search: { items: catalog, hasMore: false, total: catalog.length },
+    trackCatalog: catalog,
+    playlists: { playlists: [] },
+  });
+  const collections = "collections" in options
+    ? options.collections
+    : createMusicCollections({ sync, api });
+  const mounted = mountWith({ ...options, api, collections });
+  return { ...mounted, sync, collections, catalog };
 }
 
 function searchForm(root: FakeNode) {
@@ -455,6 +546,19 @@ describe("music page wiring", () => {
     const dispose = app.slice(app.indexOf("function disposeAudio()"), app.indexOf("function ensureAudioSession()"));
     expect(dispose).toContain("disposeAudioLibrary();");
     expect(dispose).toContain("audioSession?.destroy?.()");
+    expect(app).toContain("import {createMusicCollections} from './music-collections.js';");
+    expect(app).toContain("let musicCollections = null;");
+    expect(app).toContain("function ensureMusicCollections()");
+    expect(app).toContain("if (!accountSync || !authState.user) return null;");
+    expect(app).toContain("musicCollections = createMusicCollections({ sync: accountSync, api: apiRequest });");
+    expect(app).toContain("collections: ensureMusicCollections(),");
+    expect(app).toContain("try { musicCollections?.destroy?.(); } catch { /* ignore music collection cleanup */ }");
+    expect(app).toContain("musicCollections = null;");
+    const ensureCollections = app.slice(
+      app.indexOf("function ensureMusicCollections()"),
+      app.indexOf("function ensureAudioDock()"),
+    );
+    expect(ensureCollections).not.toContain("restoreQueue");
     expect(app).toContain("disposeAudio();");
     expect(app).toContain("function ensureAudioDock()");
     expect(app).toContain("getLibrary: () => ensureMusicLibrary(),");
@@ -494,6 +598,24 @@ describe("music page wiring", () => {
     expect(musicSource).not.toContain("/p/");
   });
 
+  it("music-collections.js 只使用账号同步与批量曲目接口，不写敏感存储", () => {
+    for (const forbidden of [
+      "localStorage",
+      "sessionStorage",
+      "document.cookie",
+      "indexedDB",
+      "new Audio",
+      "innerHTML",
+    ]) {
+      expect(musicCollectionsSource, forbidden).not.toContain(forbidden);
+    }
+    expect(musicCollectionsSource).toContain("musicCollection");
+    expect(musicCollectionsSource).toContain("musicCollectionItem");
+    expect(musicCollectionsSource).toContain("/api/music/tracks?ids=");
+    expect(musicCollectionsSource).toContain("TRACK_BATCH_SIZE = 100");
+    expect(musicCollectionsSource).toContain("mc_");
+  });
+
   it("music.css 限定在 .music-page、包含焦点可见与移动端布局", () => {
     expect(musicCss).toContain(".music-page");
     expect(musicCss).toContain(":focus-visible");
@@ -508,6 +630,290 @@ describe("music page wiring", () => {
   it("0.15 radio 集成测试已更新为包含音乐入口的四段导航断言", () => {
     expect(radioIntegration).toContain('id="nav-music" href="/music" data-link');
     expect(radioIntegration).not.toContain("且 0.14 不开放音乐入口");
+  });
+});
+
+/* ================================ 歌词视图 ================================ */
+
+describe("music lyrics view", () => {
+  it("歌词入口仅在存在当前音乐时显示，打开请求并按曲目复用内存缓存", async () => {
+    const empty = mountWith();
+    await settle();
+    expect(lyricsButton(empty.root).hidden).toBe(true);
+    expect(lyricsPanel(empty.root).hidden).toBe(true);
+    empty.view.destroy();
+
+    const radioSession = createSession({
+      id: "radio_1",
+      type: "radio",
+      title: "交通广播",
+      sourceId: "radio:test",
+      streams: [{ id: "auto" }],
+    });
+    const radio = mountWith({ session: radioSession });
+    await settle();
+    expect(lyricsButton(radio.root).hidden).toBe(true);
+    radio.view.destroy();
+
+    const session = createSession(buildMusicItem(TRACKS[0]));
+    const api = makeApi({
+      lyrics: { lyric: "[00:00.00]起风了", tlyric: "", available: true },
+    });
+    const { root, view } = mountWith({ session, api });
+    await settle();
+
+    const entry = lyricsButton(root);
+    const panel = lyricsPanel(root);
+    expect(entry.hidden).toBe(false);
+    expect(entry.getAttribute("aria-expanded")).toBe("false");
+    expect(entry.getAttribute("aria-controls")).toBe("music-lyrics-panel");
+    expect(panel.hidden).toBe(true);
+
+    fire(entry, "click");
+    await settle();
+    expect(entry.getAttribute("aria-expanded")).toBe("true");
+    expect(panel.hidden).toBe(false);
+    expect(requestCalls(api, "/api/music/lyric/mu_track_1")).toHaveLength(1);
+    expect(panel.textContent).toContain("起风了");
+
+    fire(byAction(root, "close-lyrics"), "click");
+    await settle(1);
+    expect(panel.hidden).toBe(true);
+    expect(entry.getAttribute("aria-expanded")).toBe("false");
+
+    fire(entry, "click");
+    await settle();
+    expect(requestCalls(api, "/api/music/lyric/mu_track_1")).toHaveLength(1);
+    expect(panel.textContent).toContain("起风了");
+    view.destroy();
+  });
+
+  it("成功渲染原文与翻译歌词，并随 AudioSession currentTime 更新高亮和自动滚动", async () => {
+    const session = createSession(buildMusicItem(TRACKS[0]));
+    const api = makeApi({
+      lyrics: {
+        lyric: "[00:00.00]起风了\n[00:02.00]我曾难自拔于世界之大",
+        tlyric: "[00:00.00]The wind rises\n[00:02.00]I once could not free myself",
+        available: true,
+      },
+    });
+    const { root, view } = mountWith({ session, api });
+    await settle();
+    fire(lyricsButton(root), "click");
+    await settle();
+
+    const rows = lyricRows(root);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain("起风了");
+    expect(rows[0].textContent).toContain("The wind rises");
+    expect(rows[1].textContent).toContain("我曾难自拔于世界之大");
+    expect(rows[1].textContent).toContain("I once could not free myself");
+    expect(rows[0].className).toContain("is-active");
+    expect(rows[0].getAttribute("aria-current")).toBe("true");
+    expect(rows[1].getAttribute("aria-current")).toBeNull();
+
+    const scroller = vi.fn();
+    rows[1].scrollIntoView = scroller;
+    session.setCurrentTime(2.5);
+    await settle();
+    expect(rows[0].getAttribute("aria-current")).toBeNull();
+    expect(rows[0].className).not.toContain("is-active");
+    expect(rows[1].getAttribute("aria-current")).toBe("true");
+    expect(rows[1].className).toContain("is-active");
+    expect(scroller).toHaveBeenCalledTimes(1);
+    view.destroy();
+  });
+
+  it("available:false 或无 lyric/tlyric 时显示暂无歌词而不当作错误", async () => {
+    const unavailable = mountWith({
+      session: createSession(buildMusicItem(TRACKS[0])),
+      api: makeApi({ lyrics: { lyric: "", tlyric: "", available: false } }),
+    });
+    await settle();
+    fire(lyricsButton(unavailable.root), "click");
+    await settle();
+    const panel = lyricsPanel(unavailable.root);
+    expect(panel.textContent).toContain("暂无歌词");
+    expect(byAttr(panel, "role", "alert")).toHaveLength(0);
+    unavailable.view.destroy();
+
+    const blank = mountWith({
+      session: createSession(buildMusicItem(TRACKS[0])),
+      api: makeApi({ lyrics: { lyric: " \n ", tlyric: "", available: true } }),
+    });
+    await settle();
+    fire(lyricsButton(blank.root), "click");
+    await settle();
+    expect(lyricsPanel(blank.root).textContent).toContain("暂无歌词");
+    blank.view.destroy();
+  });
+
+  it("503 显示服务暂不可用文案，其他错误提供重试并可恢复", async () => {
+    let unavailableCalls = 0;
+    const unavailableApi = makeApi({
+      lyrics: () => {
+        unavailableCalls += 1;
+        if (unavailableCalls === 1) {
+          throw Object.assign(new Error("upstream resolver unavailable"), {
+            status: 503,
+            code: "music_resolver_unavailable",
+          });
+        }
+        return { lyric: "[00:00.00]重试成功", tlyric: "", available: true };
+      },
+    });
+    const unavailable = mountWith({
+      session: createSession(buildMusicItem(TRACKS[0])),
+      api: unavailableApi,
+    });
+    await settle();
+    fire(lyricsButton(unavailable.root), "click");
+    await settle();
+    expect(lyricsPanel(unavailable.root).textContent).toContain("音乐解析服务暂不可用，请稍后重试。");
+    const retry503 = byAction(unavailable.root, "retry-lyrics");
+    expect(retry503).toBeTruthy();
+    fire(retry503, "click");
+    await settle();
+    expect(unavailableCalls).toBe(2);
+    expect(lyricsPanel(unavailable.root).textContent).toContain("重试成功");
+    unavailable.view.destroy();
+
+    let failedCalls = 0;
+    const failedApi = makeApi({
+      lyrics: () => {
+        failedCalls += 1;
+        if (failedCalls === 1) throw new Error("网络连接失败，请检查网络后重试。");
+        return { lyric: "[00:00.00]再次成功", tlyric: "", available: true };
+      },
+    });
+    const failed = mountWith({
+      session: createSession(buildMusicItem(TRACKS[0])),
+      api: failedApi,
+    });
+    await settle();
+    fire(lyricsButton(failed.root), "click");
+    await settle();
+    expect(lyricsPanel(failed.root).textContent).toContain("网络连接失败，请检查网络后重试。");
+    const retryOther = byAction(failed.root, "retry-lyrics");
+    expect(retryOther).toBeTruthy();
+    fire(retryOther, "click");
+    await settle();
+    expect(failedCalls).toBe(2);
+    expect(lyricsPanel(failed.root).textContent).toContain("再次成功");
+    failed.view.destroy();
+  });
+
+  it("切换曲目自动刷新歌词，切到电台时关闭并清空面板", async () => {
+    const session = createSession(buildMusicItem(TRACKS[0]));
+    const api = makeApi({
+      lyrics: (trackId: string) => {
+        if (trackId === "mu_track_1") return { lyric: "[00:00.00]第一首歌词", tlyric: "", available: true };
+        if (trackId === "mu_track_2") return { lyric: "[00:00.00]第二首歌词", tlyric: "", available: true };
+        return { lyric: "", tlyric: "", available: false };
+      },
+    });
+    const { root, view } = mountWith({ session, api });
+    await settle();
+    fire(lyricsButton(root), "click");
+    await settle();
+    expect(lyricsPanel(root).textContent).toContain("第一首歌词");
+
+    session.playItem(buildMusicItem(TRACKS[1]));
+    await settle();
+    expect(lyricsPanel(root).hidden).toBe(false);
+    expect(requestCalls(api, "/api/music/lyric/mu_track_2")).toHaveLength(1);
+    expect(lyricsPanel(root).textContent).toContain("第二首歌词");
+    expect(lyricsPanel(root).textContent).not.toContain("第一首歌词");
+
+    session.playItem({
+      id: "radio_1",
+      type: "radio",
+      title: "交通广播",
+      sourceId: "radio:test",
+      streams: [{ id: "auto" }],
+    });
+    await settle();
+    expect(lyricsButton(root).hidden).toBe(true);
+    expect(lyricsPanel(root).hidden).toBe(true);
+    expect(lyricRows(root)).toHaveLength(0);
+    expect(lyricsPanel(root).textContent).not.toContain("第二首歌词");
+    view.destroy();
+  });
+
+  it("切回已缓存曲目时会中止旧请求，迟到的歌词不会覆盖当前曲目", async () => {
+    let releaseTrackOne: (value: any) => void = () => {};
+    const pendingTrackOne = new Promise(resolve => { releaseTrackOne = resolve; });
+    const api = makeApi({
+      lyrics: (trackId: string) => {
+        if (trackId === "mu_track_2") return { lyric: "[00:00.00]第二首缓存", tlyric: "", available: true };
+        return pendingTrackOne;
+      },
+    });
+    const session = createSession(buildMusicItem(TRACKS[1]));
+    const { root, view } = mountWith({ session, api });
+    await settle();
+    fire(lyricsButton(root), "click");
+    await settle();
+    expect(lyricsPanel(root).textContent).toContain("第二首缓存");
+
+    session.playItem(buildMusicItem(TRACKS[0]));
+    await settle(2);
+    const firstRequest = requestCalls(api, "/api/music/lyric/mu_track_1")[0];
+    expect(firstRequest).toBeTruthy();
+    expect(firstRequest.init.signal.aborted).toBe(false);
+
+    session.playItem(buildMusicItem(TRACKS[1]));
+    await settle();
+    expect(firstRequest.init.signal.aborted).toBe(true);
+    expect(lyricsPanel(root).textContent).toContain("第二首缓存");
+
+    releaseTrackOne({ lyric: "[00:00.00]迟到第一首", tlyric: "", available: true });
+    await settle();
+    expect(lyricsPanel(root).textContent).toContain("第二首缓存");
+    expect(lyricsPanel(root).textContent).not.toContain("迟到第一首");
+    view.destroy();
+  });
+
+  it("Escape 关闭后焦点回到入口，销毁时 abort 歌词请求并忽略迟到结果", async () => {
+    const escaped = mountWith({
+      session: createSession(buildMusicItem(TRACKS[0])),
+      api: makeApi({ lyrics: { lyric: "[00:00.00]可用歌词", tlyric: "", available: true } }),
+    });
+    await settle();
+    const entry = lyricsButton(escaped.root);
+    fire(entry, "click");
+    await settle();
+    fire(lyricsPanel(escaped.root), "keydown", { key: "Escape" });
+    await settle(1);
+    expect(lyricsPanel(escaped.root).hidden).toBe(true);
+    expect(entry.getAttribute("aria-expanded")).toBe("false");
+    expect(entry.focused).toBe(true);
+    escaped.view.destroy();
+
+    let lyricInit: any = null;
+    let release: (value: any) => void = () => {};
+    const pending = new Promise(resolve => { release = resolve; });
+    const pendingApi = makeApi({
+      lyrics: (_trackId: string, init: any) => {
+        lyricInit = init;
+        return pending;
+      },
+    });
+    const pendingView = mountWith({
+      session: createSession(buildMusicItem(TRACKS[0])),
+      api: pendingApi,
+    });
+    await settle();
+    fire(lyricsButton(pendingView.root), "click");
+    await settle(2);
+    expect(lyricInit && lyricInit.signal).toBeTruthy();
+    expect(lyricInit.signal.aborted).toBe(false);
+    pendingView.view.destroy();
+    expect(lyricInit.signal.aborted).toBe(true);
+    expect(pendingView.root.children).toHaveLength(0);
+    release({ lyric: "[00:00.00]迟到歌词", tlyric: "", available: true });
+    await settle();
+    expect(pendingView.root.children).toHaveLength(0);
   });
 });
 
@@ -568,7 +974,7 @@ describe("music item helpers", () => {
 /* ================================ 页面行为 ================================ */
 
 describe("music view", () => {
-  it("默认进入音乐首页、显示五个栏目并加载共享歌单，不发起搜索请求", async () => {
+  it("默认进入音乐首页、显示六个栏目（含收藏夹）并加载共享歌单，不发起搜索请求", async () => {
     const { root, api, session, library, view } = mountWith();
     await settle();
     expect(root.textContent).toContain("音乐");
@@ -579,6 +985,7 @@ describe("music view", () => {
       "search",
       "playlists",
       "favorites",
+      "collections",
       "recent",
     ]);
     expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
@@ -1073,5 +1480,250 @@ describe("music view", () => {
     release({ items: TRACKS, hasMore: false, total: 2 });
     await settle();
     expect(root.children).toHaveLength(0);
+  });
+});
+
+describe("music collections view", () => {
+  it("创建收藏夹、加入曲目、打开播放全部、移出并两段删除，默认收藏与共享歌单不混用", async () => {
+    const { root, api, session, library, collections, sync, view } = mountCollections();
+    await settle();
+    await openTab(root, "collections");
+    await settle();
+    expect(root.textContent).toContain("还没有收藏夹");
+
+    const nameInput = byAttr(root, "data-music-collection-name-input")[0];
+    nameInput.value = "  通勤歌单  ";
+    fire(byAttr(root, "data-music-collection-create-form")[0], "submit");
+    await settle(20);
+    expect(root.textContent).toContain("通勤歌单");
+    expect(byAttr(root, "data-music-notice")[0].textContent).toContain("已创建收藏夹");
+    expect(collections.list()).toHaveLength(1);
+    const collectionId = collections.list()[0].id;
+    expect(byAttr(root, "data-music-collection-id", collectionId)).toHaveLength(1);
+
+    fire(byAttr(root, "data-music-collection-rename", collectionId)[0], "click");
+    await settle();
+    const renameInput = byAttr(root, "data-music-collection-rename-input", collectionId)[0];
+    expect(renameInput.value).toBe("通勤歌单");
+    renameInput.value = "上班路上";
+    fire(byAttr(root, "data-music-collection-rename-form", collectionId)[0], "submit");
+    await settle(20);
+    expect(collections.get(collectionId).name).toBe("上班路上");
+    expect(root.textContent).toContain("上班路上");
+
+    await openTab(root, "search");
+    await submitSearch(root, "起风了");
+    expect(trackRows(root)).toHaveLength(2);
+    const addButton = byAttr(root, "data-music-collection-add", HEX_TRACKS[0].id)[0];
+    expect(addButton.disabled).toBe(false);
+    fire(addButton, "click");
+    await settle();
+    const picker = byAttr(root, "data-music-collection-dialog")[0];
+    expect(picker.hidden).toBe(false);
+    expect(addButton.getAttribute("aria-expanded")).toBe("true");
+    const pickerPanel = byAttr(root, "data-music-collection-dialog-panel")[0];
+    expect(pickerPanel.getAttribute("role")).toBe("dialog");
+    expect(pickerPanel.getAttribute("aria-modal")).toBe("true");
+    expect(pickerPanel.textContent).toContain("加入收藏夹");
+    expect(pickerPanel.textContent).toContain("上班路上");
+    fire(byAttr(root, "data-music-collection-choice", collectionId)[0], "click");
+    await settle(20);
+    expect(picker.hidden).toBe(true);
+    expect(addButton.getAttribute("aria-expanded")).toBe("false");
+    expect(collections.get(collectionId).trackIds).toEqual([HEX_TRACKS[0].id]);
+    expect(library.toggleFavorite).not.toHaveBeenCalled();
+    expect(sync.data.get("musicCollectionItem").size).toBe(1);
+    expect(byAttr(root, "data-music-notice")[0].textContent).toContain("已加入收藏夹");
+
+    await openTab(root, "collections");
+    await settle(20);
+    expect(root.textContent).toContain("1 首");
+    fire(byAttr(root, "data-music-collection-open", collectionId)[0], "click");
+    await settle(20);
+    expect(byAttr(root, "data-music-collection-detail", collectionId)).toHaveLength(1);
+    expect(trackRows(root)).toHaveLength(1);
+    expect(trackRows(root)[0].textContent).toContain("起风了");
+    const trackRequests = requestCalls(api, "/api/music/tracks");
+    expect(trackRequests).toHaveLength(1);
+    expect(trackRequests[0].params.get("ids")).toBe(HEX_TRACKS[0].id);
+
+    fire(byAction(root, "play-collection"), "click");
+    await settle();
+    expect(session.setQueue).toHaveBeenCalledTimes(1);
+    expect((session.setQueue.mock.calls[0][0] as any[]).map(item => item.id)).toEqual([HEX_TRACKS[0].id]);
+
+    fire(byAttr(root, "data-music-collection-remove", HEX_TRACKS[0].id)[0], "click");
+    await settle(20);
+    expect(collections.get(collectionId).trackIds).toEqual([]);
+    expect(root.textContent).toContain("这个收藏夹还没有歌曲");
+
+    fire(byAction(root, "collection-back"), "click");
+    await settle();
+    expect(byAttr(root, "data-music-collection-id", collectionId)).toHaveLength(1);
+    fire(byAttr(root, "data-music-collection-delete", collectionId)[0], "click");
+    await settle();
+    expect(byAttr(root, "data-music-collection-delete-confirm", collectionId)).toHaveLength(1);
+    fire(byAttr(root, "data-music-collection-delete-confirm", collectionId)[0], "click");
+    await settle(20);
+    expect(collections.list()).toEqual([]);
+    expect(root.textContent).toContain("还没有收藏夹");
+    expect(library.getFavorites()).toEqual([]);
+    view.destroy();
+  });
+
+  it("选择面板支持现场新建收藏夹，也可选择已有收藏夹，并显示操作反馈", async () => {
+    const sync = createCollectionsSync();
+    const api = makeApi({
+      search: { items: HEX_TRACKS, hasMore: false, total: 2 },
+      trackCatalog: HEX_TRACKS,
+      playlists: { playlists: [] },
+    });
+    const collections = createMusicCollections({ sync, api });
+    const existing = collections.create("旧收藏夹");
+    const { root, session, view } = mountWith({ api, collections });
+    await settle();
+    await openTab(root, "search");
+    await submitSearch(root, "周杰伦");
+
+    fire(byAttr(root, "data-music-collection-add", HEX_TRACKS[1].id)[0], "click");
+    await settle();
+    expect(byAttr(root, "data-music-collection-choice", existing.id)).toHaveLength(1);
+    const dialogName = byAttr(root, "data-music-collection-dialog-name")[0];
+    dialogName.value = "跑步歌单";
+    fire(byAttr(root, "data-music-collection-dialog-form")[0], "submit");
+    await settle(30);
+    expect(byAttr(root, "data-music-collection-dialog")[0].hidden).toBe(true);
+    const created = collections.list().find((item: any) => item.name === "跑步歌单");
+    expect(created).toBeTruthy();
+    expect(collections.get(created.id).trackIds).toEqual([HEX_TRACKS[1].id]);
+    expect(byAttr(root, "data-music-notice")[0].textContent).toContain("已加入收藏夹");
+
+    fire(byAttr(root, "data-music-collection-add", HEX_TRACKS[0].id)[0], "click");
+    await settle();
+    const pickerPanel = byAttr(root, "data-music-collection-dialog-panel")[0];
+    expect(byAttr(pickerPanel, "data-music-collection-choice", existing.id)).toHaveLength(1);
+    expect(byAttr(pickerPanel, "data-music-collection-choice", created.id)).toHaveLength(1);
+    fire(byAttr(root, "data-music-collection-choice", existing.id)[0], "click");
+    await settle(20);
+    expect(collections.get(existing.id).trackIds).toEqual([HEX_TRACKS[0].id]);
+    expect(collections.get(created.id).trackIds).toEqual([HEX_TRACKS[1].id]);
+    expect(byAttr(root, "data-music-notice")[0].textContent).toContain("旧收藏夹");
+
+    await openTab(root, "collections");
+    await settle(20);
+    expect(root.textContent).toContain("2 个收藏夹");
+    expect(root.textContent).toContain("旧收藏夹");
+    expect(root.textContent).toContain("跑步歌单");
+    fire(byAttr(root, "data-music-collection-open", created.id)[0], "click");
+    await settle(20);
+    expect(trackRows(root)).toHaveLength(1);
+    expect(trackRows(root)[0].textContent).toContain("夜曲");
+    fire(trackButton(root, HEX_TRACKS[1].id), "click");
+    await settle();
+    expect(session.setQueue).toHaveBeenCalledTimes(1);
+    expect((session.setQueue.mock.calls[0][0] as any[]).map(item => item.id)).toEqual([HEX_TRACKS[1].id]);
+    view.destroy();
+  });
+
+  it("收藏夹快照保存 collectionId，并能恢复旧版只包含旧栏目的快照", async () => {
+    const sync = createCollectionsSync();
+    const api = makeApi({
+      search: { items: HEX_TRACKS, hasMore: false, total: 2 },
+      trackCatalog: HEX_TRACKS,
+      playlists: { playlists: [] },
+    });
+    const collections = createMusicCollections({ sync, api });
+    const created = collections.create("快照收藏夹");
+    collections.addTrack(created.id, HEX_TRACKS[0].id);
+
+    const first = mountWith({ api, collections });
+    await settle();
+    await openTab(first.root, "collections");
+    await settle(20);
+    fire(byAttr(first.root, "data-music-collection-open", created.id)[0], "click");
+    await settle(20);
+    const snapshot = first.view.capture();
+    expect(snapshot).toMatchObject({ v: 1, tab: "collections", collectionId: created.id });
+    first.view.destroy();
+
+    const restored = mountWith({ api, collections, initial: snapshot });
+    await settle(30);
+    expect(byAttr(restored.root, "data-music-collection-detail", created.id)).toHaveLength(1);
+    expect(trackRows(restored.root)).toHaveLength(1);
+    expect(trackRows(restored.root)[0].textContent).toContain("起风了");
+
+    await restored.view.restore({ v: 1, tab: "favorites", query: "", platform: "", playlistId: "" });
+    await settle(20);
+    expect(tabButton(restored.root, "favorites").getAttribute("aria-selected")).toBe("true");
+    expect(restored.root.textContent).toContain("还没有收藏歌曲");
+    expect(restored.view.capture().collectionId).toBe("");
+
+    await restored.view.restore({ v: 1, tab: "collections", query: "", platform: "", playlistId: "" });
+    await settle(20);
+    expect(byAttr(restored.root, "data-music-collection-id", created.id)).toHaveLength(1);
+    expect(byAttr(restored.root, "data-music-collection-detail")).toHaveLength(0);
+    restored.view.destroy();
+  });
+
+  it("订阅同步变化会刷新收藏夹列表与打开中的详情", async () => {
+    const { root, collections, view } = mountCollections();
+    await settle();
+    await openTab(root, "collections");
+    await settle();
+    const created = collections.create("外部同步");
+    await settle(20);
+    expect(byAttr(root, "data-music-collection-id", created.id)).toHaveLength(1);
+    fire(byAttr(root, "data-music-collection-open", created.id)[0], "click");
+    await settle(20);
+    collections.addTrack(created.id, HEX_TRACKS[0].id);
+    await settle(30);
+    expect(trackRows(root)).toHaveLength(1);
+    expect(trackRows(root)[0].textContent).toContain("起风了");
+    view.destroy();
+  });
+
+  it("收藏夹曲目批量接口失败时显示错误与重试入口", async () => {
+    const sync = createCollectionsSync();
+    const api = makeApi({
+      search: { items: HEX_TRACKS, hasMore: false, total: 2 },
+      trackCatalog: HEX_TRACKS,
+      tracksError: Object.assign(new Error("批量曲目接口暂不可用"), { status: 500 }),
+      playlists: { playlists: [] },
+    });
+    const collections = createMusicCollections({ sync, api });
+    const created = collections.create("错误收藏夹");
+    collections.addTrack(created.id, HEX_TRACKS[0].id);
+    const { root, view } = mountWith({ api, collections });
+    await settle();
+    await openTab(root, "collections");
+    await settle(20);
+    fire(byAttr(root, "data-music-collection-open", created.id)[0], "click");
+    await settle(30);
+    const alert = byAttr(root, "role", "alert")[0];
+    expect(alert).toBeTruthy();
+    expect(alert.textContent).toContain("收藏夹加载失败");
+    expect(alert.textContent).toContain("批量曲目接口暂不可用");
+    expect(byAction(root, "retry-collection")).toBeTruthy();
+    view.destroy();
+  });
+
+  it("无 collections 服务时禁用加入收藏夹按钮并在收藏夹栏目提示", async () => {
+    const { root, view } = mountWith();
+    await settle();
+    await openTab(root, "search");
+    await submitSearch(root, "起风了");
+    const addButton = byAttr(root, "data-music-collection-add", TRACKS[0].id)[0];
+    expect(addButton).toBeTruthy();
+    expect(addButton.disabled).toBe(true);
+    expect(addButton.getAttribute("title")).toContain("登录并开启同步");
+    fire(addButton, "click");
+    await settle();
+    expect(byAttr(root, "data-music-collection-dialog")[0].hidden).toBe(true);
+    expect(byAttr(root, "data-music-notice")[0].textContent).toContain("登录并开启同步");
+    await openTab(root, "collections");
+    await settle();
+    expect(root.textContent).toContain("个人收藏夹不可用");
+    expect(root.textContent).toContain("登录并开启同步");
+    view.destroy();
   });
 });

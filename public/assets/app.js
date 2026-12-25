@@ -24,6 +24,7 @@ import {createAudioLibrary} from './audio-library.js';
 import {mountAudioDock} from './audio-dock.js';
 import {mountRadio} from './radio.js';
 import {mountMusic} from './music.js';
+import {createMusicCollections} from './music-collections.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -388,6 +389,7 @@ let musicNavigation = null;
 let audioSession = null;
 let audioLibrary = null;
 let musicLibrary = null;
+let musicCollections = null;
 let audioDockCleanup = null;
 let activeVideoStop = null;
 
@@ -406,6 +408,8 @@ function disposeAudioLibrary() {
   audioLibrary = null;
   try { musicLibrary?.destroy?.(); } catch { /* ignore music library cleanup */ }
   musicLibrary = null;
+  try { musicCollections?.destroy?.(); } catch { /* ignore music collection cleanup */ }
+  musicCollections = null;
 }
 
 function disposeAudio() {
@@ -487,6 +491,13 @@ function ensureMusicLibrary() {
     }
   } catch { /* queue restoration is optional */ }
   return musicLibrary;
+}
+
+function ensureMusicCollections() {
+  if (musicCollections) return musicCollections;
+  if (!accountSync || !authState.user) return null;
+  musicCollections = createMusicCollections({ sync: accountSync, api: apiRequest });
+  return musicCollections;
 }
 
 function ensureAudioDock() {
@@ -859,6 +870,7 @@ function renderRoute(options = {}) {
       steps: ensureStepHistory(),
       initial: options.musicSnapshot || null,
       library: ensureMusicLibrary(),
+      collections: ensureMusicCollections(),
     });
     musicNavigation = mount;
     viewCleanup = () => {

@@ -15,7 +15,7 @@ errors = []
 
 TRACKS = [
     {
-        "id": "mu_track_1",
+        "id": "mu_11111111111111111111111111111111",
         "protocol": "lx",
         "platform": "qishui",
         "trackId": "7711446756395255843",
@@ -27,7 +27,7 @@ TRACKS = [
         "qualities": ["128k", "320k"],
     },
     {
-        "id": "mu_track_2",
+        "id": "mu_22222222222222222222222222222222",
         "protocol": "lx",
         "platform": "tx",
         "trackId": "102442116",
@@ -39,7 +39,7 @@ TRACKS = [
         "qualities": ["128k"],
     },
     {
-        "id": "mu_track_3",
+        "id": "mu_33333333333333333333333333333333",
         "protocol": "lx",
         "platform": "wy",
         "trackId": "186016",
@@ -107,6 +107,20 @@ def intercept(route):
         }
         events.append(record)
         return route.fulfill(json=search_response(page_number))
+    if path == "/api/music/tracks":
+        query = parse_qs(url.query)
+        ids = [part for part in (query.get("ids") or [""])[0].split(",") if part]
+        events.append({"type": "tracks", "ids": ids})
+        by_id = {track["id"]: track for track in TRACKS}
+        seen = set()
+        tracks = []
+        for track_id in ids:
+            if track_id in seen:
+                continue
+            seen.add(track_id)
+            if track_id in by_id:
+                tracks.append(by_id[track_id])
+        return route.fulfill(json={"tracks": tracks})
     if path == "/api/music/playlists":
         events.append({"type": "playlists"})
         return route.fulfill(json={"playlists": [{
@@ -127,6 +141,16 @@ def intercept(route):
             "updatedAt": "2026-12-25T00:00:00.000Z",
             "tracks": TRACKS[:2],
         }})
+    if path.startswith("/api/music/lyric/"):
+        track_id = path.rsplit("/", 1)[-1]
+        events.append({"type": "lyric", "trackId": track_id})
+        if track_id == "mu_11111111111111111111111111111111":
+            return route.fulfill(json={
+                "lyric": "[00:00.00]起风了\n[00:01.00]我曾难自拔于世界之大",
+                "tlyric": "[00:00.00]The wind rises\n[00:01.00]I once could not free myself",
+                "available": True,
+            })
+        return route.fulfill(json={"lyric": "", "tlyric": "", "available": False})
     if path == "/api/play":
         body = request.post_data_json or {}
         if body.get("audioType") == "music":
@@ -225,6 +249,7 @@ def check_browser(engine):
     assert page.locator('[data-music-tab="home"]').get_attribute("aria-current") == "page"
     assert "深夜电台" in page.locator('[data-music-home-section="playlists"]').inner_text()
     assert page.locator(".music-tabs").get_attribute("role") == "tablist"
+    assert page.locator('[data-music-action="lyrics"]').is_hidden()
     no_sensitive_storage(page)
     print("PASS /music route, home first screen, navigation position and playlist load")
 
@@ -241,7 +266,7 @@ def check_browser(engine):
     assert search_event["page"] == 1 and search_event["limit"] == "20", search_event
     assert search_event["platform"] == "", search_event
     assert page.locator(".music-track").count() == 2
-    first = page.locator('[data-music-id="mu_track_1"]')
+    first = page.locator('[data-music-id="mu_11111111111111111111111111111111"]')
     assert "起风了" in first.inner_text()
     assert "买辣椒也用券" in first.inner_text()
     assert "4:29" in first.inner_text()
@@ -260,14 +285,14 @@ def check_browser(engine):
     page.wait_for_function("document.querySelectorAll('.music-track').length === 2")
     print("PASS music search, platform filter and pagination")
 
-    page.locator('[data-music-track="mu_track_1"]').click()
+    page.locator('[data-music-track="mu_11111111111111111111111111111111"]').click()
     page.locator("audio[data-mytv-audio]").wait_for(state="attached")
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 0.5 && !document.querySelector('audio[data-mytv-audio]').paused")
     play_event = next(e for e in events if e["type"] == "play" and e.get("audioType") == "music")
-    assert play_event["itemId"] == "mu_track_1", play_event
+    assert play_event["itemId"] == "mu_11111111111111111111111111111111", play_event
     assert play_event["streamId"] == "auto", play_event
-    page.wait_for_function("document.querySelector('[data-music-id=mu_track_1]').getAttribute('aria-current') === 'true'")
-    first = page.locator('[data-music-id="mu_track_1"]')
+    page.wait_for_function("document.querySelector('[data-music-id=mu_11111111111111111111111111111111]').getAttribute('aria-current') === 'true'")
+    first = page.locator('[data-music-id="mu_11111111111111111111111111111111"]')
     assert "is-current" in (first.get_attribute("class") or "")
     assert "is-playing" in (first.get_attribute("class") or "")
     assert "播放中" in first.inner_text()
@@ -278,20 +303,44 @@ def check_browser(engine):
     no_sensitive_storage(page)
     print("PASS track click writes music AudioItem queue, /api/play audioType=music and highlights playback")
 
-    page.locator('[data-music-track="mu_track_1"]').click()
+    lyrics_entry = page.locator('[data-music-action="lyrics"]')
+    assert lyrics_entry.is_visible()
+    assert lyrics_entry.get_attribute("aria-expanded") == "false"
+    lyrics_entry.click()
+    lyrics_panel = page.locator('[data-music-lyrics-panel]')
+    lyrics_panel.wait_for(state="visible")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    page.locator('[data-music-lyric-line]').first.wait_for()
+    lyric_line_count = page.locator('[data-music-lyric-line]').count()
+    assert lyric_line_count == 2, (lyric_line_count, lyrics_panel.inner_text(), [e for e in events if e["type"] == "lyric"])
+    assert "起风了" in lyrics_panel.inner_text()
+    assert "The wind rises" in lyrics_panel.inner_text()
+    assert any(e["type"] == "lyric" and e["trackId"] == "mu_11111111111111111111111111111111" for e in events)
+    page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 1.25")
+    page.wait_for_function("document.querySelectorAll('[data-music-lyric-line]')[1].getAttribute('aria-current') === 'true'")
+    assert page.locator('[data-music-lyric-line]').nth(0).get_attribute("aria-current") is None
+    assert lyrics_entry.get_attribute("aria-expanded") == "true"
+    page.locator('[data-music-action="close-lyrics"]').click()
+    lyrics_panel.wait_for(state="hidden")
+    assert lyrics_entry.get_attribute("aria-expanded") == "false"
+    assert page.evaluate("document.activeElement === document.querySelector('[data-music-action=lyrics]')")
+    no_sensitive_storage(page)
+    print("PASS lyrics entry, lyric request, bilingual lines, timed highlight and close")
+
+    page.locator('[data-music-track="mu_11111111111111111111111111111111"]').click()
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').paused === true")
-    page.wait_for_function("document.querySelector('[data-music-id=mu_track_1]').textContent.includes('已暂停')")
-    page.locator('[data-music-track="mu_track_1"]').click()
+    page.wait_for_function("document.querySelector('[data-music-id=mu_11111111111111111111111111111111]').textContent.includes('已暂停')")
+    page.locator('[data-music-track="mu_11111111111111111111111111111111"]').click()
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 0.5 && !document.querySelector('audio[data-mytv-audio]').paused")
-    page.locator('[data-music-track="mu_track_2"]').click()
-    page.wait_for_function("document.querySelector('[data-music-id=mu_track_2]').getAttribute('aria-current') === 'true'")
+    page.locator('[data-music-track="mu_22222222222222222222222222222222"]').click()
+    page.wait_for_function("document.querySelector('[data-music-id=mu_22222222222222222222222222222222]').getAttribute('aria-current') === 'true'")
     second_play = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
-    assert second_play["itemId"] == "mu_track_2", second_play
+    assert second_play["itemId"] == "mu_22222222222222222222222222222222", second_play
     print("PASS pause/resume toggle and switching tracks moves highlight")
 
-    favorite = page.locator('[data-music-favorite="mu_track_2"]')
+    favorite = page.locator('[data-music-favorite="mu_22222222222222222222222222222222"]')
     favorite.click()
-    page.wait_for_function("document.querySelector('[data-music-favorite=mu_track_2]').getAttribute('aria-pressed') === 'true'")
+    page.wait_for_function("document.querySelector('[data-music-favorite=mu_22222222222222222222222222222222]').getAttribute('aria-pressed') === 'true'")
     assert favorite.inner_text() == "★"
     page.locator('[data-music-tab="home"]').click()
     page.locator('[data-music-home-section="continue"]').wait_for(state="visible")
@@ -302,13 +351,58 @@ def check_browser(engine):
     page.locator('[data-music-tab="favorites"]').click()
     page.wait_for_function("document.querySelectorAll('.music-track').length === 1")
     assert "夜曲" in page.locator(".music-track").first.inner_text()
-    page.locator('[data-music-favorite="mu_track_2"]').click()
+    page.locator('[data-music-favorite="mu_22222222222222222222222222222222"]').click()
     page.wait_for_function("document.querySelector('.music-empty')?.textContent.includes('还没有收藏歌曲')")
     page.locator('[data-music-tab="recent"]').click()
     page.wait_for_function("document.querySelectorAll('.music-track').length >= 1")
     assert "夜曲" in page.locator(".music-track").first.inner_text()
     no_sensitive_storage(page)
     print("PASS music favorites and recent listening via AudioLibrary")
+
+    page.locator('[data-music-tab="search"]').click()
+    page.locator(".music-track").first.wait_for()
+    assert page.locator(".music-track").count() == 2
+    page.locator('[data-music-collection-add="mu_11111111111111111111111111111111"]').click()
+    picker = page.locator('[data-music-collection-dialog] [role="dialog"]')
+    picker.wait_for(state="visible")
+    assert "加入收藏夹" in picker.inner_text()
+    page.locator('[data-music-collection-dialog-name]').fill("通勤歌单")
+    page.locator('[data-music-collection-dialog-create]').click()
+    page.locator('[data-music-collection-dialog]').wait_for(state="hidden")
+    assert page.locator('[data-music-collection-add="mu_11111111111111111111111111111111"]').get_attribute("aria-expanded") == "false"
+    no_sensitive_storage(page)
+
+    page.locator('[data-music-collection-add="mu_22222222222222222222222222222222"]').click()
+    choice = page.locator('[data-music-collection-choice]').filter(has_text="通勤歌单")
+    choice.wait_for(state="visible")
+    choice.click()
+    page.locator('[data-music-collection-dialog]').wait_for(state="hidden")
+
+    page.locator('[data-music-tab="collections"]').click()
+    card = page.locator('[data-music-collection-id]').filter(has_text="通勤歌单")
+    card.wait_for(state="visible")
+    assert "2 首" in card.inner_text()
+    card.locator('[data-music-collection-open]').click()
+    detail = page.locator('[data-music-collection-detail]')
+    detail.wait_for(state="visible")
+    page.wait_for_function("document.querySelectorAll('.music-track').length === 2")
+    assert "通勤歌单" in detail.inner_text()
+    assert "2 首" in detail.inner_text()
+    assert "起风了" in page.locator(".music-track").nth(0).inner_text()
+    assert "夜曲" in page.locator(".music-track").nth(1).inner_text()
+    tracks_event = [e for e in events if e["type"] == "tracks"][-1]
+    assert tracks_event["ids"] == ["mu_11111111111111111111111111111111", "mu_22222222222222222222222222222222"], tracks_event
+    page.locator('[data-music-action="play-collection"]').click()
+    page.wait_for_function("document.querySelector('[data-music-id=mu_11111111111111111111111111111111]').getAttribute('aria-current') === 'true'")
+    page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 0.5 && !document.querySelector('audio[data-mytv-audio]').paused")
+    for _ in range(30):
+        if any(e["type"] == "play" and e.get("audioType") == "music" and e.get("itemId") == "mu_11111111111111111111111111111111" for e in events):
+            break
+        page.wait_for_timeout(100)
+    collection_play = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
+    assert collection_play["itemId"] == "mu_11111111111111111111111111111111", collection_play
+    no_sensitive_storage(page)
+    print("PASS music collections create, add to existing, batch resolve and play all")
 
     page.locator('[data-music-tab="playlists"]').click()
     playlist_card = page.locator('[data-music-playlist="pl_1"]')
@@ -320,8 +414,8 @@ def check_browser(engine):
     banner = page.locator(".music-playlist-banner")
     assert "深夜电台" in banner.inner_text()
     assert "适合睡前的安静歌单" in banner.inner_text()
-    page.locator('[data-music-track="mu_track_1"]').click()
-    page.wait_for_function("document.querySelector('[data-music-id=mu_track_1]').getAttribute('aria-current') === 'true'")
+    page.locator('[data-music-track="mu_22222222222222222222222222222222"]').click()
+    page.wait_for_function("document.querySelector('[data-music-id=mu_22222222222222222222222222222222]').getAttribute('aria-current') === 'true'")
     assert any(e["type"] == "playlist-detail" and e["id"] == "pl_1" for e in events)
     page.locator('[data-music-action="playlist-back"]').click()
     page.locator('[data-music-playlist="pl_1"]').wait_for()
@@ -357,13 +451,28 @@ def check_browser(engine):
     page.locator(".music-track").first.wait_for()
     assert page.locator(".music-track").count() == 2
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-    page.locator('[data-music-track="mu_track_1"]').click()
+    page.locator('[data-music-collection-add="mu_11111111111111111111111111111111"]').click()
+    mobile_picker = page.locator('[data-music-collection-dialog] [role="dialog"]')
+    mobile_picker.wait_for(state="visible")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert mobile_picker.bounding_box()["width"] <= 390
+    page.locator('[data-music-collection-dialog-close]').click()
+    page.locator('[data-music-collection-dialog]').wait_for(state="hidden")
+    page.locator('[data-music-track="mu_11111111111111111111111111111111"]').click()
     page.locator('[data-audio-dock="true"]').wait_for(state="visible")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     dock = page.locator('[data-audio-dock="true"]')
     assert dock.get_attribute("data-audio-kind") == "music"
     assert page.locator('[data-audio-action="stop"]').is_hidden()
     assert page.locator('[data-audio-action="favorite"]').is_visible()
+    page.locator('[data-music-action="lyrics"]').click()
+    mobile_lyrics = page.locator('[data-music-lyrics-panel]')
+    mobile_lyrics.wait_for(state="visible")
+    page.locator('[data-music-lyric-line]').first.wait_for()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert mobile_lyrics.bounding_box()["width"] <= 390
+    page.locator('[data-music-action="close-lyrics"]').click()
+    mobile_lyrics.wait_for(state="hidden")
     page.locator('[data-audio-action="pause"]').click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'paused'")
     no_sensitive_storage(page)

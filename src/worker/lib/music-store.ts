@@ -15,11 +15,14 @@ import { sanitizeUpstreamHeaders } from "./upstream";
 
 export const MUSIC_PLAYBACK_VERSION_PREFIX = "music:";
 export const MUSIC_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+export const MUSIC_LYRIC_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_MUSIC_PLAYLIST_ITEMS = 200;
 
 const RESOLVER_TIMEOUT_MS = 30_000;
 const MAX_RESOLVER_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_RESOLVER_BODY_CHARS = MAX_RESOLVER_BODY_BYTES;
+const MAX_LYRIC_TEXT_BYTES = 256 * 1024;
+const MUSIC_TRACK_BATCH_QUERY_SIZE = 80;
 const MAX_PLATFORM_LENGTH = 64;
 const MAX_PLATFORM_ID_LENGTH = 512;
 const MAX_TRACK_TEXT_LENGTH = 512;
@@ -91,6 +94,12 @@ export interface MusicSearchResult {
   total?: number;
 }
 
+export interface MusicLyricResult {
+  lyric: string;
+  tlyric: string;
+  available: boolean;
+}
+
 export interface ResolvedMusicPlayback {
   versionId: string;
   channelIndex: 0;
@@ -159,6 +168,14 @@ function searchFailed(): HttpError {
 
 function resolveFailed(): HttpError {
   return new HttpError(502, "music_resolve_failed", "音乐播放地址解析失败，请切换音质或稍后重试");
+}
+
+function lyricFailed(): HttpError {
+  return new HttpError(502, "music_lyric_failed", "音乐歌词获取失败，请稍后重试");
+}
+
+function lyricInvalidResponse(message = "音乐歌词响应格式无效"): HttpError {
+  return new HttpError(502, "music_lyric_invalid_response", message);
 }
 
 function invalidPlaylist(message = "歌单内容无效"): HttpError {
@@ -390,7 +407,7 @@ async function readBoundedResolverText(response: Response): Promise<string> {
 
 async function postResolver(
   env: Env,
-  path: "/search" | "/resolve",
+  path: "/search" | "/resolve" | "/lyric",
   payload: Record<string, unknown>,
   userId?: string,
 ): Promise<ResolverReply> {
@@ -444,17 +461,26 @@ async function postResolver(
   const body = isRecord(parsed) ? parsed : null;
   if (response.status === 401 || response.status === 403) throw resolverUnavailable();
   if (!body) {
-    if (response.status >= 500) throw resolverUnavailable();
+    if (path === "/lyric") {
+      if (response.status === 503) throw resolverUnavailable();
+      if (response.status === 504) throw resolverTimeout();
+    } else if (response.status >= 500) {
+      throw resolverUnavailable();
+    }
     throw new HttpError(502, "music_resolver_invalid_response", "音乐解析服务返回格式无效");
   }
   return { status: response.status, body };
 }
 
-function resolverFailure(reply: ResolverReply, context: "search" | "resolve"): HttpError {
+function resolverFailure(reply: ResolverReply, context: "search" | "resolve" | "lyric"): HttpError {
   const code = typeof reply.body?.code === "string" ? reply.body.code : "";
   if (code === "timeout") return resolverTimeout();
   if (reply.status === 503 || code === "resolver_unavailable") return resolverUnavailable();
   if (context === "search") return searchFailed();
+  if (context === "lyric") {
+    if (reply.status === 504) return resolverTimeout();
+    return lyricFailed();
+  }
   if (code === "no_source") {
     return new HttpError(404, "music_source_not_found", "未找到可用的音乐播放源");
   }
@@ -676,6 +702,42 @@ async function getMusicTrackRow(env: Env, trackId: string): Promise<MusicTrackRo
 export async function getMusicTrack(env: Env, trackId: string): Promise<MusicTrackDTO | null> {
   const row = await getMusicTrackRow(env, trackId);
   return row ? trackDtoFromRow(row) : null;
+}
+
+/**
+ * Fetch existing tracks in caller order, deduplicating ids and skipping
+ * missing/invalid entries. The route validates the caller-facing 100-id cap.
+ */
+export async function getMusicTracksByIds(env: Env, ids: string[]): Promise<MusicTrackDTO[]> {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (!isMusicTrackId(id) || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+  }
+  if (uniqueIds.length === 0) return [];
+
+  const found = new Map<string, MusicTrackDTO>();
+  for (let offset = 0; offset < uniqueIds.length; offset += MUSIC_TRACK_BATCH_QUERY_SIZE) {
+    const chunk = uniqueIds.slice(offset, offset + MUSIC_TRACK_BATCH_QUERY_SIZE);
+    const placeholders = chunk.map(() => "?").join(",");
+    const result = await env.DB.prepare(
+      `SELECT ${TRACK_COLUMNS} FROM music_tracks WHERE id IN (${placeholders})`,
+    )
+      .bind(...chunk)
+      .all<MusicTrackRow>();
+    for (const row of result.results ?? []) {
+      found.set(row.id, trackDtoFromRow(row));
+    }
+  }
+
+  const tracks: MusicTrackDTO[] = [];
+  for (const id of uniqueIds) {
+    const track = found.get(id);
+    if (track) tracks.push(track);
+  }
+  return tracks;
 }
 
 export async function listMusicPlaylists(env: Env): Promise<MusicPlaylistSummary[]> {
@@ -906,28 +968,16 @@ function parseResolvedMusicResource(body: Record<string, unknown>): PlaybackReso
 }
 
 /**
- * Resolve a stored track to a short-lived playback resource. The raw upstream
- * URL/headers remain server-side inside the encrypted playback token.
+ * Preserve the original plugin-shaped metadata (including numeric ids and
+ * object/array fields). Only fill fields that the raw metadata did not provide,
+ * so LX and MusicFree getMediaSource()/getLyric() receive the same shape that
+ * search gave.
  */
-export async function resolveMusicPlayback(
-  env: Env,
-  trackId: string,
-  qualityInput: string,
-  userId?: string,
-): Promise<ResolvedMusicPlayback> {
-  if (!isMusicTrackId(trackId)) {
-    throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
-  }
-  const row = await getMusicTrackRow(env, trackId);
-  if (!row) throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
-  const quality = normalizeQuality(qualityInput);
+function buildMusicInfo(row: MusicTrackRow): Record<string, unknown> {
   const meta = parseStoredMeta(row.meta_json);
   const duration = Number.isFinite(Number(row.duration_ms))
     ? Math.max(0, Math.round(Number(row.duration_ms)))
     : 0;
-  // Preserve the original plugin-shaped metadata (including numeric ids and
-  // object/array fields). Only fill fields that the raw metadata did not provide,
-  // so LX and MusicFree getMediaSource() receive the same shape that search gave.
   const musicInfo: Record<string, unknown> = { ...meta };
   const fillMissing = (key: string, value: unknown, emptyString = false) => {
     if (!Object.prototype.hasOwnProperty.call(musicInfo, key)) {
@@ -951,6 +1001,38 @@ export async function resolveMusicPlayback(
   fillMissing("durationMs", duration);
   fillMissing("duration", duration);
   fillMissing("id", row.platform_id);
+  return musicInfo;
+}
+
+function lyricField(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw lyricInvalidResponse();
+  if (
+    value.length > MAX_LYRIC_TEXT_BYTES
+    || new TextEncoder().encode(value).byteLength > MAX_LYRIC_TEXT_BYTES
+  ) {
+    throw lyricInvalidResponse("音乐歌词响应内容过大");
+  }
+  return value;
+}
+
+/**
+ * Resolve a stored track to a short-lived playback resource. The raw upstream
+ * URL/headers remain server-side inside the encrypted playback token.
+ */
+export async function resolveMusicPlayback(
+  env: Env,
+  trackId: string,
+  qualityInput: string,
+  userId?: string,
+): Promise<ResolvedMusicPlayback> {
+  if (!isMusicTrackId(trackId)) {
+    throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+  }
+  const row = await getMusicTrackRow(env, trackId);
+  if (!row) throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+  const quality = normalizeQuality(qualityInput);
+  const musicInfo = buildMusicInfo(row);
 
   // LX scripts share the standard platform metadata shape, so leave the
   // script id out and let the resolver rank all enabled LX scripts by health
@@ -978,5 +1060,46 @@ export async function resolveMusicPlayback(
     streamId: resolvedQuality,
     resource,
     trackId: row.id,
+  };
+}
+
+/**
+ * Fetch public lyric text for a stored track. Unsupported/no-source results
+ * are represented as an empty, available:false payload so callers can render
+ * an empty state without treating it as a resolver failure.
+ */
+export async function resolveMusicLyric(
+  env: Env,
+  trackId: string,
+  userId?: string,
+): Promise<MusicLyricResult> {
+  if (!isMusicTrackId(trackId)) {
+    throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+  }
+  const row = await getMusicTrackRow(env, trackId);
+  if (!row) throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+  const musicInfo = buildMusicInfo(row);
+  const reply = await postResolver(env, "/lyric", {
+    protocol: row.protocol,
+    platform: row.platform,
+    // Mirror playback resolution: MusicFree items stay pinned to the plugin
+    // that produced their metadata, while LX lets the resolver rank enabled
+    // scripts and skip candidates without lyric capability.
+    ...(row.protocol === "musicfree" && row.script_id ? { scriptId: row.script_id } : {}),
+    musicInfo,
+  }, userId);
+  const code = typeof reply.body?.code === "string" ? reply.body.code : "";
+  if (code === "not_supported" || code === "no_source") {
+    return { lyric: "", tlyric: "", available: false };
+  }
+  if (!isResolverSuccess(reply) || !reply.body) {
+    throw resolverFailure(reply, "lyric");
+  }
+  const lyric = lyricField(reply.body.lyric);
+  const tlyric = lyricField(reply.body.tlyric);
+  return {
+    lyric,
+    tlyric,
+    available: lyric.trim().length > 0 || tlyric.trim().length > 0,
   };
 }

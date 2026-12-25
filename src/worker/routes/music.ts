@@ -4,11 +4,16 @@ import {
   createMusicPlaylist,
   getMusicPlaylist,
   getMusicTrack,
+  getMusicTracksByIds,
+  isMusicTrackId,
   listMusicPlaylists,
+  MUSIC_LYRIC_CACHE_TTL_MS,
   MUSIC_SEARCH_CACHE_TTL_MS,
   parseMusicPlaylistInput,
+  resolveMusicLyric,
   searchMusicCatalog,
   updateMusicPlaylist,
+  type MusicLyricResult,
   type MusicProtocol,
   type MusicSearchResult,
 } from "../lib/music-store";
@@ -18,26 +23,33 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
  * Authenticated music library endpoints.
  *   GET  /api/music/search
  *   GET  /api/music/track/:id
+ *   GET  /api/music/tracks?ids=...
+ *   GET  /api/music/lyric/:trackId
  *   GET  /api/music/playlists
  *   GET  /api/music/playlists/:id
  *   POST /api/music/playlists       (admin + CSRF, full item replacement)
  *   PUT  /api/music/playlists/:id   (admin + CSRF, full item replacement)
  *
- * Search responses and playlist routes are never browser-cached; only the
- * resolver-backed search result is cached server-side for 10 minutes with a
- * Cache API key that contains no user/session data.
+ * Search, lyric and playlist responses are never browser-cached; only
+ * resolver-backed search (10 minutes) and lyric (7 days) payloads are cached
+ * server-side with Cache API keys that contain no user/session data.
  */
 
 const SEARCH_PATH = "/api/music/search";
 const TRACK_PREFIX = "/api/music/track/";
+const TRACKS_PATH = "/api/music/tracks";
+const LYRIC_PATH = "/api/music/lyric";
+const LYRIC_PREFIX = "/api/music/lyric/";
 const PLAYLISTS_PATH = "/api/music/playlists";
 const PLAYLIST_PREFIX = "/api/music/playlists/";
 const SEARCH_CACHE_PATH = "/__mytv_internal/music/search";
+const LYRIC_CACHE_PATH_PREFIX = "/__mytv_internal/music/lyric/";
 const MAX_SEARCH_QUERY_LENGTH = 200;
 const MAX_PLATFORM_LENGTH = 64;
 const SEARCH_PAGE_MAX = 1000;
 const SEARCH_LIMIT_MAX = 50;
 const PLAYLIST_BODY_LIMIT = 128 * 1024;
+const MAX_BATCH_TRACK_IDS = 100;
 
 interface SearchQuery {
   keyword: string;
@@ -50,6 +62,11 @@ interface SearchQuery {
 interface CachedSearchPayload {
   expiresAt: number;
   payload: MusicSearchResult;
+}
+
+interface CachedLyricPayload {
+  expiresAt: number;
+  payload: MusicLyricResult;
 }
 
 function normalizedPath(pathname: string): string {
@@ -187,6 +204,91 @@ async function writeCachedSearch(
   }
 }
 
+function isMusicLyricResult(value: unknown): value is MusicLyricResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const payload = value as Record<string, unknown>;
+  return typeof payload.lyric === "string"
+    && typeof payload.tlyric === "string"
+    && typeof payload.available === "boolean";
+}
+
+function lyricCacheKey(request: Request, trackId: string): Request {
+  const url = new URL(`${LYRIC_CACHE_PATH_PREFIX}${trackId}`, new URL(request.url).origin);
+  return new Request(url.toString(), { method: "GET" });
+}
+
+async function readCachedLyric(
+  cache: Cache | undefined,
+  key: Request,
+): Promise<MusicLyricResult | null> {
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(key);
+    if (!hit) return null;
+    const data = await hit.json() as Partial<CachedLyricPayload>;
+    if (
+      typeof data.expiresAt !== "number"
+      || !Number.isFinite(data.expiresAt)
+      || data.expiresAt <= Date.now()
+      || !isMusicLyricResult(data.payload)
+    ) {
+      if (typeof cache.delete === "function") await cache.delete(key).catch(() => false);
+      return null;
+    }
+    return {
+      lyric: data.payload.lyric,
+      tlyric: data.payload.tlyric,
+      available: data.payload.available,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedLyric(
+  cache: Cache | undefined,
+  key: Request,
+  payload: MusicLyricResult,
+): Promise<void> {
+  if (!cache) return;
+  try {
+    const envelope: CachedLyricPayload = {
+      expiresAt: Date.now() + MUSIC_LYRIC_CACHE_TTL_MS,
+      payload,
+    };
+    const response = new Response(JSON.stringify(envelope), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": `public, max-age=${Math.floor(MUSIC_LYRIC_CACHE_TTL_MS / 1000)}`,
+      },
+    });
+    await cache.put(key, response);
+  } catch {
+    // Cache API failures must never fail an otherwise successful lyric response.
+  }
+}
+
+function parseTrackIds(params: URLSearchParams): string[] {
+  const raw = params.get("ids");
+  if (raw === null) {
+    throw new HttpError(400, "invalid_music_track_ids", "音乐曲目标识列表无效");
+  }
+  const parts = raw.split(",");
+  if (parts.length === 0 || parts.length > MAX_BATCH_TRACK_IDS) {
+    throw new HttpError(400, "invalid_music_track_ids", "音乐曲目标识列表无效");
+  }
+  const ids: string[] = [];
+  for (const part of parts) {
+    const id = part.trim();
+    if (!isMusicTrackId(id)) {
+      throw new HttpError(400, "invalid_music_track_ids", "音乐曲目标识列表无效");
+    }
+    ids.push(id);
+  }
+  return ids;
+}
+
 async function handleSearch(request: Request, env: Env): Promise<Response> {
   const auth = await requireAuth(request, env);
   const query = parseSearchQuery(new URL(request.url).searchParams);
@@ -227,14 +329,43 @@ export async function musicRoutes(
 ): Promise<Response | null> {
   const path = normalizedPath(pathname);
   const isSearch = path === SEARCH_PATH;
+  const isTracks = path === TRACKS_PATH;
+  const isLyric = path === LYRIC_PATH || path.startsWith(LYRIC_PREFIX);
   const isTrack = path.startsWith(TRACK_PREFIX);
   const isPlaylists = path === PLAYLISTS_PATH;
   const isPlaylist = path.startsWith(PLAYLIST_PREFIX);
-  if (!isSearch && !isTrack && !isPlaylists && !isPlaylist) return null;
+  if (!isSearch && !isTracks && !isLyric && !isTrack && !isPlaylists && !isPlaylist) return null;
 
   if (isSearch) {
     requireMethod(request, ["GET"]);
     return handleSearch(request, env);
+  }
+
+  if (isTracks) {
+    requireMethod(request, ["GET"]);
+    await requireAuth(request, env);
+    const ids = parseTrackIds(new URL(request.url).searchParams);
+    const tracks = await getMusicTracksByIds(env, ids);
+    return json({ tracks });
+  }
+
+  if (isLyric) {
+    requireMethod(request, ["GET"]);
+    const auth = await requireAuth(request, env);
+    const trackId = decodePathId(
+      path.slice(LYRIC_PREFIX.length),
+      () => new HttpError(404, "music_track_not_found", "音乐曲目不存在"),
+    );
+    if (!isMusicTrackId(trackId)) {
+      throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+    }
+    const cache = defaultCache();
+    const key = lyricCacheKey(request, trackId);
+    const cached = await readCachedLyric(cache, key);
+    if (cached) return json(cached);
+    const lyric = await resolveMusicLyric(env, trackId, auth.user.id);
+    await writeCachedLyric(cache, key, lyric);
+    return json(lyric);
   }
 
   if (isTrack) {
