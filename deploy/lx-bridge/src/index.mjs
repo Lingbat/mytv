@@ -11,6 +11,7 @@ const ROUTES = new Map([
   ["resolve", { method: "POST", upstream: "/resolve" }],
   ["search", { method: "POST", upstream: "/search" }],
   ["entity", { method: "POST", upstream: "/entity" }],
+  ["audio-info", { method: "POST", upstream: "/audio-info" }],
   ["lyric", { method: "POST", upstream: "/lyric" }],
 ]);
 
@@ -116,7 +117,7 @@ export async function handleRequest(request, env) {
     return errorResponse(404, "not_found", "接口不存在");
   }
 
-  const pathMatch = /^\/v1\/([a-z]+)$/.exec(url.pathname);
+  const pathMatch = /^\/v1\/([a-z][a-z-]*)$/.exec(url.pathname);
   const route = pathMatch ? ROUTES.get(pathMatch[1]) : null;
   if (!route) return errorResponse(404, "not_found", "接口不存在");
   if (request.method !== route.method) {

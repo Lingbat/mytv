@@ -1,8 +1,8 @@
-# MyTV 音乐解析服务（0.15.1，0.15.4 增补实体能力）
+# MyTV 音乐解析服务（0.15.1，0.15.4 增补实体能力，0.15.5a 增补音频信息探测）
 
 独立 Node 进程，在 QuickJS 沙箱中运行 **洛雪 LX** 与 **MusicFree** 双协议音源，供 MyTV Worker 通过内部 Bearer Token 调用。服务只监听回环地址、只返回临时解析结果，不保存音频文件，也不把第三方脚本放进仓库或 Pages 构建产物。
 
-0.15.4 起支持 MusicFree 实体搜索（专辑 `album` / 歌手 `artist` / 歌单 `sheet`，`playlist` 别名归一为 `sheet`）与实体详情 `POST /entity`，并在 `/scripts` 暴露插件声明的搜索/音质能力与可用动作。
+0.15.4 起支持 MusicFree 实体搜索（专辑 `album` / 歌手 `artist` / 歌单 `sheet`，`playlist` 别名归一为 `sheet`）与实体详情 `POST /entity`，并在 `/scripts` 暴露插件声明的搜索/音质能力与可用动作。0.15.5a 增补限流量音频信息探测 `POST /audio-info`，用于识别实际 MIME、编码、码率、采样率、声道、位深、文件大小与时长。
 
 ## 1. 文件
 
@@ -10,7 +10,8 @@
 |---|---|
 | `lx-host.mjs` | LX 协议 QuickJS 宿主（`window.lx` / `lx.request` / crypto / buffer / zlib） |
 | `musicfree-host.mjs` | MusicFree CommonJS QuickJS 宿主（`module.exports`、最小 `axios` / `Buffer` / `process` 兼容层） |
-| `server.mjs` | Node 原生 http 服务：鉴权、注册表校验、解析/搜索/歌词、缓存、健康统计、脱敏日志 |
+| `server.mjs` | Node 原生 http 服务：鉴权、注册表校验、解析/音频探测/搜索/歌词、缓存、健康统计、脱敏日志 |
+| `audio-probe.mjs` | 音频信息探测的纯解析工具：MP3/FLAC/WAV/OGG/MP4/ADTS 与 HLS 清单解析、数值定界 |
 | `probe.mjs` | LX 脚本探针 CLI（静态审查 + 离线初始化 + 可选 `--live` 首字节探测） |
 | `samples.example.json` | 取链矩阵用样曲元数据（仅示例，不含第三方脚本） |
 | `deploy/`（仓库根目录） | `registry.example.json`、systemd 模板和 ECS 部署说明 |
@@ -95,6 +96,57 @@ node services/lx-resolver/server.mjs
 - 成功：`200 { ok:true, protocol, platform, scriptId, quality, url, kind, headers, ms }`（缓存命中额外 `cached:true`、`ms:0`）。
 - 失败：`4xx/5xx { ok:false, code, message }`，`code` 为 `invalid_request` / `no_source` / `resolve_failed` / `timeout` / `upstream_unreachable` 等；错误信息与日志会脱敏，不包含完整直链或查询串。
 - 正缓存 TTL 10 分钟，负缓存 TTL 30 秒；注册表重载会清空缓存与健康统计。
+
+### `POST /audio-info`
+
+请求：
+
+```json
+{
+  "protocol": "lx",
+  "platform": "kw",
+  "scriptId": "lx-main",
+  "quality": "auto",
+  "musicInfo": { "id": "..." }
+}
+```
+
+- `scriptId` 可选，行为与 `/resolve` 相同：作为首选脚本，失败时按健康度回退到其它匹配脚本；`quality` 默认 `auto`，沿用 `/resolve` 的音质校验与回退规则；`musicInfo` 必须为对象。
+- 服务内部先以 `verify:false` 调用解析能力拿到临时音源与请求头，再在服务端做独立的限流量探测；请求头、直链、`scriptId`、`musicInfo` 均不出现在响应中。
+- 成功返回：
+
+```json
+{
+  "ok": true,
+  "protocol": "lx",
+  "platform": "kw",
+  "quality": "128k",
+  "kind": "progressive",
+  "mime": "audio/mpeg",
+  "codec": "mp3",
+  "bitrateKbps": 128,
+  "sampleRateHz": 44100,
+  "bitDepth": null,
+  "channels": 2,
+  "fileSizeBytes": 1048576,
+  "durationMs": null,
+  "probeSource": "mp3"
+}
+```
+
+- `quality` 为实际解析成功（含回退）的音质；`kind` 为 `progressive` 或 `hls`。所有数值字段都是有限、非负的安全整数或 `null`，不会伪造缺失值。
+- **渐进式音频**：发 `GET`，`Range: bytes=0-131071`（最多 128 KiB）并强制 `Accept-Encoding: identity`。同一请求即使上游忽略 Range，也最多读取并保留 128 KiB。`fileSizeBytes` 优先取 `Content-Range` 的总长度，200 响应可用 `Content-Length` 回退；响应 `Content-Type` 会归一为标准 MIME。
+- 支持并解析：
+  - **MP3**：跳过 ID3v2（含 v2.4 footer），解析 MPEG-1/2/2.5 Layer I/II/III 的码率、采样率与声道模式；
+  - **FLAC**：解析 `STREAMINFO` 的采样率、声道、位深与总采样数，换算时长；
+  - **WAV**：解析 RIFF `fmt ` 的声道、采样率、位深与 `byteRate`；
+  - **OGG**：解析 Ogg 首页包中的 Vorbis / Opus 识别头（采样率、声道、编码，Vorbis 可含 nominal bitrate）；
+  - **AAC ADTS**：解析采样率、声道与编码；
+  - **MP4/M4A**：仅在 128 KiB 样本内的 `ftyp`/`moov`（faststart）中解析编码、采样率、声道、时长与 `esds` 声明码率；若 `moov` 在样本外，保留 `audio/mp4` MIME、未知编码为空字符串且数字字段为 `null`，不会为了找 `moov` 再拉取文件尾部；
+  - **HLS**：`Content-Type` 为 mpegurl 或解析结果 `kind=hls` 时，按清单拉取，单个清单上限 256 KiB。主清单优先按 `AVERAGE-BANDWIDTH`（缺省回退 `BANDWIDTH`）选择最高码率变体，再拉取对应媒体清单，解析 `CODECS`、声明码率与所有 `#EXTINF`；只有存在 `#EXT-X-ENDLIST` 时才汇总 `durationMs`，直播/事件清单一律为 `null`。HLS 的 `mime` 固定为 `application/vnd.apple.mpegurl`，`fileSizeBytes` 必须为 `null`，采样率/位深/声道无法确定时为 `null`。
+- `probeSource` 使用稳定短标识：`headers`（仅响应头/MIME）、`mp3`、`flac`、`mp4`、`wav`、`ogg`、`adts`、`hls-master`、`hls-media`。当某格式未声明码率，但 `fileSizeBytes` 与时长（容器解析值，或 `musicInfo.durationMs` 回退）均可得时，按 `fileSizeBytes * 8 / durationMs` 估算 kbps，并在 `probeSource` 后追加 `+estimated`（例如 `flac+estimated`）；已由容器/帧头声明的码率不会被估算值覆盖。
+- **网络与安全边界**：音频探测只允许 `http/https`，每一跳（含重定向与 HLS 变体清单）都复用 `allowHosts` 白名单、公网 DNS 校验和现有最大重定向次数；每次请求有超时，响应按字节硬上限读取；非 `identity` 的 `Content-Encoding` 直接拒绝，不尝试解压。错误码与 `/resolve` 等接口一致并返回脱敏消息，不包含上游完整 URL、查询串、请求头、`scriptId` 或 `musicInfo`。
+- 常见失败：请求非法 `400`、超限请求体 `413`、无匹配脚本 `404`、上游/探测失败 `502`、超时 `504`。
 
 ### `POST /search`
 
@@ -222,6 +274,7 @@ npx vitest run tests/unit/music-resolver.test.ts
 # 语法检查
 node --check services/lx-resolver/lx-host.mjs
 node --check services/lx-resolver/musicfree-host.mjs
+node --check services/lx-resolver/audio-probe.mjs
 node --check services/lx-resolver/server.mjs
 ```
 

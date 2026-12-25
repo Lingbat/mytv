@@ -1389,6 +1389,811 @@ module.exports = {
   });
 });
 
+describe("resolver audio info", () => {
+  function binaryResponse(bytes: Uint8Array, status = 200, headers: Record<string, string> = {}) {
+    return new Response(bytes as any, { status, headers });
+  }
+
+  function makeMp3Sample() {
+    const id3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]);
+    const frame = Buffer.from([0xff, 0xfb, 0x90, 0x00]);
+    return Buffer.concat([id3, Buffer.alloc(16, 0), frame, Buffer.alloc(256, 0xaa)]);
+  }
+
+  function makeFlacSample(totalSamples = 144000) {
+    const streamInfo = Buffer.alloc(34);
+    const packed = (48000n << 44n) | (1n << 41n) | (23n << 36n) | BigInt(totalSamples);
+    streamInfo.writeBigUInt64BE(packed, 10);
+    return Buffer.concat([Buffer.from("fLaC", "ascii"), Buffer.from([0x80, 0, 0, 34]), streamInfo]);
+  }
+
+  function riffChunk(id: string, payload: Buffer) {
+    const header = Buffer.alloc(8);
+    header.write(id, 0, 4, "ascii");
+    header.writeUInt32LE(payload.length, 4);
+    return Buffer.concat([header, payload]);
+  }
+
+  function makeWavSample() {
+    const fmt = Buffer.alloc(16);
+    fmt.writeUInt16LE(1, 0);
+    fmt.writeUInt16LE(2, 2);
+    fmt.writeUInt32LE(48000, 4);
+    fmt.writeUInt32LE(192000, 8);
+    fmt.writeUInt16LE(4, 12);
+    fmt.writeUInt16LE(16, 14);
+    const body = Buffer.concat([Buffer.from("WAVE", "ascii"), riffChunk("fmt ", fmt), riffChunk("data", Buffer.alloc(64))]);
+    const header = Buffer.alloc(8);
+    header.write("RIFF", 0, 4, "ascii");
+    header.writeUInt32LE(body.length, 4);
+    return Buffer.concat([header, body]);
+  }
+
+  function makeAdtsSample() {
+    const sample = Buffer.alloc(64);
+    sample[0] = 0xff;
+    sample[1] = 0xf1;
+    sample[2] = 0x50;
+    sample[3] = 0x80;
+    sample[4] = 0x08;
+    sample[5] = 0x1f;
+    sample[6] = 0xfc;
+    return sample;
+  }
+
+  function makeOpusSample() {
+    const opusHead = Buffer.alloc(19);
+    opusHead.write("OpusHead", 0, "ascii");
+    opusHead[8] = 1;
+    opusHead[9] = 2;
+    opusHead.writeUInt16LE(312, 10);
+    opusHead.writeUInt32LE(48000, 12);
+    const page = Buffer.alloc(28 + opusHead.length);
+    page.write("OggS", 0, "ascii");
+    page[5] = 2;
+    page[26] = 1;
+    page[27] = opusHead.length;
+    opusHead.copy(page, 28);
+    return page;
+  }
+
+  function mp4Box(type: string, payload: Buffer) {
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(8 + payload.length, 0);
+    header.write(type, 4, 4, "ascii");
+    return Buffer.concat([header, payload]);
+  }
+
+  function mp4Descriptor(tag: number, payload: Buffer) {
+    return Buffer.concat([Buffer.from([tag, payload.length]), payload]);
+  }
+
+  function makeMp4Sample() {
+    const ftyp = mp4Box("ftyp", Buffer.concat([Buffer.from("M4A ", "ascii"), Buffer.alloc(4), Buffer.from("M4A isom", "ascii")]));
+    const mvhdPayload = Buffer.alloc(100);
+    mvhdPayload.writeUInt32BE(1000, 12);
+    mvhdPayload.writeUInt32BE(5000, 16);
+    const mvhd = mp4Box("mvhd", mvhdPayload);
+    const hdlrPayload = Buffer.alloc(24);
+    hdlrPayload.write("soun", 8, 4, "ascii");
+    const hdlr = mp4Box("hdlr", hdlrPayload);
+    const audioSpecificConfig = Buffer.from([0x12, 0x10]);
+    const decoderSpecificInfo = mp4Descriptor(0x05, audioSpecificConfig);
+    const decoderConfigPayload = Buffer.alloc(13);
+    decoderConfigPayload[0] = 0x40;
+    decoderConfigPayload[1] = 0x15;
+    decoderConfigPayload.writeUInt32BE(320000, 5);
+    decoderConfigPayload.writeUInt32BE(192000, 9);
+    const decoderConfig = mp4Descriptor(0x04, Buffer.concat([decoderConfigPayload, decoderSpecificInfo]));
+    const esPayload = Buffer.alloc(3);
+    esPayload.writeUInt16BE(1, 0);
+    const esDescriptor = mp4Descriptor(0x03, Buffer.concat([esPayload, decoderConfig]));
+    const esds = mp4Box("esds", Buffer.concat([Buffer.alloc(4), esDescriptor]));
+    const entry = Buffer.alloc(36 + esds.length);
+    entry.writeUInt32BE(entry.length, 0);
+    entry.write("mp4a", 4, 4, "ascii");
+    entry.writeUInt16BE(1, 14);
+    entry.writeUInt16BE(2, 24);
+    entry.writeUInt16BE(16, 26);
+    entry.writeUInt32BE(44100 * 65536, 32);
+    esds.copy(entry, 36);
+    const stsdHeader = Buffer.alloc(8);
+    stsdHeader.writeUInt32BE(1, 4);
+    const stsd = mp4Box("stsd", Buffer.concat([stsdHeader, entry]));
+    const stbl = mp4Box("stbl", stsd);
+    const minf = mp4Box("minf", stbl);
+    const mdia = mp4Box("mdia", Buffer.concat([hdlr, minf]));
+    const trak = mp4Box("trak", mdia);
+    const moov = mp4Box("moov", Buffer.concat([mvhd, trak]));
+    return Buffer.concat([ftyp, moov, mp4Box("mdat", Buffer.alloc(64))]);
+  }
+
+  function makeAudioScript() {
+    return lxScript(`
+  if (action === 'musicUrl') {
+    const mode = info.musicInfo.mode || 'song.mp3';
+    return 'https://cdn.example.test/' + mode + '?token=upstream-secret';
+  }
+  throw new Error('unsupported');
+`);
+  }
+
+  it("enforces auth, POST-only routing, request validation and the JSON body limit", async () => {
+    const stateDir = await makeState([{
+      id: "lx-main",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: makeAudioScript(),
+    }]);
+    let fetchCalls = 0;
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return binaryResponse(makeMp3Sample(), 200, { "content-type": "audio/mpeg" });
+      },
+    });
+
+    const noAuth = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      body: { protocol: "lx", platform: "kw", musicInfo: {} },
+    });
+    expect(noAuth.status).toBe(401);
+    expect(noAuth.body).toMatchObject({ ok: false, code: "unauthorized" });
+
+    const wrongMethod = await runRequest(handler, { method: "GET", url: "/audio-info", headers: auth() });
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.body).toMatchObject({ ok: false, code: "method_not_allowed" });
+
+    const missingMusicInfo = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw" },
+    });
+    expect(missingMusicInfo.status).toBe(400);
+    expect(missingMusicInfo.body).toMatchObject({ ok: false, code: "invalid_request" });
+
+    const badMusicInfo = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: [] },
+    });
+    expect(badMusicInfo.status).toBe(400);
+
+    const badQuality = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", quality: 128, musicInfo: {} },
+    });
+    expect(badQuality.status).toBe(400);
+
+    const oversized = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: JSON.stringify({
+        protocol: "lx",
+        platform: "kw",
+        musicInfo: { blob: "x".repeat(300 * 1024) },
+      }),
+    });
+    expect(oversized.status).toBe(413);
+    expect(oversized.body).toMatchObject({ ok: false, code: "invalid_request" });
+    expect(fetchCalls).toBe(0);
+  });
+
+  it("probes MP3 after ID3v2, bounds the Range sample and returns no upstream secrets", async () => {
+    const stateDir = await makeState([{
+      id: "lx-main",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: makeAudioScript(),
+    }]);
+    const calls: any[] = [];
+    const mp3 = makeMp3Sample();
+    const { handler, logs } = await makeService(stateDir, {
+      fetchImpl: async (url: string, init: any = {}) => {
+        calls.push({ url, headers: init.headers || {} });
+        return binaryResponse(mp3, 206, {
+          "content-type": "audio/mpeg; charset=binary",
+          "content-range": "bytes 0-285/1048576",
+          "content-length": String(mp3.length),
+        });
+      },
+    });
+    const response = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: {
+        protocol: "lx",
+        platform: "kw",
+        scriptId: "lx-main",
+        quality: "128k",
+        musicInfo: { id: "secret-music-info", mode: "song.mp3", title: "不泄露" },
+      },
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({
+      ok: true,
+      protocol: "lx",
+      platform: "kw",
+      quality: "128k",
+      kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "mp3",
+      bitrateKbps: 128,
+      sampleRateHz: 44100,
+      bitDepth: null,
+      channels: 2,
+      fileSizeBytes: 1048576,
+      durationMs: null,
+      probeSource: "mp3",
+    });
+    expect(Object.keys(response.body).sort()).toEqual([
+      "bitDepth", "bitrateKbps", "channels", "codec", "durationMs", "fileSizeBytes",
+      "kind", "mime", "ok", "platform", "probeSource", "protocol", "quality", "sampleRateHz",
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(headerValue(calls[0].headers, "range")).toBe("bytes=0-131071");
+    expect(headerValue(calls[0].headers, "accept-encoding")).toBe("identity");
+    const serialized = JSON.stringify(response.body);
+    expect(serialized).not.toContain("upstream-secret");
+    expect(serialized).not.toContain("cdn.example.test");
+    expect(serialized).not.toContain("secret-music-info");
+    expect(serialized).not.toContain("lx-main");
+    expect(logs.join("\n")).not.toContain("upstream-secret");
+  });
+
+  it("parses FLAC, WAV and OGG Opus metadata and marks estimated bitrate sources", async () => {
+    const stateDir = await makeState([{
+      id: "lx-main",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: makeAudioScript(),
+    }]);
+    const fixtures: Record<string, Response> = {
+      "track.flac": binaryResponse(makeFlacSample(), 206, {
+        "content-type": "audio/flac",
+        "content-range": "bytes 0-45/300000",
+      }),
+      "track.wav": binaryResponse(makeWavSample(), 200, {
+        "content-type": "audio/x-wav",
+        "content-length": "600000",
+      }),
+      "track.ogg": binaryResponse(makeOpusSample(), 206, {
+        "content-type": "audio/ogg",
+        "content-range": "bytes 0-46/200000",
+      }),
+      "track.aac": binaryResponse(makeAdtsSample(), 206, {
+        "content-type": "audio/aac",
+        "content-range": "bytes 0-63/100000",
+      }),
+    };
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async (url: string) => fixtures[new URL(url).pathname.slice(1)],
+    });
+
+    const flac = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "track.flac" } },
+    });
+    expect(flac.status).toBe(200);
+    expect(flac.body).toMatchObject({
+      mime: "audio/flac",
+      codec: "flac",
+      bitrateKbps: 800,
+      sampleRateHz: 48000,
+      bitDepth: 24,
+      channels: 2,
+      fileSizeBytes: 300000,
+      durationMs: 3000,
+      probeSource: "flac+estimated",
+    });
+
+    const wav = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "track.wav" } },
+    });
+    expect(wav.status).toBe(200);
+    expect(wav.body).toMatchObject({
+      mime: "audio/wav",
+      codec: "pcm",
+      bitrateKbps: 1536,
+      sampleRateHz: 48000,
+      bitDepth: 16,
+      channels: 2,
+      fileSizeBytes: 600000,
+      durationMs: null,
+      probeSource: "wav",
+    });
+
+    const ogg = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: {
+        protocol: "lx",
+        platform: "kw",
+        musicInfo: { mode: "track.ogg", durationMs: 20000 },
+      },
+    });
+    expect(ogg.status).toBe(200);
+    expect(ogg.body).toMatchObject({
+      mime: "audio/ogg",
+      codec: "opus",
+      bitrateKbps: 80,
+      sampleRateHz: 48000,
+      bitDepth: null,
+      channels: 2,
+      fileSizeBytes: 200000,
+      durationMs: 20000,
+      probeSource: "ogg+estimated",
+    });
+
+    const adts = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "track.aac" } },
+    });
+    expect(adts.status).toBe(200);
+    expect(adts.body).toMatchObject({
+      mime: "audio/aac",
+      codec: "aac",
+      bitrateKbps: null,
+      sampleRateHz: 44100,
+      bitDepth: null,
+      channels: 2,
+      fileSizeBytes: 100000,
+      durationMs: null,
+      probeSource: "adts",
+    });
+  });
+
+  it("parses MP4 faststart metadata and keeps a moov-less 128 KiB sample best-effort", async () => {
+    const stateDir = await makeState([{
+      id: "lx-main",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: makeAudioScript(),
+    }]);
+    const mp4 = makeMp4Sample();
+    const ftyp = mp4.subarray(0, 32);
+    const mdat = mp4Box("mdat", Buffer.alloc(512));
+    const calls: any[] = [];
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async (url: string, init: any = {}) => {
+        calls.push({ url, headers: init.headers || {} });
+        if (url.includes("faststart.mp4")) {
+          return binaryResponse(mp4, 206, {
+            "content-type": "audio/mp4",
+            "content-range": `bytes 0-${mp4.length - 1}/500000`,
+          });
+        }
+        return binaryResponse(Buffer.concat([ftyp, mdat]), 206, {
+          "content-type": "audio/mp4",
+          "content-range": "bytes 0-551/10000000",
+        });
+      },
+    });
+
+    const faststart = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "faststart.mp4" } },
+    });
+    expect(faststart.status).toBe(200);
+    expect(faststart.body).toMatchObject({
+      kind: "progressive",
+      mime: "audio/mp4",
+      codec: "aac",
+      bitrateKbps: 192,
+      sampleRateHz: 44100,
+      bitDepth: null,
+      channels: 2,
+      fileSizeBytes: 500000,
+      durationMs: 5000,
+      probeSource: "mp4",
+    });
+
+    const withoutMoov = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "truncated.mp4" } },
+    });
+    expect(withoutMoov.status).toBe(200);
+    expect(withoutMoov.body).toMatchObject({
+      kind: "progressive",
+      mime: "audio/mp4",
+      codec: "",
+      bitrateKbps: null,
+      sampleRateHz: null,
+      bitDepth: null,
+      channels: null,
+      fileSizeBytes: 10000000,
+      durationMs: null,
+      probeSource: "mp4",
+    });
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(headerValue(call.headers, "range")).toBe("bytes=0-131071");
+    }
+  });
+
+  it("selects the highest HLS variant, handles media playlists and never invents live duration", async () => {
+    const stateDir = await makeState([{
+      id: "lx-main",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: makeAudioScript(),
+    }]);
+    const master = [
+      "#EXTM3U",
+      "#EXT-X-STREAM-INF:BANDWIDTH=128000,AVERAGE-BANDWIDTH=96000,CODECS=\"mp4a.40.2\"",
+      "low/index.m3u8",
+      "#EXT-X-STREAM-INF:BANDWIDTH=320000,AVERAGE-BANDWIDTH=256000,CODECS=\"mp4a.40.2\"",
+      "high/index.m3u8",
+    ].join("\n");
+    const vodMedia = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXTINF:5.5,",
+      "seg1.ts",
+      "#EXTINF:4.5,",
+      "seg2.ts",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    const liveMedia = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXTINF:6.0,",
+      "live.ts",
+    ].join("\n");
+    const calls: any[] = [];
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async (url: string, init: any = {}) => {
+        calls.push({ url, headers: init.headers || {} });
+        const pathname = new URL(url).pathname;
+        if (pathname.endsWith("/master.m3u8")) {
+          return binaryResponse(Buffer.from(master, "utf8"), 200, { "content-type": "application/vnd.apple.mpegurl" });
+        }
+        if (pathname.endsWith("/high/index.m3u8")) {
+          return binaryResponse(Buffer.from(vodMedia, "utf8"), 200, { "content-type": "application/vnd.apple.mpegurl" });
+        }
+        if (pathname.endsWith("/live.m3u8")) {
+          return binaryResponse(Buffer.from(liveMedia, "utf8"), 200, { "content-type": "application/vnd.apple.mpegurl" });
+        }
+        if (pathname.endsWith("/stream.mp3")) {
+          return binaryResponse(Buffer.from(vodMedia, "utf8"), 200, { "content-type": "audio/mpegurl" });
+        }
+        throw new Error("unexpected fetch");
+      },
+    });
+
+    const mastered = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "master.m3u8" } },
+    });
+    expect(mastered.status).toBe(200);
+    expect(mastered.body).toMatchObject({
+      kind: "hls",
+      mime: "application/vnd.apple.mpegurl",
+      codec: "mp4a.40.2",
+      bitrateKbps: 256,
+      sampleRateHz: null,
+      bitDepth: null,
+      channels: null,
+      fileSizeBytes: null,
+      durationMs: 10000,
+      probeSource: "hls-master",
+    });
+    expect(calls.some((call) => call.url.endsWith("/high/index.m3u8"))).toBe(true);
+    expect(calls.some((call) => call.url.endsWith("/low/index.m3u8"))).toBe(false);
+    expect(calls.filter((call) => call.url.includes("m3u8")).every((call) => headerValue(call.headers, "range") === "")).toBe(true);
+
+    const live = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "live.m3u8" } },
+    });
+    expect(live.status).toBe(200);
+    expect(live.body).toMatchObject({
+      kind: "hls",
+      mime: "application/vnd.apple.mpegurl",
+      codec: "",
+      bitrateKbps: null,
+      fileSizeBytes: null,
+      durationMs: null,
+      probeSource: "hls-media",
+    });
+
+    const beforeContentTypeProbe = calls.length;
+    const byContentType = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "stream.mp3" } },
+    });
+    expect(byContentType.status).toBe(200);
+    expect(byContentType.body).toMatchObject({
+      kind: "hls",
+      mime: "application/vnd.apple.mpegurl",
+      durationMs: 10000,
+      probeSource: "hls-media",
+    });
+    expect(calls.length - beforeContentTypeProbe).toBe(1);
+  });
+
+  it("caps progressive reads at 128 KiB and rejects compression or oversized HLS manifests", async () => {
+    const stateDir = await makeState([{
+      id: "lx-main",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: makeAudioScript(),
+    }]);
+    const mp3 = makeMp3Sample();
+    let pulledBytes = 0;
+    let cancelled = false;
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async (url: string) => {
+        if (url.includes("huge.mp3")) {
+          let first = true;
+          return {
+            status: 200,
+            headers: {
+              get(name: string) {
+                const headers: Record<string, string> = {
+                  "content-type": "audio/mpeg",
+                  "content-length": "1048576",
+                };
+                return headers[name.toLowerCase()] || null;
+              },
+            },
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    if (pulledBytes >= 1024 * 1024) return { done: true, value: undefined };
+                    const chunk = new Uint8Array(16 * 1024);
+                    if (first) {
+                      chunk.set(mp3.subarray(0, Math.min(mp3.length, chunk.length)));
+                      first = false;
+                    }
+                    pulledBytes += chunk.length;
+                    return { done: false, value: chunk };
+                  },
+                  async cancel() {
+                    cancelled = true;
+                  },
+                };
+              },
+            },
+          } as any;
+        }
+        if (url.includes("compressed.mp3")) {
+          return binaryResponse(mp3, 200, {
+            "content-type": "audio/mpeg",
+            "content-encoding": "gzip",
+          });
+        }
+        if (url.includes("oversized.m3u8")) {
+          return binaryResponse(Buffer.from("#EXTM3U\n", "utf8"), 200, {
+            "content-type": "application/vnd.apple.mpegurl",
+            "content-length": "300000",
+          });
+        }
+        throw new Error("unexpected fetch");
+      },
+    });
+
+    const capped = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "huge.mp3" } },
+    });
+    expect(capped.status).toBe(200);
+    expect(capped.body).toMatchObject({
+      mime: "audio/mpeg",
+      codec: "mp3",
+      bitrateKbps: 128,
+      fileSizeBytes: 1048576,
+      probeSource: "mp3",
+    });
+    expect(pulledBytes).toBeLessThanOrEqual(128 * 1024);
+    expect(cancelled).toBe(true);
+
+    const compressed = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "compressed.mp3" } },
+    });
+    expect(compressed.status).toBe(502);
+    expect(compressed.body).toMatchObject({ ok: false, code: "resolve_failed" });
+    expect(compressed.body.message).toContain("压缩编码");
+
+    const oversizedManifest = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "oversized.m3u8" } },
+    });
+    expect(oversizedManifest.status).toBe(502);
+    expect(oversizedManifest.body).toMatchObject({ ok: false, code: "resolve_failed" });
+    expect(oversizedManifest.body.message).toContain("大小上限");
+  });
+
+  it("revalidates redirects and DNS, rejects unsafe targets, and maps probe timeouts", async () => {
+    const stateDir = await makeState([{
+      id: "lx-main",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test", "edge.example.test"],
+      source: makeAudioScript(),
+    }]);
+    const dnsHosts: string[] = [];
+    const calls: any[] = [];
+    const mp3 = makeMp3Sample();
+    let mode = "redirect.mp3";
+    const { handler } = await makeService(stateDir, {
+      verifyTimeoutMs: 120,
+      dnsLookup: async (hostname: string) => {
+        dnsHosts.push(hostname);
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      fetchImpl: async (url: string, init: any = {}) => {
+        calls.push({ url, headers: init.headers || {} });
+        if (mode === "timeout.mp3") {
+          return await new Promise((_, reject) => {
+            init.signal.addEventListener("abort", () => {
+              const error = new Error("aborted");
+              error.name = "AbortError";
+              reject(error);
+            });
+          });
+        }
+        if (url.startsWith("https://cdn.example.test/redirect.mp3")) {
+          return new Response(null, { status: 302, headers: { location: "https://edge.example.test/final.mp3" } });
+        }
+        if (url.startsWith("https://edge.example.test/final.mp3")) {
+          return binaryResponse(mp3, 206, {
+            "content-type": "audio/mpeg",
+            "content-range": "bytes 0-285/500000",
+          });
+        }
+        if (url.startsWith("https://cdn.example.test/private-redirect.mp3")) {
+          return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } });
+        }
+        if (url.startsWith("https://cdn.example.test/blocked-redirect.mp3")) {
+          return new Response(null, { status: 302, headers: { location: "https://evil.example.test/a.mp3" } });
+        }
+        throw new Error("unexpected fetch");
+      },
+    });
+
+    const redirected = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "redirect.mp3" } },
+    });
+    expect(redirected.status).toBe(200);
+    expect(redirected.body).toMatchObject({ ok: true, mime: "audio/mpeg", fileSizeBytes: 500000 });
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => headerValue(call.headers, "range") === "bytes=0-131071")).toBe(true);
+    expect(dnsHosts).toEqual(["cdn.example.test", "edge.example.test"]);
+
+    mode = "private-redirect.mp3";
+    calls.length = 0;
+    const privateRedirect = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "private-redirect.mp3" } },
+    });
+    expect(privateRedirect.status).toBe(502);
+    expect(privateRedirect.body).toMatchObject({ ok: false, code: "resolve_failed" });
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(privateRedirect.body)).not.toContain("169.254.169.254");
+    expect(JSON.stringify(privateRedirect.body)).not.toContain("/latest/meta-data/");
+
+    mode = "blocked-redirect.mp3";
+    calls.length = 0;
+    const blockedRedirect = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "blocked-redirect.mp3" } },
+    });
+    expect(blockedRedirect.status).toBe(502);
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(blockedRedirect.body)).not.toContain("evil.example.test");
+
+    mode = "timeout.mp3";
+    calls.length = 0;
+    const timedOut = await runRequest(handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "timeout.mp3" } },
+    });
+    expect(timedOut.status).toBe(504);
+    expect(timedOut.body).toMatchObject({ ok: false, code: "timeout" });
+
+    const dnsDir = await makeState([{
+      id: "lx-dns",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: makeAudioScript(),
+    }]);
+    let dnsFetches = 0;
+    const dnsService = await makeService(dnsDir, {
+      dnsLookup: async () => [{ address: "127.0.0.1", family: 4 }],
+      fetchImpl: async () => {
+        dnsFetches += 1;
+        return binaryResponse(mp3, 206, { "content-type": "audio/mpeg" });
+      },
+    });
+    const privateDns = await runRequest(dnsService.handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "dns.mp3" } },
+    });
+    expect(privateDns.status).toBe(502);
+    expect(privateDns.body).toMatchObject({ ok: false, code: "resolve_failed" });
+    expect(JSON.stringify(privateDns.body)).not.toContain("cdn.example.test");
+    expect(dnsFetches).toBe(0);
+
+    const blockedDir = await makeState([{
+      id: "lx-blocked",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: lxScript(`return 'https://blocked.example.test/media.mp3';`),
+    }]);
+    let blockedFetches = 0;
+    const blockedService = await makeService(blockedDir, {
+      fetchImpl: async () => {
+        blockedFetches += 1;
+        return binaryResponse(mp3, 206, { "content-type": "audio/mpeg" });
+      },
+    });
+    const blockedSource = await runRequest(blockedService.handler, {
+      method: "POST",
+      url: "/audio-info",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", musicInfo: { mode: "blocked.mp3" } },
+    });
+    expect(blockedSource.status).toBe(502);
+    expect(blockedSource.body).toMatchObject({ ok: false, code: "resolve_failed" });
+    expect(JSON.stringify(blockedSource.body)).not.toContain("blocked.example.test");
+    expect(blockedFetches).toBe(0);
+  });
+});
+
 describe("MusicFree QuickJS host", () => {
   it("implements CommonJS module.exports plus axios, Buffer and process shims", async () => {
     const script = `

@@ -1,5 +1,5 @@
-// Music browser view (0.15.4c): multi-type search, entity detail, sorting,
-// shared playlists, favorites, recent and session-cached lyrics.
+// Music browser view (0.15.5): multi-type search, entity detail, audio-info,
+// recommendations, playlists, favorites, collections and session-cached lyrics.
 // Playback, leases, queues and account sync remain owned by the global
 // AudioSession / AudioLibrary / AudioDock; this module only renders and calls
 // them. No playback URL, token or account secret is ever written to storage.
@@ -72,6 +72,9 @@ const MUSIC_CAPABILITIES = Object.freeze({
 const RESOLVER_UNAVAILABLE_COPY = '音乐解析服务暂不可用，请稍后重试。';
 const LYRICS_ERROR_FALLBACK = '歌词加载失败，请稍后重试。';
 const LYRIC_PANEL_ID = 'music-lyrics-panel';
+const RECOMMENDATIONS_LIMIT = 6;
+const AUDIO_INFO_DIALOG_ID = 'music-audio-info-panel';
+const AUDIO_QUALITY_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -253,6 +256,148 @@ function normalizeTrack(raw) {
     trackId: cleanText(raw.trackId ?? raw.platformId ?? raw.sourceItemId),
     qualities: trackQualities(raw),
   };
+}
+
+function safeAudioInfoText(value, maxLength = 120) {
+  return cleanText(value)
+    .replace(/\b(?:https?:\/\/|www\.)\S+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+}
+
+function normalizeRecommendationsPayload(value) {
+  const raw = isObject(value) ? value : {};
+  const normalizeList = input => (Array.isArray(input) ? input : [])
+    .map(normalizeTrack)
+    .filter(Boolean)
+    .slice(0, HOME_ITEM_LIMIT);
+  return {
+    forYou: normalizeList(raw.forYou),
+    discover: normalizeList(raw.discover),
+    personalized: raw.personalized === true,
+  };
+}
+
+function normalizeAudioInfo(raw) {
+  if (!isObject(raw)) return null;
+  const kindValue = cleanText(raw.kind).toLowerCase();
+  const kind = kindValue === 'hls' ? 'hls' : (kindValue === 'progressive' ? 'progressive' : '');
+  const bitrate = finiteNumber(raw.bitrateKbps);
+  const sampleRate = finiteNumber(raw.sampleRateHz);
+  const bitDepth = finiteNumber(raw.bitDepth);
+  const channels = finiteNumber(raw.channels);
+  const rawFileSize = finiteNumber(raw.fileSizeBytes);
+  const duration = finiteNumber(raw.durationMs);
+  return {
+    trackId: cleanText(raw.trackId).slice(0, 160),
+    quality: cleanText(raw.quality).slice(0, 64),
+    kind,
+    mime: safeAudioInfoText(raw.mime, 100),
+    codec: safeAudioInfoText(raw.codec, 80),
+    bitrateKbps: bitrate !== null && bitrate >= 0 ? bitrate : null,
+    sampleRateHz: sampleRate !== null && sampleRate > 0 ? sampleRate : null,
+    bitDepth: bitDepth !== null && bitDepth > 0 ? bitDepth : null,
+    channels: channels !== null && channels > 0 ? channels : null,
+    fileSizeBytes: kind === 'hls' ? null : (rawFileSize !== null && rawFileSize >= 0 ? rawFileSize : null),
+    durationMs: duration !== null && duration >= 0 ? duration : null,
+    probeSource: safeAudioInfoText(raw.probeSource, 80),
+    cached: raw.cached === true,
+  };
+}
+
+function validAudioQuality(value) {
+  if (typeof value !== 'string') return '';
+  const quality = value.trim();
+  if (!quality || !AUDIO_QUALITY_PATTERN.test(quality)) return '';
+  return quality;
+}
+
+function formatAudioQuality(value) {
+  const quality = cleanText(value);
+  if (!quality) return '未知';
+  return quality.toLowerCase() === 'auto' ? '自动' : quality;
+}
+
+function formatAudioBitrate(data) {
+  const value = finiteNumber(data && data.bitrateKbps);
+  if (value === null || value < 0) return '未知';
+  const numeric = Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, '');
+  const estimated = cleanText(data && data.probeSource).toLowerCase().includes('estimated');
+  return numeric + ' kbps' + (estimated ? '（估算）' : '');
+}
+
+function formatAudioSampleRate(value) {
+  const number = finiteNumber(value);
+  if (number === null || number <= 0) return '未知';
+  return Math.round(number) + ' Hz';
+}
+
+function formatAudioBitDepth(value) {
+  const number = finiteNumber(value);
+  if (number === null || number <= 0) return '未知';
+  return number + ' bit';
+}
+
+function formatAudioChannels(value) {
+  const number = finiteNumber(value);
+  if (number === null || number <= 0) return '未知';
+  if (number === 1) return '1 声道（单声道）';
+  if (number === 2) return '2 声道（立体声）';
+  return number + ' 声道';
+}
+
+function formatAudioFileSize(data) {
+  if (data && data.kind === 'hls') return 'HLS 不提供文件大小';
+  const bytes = finiteNumber(data && data.fileSizeBytes);
+  if (bytes === null || bytes < 0) return '未知';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const numeric = unitIndex === 0
+    ? String(Math.round(value))
+    : value.toFixed(value >= 100 ? 0 : (value >= 10 ? 1 : 2));
+  return numeric + ' ' + units[unitIndex];
+}
+
+function audioInfoFormatLabel(data) {
+  const mime = cleanText(data && data.mime).toLowerCase();
+  const codec = cleanText(data && data.codec).toLowerCase();
+  if (data && data.kind === 'hls') return codec ? 'HLS / ' + codec.toUpperCase() : 'HLS';
+  if (mime.includes('mpeg') || codec === 'mp3' || codec.includes('mp3')) return 'MP3';
+  if (mime.includes('flac') || codec.includes('flac')) return 'FLAC';
+  if (mime.includes('wav') || codec.includes('pcm')) return 'WAV';
+  if (mime.includes('aac') || codec === 'aac') return 'AAC';
+  if (codec) return codec.toUpperCase();
+  return '未知';
+}
+
+function audioInfoKindLabel(kind) {
+  if (kind === 'hls') return 'HLS 自适应流';
+  if (kind === 'progressive') return '渐进式';
+  return '未知';
+}
+
+function formatAudioDuration(value) {
+  const duration = finiteNumber(value);
+  if (duration === null || duration <= 0) return '未知';
+  return formatMusicDuration(duration);
+}
+
+function audioInfoErrorMessage(error) {
+  const status = Number(error && error.status);
+  const code = cleanText(error && error.code).toLowerCase();
+  if (code === 'music_track_not_found') return '未找到该曲目，可能已被移除。';
+  if (code === 'music_source_not_found') return '未找到可用的播放源，可能已失效或当前平台暂不可用。';
+  if (code === 'invalid_music_quality') return '当前音质参数无效，请重试或切换音质。';
+  if (status === 503 || code === 'music_resolver_unavailable' || isResolverUnavailable(error)) return RESOLVER_UNAVAILABLE_COPY;
+  if (status === 504) return '音乐解析服务响应超时，请稍后重试。';
+  return musicErrorMessage(error, '音频信息获取失败，请稍后重试。');
 }
 
 function normalizePlaylist(raw) {
@@ -498,6 +643,28 @@ export function mountMusic(root, h, api, session, options = {}) {
     seq: 0,
     controller: null,
   };
+  const audioInfoState = {
+    open: false,
+    track: null,
+    trigger: null,
+    quality: 'auto',
+    loading: false,
+    loaded: false,
+    error: '',
+    errorCode: '',
+    data: null,
+    seq: 0,
+    controller: null,
+  };
+  const recommendations = {
+    loading: false,
+    loaded: false,
+    error: '',
+    forYou: [],
+    discover: [],
+    personalized: false,
+  };
+  let latestSessionState = null;
 
   let favorites = [];
   let recents = [];
@@ -570,6 +737,9 @@ export function mountMusic(root, h, api, session, options = {}) {
   let playlistsSeq = 0;
   let playlistsPending = null;
   let playlistSeq = 0;
+  let recommendationsSeq = 0;
+  let recommendationsController = null;
+  let recommendationsPending = null;
   let collectionListSeq = 0;
   let collectionDetailSeq = 0;
   let collectionUnsubscribe = null;
@@ -932,9 +1102,44 @@ export function mountMusic(root, h, api, session, options = {}) {
       closeCollectionDialog({ restoreFocus: true });
       return;
     }
+    if (audioInfoState.open) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      closeAudioInfo({ restoreFocus: true });
+      return;
+    }
     if (!lyricsState.open) return;
     if (typeof event.preventDefault === 'function') event.preventDefault();
     closeLyrics({ restoreFocus: true });
+  }
+
+  function streamIdFromSessionState(snapshot) {
+    if (!isObject(snapshot)) return '';
+    const current = isObject(snapshot.current) ? snapshot.current : null;
+    const stream = isObject(snapshot.stream) ? snapshot.stream : null;
+    const candidates = [
+      snapshot.streamId,
+      snapshot.currentStreamId,
+      snapshot.selectedStreamId,
+      stream && stream.id,
+      current && current.streamId,
+      current && current.currentStreamId,
+      current && current.selectedStreamId,
+      current && current.activeStreamId,
+      current && isObject(current.stream) ? current.stream.id : '',
+    ];
+    for (const candidate of candidates) {
+      const quality = validAudioQuality(candidate);
+      if (quality) return quality;
+    }
+    return '';
+  }
+
+  function currentAudioInfoQuality() {
+    let snapshot = latestSessionState;
+    try {
+      if (session && typeof session.getState === 'function') snapshot = session.getState();
+    } catch { /* keep the last observed session state */ }
+    return streamIdFromSessionState(snapshot) || 'auto';
   }
 
   function readSessionState(hint) {
@@ -943,7 +1148,9 @@ export function mountMusic(root, h, api, session, options = {}) {
       try { next = session && typeof session.getState === 'function' ? session.getState() : null; } catch { next = null; }
     }
     if (!isObject(next)) return;
+    latestSessionState = next;
     const previousStatus = playbackStatus;
+    const previousTrackId = currentMusic ? currentMusic.id : '';
     const previousMusicKey = currentMusic
       ? [currentMusic.id, currentMusic.title, currentMusic.artist, currentMusic.album, currentMusic.artwork].join('\u0001')
       : '';
@@ -955,6 +1162,10 @@ export function mountMusic(root, h, api, session, options = {}) {
       ? [nextMusic.id, nextMusic.title, nextMusic.artist, nextMusic.album, nextMusic.artwork].join('\u0001')
       : '';
     currentMusic = nextMusic;
+    const nextTrackId = nextMusic ? nextMusic.id : '';
+    if (mounted && audioInfoState.open && previousTrackId !== nextTrackId) {
+      closeAudioInfo({ restoreFocus: false });
+    }
     playingId = extractCurrentId(next);
     playbackStatus = typeof next.status === 'string' ? next.status : 'idle';
     const nextTime = finiteNumber(next.currentTime);
@@ -1041,6 +1252,244 @@ export function mountMusic(root, h, api, session, options = {}) {
     }
   }
 
+  function cancelAudioInfoRequest() {
+    if (!audioInfoState.controller) return;
+    try { audioInfoState.controller.abort(); } catch { /* ignore abort failures */ }
+    audioInfoState.controller = null;
+  }
+
+  function clearAudioInfoState() {
+    audioInfoState.open = false;
+    audioInfoState.track = null;
+    audioInfoState.trigger = null;
+    audioInfoState.quality = 'auto';
+    audioInfoState.loading = false;
+    audioInfoState.loaded = false;
+    audioInfoState.error = '';
+    audioInfoState.errorCode = '';
+    audioInfoState.data = null;
+  }
+
+  function closeAudioInfo({ restoreFocus = true } = {}) {
+    if (!audioInfoState.open) return;
+    audioInfoState.seq += 1;
+    cancelAudioInfoRequest();
+    const trigger = audioInfoState.trigger;
+    if (trigger && typeof trigger.setAttribute === 'function') {
+      trigger.setAttribute('aria-expanded', 'false');
+    }
+    clearAudioInfoState();
+    if (refs.audioInfoDialog) {
+      refs.audioInfoDialog.hidden = true;
+      refs.audioInfoDialog.setAttribute('hidden', '');
+    }
+    if (refs.audioInfoBody) refs.audioInfoBody.replaceChildren();
+    if (refs.audioInfoPanel) refs.audioInfoPanel.setAttribute('data-music-audio-info-state', 'closed');
+    if (restoreFocus && trigger && typeof trigger.focus === 'function') trigger.focus();
+  }
+
+  function renderAudioInfoBasic(track) {
+    const data = audioInfoState.data;
+    const quality = data && data.quality ? data.quality : audioInfoState.quality;
+    return h('div', { class: 'music-audio-info-track' },
+      renderArtwork(track, 'music-audio-info-cover'),
+      h('div', { class: 'music-audio-info-track-copy' },
+        h('strong', { class: 'music-audio-info-title' }, track.title || '未命名歌曲'),
+        h('span', { class: 'music-audio-info-meta' }, '歌手：' + (track.artist || '未知歌手')),
+        h('span', { class: 'music-audio-info-meta' }, '专辑：' + (track.album || '未知专辑')),
+        h('div', { class: 'music-audio-info-tags' },
+          h('span', { class: 'music-platform-tag' }, '平台：' + (platformLabel(track.platform) || '未知平台')),
+          h('span', { class: 'music-audio-info-quality' }, '当前音质：' + formatAudioQuality(quality)),
+        ),
+      ),
+    );
+  }
+
+  function audioInfoField(label, value, key, estimated = false) {
+    const attrs = {
+      class: 'music-audio-info-field',
+      'data-music-audio-info-field': key,
+    };
+    if (estimated) attrs['data-music-audio-info-estimated'] = 'true';
+    return h('div', attrs,
+      h('dt', {}, label),
+      h('dd', {}, value),
+    );
+  }
+
+  function renderAudioInfoDetails(data) {
+    const estimated = cleanText(data.probeSource).toLowerCase().includes('estimated');
+    return h('dl', { class: 'music-audio-info-grid', 'data-music-audio-info-grid': '' },
+      audioInfoField('格式', audioInfoFormatLabel(data), 'format'),
+      audioInfoField('MIME', safeAudioInfoText(data.mime) || '未知', 'mime'),
+      audioInfoField('编码', safeAudioInfoText(data.codec) || '未知', 'codec'),
+      audioInfoField('码率', formatAudioBitrate(data), 'bitrate', estimated),
+      audioInfoField('采样率', formatAudioSampleRate(data.sampleRateHz), 'sample-rate'),
+      audioInfoField('位深', formatAudioBitDepth(data.bitDepth), 'bit-depth'),
+      audioInfoField('声道', formatAudioChannels(data.channels), 'channels'),
+      audioInfoField('文件大小', formatAudioFileSize(data), 'file-size'),
+      audioInfoField('播放类型', audioInfoKindLabel(data.kind), 'kind'),
+      audioInfoField('时长', formatAudioDuration(data.durationMs), 'duration'),
+      audioInfoField('探测来源', safeAudioInfoText(data.probeSource) || '未知', 'probe-source'),
+    );
+  }
+
+  function renderAudioInfoError() {
+    const code = audioInfoState.errorCode;
+    const title = code === 'music_source_not_found'
+      ? '未找到可用播放源'
+      : code === 'music_track_not_found'
+        ? '曲目不存在'
+        : code === 'empty'
+          ? '暂无音频信息'
+          : '音频信息加载失败';
+    const retry = h('button', {
+      type: 'button',
+      class: 'music-button music-audio-info-retry',
+      'data-music-action': 'retry-audio-info',
+    }, '重试');
+    bind(retry, 'click', () => {
+      if (destroyed || !audioInfoState.open || !audioInfoState.track) return;
+      audioInfoState.quality = currentAudioInfoQuality();
+      void loadAudioInfo();
+    });
+    return h('div', {
+      class: 'music-state music-error music-audio-info-error',
+      role: 'alert',
+      'data-music-audio-info-error': '',
+    },
+      h('span', { class: 'music-state-glyph', 'aria-hidden': 'true' }, '!'),
+      h('div', { class: 'music-state-copy' },
+        h('strong', {}, title),
+        h('p', {}, audioInfoState.error || '音频信息获取失败，请稍后重试。'),
+        retry,
+      ),
+    );
+  }
+
+  function renderAudioInfoDialog({ focus = false } = {}) {
+    if (!refs.audioInfoDialog || !refs.audioInfoBody) return;
+    if (!audioInfoState.open || !audioInfoState.track) {
+      refs.audioInfoDialog.hidden = true;
+      refs.audioInfoDialog.setAttribute('hidden', '');
+      refs.audioInfoBody.replaceChildren();
+      if (refs.audioInfoPanel) refs.audioInfoPanel.setAttribute('data-music-audio-info-state', 'closed');
+      return;
+    }
+    const nodes = [renderAudioInfoBasic(audioInfoState.track)];
+    let stateName = 'loading';
+    if (audioInfoState.loading) {
+      nodes.push(renderLoadingBlock('正在获取音频信息…'));
+    } else if (audioInfoState.error) {
+      stateName = audioInfoState.errorCode === 'music_source_not_found' || audioInfoState.errorCode === 'music_track_not_found' || audioInfoState.errorCode === 'empty'
+        ? 'empty'
+        : 'error';
+      nodes.push(renderAudioInfoError());
+    } else if (audioInfoState.data) {
+      stateName = 'ready';
+      nodes.push(renderAudioInfoDetails(audioInfoState.data));
+    } else {
+      stateName = 'empty';
+      nodes.push(renderEmptyBlock('暂无音频信息', '当前曲目还没有可展示的音频探测结果。', 'ℹ'));
+    }
+    refs.audioInfoBody.replaceChildren(...nodes);
+    refs.audioInfoDialog.hidden = false;
+    refs.audioInfoDialog.removeAttribute('hidden');
+    if (refs.audioInfoPanel) refs.audioInfoPanel.setAttribute('data-music-audio-info-state', stateName);
+    if (focus && refs.audioInfoClose && typeof refs.audioInfoClose.focus === 'function') {
+      refs.audioInfoClose.focus();
+    }
+  }
+
+  async function loadAudioInfo() {
+    const track = audioInfoState.track;
+    if (destroyed || !audioInfoState.open || !track) return;
+    const seq = ++audioInfoState.seq;
+    cancelAudioInfoRequest();
+    const trackId = cleanText(track.id);
+    audioInfoState.loading = true;
+    audioInfoState.loaded = false;
+    audioInfoState.error = '';
+    audioInfoState.errorCode = '';
+    audioInfoState.data = null;
+    renderAudioInfoDialog();
+    if (!trackId) {
+      audioInfoState.loading = false;
+      audioInfoState.loaded = true;
+      audioInfoState.error = '无法识别这首歌曲，暂时不能获取音频信息。';
+      audioInfoState.errorCode = 'music_track_not_found';
+      renderAudioInfoDialog();
+      return;
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    audioInfoState.controller = controller;
+    const quality = validAudioQuality(audioInfoState.quality) || 'auto';
+    const requestPath = '/api/music/audio-info/'
+      + encodeURIComponent(trackId)
+      + '?quality='
+      + encodeURIComponent(quality);
+    let payload;
+    try {
+      payload = await api(requestPath, controller ? { signal: controller.signal } : undefined);
+    } catch (error) {
+      if (destroyed || seq !== audioInfoState.seq || !audioInfoState.open) return;
+      if (audioInfoState.controller === controller) audioInfoState.controller = null;
+      if (error && error.name === 'AbortError') return;
+      audioInfoState.loading = false;
+      audioInfoState.loaded = true;
+      audioInfoState.errorCode = cleanText(error && error.code).toLowerCase();
+      audioInfoState.error = audioInfoErrorMessage(error);
+      renderAudioInfoDialog();
+      return;
+    }
+    if (destroyed || seq !== audioInfoState.seq || !audioInfoState.open) return;
+    if (audioInfoState.controller === controller) audioInfoState.controller = null;
+    audioInfoState.loading = false;
+    audioInfoState.loaded = true;
+    const data = normalizeAudioInfo(payload);
+    if (!data) {
+      audioInfoState.errorCode = 'empty';
+      audioInfoState.error = '未获取到可用的音频信息，请稍后重试。';
+      audioInfoState.data = null;
+      renderAudioInfoDialog();
+      return;
+    }
+    audioInfoState.error = '';
+    audioInfoState.errorCode = '';
+    audioInfoState.data = data;
+    renderAudioInfoDialog();
+  }
+
+  function openAudioInfo(track, trigger) {
+    if (destroyed || !track) return;
+    if (audioInfoState.open && audioInfoState.trigger && audioInfoState.trigger !== trigger) {
+      audioInfoState.trigger.setAttribute('aria-expanded', 'false');
+    }
+    audioInfoState.seq += 1;
+    cancelAudioInfoRequest();
+    audioInfoState.open = true;
+    audioInfoState.track = {
+      id: cleanText(track.id),
+      title: cleanText(track.title) || '未命名歌曲',
+      artist: cleanText(track.artist),
+      album: cleanText(track.album),
+      artwork: safeArtworkUrl(track.artwork),
+      platform: cleanText(track.platform),
+    };
+    audioInfoState.trigger = trigger || null;
+    audioInfoState.quality = currentAudioInfoQuality();
+    audioInfoState.loading = true;
+    audioInfoState.loaded = false;
+    audioInfoState.error = '';
+    audioInfoState.errorCode = '';
+    audioInfoState.data = null;
+    if (trigger && typeof trigger.setAttribute === 'function') {
+      trigger.setAttribute('aria-expanded', 'true');
+    }
+    renderAudioInfoDialog({ focus: true });
+    void loadAudioInfo();
+  }
+
   function renderArtwork(track, className) {
     const url = safeArtworkUrl(track.artwork);
     if (url) {
@@ -1123,7 +1572,20 @@ export function mountMusic(root, h, api, session, options = {}) {
       if (!collectionAddEnabled) collectionButton.disabled = true;
       bind(collectionButton, 'click', () => openCollectionDialog(track, collectionButton));
 
-      const actionButtons = [favButton, collectionButton];
+      const audioInfoButton = h('button', {
+        type: 'button',
+        class: 'music-audio-info-trigger',
+        'data-music-action': 'audio-info',
+        'data-music-audio-info': track.id,
+        'aria-haspopup': 'dialog',
+        'aria-controls': AUDIO_INFO_DIALOG_ID,
+        'aria-expanded': 'false',
+        'aria-label': '查看音频信息：' + track.title,
+        title: '音频信息',
+      }, 'ⓘ');
+      bind(audioInfoButton, 'click', () => openAudioInfo(track, audioInfoButton));
+
+      const actionButtons = [favButton, collectionButton, audioInfoButton];
       if (collectionId) {
         const removeButton = h('button', {
           type: 'button',
@@ -1525,6 +1987,80 @@ export function mountMusic(root, h, api, session, options = {}) {
     );
   }
 
+  function cancelRecommendationsRequest() {
+    if (!recommendationsController) return;
+    try { recommendationsController.abort(); } catch { /* ignore abort failures */ }
+    recommendationsController = null;
+  }
+
+  function loadRecommendations(force = false) {
+    if (recommendations.loading && recommendationsPending && !force) return recommendationsPending;
+    if (recommendations.loaded && !force) return Promise.resolve();
+    const seq = ++recommendationsSeq;
+    if (recommendationsController) {
+      try { recommendationsController.abort(); } catch { /* ignore abort failures */ }
+      recommendationsController = null;
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    recommendationsController = controller;
+    recommendations.loading = true;
+    recommendations.error = '';
+    if (state.tab === 'home') renderActivePanel();
+    const pending = (async () => {
+      let payload;
+      try {
+        payload = await api(
+          '/api/music/recommendations?limit=' + RECOMMENDATIONS_LIMIT,
+          controller ? { signal: controller.signal } : undefined,
+        );
+      } catch (error) {
+        if (destroyed || seq !== recommendationsSeq) return;
+        if (recommendationsController === controller) recommendationsController = null;
+        recommendationsPending = null;
+        recommendations.loading = false;
+        recommendations.loaded = true;
+        if (error && error.name === 'AbortError') {
+          if (state.tab === 'home') renderActivePanel();
+          return;
+        }
+        recommendations.error = musicErrorMessage(error, '音乐推荐加载失败，请稍后重试。');
+        if (state.tab === 'home') renderActivePanel();
+        return;
+      }
+      if (destroyed || seq !== recommendationsSeq) return;
+      if (recommendationsController === controller) recommendationsController = null;
+      recommendationsPending = null;
+      const normalized = normalizeRecommendationsPayload(payload);
+      recommendations.forYou = normalized.forYou;
+      recommendations.discover = normalized.discover;
+      recommendations.personalized = normalized.personalized;
+      recommendations.loading = false;
+      recommendations.loaded = true;
+      recommendations.error = '';
+      if (state.tab === 'home') renderActivePanel();
+    })();
+    recommendationsPending = pending;
+    return pending;
+  }
+
+  function renderRecommendationsError() {
+    const retry = h('button', {
+      type: 'button',
+      class: 'music-button music-recommendations-retry',
+      'data-music-action': 'retry-recommendations',
+    }, '重试');
+    bind(retry, 'click', () => { void loadRecommendations(true); });
+    return h('div', {
+      class: 'music-recommendations-error',
+      role: 'alert',
+      'data-music-recommendations-error': '',
+    },
+      h('span', { class: 'music-recommendations-error-glyph', 'aria-hidden': 'true' }, '!'),
+      h('span', { class: 'music-recommendations-error-copy' }, '推荐加载失败：' + (recommendations.error || '请稍后重试。')),
+      retry,
+    );
+  }
+
   function renderHomePanel() {
     const nodes = [
       h('div', { class: 'music-home-intro' },
@@ -1536,6 +2072,22 @@ export function mountMusic(root, h, api, session, options = {}) {
       ),
     ];
     let hasData = false;
+
+    if (recommendations.personalized && recommendations.forYou.length) {
+      hasData = true;
+      const summary = recommendations.forYou.length + ' 首';
+      nodes.push(renderHomeSection('for-you', '为你推荐', summary, renderTrackList(recommendations.forYou)));
+    }
+
+    if (recommendations.discover.length) {
+      hasData = true;
+      const summary = recommendations.discover.length + ' 首';
+      nodes.push(renderHomeSection('discover', '曲库新发现', summary, renderTrackList(recommendations.discover)));
+    }
+
+    if (recommendations.error) {
+      nodes.push(renderRecommendationsError());
+    }
 
     if (currentMusic) {
       hasData = true;
@@ -2891,6 +3443,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       readLibrary();
       renderActivePanel();
       if (!playlists.loaded && !playlists.loading) void loadPlaylists();
+      if (!recommendations.loaded && !recommendations.loading) void loadRecommendations();
       return;
     }
     if (next === 'playlists') {
@@ -3034,6 +3587,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (state.tab === 'home') {
       readLibrary();
       renderActivePanel();
+      if (!recommendations.loaded && !recommendations.loading) void loadRecommendations();
       await loadPlaylists();
       return;
     }
@@ -3081,7 +3635,9 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (state.tab === 'home') {
       readLibrary();
       renderActivePanel();
-      return loadPlaylists(true);
+      const recommendationsTask = loadRecommendations(true);
+      const playlistsTask = loadPlaylists(true);
+      return Promise.all([recommendationsTask, playlistsTask]);
     }
     if (state.tab === 'playlists') {
       return state.playlistId ? openPlaylist(state.playlistId) : loadPlaylists(true);
@@ -3107,6 +3663,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     entitySeq += 1;
     playlistsSeq += 1;
     playlistSeq += 1;
+    recommendationsSeq += 1;
     collectionListSeq += 1;
     collectionDetailSeq += 1;
     collectionMutationDepth = 0;
@@ -3121,6 +3678,19 @@ export function mountMusic(root, h, api, session, options = {}) {
     }
     cancelEntityRequest();
     cancelLyricsRequest();
+    cancelRecommendationsRequest();
+    audioInfoState.seq += 1;
+    cancelAudioInfoRequest();
+    if (audioInfoState.trigger && typeof audioInfoState.trigger.setAttribute === 'function') {
+      audioInfoState.trigger.setAttribute('aria-expanded', 'false');
+    }
+    clearAudioInfoState();
+    if (refs.audioInfoDialog) {
+      refs.audioInfoDialog.hidden = true;
+      refs.audioInfoDialog.setAttribute('hidden', '');
+    }
+    if (refs.audioInfoBody) refs.audioInfoBody.replaceChildren();
+    recommendationsPending = null;
     lyricsState.open = false;
     resetLyricsLines();
     lyricsCache.clear();
@@ -3220,7 +3790,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   bind(refs.searchForm, 'submit', onSubmitSearch);
   bind(refs.searchInput, 'input', updateSearchClear);
   bind(refs.searchInput, 'keydown', event => {
-    if (event && event.key === 'Escape' && !lyricsState.open && !collectionDialog.open && cleanText(refs.searchInput.value)) {
+    if (event && event.key === 'Escape' && !audioInfoState.open && !lyricsState.open && !collectionDialog.open && cleanText(refs.searchInput.value)) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       clearSearch();
     }
@@ -3311,6 +3881,48 @@ export function mountMusic(root, h, api, session, options = {}) {
     refs.lyricsBody,
   );
 
+  refs.audioInfoClose = h('button', {
+    type: 'button',
+    class: 'music-audio-info-close',
+    'data-music-action': 'close-audio-info',
+    'aria-label': '关闭音频信息',
+    title: '关闭音频信息',
+  }, '×');
+  bind(refs.audioInfoClose, 'click', () => closeAudioInfo({ restoreFocus: true }));
+  refs.audioInfoBody = h('div', {
+    class: 'music-audio-info-body',
+    'data-music-audio-info-body': '',
+  });
+  refs.audioInfoPanel = h('section', {
+    class: 'music-audio-info-panel',
+    id: AUDIO_INFO_DIALOG_ID,
+    'data-music-audio-info-panel': '',
+    'data-music-audio-info-state': 'closed',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': '曲目音频信息',
+    'aria-labelledby': 'music-audio-info-title',
+  },
+    h('div', { class: 'music-audio-info-head' },
+      h('div', { class: 'music-audio-info-heading' },
+        h('span', { class: 'music-eyebrow' }, 'AUDIO INFO'),
+        h('h2', { class: 'music-audio-info-title', id: 'music-audio-info-title' }, '音频信息'),
+      ),
+      refs.audioInfoClose,
+    ),
+    refs.audioInfoBody,
+  );
+  refs.audioInfoDialog = h('div', {
+    class: 'music-audio-info-dialog-backdrop',
+    'data-music-audio-info-dialog': '',
+    hidden: true,
+  }, refs.audioInfoPanel);
+  bind(refs.audioInfoDialog, 'click', event => {
+    if (audioInfoState.open && event && event.target === refs.audioInfoDialog) {
+      closeAudioInfo({ restoreFocus: true });
+    }
+  });
+
   const hero = h('header', { class: 'music-hero' },
     h('div', { class: 'music-hero-copy' },
       h('span', { class: 'music-eyebrow' }, 'MYTV MUSIC'),
@@ -3332,7 +3944,7 @@ export function mountMusic(root, h, api, session, options = {}) {
 
   const content = h('div', { class: 'music-content' }, refs.notice, refs.panel);
   const workspace = h('div', { class: 'music-workspace' }, tabNav, content);
-  const view = h('div', { class: 'music-app' }, hero, workspace, refs.lyricsPanel, refs.collectionDialog);
+  const view = h('div', { class: 'music-app' }, hero, workspace, refs.lyricsPanel, refs.audioInfoDialog, refs.collectionDialog);
   root.replaceChildren(view);
   const lyricsKeyTarget = typeof document !== 'undefined' && document && typeof document.addEventListener === 'function'
     ? document
@@ -3386,6 +3998,7 @@ export function mountMusic(root, h, api, session, options = {}) {
 
   if (state.tab === 'home') {
     if (!playlists.loaded && !playlists.loading) void loadPlaylists();
+    if (!recommendations.loaded && !recommendations.loading) void loadRecommendations();
   } else if (initial && initial.tab === 'playlists') {
     void loadPlaylists().then(() => {
       if (destroyed || !state.playlistId) return;

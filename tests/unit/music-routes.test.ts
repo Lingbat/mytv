@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Env } from "../../src/worker/env";
 import { sha256Hex } from "../../src/worker/lib/crypto";
+import { MUSIC_AUDIO_INFO_CACHE_TTL_MS } from "../../src/worker/lib/music-store";
 import worker from "../../src/worker/index";
 
 type SqliteStatement = {
@@ -131,10 +132,12 @@ async function insertTrack(input: {
   album?: string;
   scriptId?: string;
   meta?: Record<string, unknown>;
+  updatedAt?: number;
 }): Promise<string> {
   const protocol = input.protocol ?? "musicfree";
   const id = await expectedTrackId(protocol, input.platform, input.platformId);
   const now = Date.now();
+  const updatedAt = input.updatedAt ?? now;
   db.prepare(
     `INSERT INTO music_tracks
        (id, protocol, platform, platform_id, script_id, title, artist, album, album_id,
@@ -152,9 +155,40 @@ async function insertTrack(input: {
     input.album ?? "叶惠美",
     JSON.stringify(input.meta ?? { songId: "private-meta" }),
     now,
-    now,
+    updatedAt,
   );
   return id;
+}
+
+function accountStamp(timestamp: number, suffix = "0".repeat(32)): string {
+  return `1${String(timestamp).padStart(13, "0")}:${suffix}`;
+}
+
+function insertAccountItem(input: {
+  userId?: string;
+  kind?: string;
+  itemId: string;
+  payload: unknown;
+  stamp?: string;
+}): void {
+  const payload = input.payload === null
+    ? null
+    : typeof input.payload === "string"
+      ? input.payload
+      : JSON.stringify(input.payload);
+  db.prepare(
+    `INSERT INTO account_items (user_id, kind, item_id, stamp, payload)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, kind, item_id) DO UPDATE SET
+       stamp = excluded.stamp,
+       payload = excluded.payload`,
+  ).run(
+    input.userId ?? "member",
+    input.kind ?? "musicFav",
+    input.itemId,
+    input.stamp ?? accountStamp(Date.now()),
+    payload,
+  );
 }
 
 
@@ -268,8 +302,10 @@ beforeEach(async () => {
   db.exec("PRAGMA foreign_keys = ON");
   for (const file of [
     "migrations/0001_init.sql",
+    "migrations/0002_sync.sql",
     "migrations/0015_music.sql",
     "migrations/0016_music_entities.sql",
+    "migrations/0017_music_audio_info.sql",
   ]) {
     db.exec(readFileSync(file, "utf8"));
   }
@@ -838,6 +874,530 @@ describe("music lyrics", () => {
   });
 });
 
+describe("music audio info", () => {
+  it("authenticates, probes through the binding, caches and refreshes expired metadata", async () => {
+    const trackId = await insertTrack({
+      protocol: "musicfree",
+      platform: "qishui",
+      platformId: "audio-cache-1",
+      title: "晴天",
+      scriptId: "audio-script",
+      meta: {
+        id: "private-audio-id",
+        internalToken: "must-not-leak-audio-meta",
+      },
+    });
+
+    const unauthorized = await api(`/api/music/audio-info/${trackId}`, { token: null });
+    expect(unauthorized.status).toBe(401);
+    expect(resolverFetch).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT COUNT(*) AS c FROM music_audio_info").get()).toEqual({ c: 0 });
+
+    const wrongMethod = await api(`/api/music/audio-info/${trackId}`, {
+      method: "POST",
+      body: {},
+    });
+    expect(wrongMethod.status).toBe(405);
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    let probeCount = 0;
+    mockResolver((url, init) => {
+      probeCount += 1;
+      expect(url.href).toBe("https://lx-resolver.internal/v1/audio-info");
+      expect(init.method).toBe("POST");
+      const headers = init.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer resolver-token");
+      expect(headers["x-mytv-user"]).toBe("member");
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      expect(body).toMatchObject({
+        protocol: "musicfree",
+        platform: "qishui",
+        scriptId: "audio-script",
+        quality: "auto",
+      });
+      expect(body.musicInfo).toMatchObject({
+        platformId: "audio-cache-1",
+        title: "晴天",
+        internalToken: "must-not-leak-audio-meta",
+      });
+
+      if (probeCount === 1) {
+        return resolverJson({
+          ok: true,
+          protocol: "musicfree",
+          platform: "qishui",
+          quality: "auto",
+          kind: "progressive",
+          mime: "Audio/MPEG",
+          codec: "mp3",
+          bitrateKbps: 320,
+          sampleRateHz: 44100,
+          bitDepth: 16,
+          channels: 2,
+          fileSizeBytes: 12345678,
+          durationMs: 269000,
+          probeSource: "mp3",
+          url: "https://upstream.example/private.mp3?token=secret-upstream-url",
+          headers: { authorization: "Bearer secret-upstream-header" },
+          scriptId: "secret-resolver-script",
+          musicInfo: { secret: "secret-music-info" },
+          extra: "ignored-extra",
+        });
+      }
+      return resolverJson({
+        ok: true,
+        protocol: "musicfree",
+        platform: "qishui",
+        quality: "auto",
+        kind: "hls",
+        mime: "application/vnd.apple.mpegurl",
+        codec: "aac",
+        bitrateKbps: 128,
+        sampleRateHz: 48000,
+        bitDepth: null,
+        channels: 2,
+        fileSizeBytes: 777777,
+        durationMs: null,
+        probeSource: "hls-media",
+        url: "https://upstream.example/private.m3u8?token=secret-upstream-url",
+        headers: { authorization: "Bearer secret-upstream-header" },
+        scriptId: "secret-resolver-script",
+        musicInfo: { secret: "secret-music-info" },
+      });
+    });
+
+    const first = await api(`/api/music/audio-info/${trackId}`);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("cache-control")).toBe("no-store");
+    const firstPayload = await first.json() as Record<string, any>;
+    expect(Object.keys(firstPayload).sort()).toEqual([
+      "bitDepth",
+      "bitrateKbps",
+      "cached",
+      "channels",
+      "codec",
+      "durationMs",
+      "expiresAt",
+      "fileSizeBytes",
+      "kind",
+      "mime",
+      "probeSource",
+      "probedAt",
+      "quality",
+      "sampleRateHz",
+      "trackId",
+    ].sort());
+    expect(firstPayload).toMatchObject({
+      trackId,
+      quality: "auto",
+      kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "mp3",
+      bitrateKbps: 320,
+      sampleRateHz: 44100,
+      bitDepth: 16,
+      channels: 2,
+      fileSizeBytes: 12345678,
+      durationMs: 269000,
+      probeSource: "mp3",
+      cached: false,
+    });
+    expect(typeof firstPayload.probedAt).toBe("number");
+    expect(firstPayload.expiresAt - firstPayload.probedAt).toBe(MUSIC_AUDIO_INFO_CACHE_TTL_MS);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    const stored = db.prepare(
+      "SELECT * FROM music_audio_info WHERE track_id = ? AND quality = 'auto'",
+    ).get(trackId) as Record<string, any>;
+    expect(stored).toMatchObject({
+      track_id: trackId,
+      quality: "auto",
+      kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "mp3",
+      bitrate_kbps: 320,
+      sample_rate_hz: 44100,
+      bit_depth: 16,
+      channels: 2,
+      file_size_bytes: 12345678,
+      duration_ms: 269000,
+      probe_source: "mp3",
+    });
+    expect(stored).not.toHaveProperty("url");
+    expect(stored).not.toHaveProperty("headers");
+    expect(stored).not.toHaveProperty("script_id");
+    expect(stored).not.toHaveProperty("music_info");
+    const storedText = JSON.stringify(stored);
+    expect(storedText).not.toContain("secret-upstream");
+    expect(storedText).not.toContain("secret-resolver-script");
+    expect(storedText).not.toContain("secret-music-info");
+    expect(storedText).not.toContain("upstream.example");
+    const responseText = JSON.stringify(firstPayload);
+    expect(responseText).not.toContain("secret-upstream");
+    expect(responseText).not.toContain("secret-resolver-script");
+    expect(responseText).not.toContain("secret-music-info");
+    expect(responseText).not.toContain("upstream.example");
+    for (const key of ["url", "headers", "scriptId", "musicInfo"]) {
+      expect(firstPayload).not.toHaveProperty(key);
+    }
+
+    const second = await api(`/api/music/audio-info/${trackId}?quality=AUTO`);
+    expect(second.status).toBe(200);
+    const secondPayload = await second.json() as Record<string, any>;
+    expect(secondPayload.cached).toBe(true);
+    expect(secondPayload).toMatchObject({
+      trackId,
+      quality: "auto",
+      kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "mp3",
+      bitrateKbps: 320,
+      sampleRateHz: 44100,
+      bitDepth: 16,
+      channels: 2,
+      fileSizeBytes: 12345678,
+      durationMs: 269000,
+      probeSource: "mp3",
+      probedAt: firstPayload.probedAt,
+      expiresAt: firstPayload.expiresAt,
+    });
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    db.prepare(
+      "UPDATE music_audio_info SET expires_at = ? WHERE track_id = ? AND quality = 'auto'",
+    ).run(Date.now() - 1, trackId);
+    const refreshed = await api(`/api/music/audio-info/${trackId}?quality=auto`);
+    expect(refreshed.status).toBe(200);
+    const refreshedPayload = await refreshed.json() as Record<string, any>;
+    expect(refreshedPayload).toMatchObject({
+      trackId,
+      quality: "auto",
+      kind: "hls",
+      mime: "application/vnd.apple.mpegurl",
+      codec: "aac",
+      bitrateKbps: 128,
+      sampleRateHz: 48000,
+      bitDepth: null,
+      channels: 2,
+      fileSizeBytes: null,
+      durationMs: 269000,
+      probeSource: "hls-media",
+      cached: false,
+    });
+    expect(refreshedPayload.probedAt).toBeGreaterThanOrEqual(firstPayload.probedAt);
+    expect(refreshedPayload.expiresAt - refreshedPayload.probedAt)
+      .toBe(MUSIC_AUDIO_INFO_CACHE_TTL_MS);
+    expect(resolverFetch).toHaveBeenCalledTimes(2);
+    const refreshedStored = db.prepare(
+      "SELECT kind, file_size_bytes, duration_ms, expires_at FROM music_audio_info WHERE track_id = ? AND quality = 'auto'",
+    ).get(trackId) as Record<string, any>;
+    expect(refreshedStored).toMatchObject({
+      kind: "hls",
+      file_size_bytes: null,
+      duration_ms: 269000,
+      expires_at: refreshedPayload.expiresAt,
+    });
+  });
+
+  it("uses requested quality and the URL fallback /audio-info without leaking private fields", async () => {
+    const trackId = await insertTrack({
+      protocol: "lx",
+      platform: "kw",
+      platformId: "audio-url-1",
+      title: "稻香",
+      scriptId: "lx-audio-script",
+      meta: {
+        songId: "lx-private-meta",
+        internalToken: "secret-lx-meta",
+      },
+    });
+    const globalFetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+      expect(String(input)).toBe("https://resolver.example/api/audio-info");
+      expect(init?.method).toBe("POST");
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer url-token");
+      expect(headers["x-mytv-user"]).toBeUndefined();
+      const body = JSON.parse(String(init?.body)) as Record<string, any>;
+      expect(body).toMatchObject({
+        protocol: "lx",
+        platform: "kw",
+        scriptId: "lx-audio-script",
+        quality: "320k",
+      });
+      expect(body.musicInfo).toMatchObject({
+        platformId: "audio-url-1",
+        songId: "lx-private-meta",
+        internalToken: "secret-lx-meta",
+      });
+      return resolverJson({
+        ok: true,
+        kind: "progressive",
+        mime: "audio/mpeg",
+        codec: "mp3",
+        bitrateKbps: 320,
+        sampleRateHz: 48000,
+        bitDepth: 16,
+        channels: 2,
+        fileSizeBytes: 500000,
+        durationMs: 200000,
+        probeSource: "mp3",
+        url: "https://upstream.example/private-url.mp3",
+        headers: { cookie: "secret-header-cookie" },
+        scriptId: "secret-script-id",
+        musicInfo: { secret: "secret-music-info" },
+      });
+    });
+    vi.stubGlobal("fetch", globalFetch);
+    delete env.LX_RESOLVER;
+    env.LX_RESOLVER_URL = "https://resolver.example/api/";
+    env.LX_RESOLVER_TOKEN = "url-token";
+
+    const response = await api(`/api/music/audio-info/${trackId}?quality=320K`);
+    expect(response.status).toBe(200);
+    const payload = await response.json() as Record<string, any>;
+    expect(payload).toMatchObject({
+      trackId,
+      quality: "320k",
+      kind: "progressive",
+      mime: "audio/mpeg",
+      cached: false,
+    });
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+    const responseText = JSON.stringify(payload);
+    expect(responseText).not.toContain("private-url");
+    expect(responseText).not.toContain("secret-header-cookie");
+    expect(responseText).not.toContain("secret-script-id");
+    expect(responseText).not.toContain("secret-music-info");
+    for (const key of ["url", "headers", "scriptId", "musicInfo"]) {
+      expect(payload).not.toHaveProperty(key);
+    }
+  });
+
+  it("cleans strings and bounded numbers, forces HLS fileSize null, and falls back duration", async () => {
+    const trackId = await insertTrack({
+      protocol: "musicfree",
+      platform: "qishui",
+      platformId: "audio-clean-1",
+      title: "边界清洗",
+      scriptId: "clean-script",
+    });
+    mockResolver((_url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      if (body.quality === "hls") {
+        return resolverJson({
+          ok: true,
+          kind: "hls",
+          mime: "text/plain; charset=utf-8",
+          codec: "bad codec",
+          bitrateKbps: 3200000,
+          sampleRateHz: 0,
+          bitDepth: 65,
+          channels: 2.5,
+          fileSizeBytes: 123456789,
+          durationMs: null,
+          probeSource: "flac+estimated",
+          url: "https://secret.example/audio",
+          headers: { authorization: "Bearer secret-hls-header" },
+          scriptId: "secret-hls-script",
+          musicInfo: { secret: "secret-hls-info" },
+        });
+      }
+      if (body.quality === "max") {
+        return resolverJson({
+          ok: true,
+          kind: "progressive",
+          mime: "audio/flac",
+          codec: "flac",
+          bitrateKbps: 2_000_000,
+          sampleRateHz: 1_000_000,
+          bitDepth: 64,
+          channels: 64,
+          fileSizeBytes: 1_000_000_000_000_000,
+          durationMs: 2_592_000_000,
+          probeSource: "flac+estimated",
+        });
+      }
+      return resolverJson({
+        ok: true,
+        kind: "progressive",
+        mime: "audio/mpeg",
+        codec: "a".repeat(129),
+        bitrateKbps: 2_000_001,
+        sampleRateHz: "44100",
+        bitDepth: 16.5,
+        channels: -1,
+        fileSizeBytes: -1,
+        durationMs: 0,
+        probeSource: "b".repeat(65),
+        url: "https://secret.example/overflow.mp3",
+        headers: { authorization: "Bearer secret-overflow-header" },
+        scriptId: "secret-overflow-script",
+        musicInfo: { secret: "secret-overflow-info" },
+      });
+    });
+
+    const hls = await api(`/api/music/audio-info/${trackId}?quality=hls`);
+    expect(hls.status).toBe(200);
+    const hlsPayload = await hls.json() as Record<string, any>;
+    expect(hlsPayload).toMatchObject({
+      trackId,
+      quality: "hls",
+      kind: "hls",
+      mime: "application/octet-stream",
+      codec: "",
+      bitrateKbps: null,
+      sampleRateHz: null,
+      bitDepth: null,
+      channels: null,
+      fileSizeBytes: null,
+      durationMs: 269000,
+      probeSource: "flac+estimated",
+      cached: false,
+    });
+    for (const key of ["url", "headers", "scriptId", "musicInfo"]) {
+      expect(hlsPayload).not.toHaveProperty(key);
+    }
+    expect(JSON.stringify(hlsPayload)).not.toContain("secret");
+
+    const max = await api(`/api/music/audio-info/${trackId}?quality=max`);
+    expect(max.status).toBe(200);
+    const maxPayload = await max.json() as Record<string, any>;
+    expect(maxPayload).toMatchObject({
+      quality: "max",
+      kind: "progressive",
+      mime: "audio/flac",
+      codec: "flac",
+      bitrateKbps: 2_000_000,
+      sampleRateHz: 1_000_000,
+      bitDepth: 64,
+      channels: 64,
+      fileSizeBytes: 1_000_000_000_000_000,
+      durationMs: 2_592_000_000,
+      probeSource: "flac+estimated",
+    });
+
+    const overflow = await api(`/api/music/audio-info/${trackId}?quality=overflow`);
+    expect(overflow.status).toBe(200);
+    const overflowPayload = await overflow.json() as Record<string, any>;
+    expect(overflowPayload).toMatchObject({
+      quality: "overflow",
+      kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "",
+      bitrateKbps: null,
+      sampleRateHz: null,
+      bitDepth: null,
+      channels: null,
+      fileSizeBytes: null,
+      durationMs: 269000,
+      probeSource: "",
+      cached: false,
+    });
+
+    const stored = db.prepare(
+      "SELECT file_size_bytes, duration_ms, kind FROM music_audio_info WHERE track_id = ? AND quality = 'hls'",
+    ).get(trackId) as Record<string, any>;
+    expect(stored).toEqual({
+      file_size_bytes: null,
+      duration_ms: 269000,
+      kind: "hls",
+    });
+  });
+
+  it("maps missing source, resolver failures, non-JSON 503/504 and malformed replies", async () => {
+    const ids = new Map<string, string>();
+    const cases = [
+      "audio-no-source",
+      "audio-503",
+      "audio-504",
+      "audio-502",
+      "audio-non-json-503",
+      "audio-non-json-504",
+      "audio-invalid-kind",
+    ];
+    for (const platformId of cases) {
+      ids.set(platformId, await insertTrack({
+        platform: "qishui",
+        platformId,
+        title: platformId,
+      }));
+    }
+    mockResolver((_url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      const platformId = body.musicInfo.platformId as string;
+      if (platformId === "audio-no-source") {
+        return resolverJson({ ok: false, code: "no_source", message: "没有可用源" }, 404);
+      }
+      if (platformId === "audio-503") {
+        return resolverJson({ ok: false, code: "resolver_unavailable" }, 503);
+      }
+      if (platformId === "audio-504") {
+        return resolverJson({ ok: false, code: "timeout" }, 504);
+      }
+      if (platformId === "audio-502") {
+        return resolverJson({ ok: false, code: "upstream_error" }, 502);
+      }
+      if (platformId === "audio-non-json-503") {
+        return new Response("resolver unavailable", { status: 503 });
+      }
+      if (platformId === "audio-non-json-504") {
+        return new Response("resolver timeout", { status: 504 });
+      }
+      return resolverJson({ ok: true, kind: "unsupported", mime: "audio/mpeg" });
+    });
+
+    const expected: Array<[string, number, string]> = [
+      ["audio-no-source", 404, "music_source_not_found"],
+      ["audio-503", 503, "music_resolver_unavailable"],
+      ["audio-504", 504, "music_resolver_timeout"],
+      ["audio-502", 502, "music_audio_info_failed"],
+      ["audio-non-json-503", 503, "music_resolver_unavailable"],
+      ["audio-non-json-504", 504, "music_resolver_timeout"],
+      ["audio-invalid-kind", 502, "music_audio_info_failed"],
+    ];
+    for (const [platformId, status, code] of expected) {
+      const response = await api(`/api/music/audio-info/${ids.get(platformId)}`);
+      expect(response.status).toBe(status);
+      expect((await response.json() as any).error.code).toBe(code);
+    }
+    expect(resolverFetch).toHaveBeenCalledTimes(expected.length);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM music_audio_info").get()).toEqual({ c: 0 });
+  });
+
+  it("rejects invalid or missing track ids and invalid quality before probing", async () => {
+    const invalid = await api("/api/music/audio-info/not-a-track");
+    expect(invalid.status).toBe(404);
+    expect((await invalid.json() as any).error.code).toBe("music_track_not_found");
+
+    const encodedSlash = await api("/api/music/audio-info/mu_%2Fbad");
+    expect(encodedSlash.status).toBe(404);
+    expect((await encodedSlash.json() as any).error.code).toBe("music_track_not_found");
+
+    const missingId = await expectedTrackId("musicfree", "qishui", "audio-missing");
+    const missing = await api(`/api/music/audio-info/${missingId}?quality=bad%20quality`);
+    expect(missing.status).toBe(404);
+    expect((await missing.json() as any).error.code).toBe("music_track_not_found");
+
+    const trackId = await insertTrack({
+      protocol: "musicfree",
+      platform: "qishui",
+      platformId: "audio-invalid-quality",
+      title: "音质校验",
+    });
+    const badQuality = await api(`/api/music/audio-info/${trackId}?quality=bad%20quality`);
+    expect(badQuality.status).toBe(400);
+    expect((await badQuality.json() as any).error.code).toBe("invalid_music_quality");
+
+    const tooLong = await api(
+      `/api/music/audio-info/${trackId}?quality=${"a".repeat(65)}`,
+    );
+    expect(tooLong.status).toBe(400);
+    expect((await tooLong.json() as any).error.code).toBe("invalid_music_quality");
+    expect(resolverFetch).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT COUNT(*) AS c FROM music_audio_info").get()).toEqual({ c: 0 });
+  });
+});
+
 describe("music batch tracks", () => {
   it("requires auth, preserves request order, deduplicates, and skips missing ids", async () => {
     const t1 = await insertTrack({ platform: "qishui", platformId: "batch-1", title: "晴天" });
@@ -907,6 +1467,465 @@ describe("music batch tracks", () => {
       body: {},
     });
     expect(wrongMethod.status).toBe(405);
+  });
+});
+
+describe("music recommendations", () => {
+  it("authenticates, validates limits, returns no-store and degrades without personal signals", async () => {
+    const base = 1_700_000_000_000;
+    const ids: string[] = [];
+    for (let index = 0; index < 26; index += 1) {
+      ids.push(await insertTrack({
+        platform: "qishui",
+        platformId: `recommend-limit-${index}`,
+        title: `推荐曲目 ${index}`,
+        updatedAt: base + index,
+      }));
+    }
+
+    const unauthorized = await api("/api/music/recommendations", { token: null });
+    expect(unauthorized.status).toBe(401);
+    expect((await unauthorized.json() as any).error.code).toBe("unauthorized");
+
+    const wrongMethod = await api("/api/music/recommendations", {
+      method: "POST",
+      body: {},
+    });
+    expect(wrongMethod.status).toBe(405);
+    expect((await wrongMethod.json() as any).error.code).toBe("method_not_allowed");
+
+    for (const limit of ["0", "25", "-1", "1.5", "abc", "24x"]) {
+      const invalid = await api(`/api/music/recommendations?limit=${limit}`);
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as any).error.code).toBe("invalid_music_recommendations");
+    }
+
+    const response = await api("/api/music/recommendations");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const payload = await response.json() as any;
+    expect(payload.personalized).toBe(false);
+    expect(payload.forYou).toEqual([]);
+    expect(payload.discover.map((track: any) => track.id)).toEqual(ids.slice(14).reverse());
+
+    const one = await api("/api/music/recommendations?limit=1");
+    expect(one.status).toBe(200);
+    expect((await one.json() as any).discover.map((track: any) => track.id)).toEqual([ids[25]]);
+
+    const max = await api("/api/music/recommendations?limit=24");
+    expect(max.status).toBe(200);
+    expect((await max.json() as any).discover.map((track: any) => track.id))
+      .toEqual(ids.slice(2).reverse());
+  });
+
+  it("ranks same-artist and same-platform signals, excludes seeds, and strips private fields", async () => {
+    const base = 1_700_000_100_000;
+    const seedFav = await insertTrack({
+      platform: "qishui",
+      platformId: "recommend-seed-fav",
+      title: "收藏种子",
+      artist: "周杰伦",
+      scriptId: "recommend-seed-script",
+      meta: { url: "https://upstream.example/seed-secret", internalToken: "seed-must-not-leak" },
+      updatedAt: base + 100,
+    });
+    const seedRecent = await insertTrack({
+      platform: "kw",
+      platformId: "recommend-seed-recent",
+      title: "最近种子",
+      artist: "林俊杰",
+      updatedAt: base + 90,
+    });
+    const zhouSameNew = await insertTrack({
+      platform: "qishui",
+      platformId: "recommend-zhou-same-new",
+      title: "同歌手同平台较新",
+      artist: "周杰伦",
+      scriptId: "candidate-private-script",
+      meta: { url: "https://upstream.example/candidate-secret", internalToken: "must-not-leak" },
+      updatedAt: base + 500,
+    });
+    const zhouSameOlder = await insertTrack({
+      platform: "qishui",
+      platformId: "recommend-zhou-same-old",
+      title: "同歌手同平台较旧",
+      artist: "周杰伦",
+      updatedAt: base + 480,
+    });
+    const linSame = await insertTrack({
+      platform: "kw",
+      platformId: "recommend-lin-same",
+      title: "同歌手同平台林",
+      artist: "林俊杰",
+      updatedAt: base + 450,
+    });
+    const zhouOtherPlatform = await insertTrack({
+      platform: "netease",
+      platformId: "recommend-zhou-other",
+      title: "仅同歌手周",
+      artist: "周杰伦",
+      updatedAt: base + 700,
+    });
+    const linOtherPlatform = await insertTrack({
+      platform: "netease",
+      platformId: "recommend-lin-other",
+      title: "仅同歌手林",
+      artist: "林俊杰",
+      updatedAt: base + 650,
+    });
+    const qishuiOnly = await insertTrack({
+      platform: "qishui",
+      platformId: "recommend-qishui-only",
+      title: "仅同平台汽水",
+      artist: "其他歌手",
+      updatedAt: base + 900,
+    });
+    const kwOnly = await insertTrack({
+      platform: "kw",
+      platformId: "recommend-kw-only",
+      title: "仅同平台酷我",
+      artist: "其他歌手",
+      updatedAt: base + 800,
+    });
+    const unrelatedA = await insertTrack({
+      platform: "other",
+      platformId: "recommend-unrelated-a",
+      title: "无关新曲 A",
+      artist: "无关歌手",
+      updatedAt: base + 1000,
+    });
+    const unrelatedB = await insertTrack({
+      platform: "other",
+      platformId: "recommend-unrelated-b",
+      title: "无关新曲 B",
+      artist: "无关歌手",
+      updatedAt: base + 950,
+    });
+
+    insertAccountItem({
+      kind: "musicFav",
+      itemId: seedFav,
+      payload: { id: seedFav, privatePayload: "payload-secret" },
+      stamp: accountStamp(base + 300),
+    });
+    insertAccountItem({
+      kind: "musicRecent",
+      itemId: seedRecent,
+      payload: { id: seedRecent },
+      stamp: accountStamp(base + 290),
+    });
+    // The same track can appear as both favorite and recent; it is still one seed.
+    insertAccountItem({
+      kind: "musicRecent",
+      itemId: seedFav,
+      payload: { id: seedFav },
+      stamp: accountStamp(base + 280),
+    });
+
+    const response = await api("/api/music/recommendations");
+    expect(response.status).toBe(200);
+    const payload = await response.json() as any;
+    expect(payload.personalized).toBe(true);
+    expect(payload.forYou.map((track: any) => track.id)).toEqual([
+      zhouSameNew,
+      zhouSameOlder,
+      linSame,
+      zhouOtherPlatform,
+      linOtherPlatform,
+      qishuiOnly,
+      kwOnly,
+    ]);
+    expect(payload.discover.map((track: any) => track.id)).toEqual([unrelatedA, unrelatedB]);
+    expect(payload.forYou.map((track: any) => track.id)).not.toContain(seedFav);
+    expect(payload.forYou.map((track: any) => track.id)).not.toContain(seedRecent);
+
+    const combinedIds = [...payload.forYou, ...payload.discover].map((track: any) => track.id);
+    expect(new Set(combinedIds).size).toBe(combinedIds.length);
+    const publicKeys = [
+      "album", "artist", "artwork", "durationMs", "id", "platform", "protocol",
+      "qualities", "title", "trackId",
+    ];
+    for (const track of [...payload.forYou, ...payload.discover]) {
+      expect(Object.keys(track).sort()).toEqual(publicKeys);
+    }
+    const serialized = JSON.stringify(payload);
+    for (const forbidden of [
+      "scriptId",
+      "script_id",
+      "meta_json",
+      "internalToken",
+      "must-not-leak",
+      "upstream.example",
+      "payload-secret",
+      "private-meta",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    const limited = await api("/api/music/recommendations?limit=2");
+    expect(limited.status).toBe(200);
+    const limitedPayload = await limited.json() as any;
+    expect(limitedPayload.forYou.map((track: any) => track.id))
+      .toEqual([zhouSameNew, zhouSameOlder]);
+    expect(limitedPayload.discover.map((track: any) => track.id))
+      .toEqual([unrelatedA, unrelatedB]);
+  });
+
+  it("isolates personal signals by user", async () => {
+    const base = 1_700_000_200_000;
+    const adminSeed = await insertTrack({
+      platform: "kw",
+      platformId: "recommend-admin-seed",
+      title: "管理员种子",
+      artist: "仅管理员歌手",
+      updatedAt: base + 200,
+    });
+    const adminCandidate = await insertTrack({
+      platform: "qishui",
+      platformId: "recommend-admin-candidate",
+      title: "管理员候选",
+      artist: "仅管理员歌手",
+      updatedAt: base + 300,
+    });
+
+    const memberBeforeResponse = await api("/api/music/recommendations");
+    const memberBefore = await memberBeforeResponse.json() as any;
+    expect(memberBefore.personalized).toBe(false);
+    expect(memberBefore.forYou).toEqual([]);
+
+    insertAccountItem({
+      userId: "admin",
+      kind: "musicFav",
+      itemId: adminSeed,
+      payload: { id: adminSeed },
+      stamp: accountStamp(base + 400),
+    });
+
+    const memberAfter = await (await api("/api/music/recommendations")).json() as any;
+    expect(memberAfter).toEqual(memberBefore);
+
+    const adminResponse = await api("/api/music/recommendations", { token: ADMIN_TOKEN });
+    expect(adminResponse.status).toBe(200);
+    const adminPayload = await adminResponse.json() as any;
+    expect(adminPayload.personalized).toBe(true);
+    expect(adminPayload.forYou.map((track: any) => track.id)).toEqual([adminCandidate]);
+    expect(adminPayload.forYou.map((track: any) => track.id)).not.toContain(adminSeed);
+  });
+
+  it("skips corrupt payloads and invalid ids while honoring item_id fallback", async () => {
+    const base = 1_700_000_300_000;
+    const validSeed = await insertTrack({
+      platform: "alpha",
+      platformId: "recommend-valid-seed",
+      title: "有效种子",
+      artist: "种子甲",
+      updatedAt: base + 100,
+    });
+    const validCandidate = await insertTrack({
+      platform: "beta",
+      platformId: "recommend-valid-candidate",
+      title: "有效候选",
+      artist: "种子甲",
+      updatedAt: base + 500,
+    });
+    const corruptSeed = await insertTrack({
+      platform: "corrupt-a",
+      platformId: "recommend-corrupt-seed",
+      title: "损坏种子",
+      artist: "损坏歌手",
+      updatedAt: base + 90,
+    });
+    const corruptCandidate = await insertTrack({
+      platform: "corrupt-b",
+      platformId: "recommend-corrupt-candidate",
+      title: "损坏候选",
+      artist: "损坏歌手",
+      updatedAt: base + 400,
+    });
+    const arraySeed = await insertTrack({
+      platform: "array-a",
+      platformId: "recommend-array-seed",
+      title: "数组种子",
+      artist: "数组歌手",
+      updatedAt: base + 80,
+    });
+    const arrayCandidate = await insertTrack({
+      platform: "array-b",
+      platformId: "recommend-array-candidate",
+      title: "数组候选",
+      artist: "数组歌手",
+      updatedAt: base + 390,
+    });
+    const fallbackSeed = await insertTrack({
+      platform: "fallback-a",
+      platformId: "recommend-fallback-seed",
+      title: "回退种子",
+      artist: "回退歌手",
+      updatedAt: base + 70,
+    });
+    const fallbackCandidate = await insertTrack({
+      platform: "fallback-b",
+      platformId: "recommend-fallback-candidate",
+      title: "回退候选",
+      artist: "回退歌手",
+      updatedAt: base + 300,
+    });
+    const payloadIdSeed = await insertTrack({
+      platform: "payload-a",
+      platformId: "recommend-payload-seed",
+      title: "载荷种子",
+      artist: "载荷歌手",
+      updatedAt: base + 60,
+    });
+    const payloadIdCandidate = await insertTrack({
+      platform: "payload-b",
+      platformId: "recommend-payload-candidate",
+      title: "载荷候选",
+      artist: "载荷歌手",
+      updatedAt: base + 200,
+    });
+    const deletedSeed = await insertTrack({
+      platform: "deleted-a",
+      platformId: "recommend-deleted-seed",
+      title: "删除种子",
+      artist: "删除歌手",
+      updatedAt: base + 50,
+    });
+    const deletedCandidate = await insertTrack({
+      platform: "deleted-b",
+      platformId: "recommend-deleted-candidate",
+      title: "删除候选",
+      artist: "删除歌手",
+      updatedAt: base + 250,
+    });
+
+    insertAccountItem({
+      itemId: validSeed,
+      payload: { id: validSeed },
+      stamp: accountStamp(base + 20),
+    });
+    insertAccountItem({
+      itemId: corruptSeed,
+      payload: "{broken-json",
+      stamp: accountStamp(base + 19),
+    });
+    insertAccountItem({
+      kind: "musicRecent",
+      itemId: arraySeed,
+      payload: "[]",
+      stamp: accountStamp(base + 18),
+    });
+    insertAccountItem({
+      itemId: "not-a-track-id",
+      payload: { id: "also-not-a-track-id" },
+      stamp: accountStamp(base + 17),
+    });
+    insertAccountItem({
+      itemId: fallbackSeed,
+      payload: { id: "not-a-track-id" },
+      stamp: accountStamp(base + 16),
+    });
+    insertAccountItem({
+      itemId: "invalid-item-id",
+      payload: { id: payloadIdSeed },
+      stamp: accountStamp(base + 15),
+    });
+    insertAccountItem({
+      kind: "musicRecent",
+      itemId: deletedSeed,
+      payload: null,
+      stamp: accountStamp(base + 14),
+    });
+
+    const response = await api("/api/music/recommendations");
+    expect(response.status).toBe(200);
+    const payload = await response.json() as any;
+    expect(payload.personalized).toBe(true);
+    expect(payload.forYou.map((track: any) => track.id)).toEqual([
+      validCandidate,
+      fallbackCandidate,
+      payloadIdCandidate,
+    ]);
+    for (const id of [corruptCandidate, arrayCandidate, deletedCandidate]) {
+      expect(payload.forYou.map((track: any) => track.id)).not.toContain(id);
+    }
+    for (const seed of [validSeed, fallbackSeed, payloadIdSeed]) {
+      expect(payload.discover.map((track: any) => track.id)).not.toContain(seed);
+    }
+  });
+
+  it("reads at most the newest 200 account rows when collecting seeds", async () => {
+    const base = 1_700_000_400_000;
+    const oldSeed = await insertTrack({
+      platform: "cap-seed",
+      platformId: "recommend-old-seed",
+      title: "窗口外种子",
+      artist: "窗口外歌手",
+      updatedAt: base + 10,
+    });
+    const oldCandidate = await insertTrack({
+      platform: "cap-candidate",
+      platformId: "recommend-old-candidate",
+      title: "窗口外候选",
+      artist: "窗口外歌手",
+      updatedAt: base + 20,
+    });
+    insertAccountItem({
+      itemId: oldSeed,
+      payload: { id: oldSeed },
+      stamp: accountStamp(base - 1000),
+    });
+    for (let index = 0; index < 200; index += 1) {
+      insertAccountItem({
+        itemId: `cap-broken-${index}`,
+        payload: "{broken-json",
+        stamp: accountStamp(base + index),
+      });
+    }
+
+    const response = await api("/api/music/recommendations");
+    expect(response.status).toBe(200);
+    const payload = await response.json() as any;
+    expect(payload.personalized).toBe(false);
+    expect(payload.forYou).toEqual([]);
+    expect(payload.discover.map((track: any) => track.id)).toContain(oldCandidate);
+  });
+
+  it("caps valid seeds at 60 and keeps the newest seed order", async () => {
+    const base = 1_700_000_500_000;
+    const seeds: string[] = [];
+    const candidates: string[] = [];
+    for (let index = 0; index < 61; index += 1) {
+      seeds.push(await insertTrack({
+        platform: `cap-seed-platform-${index}`,
+        platformId: `cap-seed-${index}`,
+        title: `种子 ${index}`,
+        artist: `种子歌手 ${index}`,
+        updatedAt: base + 1000 + index,
+      }));
+      candidates.push(await insertTrack({
+        platform: `cap-candidate-platform-${index}`,
+        platformId: `cap-candidate-${index}`,
+        title: `候选 ${index}`,
+        artist: `种子歌手 ${index}`,
+        updatedAt: base + 2000 + index,
+      }));
+    }
+    for (let index = 0; index < 61; index += 1) {
+      insertAccountItem({
+        itemId: seeds[index],
+        payload: { id: seeds[index] },
+        stamp: accountStamp(base + 100_000 - index),
+      });
+    }
+
+    const response = await api("/api/music/recommendations?limit=24");
+    expect(response.status).toBe(200);
+    const payload = await response.json() as any;
+    expect(payload.personalized).toBe(true);
+    const forYouIds = payload.forYou.map((track: any) => track.id);
+    expect(forYouIds).toContain(candidates[59]);
+    expect(forYouIds).not.toContain(candidates[60]);
   });
 });
 
@@ -2110,5 +3129,268 @@ describe("migrations/0016_music_entities.sql", () => {
     expect(names).toContain("idx_music_entities_type_updated");
     expect(names).toContain("idx_music_entities_platform");
     expect(names).toContain("idx_music_entities_updated");
+  });
+});
+
+describe("migrations/0017_music_audio_info.sql", () => {
+  it("is idempotent, enforces audio-info constraints and cascades on track deletion", async () => {
+    expect(() => db.exec(readFileSync("migrations/0017_music_audio_info.sql", "utf8")))
+      .not.toThrow();
+
+    const columns = db.prepare("PRAGMA table_info(music_audio_info)").all() as Array<{ name: string }>;
+    const names = columns.map((column) => column.name);
+    for (const name of [
+      "track_id",
+      "quality",
+      "kind",
+      "mime",
+      "codec",
+      "bitrate_kbps",
+      "sample_rate_hz",
+      "bit_depth",
+      "channels",
+      "file_size_bytes",
+      "duration_ms",
+      "probe_source",
+      "probed_at",
+      "expires_at",
+    ]) {
+      expect(names).toContain(name);
+    }
+    for (const name of ["url", "headers", "script_id", "music_info"]) {
+      expect(names).not.toContain(name);
+    }
+
+    const indexes = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'music_audio_info'",
+    ).all() as Array<{ name: string }>;
+    expect(indexes.map((row) => row.name)).toContain("idx_music_audio_info_expires_at");
+
+    const trackId = await insertTrack({
+      protocol: "musicfree",
+      platform: "qishui",
+      platformId: "migration-audio-1",
+      title: "迁移测试",
+    });
+    const now = Date.now();
+    db.prepare(
+      "INSERT INTO music_audio_info (track_id, quality) VALUES (?, ?)",
+    ).run(trackId, "defaults");
+    const defaults = db.prepare(
+      "SELECT * FROM music_audio_info WHERE track_id = ? AND quality = 'defaults'",
+    ).get(trackId) as Record<string, any>;
+    expect(defaults).toMatchObject({
+      track_id: trackId,
+      quality: "defaults",
+      kind: "progressive",
+      mime: "application/octet-stream",
+      codec: "",
+      bitrate_kbps: null,
+      sample_rate_hz: null,
+      bit_depth: null,
+      channels: null,
+      file_size_bytes: null,
+      duration_ms: null,
+      probe_source: "",
+      probed_at: 0,
+      expires_at: 0,
+    });
+
+    const insert = db.prepare(
+      `INSERT INTO music_audio_info
+         (track_id, quality, kind, mime, codec, bitrate_kbps, sample_rate_hz, bit_depth,
+          channels, file_size_bytes, duration_ms, probe_source, probed_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const validValues = [
+      trackId,
+      "auto",
+      "progressive",
+      "audio/mpeg",
+      "mp3",
+      320,
+      44100,
+      16,
+      2,
+      123456,
+      269000,
+      "mp3",
+      now,
+      now + MUSIC_AUDIO_INFO_CACHE_TTL_MS,
+    ];
+    insert.run(...(validValues as never[]));
+    expect(() => insert.run(...(validValues as never[]))).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "",
+        "progressive",
+        "audio/mpeg",
+        "mp3",
+        320,
+        44100,
+        16,
+        2,
+        123456,
+        269000,
+        "mp3",
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-kind",
+        "stream",
+        "audio/mpeg",
+        "mp3",
+        320,
+        44100,
+        16,
+        2,
+        123456,
+        269000,
+        "mp3",
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-bitrate",
+        "progressive",
+        "audio/mpeg",
+        "mp3",
+        0,
+        44100,
+        16,
+        2,
+        123456,
+        269000,
+        "mp3",
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-file-size",
+        "progressive",
+        "audio/mpeg",
+        "mp3",
+        320,
+        44100,
+        16,
+        2,
+        -1,
+        269000,
+        "mp3",
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-duration",
+        "progressive",
+        "audio/mpeg",
+        "mp3",
+        320,
+        44100,
+        16,
+        2,
+        123456,
+        0,
+        "mp3",
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-expiry",
+        "progressive",
+        "audio/mpeg",
+        "mp3",
+        320,
+        44100,
+        16,
+        2,
+        123456,
+        269000,
+        "mp3",
+        now,
+        -1,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-mime",
+        "progressive",
+        "x".repeat(101),
+        "mp3",
+        320,
+        44100,
+        16,
+        2,
+        123456,
+        269000,
+        "mp3",
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-codec",
+        "progressive",
+        "audio/mpeg",
+        "x".repeat(129),
+        320,
+        44100,
+        16,
+        2,
+        123456,
+        269000,
+        "mp3",
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => insert.run(
+      ...([
+        trackId,
+        "bad-source",
+        "progressive",
+        "audio/mpeg",
+        "mp3",
+        320,
+        44100,
+        16,
+        2,
+        123456,
+        269000,
+        "x".repeat(65),
+        now,
+        now + 1000,
+      ] as never[]),
+    )).toThrow();
+    expect(() => db.prepare(
+      `INSERT INTO music_audio_info
+         (track_id, quality, kind, mime, codec, probed_at, expires_at)
+       VALUES (?, 'nul-mime', 'progressive', 'audio/' || char(0) || 'mpeg', '', ?, ?)`,
+    ).run(trackId, now, now + 1)).toThrow();
+
+    db.prepare("DELETE FROM music_tracks WHERE id = ?").run(trackId);
+    expect(db.prepare(
+      "SELECT COUNT(*) AS c FROM music_audio_info WHERE track_id = ?",
+    ).get(trackId)).toEqual({ c: 0 });
   });
 });

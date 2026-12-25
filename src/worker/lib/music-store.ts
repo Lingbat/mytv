@@ -16,6 +16,7 @@ import { sanitizeUpstreamHeaders } from "./upstream";
 export const MUSIC_PLAYBACK_VERSION_PREFIX = "music:";
 export const MUSIC_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 export const MUSIC_LYRIC_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const MUSIC_AUDIO_INFO_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_MUSIC_PLAYLIST_ITEMS = 200;
 
 const RESOLVER_TIMEOUT_MS = 30_000;
@@ -23,6 +24,9 @@ const MAX_RESOLVER_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_RESOLVER_BODY_CHARS = MAX_RESOLVER_BODY_BYTES;
 const MAX_LYRIC_TEXT_BYTES = 256 * 1024;
 const MUSIC_TRACK_BATCH_QUERY_SIZE = 80;
+const MUSIC_RECOMMENDATION_ACCOUNT_LIMIT = 200;
+const MUSIC_RECOMMENDATION_SEED_LIMIT = 60;
+const MUSIC_RECOMMENDATION_CANDIDATE_LIMIT = 300;
 const MAX_PLATFORM_LENGTH = 64;
 const MAX_PLATFORM_ID_LENGTH = 512;
 const MAX_TRACK_TEXT_LENGTH = 512;
@@ -41,6 +45,18 @@ const MAX_ENTITY_PLATFORM_ID_LENGTH = 256;
 const MAX_ENTITY_DESCRIPTION_LENGTH = 2000;
 const MAX_ENTITY_TRACK_COUNT = 1_000_000_000;
 const QUALITY_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_AUDIO_MIME_LENGTH = 100;
+const MAX_AUDIO_CODEC_LENGTH = 128;
+const MAX_AUDIO_PROBE_SOURCE_LENGTH = 64;
+const MAX_AUDIO_BITRATE_KBPS = 2_000_000;
+const MAX_AUDIO_SAMPLE_RATE_HZ = 1_000_000;
+const MAX_AUDIO_BIT_DEPTH = 64;
+const MAX_AUDIO_CHANNELS = 64;
+const MAX_AUDIO_FILE_SIZE_BYTES = 1_000_000_000_000_000;
+const MAX_AUDIO_DURATION_MS = 2_592_000_000;
+const AUDIO_MIME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$/;
+const AUDIO_CODEC_PATTERN = /^[A-Za-z0-9._-]+$/;
+const AUDIO_PROBE_SOURCE_PATTERN = /^[A-Za-z0-9._+-]+$/;
 const LX_ONLY_PLATFORM_CODES = new Set(["qs"]);
 const PLATFORM_ALIASES: Readonly<Record<MusicProtocol, Readonly<Record<string, string>>>> = {
   lx: { qishui: "qs" },
@@ -62,6 +78,12 @@ export interface MusicTrackDTO {
   artwork: string;
   durationMs: number;
   qualities: string[];
+}
+
+export interface MusicRecommendationsDTO {
+  forYou: MusicTrackDTO[];
+  discover: MusicTrackDTO[];
+  personalized: boolean;
 }
 
 export interface MusicPlaylistSummary {
@@ -141,6 +163,24 @@ export interface MusicLyricResult {
   available: boolean;
 }
 
+export interface MusicAudioInfoDTO {
+  trackId: string;
+  quality: string;
+  kind: "progressive" | "hls";
+  mime: string;
+  codec: string;
+  bitrateKbps: number | null;
+  sampleRateHz: number | null;
+  bitDepth: number | null;
+  channels: number | null;
+  fileSizeBytes: number | null;
+  durationMs: number | null;
+  probeSource: string;
+  probedAt: number;
+  expiresAt: number;
+  cached: boolean;
+}
+
 export interface ResolvedMusicPlayback {
   versionId: string;
   channelIndex: 0;
@@ -193,6 +233,23 @@ interface MusicEntityRow {
   meta_json: string;
   created_at: number;
   updated_at: number;
+}
+
+interface MusicAudioInfoRow {
+  track_id: string;
+  quality: string;
+  kind: string;
+  mime: string;
+  codec: string;
+  bitrate_kbps: number | null;
+  sample_rate_hz: number | null;
+  bit_depth: number | null;
+  channels: number | null;
+  file_size_bytes: number | null;
+  duration_ms: number | null;
+  probe_source: string;
+  probed_at: number;
+  expires_at: number;
 }
 
 type UpsertMusicTrackRow = MusicTrackRow;
@@ -248,6 +305,10 @@ function lyricFailed(): HttpError {
 
 function lyricInvalidResponse(message = "音乐歌词响应格式无效"): HttpError {
   return new HttpError(502, "music_lyric_invalid_response", message);
+}
+
+function audioInfoFailed(): HttpError {
+  return new HttpError(502, "music_audio_info_failed", "音乐音频信息获取失败，请稍后重试");
 }
 
 function invalidPlaylist(message = "歌单内容无效"): HttpError {
@@ -518,7 +579,7 @@ async function readBoundedResolverText(response: Response): Promise<string> {
 
 async function postResolver(
   env: Env,
-  path: "/search" | "/resolve" | "/lyric" | "/entity",
+  path: "/search" | "/resolve" | "/lyric" | "/entity" | "/audio-info",
   payload: Record<string, unknown>,
   userId?: string,
 ): Promise<ResolverReply> {
@@ -572,7 +633,7 @@ async function postResolver(
   const body = isRecord(parsed) ? parsed : null;
   if (response.status === 401 || response.status === 403) throw resolverUnavailable();
   if (!body) {
-    if (path === "/lyric" || path === "/entity") {
+    if (path === "/lyric" || path === "/entity" || path === "/audio-info") {
       if (response.status === 503) throw resolverUnavailable();
       if (response.status === 504) throw resolverTimeout();
     } else if (response.status >= 500) {
@@ -585,7 +646,7 @@ async function postResolver(
 
 function resolverFailure(
   reply: ResolverReply,
-  context: "search" | "resolve" | "lyric" | "entity" | "entity_search",
+  context: "search" | "resolve" | "lyric" | "entity" | "entity_search" | "audio_info",
 ): HttpError {
   const code = typeof reply.body?.code === "string" ? reply.body.code : "";
   if (code === "timeout") return resolverTimeout();
@@ -607,6 +668,13 @@ function resolverFailure(
   if (context === "lyric") {
     if (reply.status === 504) return resolverTimeout();
     return lyricFailed();
+  }
+  if (context === "audio_info") {
+    if (reply.status === 504) return resolverTimeout();
+    if (code === "no_source") {
+      return new HttpError(404, "music_source_not_found", "未找到可用的音乐播放源");
+    }
+    return audioInfoFailed();
   }
   if (code === "no_source") {
     return new HttpError(404, "music_source_not_found", "未找到可用的音乐播放源");
@@ -1188,6 +1256,119 @@ export async function getMusicTracksByIds(env: Env, ids: string[]): Promise<Musi
   return tracks;
 }
 
+async function getMusicRecommendationSeedIds(env: Env, userId: string): Promise<string[]> {
+  const result = await env.DB.prepare(
+    `SELECT item_id, payload
+     FROM account_items
+     WHERE user_id = ? AND kind IN ('musicFav', 'musicRecent') AND payload IS NOT NULL
+     ORDER BY stamp DESC, rev DESC
+     LIMIT ?`,
+  )
+    .bind(userId, MUSIC_RECOMMENDATION_ACCOUNT_LIMIT)
+    .all<{ item_id: unknown; payload: unknown }>();
+
+  const seeds: string[] = [];
+  const seen = new Set<string>();
+  for (const row of result.results ?? []) {
+    if (typeof row.payload !== "string") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.payload);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const id = isMusicTrackId(parsed.id)
+      ? parsed.id
+      : isMusicTrackId(row.item_id)
+        ? row.item_id
+        : null;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    seeds.push(id);
+    if (seeds.length >= MUSIC_RECOMMENDATION_SEED_LIMIT) break;
+  }
+  return seeds;
+}
+
+function compareMusicTrackIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Rule-based recommendations over the shared music library. Personal signals
+ * come only from the signed-in user's non-deleted favorites and recents; the
+ * public response contains only MusicTrackDTOs and never private metadata.
+ */
+export async function getMusicRecommendations(
+  env: Env,
+  userId: string,
+  limit = 12,
+): Promise<MusicRecommendationsDTO> {
+  const take = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+  const seedIds = await getMusicRecommendationSeedIds(env, userId);
+  const personalized = seedIds.length > 0;
+  const seedIdSet = new Set(seedIds);
+  const seedTracks = seedIds.length > 0
+    ? await getMusicTracksByIds(env, seedIds)
+    : [];
+
+  const artistSignals = new Set<string>();
+  const platformSignals = new Set<string>();
+  for (const track of seedTracks) {
+    if (track.artist.trim()) artistSignals.add(track.artist);
+    if (track.platform) platformSignals.add(track.platform);
+  }
+
+  const candidateResult = await env.DB.prepare(
+    `SELECT ${TRACK_COLUMNS}
+     FROM music_tracks
+     ORDER BY updated_at DESC, id ASC
+     LIMIT ?`,
+  )
+    .bind(MUSIC_RECOMMENDATION_CANDIDATE_LIMIT)
+    .all<MusicTrackRow>();
+  const candidates = (candidateResult.results ?? []).map((row) => ({
+    row,
+    dto: trackDtoFromRow(row),
+  }));
+
+  const forYou: MusicTrackDTO[] = take > 0
+    ? candidates
+      .filter(({ dto }) => !seedIdSet.has(dto.id))
+      .map((candidate) => {
+        const sameArtist = candidate.dto.artist.trim() !== ""
+          && artistSignals.has(candidate.dto.artist);
+        const samePlatform = platformSignals.has(candidate.dto.platform);
+        return {
+          candidate,
+          score: (sameArtist ? 5 : 0) + (samePlatform ? 1 : 0),
+        };
+      })
+      .filter(({ score }) => score > 0)
+      .sort((a, b) =>
+        b.score - a.score
+        || b.candidate.row.updated_at - a.candidate.row.updated_at
+        || compareMusicTrackIds(a.candidate.dto.id, b.candidate.dto.id))
+      .slice(0, take)
+      .map(({ candidate }) => candidate.dto)
+    : [];
+
+  const usedIds = new Set(seedIds);
+  for (const track of forYou) usedIds.add(track.id);
+
+  const discover: MusicTrackDTO[] = [];
+  if (take > 0) {
+    for (const { dto } of candidates) {
+      if (usedIds.has(dto.id)) continue;
+      discover.push(dto);
+      if (discover.length >= take) break;
+    }
+  }
+
+  return { forYou, discover, personalized };
+}
+
 export async function listMusicPlaylists(env: Env): Promise<MusicPlaylistSummary[]> {
   const result = await env.DB.prepare(
     `SELECT p.id, p.title, p.description, p.cover, p.updated_at,
@@ -1549,5 +1730,200 @@ export async function resolveMusicLyric(
     lyric,
     tlyric,
     available: lyric.trim().length > 0 || tlyric.trim().length > 0,
+  };
+}
+
+function normalizeAudioInfoQuality(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === "") return "auto";
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "invalid_music_quality", "音质参数无效");
+  }
+  const value = raw.trim();
+  if (!QUALITY_PATTERN.test(value)) {
+    throw new HttpError(400, "invalid_music_quality", "音质参数无效");
+  }
+  return value.toLowerCase();
+}
+
+function normalizeAudioMime(raw: unknown): string {
+  if (typeof raw !== "string") return "application/octet-stream";
+  const value = raw.trim().toLowerCase();
+  if (
+    !value
+    || value.length > MAX_AUDIO_MIME_LENGTH
+    || !AUDIO_MIME_PATTERN.test(value)
+  ) {
+    return "application/octet-stream";
+  }
+  return value;
+}
+
+function normalizeAudioSafeToken(
+  raw: unknown,
+  maxLength: number,
+  pattern: RegExp,
+): string {
+  if (typeof raw !== "string") return "";
+  const value = raw.trim();
+  if (!value || value.length > maxLength || !pattern.test(value)) return "";
+  return value;
+}
+
+function boundedAudioInteger(raw: unknown, min: number, max: number): number | null {
+  if (
+    typeof raw !== "number"
+    || !Number.isSafeInteger(raw)
+    || raw < min
+    || raw > max
+  ) {
+    return null;
+  }
+  return raw;
+}
+
+function audioInfoDtoFromRow(
+  row: MusicAudioInfoRow,
+  cached: boolean,
+): MusicAudioInfoDTO {
+  return {
+    trackId: row.track_id,
+    quality: row.quality,
+    kind: row.kind === "hls" ? "hls" : "progressive",
+    mime: row.mime,
+    codec: row.codec,
+    bitrateKbps: row.bitrate_kbps,
+    sampleRateHz: row.sample_rate_hz,
+    bitDepth: row.bit_depth,
+    channels: row.channels,
+    fileSizeBytes: row.kind === "hls" ? null : row.file_size_bytes,
+    durationMs: row.duration_ms,
+    probeSource: row.probe_source,
+    probedAt: row.probed_at,
+    expiresAt: row.expires_at,
+    cached,
+  };
+}
+
+/**
+ * Read or probe sanitized audio metadata for a stored track. The D1 cache is
+ * keyed by (trackId, normalized quality); resolver URLs, headers, script ids
+ * and raw musicInfo never leave the server or enter the cache row.
+ */
+export async function resolveMusicAudioInfo(
+  env: Env,
+  trackId: string,
+  qualityInput?: string | null,
+  userId?: string,
+): Promise<MusicAudioInfoDTO> {
+  if (!isMusicTrackId(trackId)) {
+    throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+  }
+  const row = await getMusicTrackRow(env, trackId);
+  if (!row) throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+  const quality = normalizeAudioInfoQuality(qualityInput);
+
+  const cachedRow = await env.DB.prepare(
+    `SELECT track_id, quality, kind, mime, codec, bitrate_kbps, sample_rate_hz,
+            bit_depth, channels, file_size_bytes, duration_ms, probe_source,
+            probed_at, expires_at
+     FROM music_audio_info
+     WHERE track_id = ? AND quality = ?
+     LIMIT 1`,
+  )
+    .bind(trackId, quality)
+    .first<MusicAudioInfoRow>();
+  if (cachedRow && Number(cachedRow.expires_at) > Date.now()) {
+    return audioInfoDtoFromRow(cachedRow, true);
+  }
+
+  const reply = await postResolver(env, "/audio-info", {
+    protocol: row.protocol,
+    platform: row.platform,
+    ...(row.script_id ? { scriptId: row.script_id } : {}),
+    quality,
+    musicInfo: buildMusicInfo(row),
+  }, userId);
+  if (!isResolverSuccess(reply) || !reply.body) {
+    throw resolverFailure(reply, "audio_info");
+  }
+
+  const body = reply.body;
+  if (body.kind !== "progressive" && body.kind !== "hls") {
+    throw audioInfoFailed();
+  }
+  const kind = body.kind;
+  const mime = normalizeAudioMime(body.mime);
+  const codec = normalizeAudioSafeToken(body.codec, MAX_AUDIO_CODEC_LENGTH, AUDIO_CODEC_PATTERN);
+  const probeSource = normalizeAudioSafeToken(
+    body.probeSource,
+    MAX_AUDIO_PROBE_SOURCE_LENGTH,
+    AUDIO_PROBE_SOURCE_PATTERN,
+  );
+  const bitrateKbps = boundedAudioInteger(body.bitrateKbps, 1, MAX_AUDIO_BITRATE_KBPS);
+  const sampleRateHz = boundedAudioInteger(body.sampleRateHz, 1, MAX_AUDIO_SAMPLE_RATE_HZ);
+  const bitDepth = boundedAudioInteger(body.bitDepth, 1, MAX_AUDIO_BIT_DEPTH);
+  const channels = boundedAudioInteger(body.channels, 1, MAX_AUDIO_CHANNELS);
+  const fileSizeBytes = kind === "hls"
+    ? null
+    : boundedAudioInteger(body.fileSizeBytes, 0, MAX_AUDIO_FILE_SIZE_BYTES);
+  const durationFromResolver = boundedAudioInteger(body.durationMs, 1, MAX_AUDIO_DURATION_MS);
+  const durationMs = durationFromResolver
+    ?? boundedAudioInteger(row.duration_ms, 1, MAX_AUDIO_DURATION_MS);
+
+  const probedAt = Date.now();
+  const expiresAt = probedAt + MUSIC_AUDIO_INFO_CACHE_TTL_MS;
+  await env.DB.prepare(
+    `INSERT INTO music_audio_info
+       (track_id, quality, kind, mime, codec, bitrate_kbps, sample_rate_hz, bit_depth,
+        channels, file_size_bytes, duration_ms, probe_source, probed_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(track_id, quality) DO UPDATE SET
+       kind = excluded.kind,
+       mime = excluded.mime,
+       codec = excluded.codec,
+       bitrate_kbps = excluded.bitrate_kbps,
+       sample_rate_hz = excluded.sample_rate_hz,
+       bit_depth = excluded.bit_depth,
+       channels = excluded.channels,
+       file_size_bytes = excluded.file_size_bytes,
+       duration_ms = excluded.duration_ms,
+       probe_source = excluded.probe_source,
+       probed_at = excluded.probed_at,
+       expires_at = excluded.expires_at`,
+  )
+    .bind(
+      trackId,
+      quality,
+      kind,
+      mime,
+      codec,
+      bitrateKbps,
+      sampleRateHz,
+      bitDepth,
+      channels,
+      fileSizeBytes,
+      durationMs,
+      probeSource,
+      probedAt,
+      expiresAt,
+    )
+    .run();
+
+  return {
+    trackId,
+    quality,
+    kind,
+    mime,
+    codec,
+    bitrateKbps,
+    sampleRateHz,
+    bitDepth,
+    channels,
+    fileSizeBytes,
+    durationMs,
+    probeSource,
+    probedAt,
+    expiresAt,
+    cached: false,
   };
 }

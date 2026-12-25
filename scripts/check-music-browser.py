@@ -6,7 +6,7 @@ checked-in demo TS segments. The script never contacts a public service and
 never writes a real upstream URL or playback token to disk.
 """
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from playwright.sync_api import sync_playwright
 
 root = Path(__file__).resolve().parents[1] / "public"
@@ -137,6 +137,75 @@ def intercept(route):
     path = url.path
     if url.hostname != "localhost":
         return route.abort()
+    if path == "/api/music/recommendations":
+        query = parse_qs(url.query)
+        limit = (query.get("limit") or [""])[0]
+        events.append({"type": "recommendations", "limit": limit})
+        return route.fulfill(json={
+            "forYou": [TRACKS[0]],
+            "discover": [TRACKS[1]],
+            "personalized": True,
+        })
+    if path.startswith("/api/music/audio-info/"):
+        track_id = unquote(path.rsplit("/", 1)[-1])
+        query = parse_qs(url.query)
+        quality = (query.get("quality") or ["auto"])[0]
+        events.append({"type": "audio-info", "trackId": track_id, "quality": quality})
+        if track_id == TRACKS[1]["id"]:
+            payload = {
+                "trackId": track_id,
+                "quality": quality,
+                "kind": "hls",
+                "mime": "application/vnd.apple.mpegurl",
+                "codec": "aac",
+                "bitrateKbps": 128,
+                "sampleRateHz": None,
+                "bitDepth": None,
+                "channels": 2,
+                "fileSizeBytes": None,
+                "durationMs": 226000,
+                "probeSource": "ffprobe+estimated",
+                "probedAt": 1,
+                "expiresAt": 2,
+                "cached": False,
+            }
+        elif track_id == TRACKS[2]["id"]:
+            payload = {
+                "trackId": track_id,
+                "quality": quality,
+                "kind": "progressive",
+                "mime": "audio/flac",
+                "codec": "flac",
+                "bitrateKbps": 1411,
+                "sampleRateHz": 96000,
+                "bitDepth": 24,
+                "channels": 2,
+                "fileSizeBytes": 31457280,
+                "durationMs": 269000,
+                "probeSource": "ffprobe",
+                "probedAt": 1,
+                "expiresAt": 2,
+                "cached": False,
+            }
+        else:
+            payload = {
+                "trackId": track_id,
+                "quality": quality,
+                "kind": "progressive",
+                "mime": "audio/mpeg",
+                "codec": "mp3",
+                "bitrateKbps": 320,
+                "sampleRateHz": 44100,
+                "bitDepth": 16,
+                "channels": 2,
+                "fileSizeBytes": 5242880,
+                "durationMs": 269000,
+                "probeSource": "ffprobe",
+                "probedAt": 1,
+                "expiresAt": 2,
+                "cached": False,
+            }
+        return route.fulfill(json=payload)
     if path == "/api/music/search":
         query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
         page_number = int(query.get("page", "1") or "1")
@@ -308,6 +377,37 @@ def check_browser(engine):
     no_sensitive_storage(page)
     print("PASS /music route, home first screen, navigation position and playlist load")
 
+    page.locator('[data-music-home-section="for-you"]').wait_for(state="visible")
+    page.locator('[data-music-home-section="discover"]').wait_for(state="visible")
+    recommendation_event = [e for e in events if e["type"] == "recommendations"][-1]
+    assert recommendation_event["limit"] == "6", recommendation_event
+    assert "起风了" in page.locator('[data-music-home-section="for-you"]').inner_text()
+    assert "夜曲" in page.locator('[data-music-home-section="discover"]').inner_text()
+    home_info_trigger = page.locator(
+        '[data-music-home-section="for-you"] [data-music-action="audio-info"]'
+    ).first
+    home_info_trigger.click()
+    info_panel = page.locator('[data-music-audio-info-panel]')
+    info_panel.wait_for(state="visible")
+    page.locator('[data-music-audio-info-field="format"]').wait_for(state="visible")
+    assert info_panel.get_attribute("role") == "dialog"
+    assert info_panel.get_attribute("aria-modal") == "true"
+    assert "MP3" in page.locator('[data-music-audio-info-field="format"]').inner_text()
+    assert "320 kbps" in page.locator('[data-music-audio-info-field="bitrate"]').inner_text()
+    assert "44100 Hz" in page.locator('[data-music-audio-info-field="sample-rate"]').inner_text()
+    assert "16 bit" in page.locator('[data-music-audio-info-field="bit-depth"]').inner_text()
+    assert "2 声道" in page.locator('[data-music-audio-info-field="channels"]').inner_text()
+    assert "5.00 MB" in page.locator('[data-music-audio-info-field="file-size"]').inner_text()
+    home_info_event = [e for e in events if e["type"] == "audio-info"][-1]
+    assert home_info_event["trackId"] == TRACKS[0]["id"], home_info_event
+    assert home_info_event["quality"] == "auto", home_info_event
+    page.locator('[data-music-action="close-audio-info"]').click()
+    page.locator('[data-music-audio-info-dialog]').wait_for(state="hidden")
+    assert page.evaluate(
+        "document.activeElement === document.querySelector('[data-music-home-section=\"for-you\"] [data-music-action=\"audio-info\"]')"
+    )
+    print("PASS home recommendations render and MP3 audio info dialog")
+
     page.locator('[data-music-tab="search"]').click()
     assert page.locator('[data-music-tab="search"]').get_attribute("aria-selected") == "true"
     assert page.locator('[data-music-tab="search"]').get_attribute("aria-current") == "page"
@@ -333,6 +433,21 @@ def check_browser(engine):
     paged = [e for e in events if e["type"] == "search"][-1]
     assert paged["page"] == 2, paged
     assert page.locator('[data-music-action="load-more-search"]').count() == 0
+    page.locator(
+        '[data-music-audio-info="' + TRACKS[2]["id"] + '"]'
+    ).click()
+    info_panel.wait_for(state="visible")
+    page.locator('[data-music-audio-info-field="format"]').wait_for(state="visible")
+    assert "FLAC" in page.locator('[data-music-audio-info-field="format"]').inner_text()
+    assert "96000 Hz" in page.locator('[data-music-audio-info-field="sample-rate"]').inner_text()
+    assert "24 bit" in page.locator('[data-music-audio-info-field="bit-depth"]').inner_text()
+    assert "30.0 MB" in page.locator('[data-music-audio-info-field="file-size"]').inner_text()
+    flac_event = [e for e in events if e["type"] == "audio-info"][-1]
+    assert flac_event["trackId"] == TRACKS[2]["id"] and flac_event["quality"] == "auto", flac_event
+    page.locator('[data-music-action="close-audio-info"]').click()
+    page.locator('[data-music-audio-info-dialog]').wait_for(state="hidden")
+    print("PASS FLAC audio info fields and quality query")
+
     page.locator(".music-platform-select").select_option("tx")
     page.wait_for_function("document.querySelectorAll('.music-track').length === 2")
     platform_search = [e for e in events if e["type"] == "search"][-1]
@@ -359,6 +474,28 @@ def check_browser(engine):
     assert page.wait_for_function("navigator.mediaSession.metadata && navigator.mediaSession.metadata.title === '起风了'")
     no_sensitive_storage(page)
     print("PASS track click writes music AudioItem queue, /api/play audioType=music and highlights playback")
+
+    stream_select = page.locator('[data-audio-action="stream"]')
+    assert stream_select.is_visible()
+    stream_select.select_option("320k")
+    for _ in range(30):
+        plays = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"]
+        if plays and plays[-1].get("streamId") == "320k":
+            break
+        page.wait_for_timeout(100)
+    switched_play = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
+    assert switched_play["streamId"] == "320k", switched_play
+    page.locator('[data-music-id="' + TRACKS[0]["id"] + '"] [data-music-action="audio-info"]').click()
+    info_panel.wait_for(state="visible")
+    page.locator('[data-music-audio-info-field="format"]').wait_for(state="visible")
+    quality_event = [e for e in events if e["type"] == "audio-info"][-1]
+    assert quality_event["trackId"] == TRACKS[0]["id"], quality_event
+    assert quality_event["quality"] == "320k", quality_event
+    assert "当前音质：320k" in info_panel.inner_text()
+    assert "320 kbps" in page.locator('[data-music-audio-info-field="bitrate"]').inner_text()
+    page.locator('[data-music-action="close-audio-info"]').click()
+    page.locator('[data-music-audio-info-dialog]').wait_for(state="hidden")
+    print("PASS audio info uses current AudioSession quality query")
 
     lyrics_entry = page.locator('[data-music-action="lyrics"]')
     assert lyrics_entry.is_visible()
@@ -394,6 +531,21 @@ def check_browser(engine):
     second_play = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
     assert second_play["itemId"] == "mu_22222222222222222222222222222222", second_play
     print("PASS pause/resume toggle and switching tracks moves highlight")
+
+    page.locator('[data-music-id="' + TRACKS[1]["id"] + '"] [data-music-action="audio-info"]').click()
+    info_panel.wait_for(state="visible")
+    page.locator('[data-music-audio-info-field="file-size"]').wait_for(state="visible")
+    hls_file_size = page.locator('[data-music-audio-info-field="file-size"]').inner_text()
+    assert "HLS 不提供文件大小" in hls_file_size, hls_file_size
+    assert "0 B" not in hls_file_size, hls_file_size
+    assert "HLS" in page.locator('[data-music-audio-info-field="format"]').inner_text()
+    assert "128 kbps（估算）" in page.locator('[data-music-audio-info-field="bitrate"]').inner_text()
+    hls_event = [e for e in events if e["type"] == "audio-info"][-1]
+    assert hls_event["trackId"] == TRACKS[1]["id"], hls_event
+    assert hls_event["quality"] == "auto", hls_event
+    page.locator('[data-music-action="close-audio-info"]').click()
+    page.locator('[data-music-audio-info-dialog]').wait_for(state="hidden")
+    print("PASS HLS audio info does not fabricate file size")
 
     favorite = page.locator('[data-music-favorite="mu_22222222222222222222222222222222"]')
     favorite.click()
@@ -639,6 +791,16 @@ def check_browser(engine):
     assert mobile_picker.bounding_box()["width"] <= 390
     page.locator('[data-music-collection-dialog-close]').click()
     page.locator('[data-music-collection-dialog]').wait_for(state="hidden")
+    page.locator('[data-music-id="' + TRACKS[0]["id"] + '"] [data-music-action="audio-info"]').click()
+    mobile_info = page.locator('[data-music-audio-info-panel]')
+    mobile_info.wait_for(state="visible")
+    page.locator('[data-music-audio-info-field="format"]').wait_for(state="visible")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert mobile_info.bounding_box()["width"] <= 390
+    assert "MP3" in page.locator('[data-music-audio-info-field="format"]').inner_text()
+    page.locator('[data-music-action="close-audio-info"]').click()
+    page.locator('[data-music-audio-info-dialog]').wait_for(state="hidden")
+    print("PASS mobile audio info dialog stays within 390px")
     page.locator('[data-music-track="mu_11111111111111111111111111111111"]').click()
     page.locator('[data-audio-dock="true"]').wait_for(state="visible")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
@@ -658,6 +820,26 @@ def check_browser(engine):
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'paused'")
     no_sensitive_storage(page)
     print("PASS mobile layout, search, playback and music dock without overflow")
+
+    page.locator('[data-music-tab="home"]').click()
+    page.locator('[data-music-home-section="discover"]').wait_for(state="visible")
+    plays_before_recommendation = sum(
+        1 for e in events if e["type"] == "play" and e.get("audioType") == "music"
+    )
+    page.locator(
+        '[data-music-home-section="discover"] [data-music-track="' + TRACKS[1]["id"] + '"]'
+    ).click()
+    for _ in range(30):
+        plays = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"]
+        if len(plays) > plays_before_recommendation and plays[-1].get("itemId") == TRACKS[1]["id"]:
+            break
+        page.wait_for_timeout(100)
+    recommendation_play = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
+    assert recommendation_play["itemId"] == TRACKS[1]["id"], recommendation_play
+    page.wait_for_function(
+        "document.querySelector('[data-music-home-section=\"discover\"] [data-music-id=\"" + TRACKS[1]["id"] + "\"]')?.getAttribute('aria-current') === 'true'"
+    )
+    print("PASS home recommendation track playback")
 
     assert not errors, errors
     browser.close()

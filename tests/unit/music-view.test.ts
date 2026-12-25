@@ -304,7 +304,7 @@ function createSession(initial: any = null) {
   let currentTime = 0;
   const listeners = new Set<(state: any) => void>();
   const unsubscribe = vi.fn();
-  const snapshot = () => ({ status, current, queue, index, currentTime });
+  const snapshot = () => ({ status, current, queue, index, currentTime, streamId: "" });
   const emit = () => {
     for (const listener of [...listeners]) listener(snapshot());
   };
@@ -399,6 +399,37 @@ function makeApi(overrides: any = {}) {
         return overrides.searchByType[type];
       }
       return overrides.search ?? { items: TRACKS, hasMore: false, total: 2 };
+    }
+    if (pathname === "/api/music/recommendations") {
+      if (overrides.recommendationsError) throw overrides.recommendationsError;
+      if (typeof overrides.recommendations === "function") return overrides.recommendations(params, init);
+      return overrides.recommendations ?? { forYou: [], discover: [], personalized: false };
+    }
+    if (pathname.startsWith("/api/music/audio-info/")) {
+      const trackId = decodeURIComponent(pathname.slice("/api/music/audio-info/".length));
+      const quality = params.get("quality") || "auto";
+      const error = typeof overrides.audioInfoError === "function"
+        ? overrides.audioInfoError(trackId, quality, params)
+        : overrides.audioInfoError;
+      if (error) throw error;
+      if (typeof overrides.audioInfo === "function") return overrides.audioInfo(trackId, quality, init);
+      return overrides.audioInfo ?? {
+        trackId,
+        quality,
+        kind: "progressive",
+        mime: "audio/mpeg",
+        codec: "mp3",
+        bitrateKbps: 320,
+        sampleRateHz: 44100,
+        bitDepth: 16,
+        channels: 2,
+        fileSizeBytes: 5242880,
+        durationMs: 269000,
+        probeSource: "ffprobe",
+        probedAt: 1,
+        expiresAt: 2,
+        cached: false,
+      };
     }
     if (pathname.startsWith("/api/music/entity/")) {
       const id = decodeURIComponent(pathname.slice("/api/music/entity/".length));
@@ -558,6 +589,26 @@ function favoriteButton(root: FakeNode, id: string) {
   return byAttr(root, "data-music-favorite", id)[0];
 }
 
+function audioInfoButton(root: FakeNode, id: string) {
+  return byAttr(root, "data-music-audio-info", id)[0] as FakeNode;
+}
+
+function audioInfoDialog(root: FakeNode) {
+  return byAttr(root, "data-music-audio-info-dialog")[0] as FakeNode;
+}
+
+function audioInfoPanel(root: FakeNode) {
+  return byAttr(root, "data-music-audio-info-panel")[0] as FakeNode;
+}
+
+function audioInfoField(root: FakeNode, key: string) {
+  return byAttr(root, "data-music-audio-info-field", key)[0] as FakeNode;
+}
+
+function homeSection(root: FakeNode, kind: string) {
+  return byAttr(root, "data-music-home-section", kind)[0] as FakeNode;
+}
+
 async function submitSearch(root: FakeNode, value: string) {
   const input = searchInput(root);
   input.value = value;
@@ -670,6 +721,8 @@ describe("music page wiring", () => {
     }
     expect(musicSource).toContain("/api/music/search");
     expect(musicSource).toContain("/api/music/playlists");
+    expect(musicSource).toContain("/api/music/recommendations?limit=");
+    expect(musicSource).toContain("/api/music/audio-info/");
     expect(musicSource).toContain("session.setQueue");
     expect(musicSource).toContain("toggleFavorite");
     expect(musicSource).toContain("recordRecent");
@@ -710,6 +763,9 @@ describe("music page wiring", () => {
     expect(musicCss).toContain("env(safe-area-inset-bottom");
     expect(musicCss).toContain(".music-workspace");
     expect(musicCss).toContain("grid-template-columns: minmax(148px, 184px) minmax(0, 1fr)");
+    expect(musicCss).toContain(".music-recommendations-error");
+    expect(musicCss).toContain(".music-audio-info-dialog-backdrop");
+    expect(musicCss).toContain(".music-audio-info-grid");
     expect(musicCss).toContain("overflow-x: auto");
     expect(musicCss).not.toMatch(/(^|\n)\s*body\s*\{/);
   });
@@ -2361,6 +2417,490 @@ describe("music collections view", () => {
     await settle();
     expect(root.textContent).toContain("个人收藏夹不可用");
     expect(root.textContent).toContain("登录并开启同步");
+    view.destroy();
+  });
+});
+
+/* ================================ 推荐与音频信息 ================================ */
+
+describe("music recommendations", () => {
+  it("首页按需请求推荐并渲染 forYou/discover，可播放且 refresh 强制刷新", async () => {
+    let recommendationCalls = 0;
+    const api = makeApi({
+      recommendations: () => {
+        recommendationCalls += 1;
+        if (recommendationCalls === 1) {
+          return {
+            forYou: [TRACKS[0]],
+            discover: [TRACKS[1]],
+            personalized: true,
+          };
+        }
+        return {
+          forYou: [],
+          discover: [{ ...TRACKS[1], id: "mu_track_refresh", title: "刷新推荐" }],
+          personalized: false,
+        };
+      },
+    });
+    const session = createSession();
+    const { root, view } = mountWith({ api, session });
+    await settle(20);
+
+    const recommendationCallsLogged = requestCalls(api, "/api/music/recommendations");
+    expect(recommendationCallsLogged).toHaveLength(1);
+    expect(recommendationCallsLogged[0].params.get("limit")).toBe("6");
+    expect(homeSection(root, "for-you").textContent).toContain("起风了");
+    expect(homeSection(root, "discover").textContent).toContain("夜曲");
+    expect(byAttr(homeSection(root, "for-you"), "data-music-track", TRACKS[0].id)).toHaveLength(1);
+
+    fire(byAttr(homeSection(root, "for-you"), "data-music-track", TRACKS[0].id)[0], "click");
+    await settle(20);
+    expect(session.setQueue).toHaveBeenCalledTimes(1);
+    expect(session.setQueue.mock.calls[0][0][0].id).toBe(TRACKS[0].id);
+    expect(session.setQueue.mock.calls[0][1]).toBe(0);
+    expect(session.setQueue.mock.calls[0][2]).toEqual({ autoplay: true });
+
+    await openTab(root, "search");
+    await openTab(root, "home");
+    expect(requestCalls(api, "/api/music/recommendations")).toHaveLength(1);
+
+    await view.refresh();
+    await settle(20);
+    expect(requestCalls(api, "/api/music/recommendations")).toHaveLength(2);
+    expect(byAttr(root, "data-music-home-section", "for-you")).toHaveLength(0);
+    expect(homeSection(root, "discover").textContent).toContain("刷新推荐");
+    view.destroy();
+  });
+
+  it("非个人化或空推荐不渲染空区块，推荐失败可重试且不阻塞现有首页", async () => {
+    const personalizedOff = mountWith({
+      api: makeApi({
+        recommendations: { forYou: [TRACKS[0]], discover: [], personalized: false },
+      }),
+    });
+    await settle(20);
+    expect(byAttr(personalizedOff.root, "data-music-home-section", "for-you")).toHaveLength(0);
+    expect(byAttr(personalizedOff.root, "data-music-home-section", "discover")).toHaveLength(0);
+    expect(byAttr(personalizedOff.root, "data-music-home-welcome")).toHaveLength(1);
+    personalizedOff.view.destroy();
+
+    const empty = mountWith({
+      api: makeApi({
+        recommendations: { forYou: [], discover: [], personalized: true },
+      }),
+    });
+    await settle(20);
+    expect(byAttr(empty.root, "data-music-home-section", "for-you")).toHaveLength(0);
+    expect(byAttr(empty.root, "data-music-home-section", "discover")).toHaveLength(0);
+    expect(byAttr(empty.root, "data-music-home-welcome")).toHaveLength(1);
+    empty.view.destroy();
+
+    let retryCalls = 0;
+    const api = makeApi({
+      playlists: {
+        playlists: [{
+          id: "pl_1",
+          title: "深夜电台",
+          description: "",
+          cover: "",
+          trackCount: 2,
+          updatedAt: "",
+        }],
+      },
+      recommendations: () => {
+        retryCalls += 1;
+        if (retryCalls === 1) {
+          throw Object.assign(new Error("upstream unavailable"), {
+            status: 503,
+            code: "music_resolver_unavailable",
+          });
+        }
+        return { forYou: [TRACKS[0]], discover: [TRACKS[1]], personalized: true };
+      },
+    });
+    const library = createLibrary({
+      favorites: [buildMusicItem(TRACKS[1])],
+      recents: [buildMusicItem(TRACKS[0])],
+    });
+    const session = createSession(buildMusicItem(TRACKS[0]));
+    const failed = mountWith({ api, session, library });
+    await settle(20);
+    expect(failed.root.textContent).toContain("推荐加载失败");
+    expect(failed.root.textContent).toContain("音乐解析服务暂不可用");
+    for (const kind of ["continue", "recent", "favorites", "playlists"]) {
+      expect(byAttr(failed.root, "data-music-home-section", kind)).toHaveLength(1);
+    }
+    const retry = byAction(failed.root, "retry-recommendations");
+    expect(retry).toBeTruthy();
+    fire(retry, "click");
+    await settle(20);
+    expect(retryCalls).toBe(2);
+    expect(homeSection(failed.root, "for-you").textContent).toContain("起风了");
+    expect(homeSection(failed.root, "discover").textContent).toContain("夜曲");
+    expect(byAction(failed.root, "retry-recommendations")).toBeUndefined();
+    failed.view.destroy();
+
+    const emptyError = mountWith({
+      api: makeApi({
+        recommendationsError: Object.assign(new Error("推荐不可用"), { status: 503 }),
+      }),
+    });
+    await settle(20);
+    expect(byAttr(emptyError.root, "data-music-home-welcome")).toHaveLength(1);
+    expect(byAction(emptyError.root, "retry-recommendations")).toBeTruthy();
+    emptyError.view.destroy();
+  });
+});
+
+describe("music audio info", () => {
+  const MP3_INFO = {
+    trackId: TRACKS[0].id,
+    quality: "auto",
+    kind: "progressive",
+    mime: "audio/mpeg",
+    codec: "mp3",
+    bitrateKbps: 320,
+    sampleRateHz: 44100,
+    bitDepth: 16,
+    channels: 2,
+    fileSizeBytes: 5242880,
+    durationMs: 269000,
+    probeSource: "ffprobe+estimated",
+    probedAt: 1,
+    expiresAt: 2,
+    cached: false,
+  };
+
+  it("曲目行按钮使用当前会话 streamId 请求并展示 MP3 字段、估算码率与关闭焦点恢复", async () => {
+    const session = createSession(buildMusicItem(TRACKS[0]));
+    const baseState = session.getState();
+    session.getState.mockReturnValue({ ...baseState, streamId: "320k" });
+    const seen: any = {};
+    const api = makeApi({
+      audioInfo: (trackId: string, quality: string, init: any) => {
+        seen.trackId = trackId;
+        seen.quality = quality;
+        seen.init = init;
+        return { ...MP3_INFO, trackId, quality, probeSource: "ffprobe+estimated" };
+      },
+    });
+    const { root, view } = mountWith({ api, session });
+    await settle();
+    await openTab(root, "search");
+    await submitSearch(root, "起风了");
+
+    const trigger = audioInfoButton(root, TRACKS[0].id);
+    expect(trigger).toBeTruthy();
+    expect(trigger.textContent).toBe("ⓘ");
+    expect(trigger.getAttribute("data-music-action")).toBe("audio-info");
+    expect(trigger.getAttribute("aria-label")).toContain("音频信息");
+    expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(trigger.getAttribute("aria-controls")).toBe(audioInfoPanel(root).getAttribute("id"));
+
+    fire(trigger, "click");
+    await settle(20);
+    expect(seen.trackId).toBe(TRACKS[0].id);
+    expect(seen.quality).toBe("320k");
+    expect(seen.init && seen.init.signal).toBeTruthy();
+    const infoCalls = requestCalls(api, "/api/music/audio-info/" + TRACKS[0].id);
+    expect(infoCalls).toHaveLength(1);
+    expect(infoCalls[0].params.get("quality")).toBe("320k");
+    expect(session.setQueue).not.toHaveBeenCalled();
+    expect(session.playItem).not.toHaveBeenCalled();
+
+    const dialog = audioInfoDialog(root);
+    const panel = audioInfoPanel(root);
+    expect(dialog.hidden).toBe(false);
+    expect(panel.getAttribute("role")).toBe("dialog");
+    expect(panel.getAttribute("aria-modal")).toBe("true");
+    expect(panel.getAttribute("aria-label")).toContain("音频信息");
+    expect(panel.getAttribute("aria-labelledby")).toBe("music-audio-info-title");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(panel.textContent).toContain("起风了");
+    expect(panel.textContent).toContain("买辣椒也用券");
+    expect(panel.textContent).toContain("专辑：起风了");
+    expect(panel.textContent).toContain("平台：汽水");
+    expect(panel.textContent).toContain("当前音质：320k");
+    expect(audioInfoField(root, "format").textContent).toContain("MP3");
+    expect(audioInfoField(root, "mime").textContent).toContain("audio/mpeg");
+    expect(audioInfoField(root, "codec").textContent).toContain("mp3");
+    expect(audioInfoField(root, "bitrate").textContent).toContain("320 kbps（估算）");
+    expect(audioInfoField(root, "bitrate").getAttribute("data-music-audio-info-estimated")).toBe("true");
+    expect(audioInfoField(root, "sample-rate").textContent).toContain("44100 Hz");
+    expect(audioInfoField(root, "bit-depth").textContent).toContain("16 bit");
+    expect(audioInfoField(root, "channels").textContent).toContain("2 声道（立体声）");
+    expect(audioInfoField(root, "file-size").textContent).toContain("5.00 MB");
+    expect(audioInfoField(root, "kind").textContent).toContain("渐进式");
+    expect(audioInfoField(root, "duration").textContent).toContain("4:29");
+    expect(audioInfoField(root, "probe-source").textContent).toContain("ffprobe+estimated");
+
+    fire(byAction(root, "close-audio-info"), "click");
+    await settle();
+    expect(dialog.hidden).toBe(true);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(trigger.focused).toBe(true);
+    view.destroy();
+  });
+
+  it("展示 FLAC 字段，并对 null/空字段显示未知占位", async () => {
+    let calls = 0;
+    const api = makeApi({
+      audioInfo: (trackId: string, quality: string) => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ...MP3_INFO,
+            trackId,
+            quality,
+            mime: "audio/flac",
+            codec: "flac",
+            bitrateKbps: 1411,
+            sampleRateHz: 96000,
+            bitDepth: 24,
+            channels: 2,
+            fileSizeBytes: 31457280,
+            probeSource: "ffprobe",
+          };
+        }
+        return {
+          ...MP3_INFO,
+          trackId,
+          quality,
+          mime: "audio/flac",
+          codec: "flac",
+          bitrateKbps: null,
+          sampleRateHz: null,
+          bitDepth: null,
+          channels: null,
+          fileSizeBytes: null,
+          durationMs: null,
+          probeSource: "",
+        };
+      },
+    });
+    const { root, view } = mountWith({ api });
+    await settle();
+    await openTab(root, "search");
+    await submitSearch(root, "起风了");
+    const trigger = audioInfoButton(root, TRACKS[0].id);
+    fire(trigger, "click");
+    await settle(20);
+
+    expect(audioInfoField(root, "format").textContent).toContain("FLAC");
+    expect(audioInfoField(root, "mime").textContent).toContain("audio/flac");
+    expect(audioInfoField(root, "codec").textContent).toContain("flac");
+    expect(audioInfoField(root, "bitrate").textContent).toContain("1411 kbps");
+    expect(audioInfoField(root, "bitrate").getAttribute("data-music-audio-info-estimated")).toBeNull();
+    expect(audioInfoField(root, "sample-rate").textContent).toContain("96000 Hz");
+    expect(audioInfoField(root, "bit-depth").textContent).toContain("24 bit");
+    expect(audioInfoField(root, "channels").textContent).toContain("2 声道");
+    expect(audioInfoField(root, "file-size").textContent).toContain("30.0 MB");
+    expect(audioInfoField(root, "kind").textContent).toContain("渐进式");
+    expect(audioInfoField(root, "duration").textContent).toContain("4:29");
+
+    fire(byAction(root, "close-audio-info"), "click");
+    await settle();
+    fire(audioInfoButton(root, TRACKS[0].id), "click");
+    await settle(20);
+    for (const key of ["bitrate", "sample-rate", "bit-depth", "channels", "file-size", "duration", "probe-source"]) {
+      expect(audioInfoField(root, key).textContent).toContain("未知");
+    }
+    view.destroy();
+  });
+
+  it("HLS 不显示虚构文件大小，并保留码率估算与未知字段说明", async () => {
+    const api = makeApi({
+      audioInfo: (trackId: string, quality: string) => ({
+        ...MP3_INFO,
+        trackId,
+        quality,
+        kind: "hls",
+        mime: "application/vnd.apple.mpegurl",
+        codec: "aac",
+        bitrateKbps: 128,
+        sampleRateHz: null,
+        bitDepth: null,
+        channels: 2,
+        fileSizeBytes: null,
+        durationMs: null,
+        probeSource: "ffprobe+estimated",
+      }),
+    });
+    const session = createSession(buildMusicItem(TRACKS[1]));
+    const { root, view } = mountWith({ api, session });
+    await settle();
+    await openTab(root, "search");
+    await submitSearch(root, "周杰伦");
+    fire(audioInfoButton(root, TRACKS[1].id), "click");
+    await settle(20);
+
+    const panel = audioInfoPanel(root);
+    expect(audioInfoField(root, "format").textContent).toContain("HLS");
+    expect(audioInfoField(root, "format").textContent).toContain("AAC");
+    expect(audioInfoField(root, "mime").textContent).toContain("application/vnd.apple.mpegurl");
+    expect(audioInfoField(root, "codec").textContent).toContain("aac");
+    expect(audioInfoField(root, "bitrate").textContent).toContain("128 kbps（估算）");
+    expect(audioInfoField(root, "kind").textContent).toContain("HLS");
+    expect(audioInfoField(root, "file-size").textContent).toContain("HLS 不提供文件大小");
+    expect(audioInfoField(root, "file-size").textContent).not.toContain("0 B");
+    expect(audioInfoField(root, "sample-rate").textContent).toContain("未知");
+    expect(audioInfoField(root, "bit-depth").textContent).toContain("未知");
+    expect(audioInfoField(root, "duration").textContent).toContain("未知");
+    expect(panel.textContent).not.toContain("0 B");
+    view.destroy();
+  });
+
+  it("覆盖加载、404 缺源、空结果、重试恢复与关闭 abort", async () => {
+    let pendingSignal: any = null;
+    let release: (value: any) => void = () => {};
+    const pending = new Promise(resolve => { release = resolve; });
+    const pendingApi = makeApi({
+      audioInfo: (_trackId: string, _quality: string, init: any) => {
+        pendingSignal = init && init.signal;
+        return pending;
+      },
+    });
+    const loading = mountWith({ api: pendingApi });
+    await settle();
+    await openTab(loading.root, "search");
+    await submitSearch(loading.root, "起风了");
+    fire(audioInfoButton(loading.root, TRACKS[0].id), "click");
+    await settle(3);
+    expect(audioInfoPanel(loading.root).textContent).toContain("正在获取音频信息");
+    expect(byAction(loading.root, "retry-audio-info")).toBeUndefined();
+    expect(pendingSignal && pendingSignal.aborted).toBe(false);
+    fire(byAction(loading.root, "close-audio-info"), "click");
+    await settle();
+    expect(audioInfoDialog(loading.root).hidden).toBe(true);
+    expect(pendingSignal.aborted).toBe(true);
+    release({ ...MP3_INFO });
+    await settle();
+    expect(audioInfoDialog(loading.root).hidden).toBe(true);
+    loading.view.destroy();
+
+    let calls = 0;
+    const retryApi = makeApi({
+      audioInfo: () => {
+        calls += 1;
+        if (calls === 1) {
+          throw Object.assign(new Error("未找到可用的音乐播放源"), {
+            status: 404,
+            code: "music_source_not_found",
+          });
+        }
+        if (calls === 2) return null;
+        return { ...MP3_INFO };
+      },
+    });
+    const retryView = mountWith({ api: retryApi });
+    await settle();
+    await openTab(retryView.root, "search");
+    await submitSearch(retryView.root, "起风了");
+    fire(audioInfoButton(retryView.root, TRACKS[0].id), "click");
+    await settle(20);
+    expect(audioInfoPanel(retryView.root).textContent).toContain("未找到可用播放源");
+    expect(audioInfoPanel(retryView.root).textContent).toContain("未找到可用的播放源");
+    expect(byAction(retryView.root, "retry-audio-info")).toBeTruthy();
+    fire(byAction(retryView.root, "retry-audio-info"), "click");
+    await settle(20);
+    expect(calls).toBe(2);
+    expect(audioInfoPanel(retryView.root).textContent).toContain("暂无音频信息");
+    expect(audioInfoPanel(retryView.root).textContent).toContain("未获取到可用的音频信息");
+    fire(byAction(retryView.root, "retry-audio-info"), "click");
+    await settle(20);
+    expect(calls).toBe(3);
+    expect(audioInfoField(retryView.root, "format").textContent).toContain("MP3");
+    expect(byAction(retryView.root, "retry-audio-info")).toBeUndefined();
+    retryView.view.destroy();
+  });
+
+  it("切歌、销毁时取消音频信息请求，Late resolution 不覆盖已关闭面板", async () => {
+    const signals: any[] = [];
+    const api = makeApi({
+      audioInfo: (_trackId: string, _quality: string, init: any) => {
+        signals.push(init && init.signal);
+        return new Promise(() => {});
+      },
+    });
+    const session = createSession(buildMusicItem(TRACKS[0]));
+    const { root, view } = mountWith({ api, session });
+    await settle();
+    await openTab(root, "search");
+    await submitSearch(root, "起风了");
+    fire(audioInfoButton(root, TRACKS[0].id), "click");
+    await settle(3);
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+
+    session.playItem(buildMusicItem(TRACKS[1]));
+    await settle(20);
+    expect(signals[0].aborted).toBe(true);
+    expect(audioInfoDialog(root).hidden).toBe(true);
+    expect(audioInfoButton(root, TRACKS[0].id).getAttribute("aria-expanded")).toBe("false");
+
+    fire(audioInfoButton(root, TRACKS[1].id), "click");
+    await settle(3);
+    expect(signals).toHaveLength(2);
+    expect(signals[1].aborted).toBe(false);
+    view.destroy();
+    expect(signals[1].aborted).toBe(true);
+    expect(root.children).toHaveLength(0);
+  });
+
+  it("Escape 按收藏夹选择弹层、音频信息、歌词的优先级关闭并恢复各自焦点", async () => {
+    const collections: any = {
+      available: true,
+      list: vi.fn(() => []),
+      get: vi.fn(() => null),
+      addTrack: vi.fn(async () => true),
+      create: vi.fn(async () => ({ id: "mc_1", name: "测试收藏夹" })),
+      subscribe: vi.fn(() => () => {}),
+    };
+    const api = makeApi({
+      lyrics: { lyric: "[00:00.00]可用歌词", tlyric: "", available: true },
+      audioInfo: { ...MP3_INFO },
+    });
+    const { root, view } = mountWith({
+      api,
+      session: createSession(buildMusicItem(TRACKS[0])),
+      collections,
+    });
+    await settle(20);
+
+    const lyricsEntry = lyricsButton(root);
+    fire(lyricsEntry, "click");
+    await settle(20);
+    expect(lyricsPanel(root).hidden).toBe(false);
+
+    const infoTrigger = audioInfoButton(root, TRACKS[0].id);
+    fire(infoTrigger, "click");
+    await settle(20);
+    expect(audioInfoDialog(root).hidden).toBe(false);
+    expect(lyricsPanel(root).hidden).toBe(false);
+
+    const addToCollection = byAttr(root, "data-music-collection-add", TRACKS[0].id)[0];
+    fire(addToCollection, "click");
+    await settle();
+    expect(byAttr(root, "data-music-collection-dialog")[0].hidden).toBe(false);
+
+    fire(audioInfoPanel(root), "keydown", { key: "Escape" });
+    await settle(1);
+    expect(byAttr(root, "data-music-collection-dialog")[0].hidden).toBe(true);
+    expect(audioInfoDialog(root).hidden).toBe(false);
+    expect(lyricsPanel(root).hidden).toBe(false);
+
+    fire(audioInfoPanel(root), "keydown", { key: "Escape" });
+    await settle(1);
+    expect(audioInfoDialog(root).hidden).toBe(true);
+    expect(lyricsPanel(root).hidden).toBe(false);
+    expect(infoTrigger.focused).toBe(true);
+
+    fire(lyricsPanel(root), "keydown", { key: "Escape" });
+    await settle(1);
+    expect(lyricsPanel(root).hidden).toBe(true);
+    expect(lyricsEntry.focused).toBe(true);
     view.destroy();
   });
 });

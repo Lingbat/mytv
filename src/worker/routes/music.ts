@@ -4,6 +4,7 @@ import {
   createMusicPlaylist,
   getMusicEntityDetail,
   getMusicPlaylist,
+  getMusicRecommendations,
   getMusicTrack,
   getMusicTracksByIds,
   isMusicEntityId,
@@ -12,6 +13,7 @@ import {
   MUSIC_LYRIC_CACHE_TTL_MS,
   MUSIC_SEARCH_CACHE_TTL_MS,
   parseMusicPlaylistInput,
+  resolveMusicAudioInfo,
   resolveMusicLyric,
   searchMusicCatalog,
   searchMusicEntities,
@@ -27,10 +29,12 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
 /**
  * Authenticated music library endpoints.
  *   GET  /api/music/search?type=music|album|artist|playlist
+ *   GET  /api/music/recommendations?limit=12
  *   GET  /api/music/entity/:id?page=1
  *   GET  /api/music/track/:id
  *   GET  /api/music/tracks?ids=...
  *   GET  /api/music/lyric/:trackId
+ *   GET  /api/music/audio-info/:trackId?quality=auto
  *   GET  /api/music/playlists
  *   GET  /api/music/playlists/:id
  *   POST /api/music/playlists       (admin + CSRF, full item replacement)
@@ -42,11 +46,14 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
  */
 
 const SEARCH_PATH = "/api/music/search";
+const RECOMMENDATIONS_PATH = "/api/music/recommendations";
 const ENTITY_PREFIX = "/api/music/entity/";
 const TRACK_PREFIX = "/api/music/track/";
 const TRACKS_PATH = "/api/music/tracks";
 const LYRIC_PATH = "/api/music/lyric";
 const LYRIC_PREFIX = "/api/music/lyric/";
+const AUDIO_INFO_PATH = "/api/music/audio-info";
+const AUDIO_INFO_PREFIX = "/api/music/audio-info/";
 const PLAYLISTS_PATH = "/api/music/playlists";
 const PLAYLIST_PREFIX = "/api/music/playlists/";
 const SEARCH_CACHE_PATH = "/__mytv_internal/music/search";
@@ -56,6 +63,8 @@ const MAX_PLATFORM_LENGTH = 64;
 const SEARCH_PAGE_MAX = 1000;
 const ENTITY_PAGE_MAX = 10000;
 const SEARCH_LIMIT_MAX = 50;
+const RECOMMENDATIONS_LIMIT_DEFAULT = 12;
+const RECOMMENDATIONS_LIMIT_MAX = 24;
 const PLAYLIST_BODY_LIMIT = 128 * 1024;
 const MAX_BATCH_TRACK_IDS = 100;
 
@@ -335,6 +344,20 @@ async function handleSearch(request: Request, env: Env): Promise<Response> {
   return json(result);
 }
 
+async function handleRecommendations(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  const limit = boundedInt(
+    new URL(request.url).searchParams.get("limit"),
+    RECOMMENDATIONS_LIMIT_DEFAULT,
+    1,
+    RECOMMENDATIONS_LIMIT_MAX,
+  );
+  if (limit === null) {
+    throw new HttpError(400, "invalid_music_recommendations", "音乐推荐参数无效");
+  }
+  return json(await getMusicRecommendations(env, auth.user.id, limit));
+}
+
 async function handleEntityDetail(request: Request, env: Env, path: string): Promise<Response> {
   const auth = await requireAuth(request, env);
   const entityId = decodePathId(
@@ -374,14 +397,24 @@ export async function musicRoutes(
 ): Promise<Response | null> {
   const path = normalizedPath(pathname);
   const isSearch = path === SEARCH_PATH;
+  const isRecommendations = path === RECOMMENDATIONS_PATH;
   const isEntity = path.startsWith(ENTITY_PREFIX);
   const isTracks = path === TRACKS_PATH;
   const isLyric = path === LYRIC_PATH || path.startsWith(LYRIC_PREFIX);
+  const isAudioInfo = path === AUDIO_INFO_PATH || path.startsWith(AUDIO_INFO_PREFIX);
   const isTrack = path.startsWith(TRACK_PREFIX);
   const isPlaylists = path === PLAYLISTS_PATH;
   const isPlaylist = path.startsWith(PLAYLIST_PREFIX);
   if (
-    !isSearch && !isEntity && !isTracks && !isLyric && !isTrack && !isPlaylists && !isPlaylist
+    !isSearch
+    && !isRecommendations
+    && !isEntity
+    && !isTracks
+    && !isLyric
+    && !isAudioInfo
+    && !isTrack
+    && !isPlaylists
+    && !isPlaylist
   ) {
     return null;
   }
@@ -389,6 +422,11 @@ export async function musicRoutes(
   if (isSearch) {
     requireMethod(request, ["GET"]);
     return handleSearch(request, env);
+  }
+
+  if (isRecommendations) {
+    requireMethod(request, ["GET"]);
+    return handleRecommendations(request, env);
   }
 
   if (isEntity) {
@@ -421,6 +459,21 @@ export async function musicRoutes(
     const lyric = await resolveMusicLyric(env, trackId, auth.user.id);
     await writeCachedLyric(cache, key, lyric);
     return json(lyric);
+  }
+
+  if (isAudioInfo) {
+    requireMethod(request, ["GET"]);
+    const auth = await requireAuth(request, env);
+    const trackId = decodePathId(
+      path === AUDIO_INFO_PATH ? "" : path.slice(AUDIO_INFO_PREFIX.length),
+      () => new HttpError(404, "music_track_not_found", "音乐曲目不存在"),
+    );
+    if (!isMusicTrackId(trackId)) {
+      throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+    }
+    const quality = new URL(request.url).searchParams.get("quality");
+    const audioInfo = await resolveMusicAudioInfo(env, trackId, quality, auth.user.id);
+    return json(audioInfo);
   }
 
   if (isTrack) {

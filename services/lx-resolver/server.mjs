@@ -25,6 +25,17 @@ import {
   createMusicFreeHost,
   parseMusicFreeScriptMeta,
 } from "./musicfree-host.mjs";
+import {
+  AUDIO_PROBE_SAMPLE_BYTES,
+  HLS_MANIFEST_MAX_BYTES,
+  HLS_MIME,
+  inferAudioFileSize,
+  isHlsText,
+  normalizeAudioMime,
+  parseHlsMasterPlaylist,
+  parseHlsMediaPlaylist,
+  parseProgressiveAudio,
+} from "./audio-probe.mjs";
 
 export const RESOLVER_SERVICE_NAME = "mytv-lx-resolver";
 export const RESOLVER_VERSION = "0.15.1";
@@ -623,6 +634,275 @@ async function probeStream(options) {
     };
   }
   throw new ResolverError("resolve_failed", "直链重定向次数过多", 502);
+}
+
+function buildAudioProbeHeaders(headers, range) {
+  const result = mergeHeaders(headers || {}, {
+    ...(range ? { Range: range } : {}),
+    "Accept-Encoding": "identity",
+  });
+  if (!range) {
+    for (const key of Object.keys(result)) {
+      if (key.toLowerCase() === "range") delete result[key];
+    }
+  }
+  return result;
+}
+
+async function readLimitedBytes(response, maxBytes) {
+  const limit = Math.max(1, Math.trunc(Number(maxBytes) || 1));
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    if (typeof response.arrayBuffer === "function") {
+      const buffer = new Uint8Array(await response.arrayBuffer());
+      const truncated = buffer.byteLength > limit;
+      return {
+        bytes: truncated ? buffer.slice(0, limit) : buffer,
+        truncated,
+      };
+    }
+    return { bytes: new Uint8Array(0), truncated: false };
+  }
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    while (total < limit) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      const remaining = limit - total;
+      if (chunk.byteLength > remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        total = limit;
+        truncated = true;
+        break;
+      }
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    if (!truncated && total >= limit) truncated = true;
+  } finally {
+    try { await reader.cancel(); } catch { /* ignore */ }
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, truncated };
+}
+
+async function fetchAudioProbeResource(options) {
+  const {
+    url,
+    headers,
+    allowHosts,
+    fetchImpl,
+    timeoutMs,
+    maxBytes,
+    maxRedirects,
+    dnsLookup,
+    range = "",
+    rejectOversize = false,
+  } = options;
+  let current = validateStreamUrl(url, allowHosts);
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    validateStreamUrl(current.href, allowHosts);
+    try {
+      await assertPublicHostname(current.hostname, dnsLookup);
+    } catch {
+      throw new ResolverError("resolve_failed", "音频探测域名解析到非公网地址", 502);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
+    try {
+      const response = await fetchImpl(current.href, {
+        method: "GET",
+        headers: buildAudioProbeHeaders(headers, range),
+        redirect: "manual",
+        signal: controller.signal,
+      });
+
+      if (REDIRECT_STATUSES.has(response.status)) {
+        const location = response.headers?.get?.("location");
+        try { await response.body?.cancel?.(); } catch { /* ignore */ }
+        if (!location) {
+          throw new ResolverError("resolve_failed", "音频探测重定向缺少 Location", 502);
+        }
+        if (hop === maxRedirects) {
+          throw new ResolverError("resolve_failed", "音频探测重定向次数过多", 502);
+        }
+        try {
+          current = new URL(location, current);
+        } catch {
+          throw new ResolverError("resolve_failed", "音频探测重定向地址无效", 502);
+        }
+        continue;
+      }
+
+      const contentEncoding = String(response.headers?.get?.("content-encoding") || "").trim().toLowerCase();
+      if (contentEncoding && contentEncoding !== "identity") {
+        try { await response.body?.cancel?.(); } catch { /* ignore */ }
+        throw new ResolverError("resolve_failed", "音频探测响应使用了不支持的压缩编码", 502);
+      }
+
+      const contentType = response.headers?.get?.("content-type") || "";
+      const contentRange = response.headers?.get?.("content-range") || "";
+      const contentLength = response.headers?.get?.("content-length") || "";
+      if (rejectOversize && /^\d+$/.test(String(contentLength).trim()) && Number(contentLength) > maxBytes) {
+        try { await response.body?.cancel?.(); } catch { /* ignore */ }
+        throw new ResolverError("resolve_failed", "HLS 清单超过大小上限", 502);
+      }
+      if (response.status !== 200 && response.status !== 206) {
+        try { await response.body?.cancel?.(); } catch { /* ignore */ }
+        return {
+          status: response.status,
+          contentType,
+          contentRange,
+          contentLength,
+          bytes: new Uint8Array(0),
+          truncated: false,
+          url: current.href,
+        };
+      }
+      const { bytes, truncated } = await readLimitedBytes(response, maxBytes);
+      return {
+        status: response.status,
+        contentType,
+        contentRange,
+        contentLength,
+        bytes,
+        truncated,
+        url: current.href,
+      };
+    } catch (error) {
+      if (error instanceof ResolverError) throw error;
+      if (error?.name === "AbortError") {
+        throw new ResolverError("timeout", "音频探测超时", 504);
+      }
+      throw new ResolverError("upstream_unreachable", "音频探测失败", 502);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new ResolverError("resolve_failed", "音频探测重定向次数过多", 502);
+}
+
+function decodeManifestText(bytes) {
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+function looksLikeHlsBytes(bytes) {
+  if (!bytes || !bytes.length) return false;
+  const prefix = new TextDecoder("utf-8").decode(bytes.subarray(0, Math.min(bytes.length, 512)));
+  return isHlsText(prefix);
+}
+
+async function fetchHlsManifest(options) {
+  const manifest = await fetchAudioProbeResource({
+    ...options,
+    range: "",
+    maxBytes: HLS_MANIFEST_MAX_BYTES,
+    rejectOversize: true,
+  });
+  if (manifest.status !== 200 && manifest.status !== 206) {
+    throw new ResolverError("resolve_failed", `音频探测失败（HTTP ${manifest.status}）`, 502);
+  }
+  if (manifest.truncated) {
+    throw new ResolverError("resolve_failed", "HLS 清单超过大小上限", 502);
+  }
+  return manifest;
+}
+
+async function probeHlsAudio(options, initialManifest = null) {
+  let manifest = initialManifest || await fetchHlsManifest(options);
+  if (manifest.status !== 200 && manifest.status !== 206) {
+    throw new ResolverError("resolve_failed", `音频探测失败（HTTP ${manifest.status}）`, 502);
+  }
+  if (manifest.truncated) {
+    throw new ResolverError("resolve_failed", "HLS 清单超过大小上限", 502);
+  }
+  let selectedVariant = null;
+  let sawMaster = false;
+  for (let depth = 0; depth < 3; depth += 1) {
+    const text = decodeManifestText(manifest.bytes);
+    if (!isHlsText(text)) {
+      throw new ResolverError("resolve_failed", "HLS 清单格式无效", 502);
+    }
+    const master = parseHlsMasterPlaylist(text, manifest.url);
+    if (master.isMaster) {
+      if (!master.best) {
+        throw new ResolverError("resolve_failed", "HLS 主清单没有可用变体", 502);
+      }
+      sawMaster = true;
+      selectedVariant = {
+        ...master.best,
+        codec: master.best.codec || selectedVariant?.codec || "",
+        bitrateKbps: master.best.bitrateKbps ?? selectedVariant?.bitrateKbps ?? null,
+      };
+      manifest = await fetchHlsManifest({ ...options, url: master.best.uri });
+      continue;
+    }
+    const media = parseHlsMediaPlaylist(text);
+    return {
+      kind: "hls",
+      mime: HLS_MIME,
+      codec: selectedVariant?.codec || "",
+      bitrateKbps: selectedVariant?.bitrateKbps ?? null,
+      sampleRateHz: null,
+      bitDepth: null,
+      channels: null,
+      fileSizeBytes: null,
+      durationMs: media.durationMs,
+      probeSource: sawMaster ? "hls-master" : "hls-media",
+    };
+  }
+  throw new ResolverError("resolve_failed", "HLS 主清单嵌套过深", 502);
+}
+
+async function probeAudioSource(options) {
+  if (options.kind === "hls") {
+    return probeHlsAudio(options);
+  }
+  const sample = await fetchAudioProbeResource({
+    ...options,
+    range: `bytes=0-${AUDIO_PROBE_SAMPLE_BYTES - 1}`,
+    maxBytes: AUDIO_PROBE_SAMPLE_BYTES,
+  });
+  const normalizedContentType = normalizeAudioMime(sample.contentType);
+  const hlsByContentType = normalizedContentType === HLS_MIME;
+  const hlsByBytes = looksLikeHlsBytes(sample.bytes);
+  if (hlsByContentType || hlsByBytes) {
+    if ((sample.status === 200 || sample.status === 206) && sample.bytes.length > 0 && !sample.truncated) {
+      return probeHlsAudio(options, sample);
+    }
+    const manifest = await fetchHlsManifest(options);
+    return probeHlsAudio(options, manifest);
+  }
+  if (sample.status !== 200 && sample.status !== 206) {
+    throw new ResolverError("resolve_failed", `音频探测失败（HTTP ${sample.status}）`, 502);
+  }
+  return parseProgressiveAudio({
+    bytes: sample.bytes,
+    contentType: sample.contentType,
+    fileSizeBytes: inferAudioFileSize(sample),
+    durationFallbackMs: options.durationFallbackMs,
+  });
+}
+
+function positiveSafeInteger(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : null;
+}
+
+function nonNegativeSafeInteger(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : null;
 }
 
 function normalizeArtist(value) {
@@ -1438,6 +1718,92 @@ export async function createResolverService(options = {}) {
     }
   };
 
+  const sanitizeAudioInfoFailure = (error) => {
+    const mapped = mapHostError(error);
+    const message = sanitizeText(mapped.message, 300);
+    if (/https?:\/\/|白名单|播放域名|播放地址|域名解析|直链/i.test(message)) {
+      return new ResolverError(mapped.code || "resolve_failed", "音源或探测目标不可用", mapped.status || 502);
+    }
+    return mapped;
+  };
+
+  const audioInfo = async (body = {}) => {
+    const musicInfo = body.musicInfo;
+    if (!isPlainObject(musicInfo)) {
+      throw new ResolverError("invalid_request", "musicInfo 必须是对象", 400);
+    }
+    const protocol = validateProtocol(body.protocol);
+    const platform = requireNonEmptyString(body.platform, "platform", 64).toLowerCase();
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    const requestedQuality = (optionalString(body.quality, "quality", 64) || "auto").toLowerCase();
+    let resolved;
+    try {
+      resolved = await resolve({
+        protocol,
+        platform,
+        scriptId,
+        quality: requestedQuality,
+        musicInfo,
+        verify: false,
+      });
+    } catch (error) {
+      const mapped = mapHostError(error);
+      if (mapped.code === "resolve_failed" || mapped.code === "upstream_unreachable") {
+        throw new ResolverError(
+          mapped.code,
+          mapped.code === "upstream_unreachable" ? "音源上游不可达" : "音源解析失败",
+          mapped.status || 502,
+        );
+      }
+      throw mapped;
+    }
+    const script = catalog.scripts.find((item) => item.id === resolved.scriptId);
+    if (!script) {
+      throw new ResolverError("resolve_failed", "解析脚本不可用", 502);
+    }
+    const durationFallbackMs = parseDurationMs(musicInfo) || null;
+    let probed;
+    try {
+      probed = await probeAudioSource({
+        url: resolved.url,
+        headers: resolved.headers,
+        kind: resolved.kind,
+        allowHosts: script.allowHosts,
+        fetchImpl,
+        timeoutMs: verifyTimeoutMs,
+        maxRedirects,
+        dnsLookup,
+        durationFallbackMs,
+      });
+    } catch (error) {
+      throw sanitizeAudioInfoFailure(error);
+    }
+    const result = {
+      ok: true,
+      protocol: resolved.protocol,
+      platform: resolved.platform,
+      quality: resolved.quality,
+      kind: probed.kind === "hls" ? "hls" : "progressive",
+      mime: String(probed.mime || "application/octet-stream").slice(0, 100),
+      codec: String(probed.codec || "").slice(0, 128),
+      bitrateKbps: positiveSafeInteger(probed.bitrateKbps),
+      sampleRateHz: positiveSafeInteger(probed.sampleRateHz),
+      bitDepth: positiveSafeInteger(probed.bitDepth),
+      channels: positiveSafeInteger(probed.channels),
+      fileSizeBytes: nonNegativeSafeInteger(probed.fileSizeBytes),
+      durationMs: positiveSafeInteger(probed.durationMs),
+      probeSource: String(probed.probeSource || "headers").slice(0, 64),
+    };
+    log("info", "audio_info_success", {
+      protocol: result.protocol,
+      platform: result.platform,
+      quality: result.quality,
+      kind: result.kind,
+      mime: result.mime,
+    });
+    return result;
+  };
+
   const search = async (body = {}) => {
     const protocol = validateProtocol(body.protocol);
     const platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
@@ -1834,6 +2200,7 @@ export async function createResolverService(options = {}) {
 
   return {
     resolve,
+    audioInfo,
     search,
     entity,
     lyric,
@@ -1895,6 +2262,15 @@ export function createRequestHandler(service, options = {}) {
           } else {
             const body = await readJsonBody(req, maxBodyBytes);
             payload = await service.resolve(body);
+            status = 200;
+          }
+        } else if (route === "/audio-info") {
+          if (method !== "POST") {
+            status = 405;
+            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
+          } else {
+            const body = await readJsonBody(req, maxBodyBytes);
+            payload = await service.audioInfo(body);
             status = 200;
           }
         } else if (route === "/search") {
