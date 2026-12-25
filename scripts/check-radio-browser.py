@@ -5,7 +5,7 @@ built from the checked-in demo TS segments, so the test does not depend on a
 public station and never writes a real upstream URL or playback token to disk.
 """
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import sync_playwright
 
 root = Path(__file__).resolve().parents[1] / "public"
@@ -23,7 +23,7 @@ stations = [
         "isLive": True,
         "countryCode": "CN",
         "countryName": "中国",
-        "region": "本地",
+        "region": "河北",
         "city": "",
         "languages": ["中文"],
         "genres": ["音乐"],
@@ -50,7 +50,7 @@ stations = [
         "isLive": True,
         "countryCode": "TW",
         "countryName": "台湾",
-        "region": "本地",
+        "region": "北京",
         "city": "",
         "languages": ["中文"],
         "genres": ["新闻"],
@@ -178,13 +178,14 @@ def intercept(route):
     if path in ("/p/demo0.ts", "/p/demo1.ts"):
         return route.fulfill(status=200, content_type="video/mp2t", path=root / "examples" / Path(path).name)
     if path == "/api/radio/search":
-        query = dict()
-        if url.query:
-            for pair in url.query.split("&"):
-                if "=" in pair:
-                    key, value = pair.split("=", 1)
-                    query[key] = value
-        events.append({"type": "search", "q": query.get("q", ""), "language": query.get("language", "")})
+        query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
+        events.append({
+            "type": "search",
+            "q": query.get("q", ""),
+            "language": query.get("language", ""),
+            "genre": query.get("genre", ""),
+            "countryCode": query.get("countryCode", ""),
+        })
         return route.fulfill(json={
             "stations": [{
                 "id": "rst_online_1",
@@ -250,6 +251,36 @@ def check_browser(engine):
     assert "本地 HLS 对照台" in page.locator(".radio-app").inner_text()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     no_sensitive_storage(page)
+    assert not any(e["type"] == "search" for e in events)
+
+    assert page.locator(".radio-category-card").count() == 0
+    assert page.locator('[data-radio-group="categories"]').is_visible()
+    assert page.locator('[data-radio-group="regions"]').is_visible()
+    local_grid_cards = page.locator(".radio-stations:not(.radio-online) > .radio-grid .radio-station-card")
+
+    music_node = page.locator('[data-radio-category="音乐"]').first
+    music_node.click()
+    page.wait_for_function("document.querySelectorAll('.radio-stations:not(.radio-online) > .radio-grid .radio-station-card').length === 1")
+    assert music_node.get_attribute("aria-current") == "true"
+    assert "本地 HLS 对照台" in local_grid_cards.first.inner_text()
+    assert "内容分类：音乐" in page.locator('[data-radio-filter-chip="node"]').inner_text()
+    page.wait_for_timeout(450)
+    music_search = [e for e in events if e["type"] == "search"][-1]
+    assert music_search["genre"] == "音乐" and music_search["countryCode"] == "", music_search
+    page.locator('[data-radio-scope="recommended"]').click()
+    page.wait_for_function("document.querySelectorAll('.radio-stations:not(.radio-online) > .radio-grid .radio-station-card').length === 2")
+
+    page.locator('[data-radio-branch-toggle="region:domestic"]').click()
+    page.locator('[data-radio-region-key="河北"]').click()
+    page.wait_for_function("document.querySelectorAll('.radio-stations:not(.radio-online) > .radio-grid .radio-station-card').length === 1")
+    assert "本地 HLS 对照台" in local_grid_cards.first.inner_text()
+    assert "地区：国内 › 河北" in page.locator('[data-radio-filter-chip="node"]').inner_text()
+    page.wait_for_timeout(450)
+    region_search = [e for e in events if e["type"] == "search"][-1]
+    assert region_search["countryCode"] == "CN" and region_search["genre"] == "", region_search
+    page.locator('[data-radio-scope="recommended"]').click()
+    page.wait_for_function("document.querySelectorAll('.radio-stations:not(.radio-online) > .radio-grid .radio-station-card').length === 2")
+    print("PASS left directory two-level category/region tree filters and breadcrumb chips")
 
     page.locator('[data-radio-action="health"]').first.click()
     page.wait_for_function("document.querySelector('[data-radio-health-status]')?.textContent.includes('线路可用')")
@@ -322,7 +353,7 @@ def check_browser(engine):
     assert sum(1 for e in events if e["type"] == "stop") >= 2
     print("PASS back to radio, resume with fresh resolve, stop clears media and releases")
 
-    assert not any(e["type"] == "search" for e in events)
+    assert not any(e["type"] == "search" and e.get("q") for e in events)
     page.locator(".radio-search-input").fill("news")
     online_card = page.locator(".radio-online-grid .radio-station-card").first
     online_card.wait_for()
@@ -339,6 +370,26 @@ def check_browser(engine):
     page.set_viewport_size({"width": 390, "height": 844})
     page.reload()
     page.locator(".radio-station-card").first.wait_for()
+    assert not page.locator(".radio-sidebar").is_visible()
+    drawer = page.locator('[data-radio-action="toggle-directory"]')
+    assert drawer.is_visible()
+    assert drawer.get_attribute("aria-expanded") == "false"
+    drawer.click()
+    assert page.locator(".radio-sidebar").is_visible()
+    assert drawer.get_attribute("aria-expanded") == "true"
+    assert page.evaluate("!!(document.activeElement && document.activeElement.closest && document.activeElement.closest('.radio-sidebar'))")
+    page.locator('[data-radio-category="音乐"]').first.click()
+    page.wait_for_function("document.querySelectorAll('.radio-stations:not(.radio-online) > .radio-grid .radio-station-card').length === 1")
+    assert drawer.get_attribute("aria-expanded") == "false"
+    assert not page.locator(".radio-sidebar").is_visible()
+    assert page.evaluate("document.activeElement === document.querySelector('[data-radio-action=toggle-directory]')")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    drawer.click()
+    page.locator('[data-radio-scope="recommended"]').click()
+    page.wait_for_function("document.querySelectorAll('.radio-stations:not(.radio-online) > .radio-grid .radio-station-card').length === 2")
+    assert drawer.get_attribute("aria-expanded") == "false"
+    print("PASS mobile directory drawer opens two-level tree, filters and closes on selection")
+
     page.locator(".radio-station-card").first.click()
     page.locator('[data-audio-dock="true"]').wait_for(state="visible")
     assert page.locator('[data-audio-action="expand"]').get_attribute("aria-expanded") == "false"

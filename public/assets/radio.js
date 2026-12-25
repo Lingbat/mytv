@@ -1,13 +1,19 @@
 // Lightweight radio browser view. Catalog metadata is rendered with text nodes
 // only; playback, leases and media elements remain owned by AudioSession.
 
-const SCOPES = new Set(['recommended', 'domestic', 'global', 'city', 'category', 'favorites', 'recent']);
+const SCOPES = new Set(['recommended', 'category', 'region', 'favorites', 'recent']);
 const DOMESTIC_GEO_RE = /(北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆|香港|澳门|台湾)/;
 const ONLINE_SEARCH_DEBOUNCE_MS = 350;
 const ONLINE_SEARCH_LIMIT = 16;
 const ONLINE_SEARCH_TIMEOUT_MS = 8000;
 const AUTO_REFRESH_MS = 5 * 60 * 1000;
 const HEALTH_CHECK_CLIENT_TIMEOUT_MS = 12000;
+const MUSIC_CATEGORY = '音乐';
+const MUSIC_STYLES = Object.freeze(['流行', '经典', '爵士', '电子', '放克', '舞曲', '90年代', '老歌', '氛围', '放松', '华语', '精选']);
+const DOMESTIC_REGION_FALLBACK = '全国/其他';
+const DOMESTIC_FALLBACK_REGION_KEYS = new Set(
+  ['全国', '全国/其他', '全国其他', '其他', '未知', '海外', '中国', '中国大陆', '中国内地', 'cn', 'china'].map(value => value.toLocaleLowerCase()),
+);
 
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const text = value => {
@@ -23,6 +29,8 @@ const firstText = (...values) => {
   return '';
 };
 const normKey = value => text(value).toLocaleLowerCase();
+const MUSIC_STYLE_MAP = new Map(MUSIC_STYLES.map(label => [normKey(label), label]));
+const musicStyleLabel = value => MUSIC_STYLE_MAP.get(normKey(value)) || '';
 const uniqueText = values => {
   const out = [];
   const seen = new Set();
@@ -424,7 +432,22 @@ function normalizeCatalog(payload) {
       regionAliases.set(normKey(countryOption.label), countryOption.key);
     }
     if (countryOption?.key && !regionKeys.includes(countryOption.key)) regionKeys.push(countryOption.key);
-    const explicitRegionKey = regionAliases.get(normKey(regionName));
+    let explicitRegionKey = regionName ? regionAliases.get(normKey(regionName)) || '' : '';
+    if (regionName && !explicitRegionKey) {
+      // station.region (e.g. 河北 / 山东 / 海外) must be a first-class region option
+      // so the left directory tree can filter by province/country instead of
+      // only by country code.
+      const existingRegion = regions.find(option => !option.code
+        && (normKey(option.key) === normKey(regionName) || normKey(option.label) === normKey(regionName)));
+      if (existingRegion) {
+        explicitRegionKey = existingRegion.key;
+      } else {
+        explicitRegionKey = regionName;
+        regions.push({ key: regionName, label: regionName, code: '' });
+      }
+      regionAliases.set(normKey(regionName), explicitRegionKey);
+      regionAliases.set(normKey(explicitRegionKey), explicitRegionKey);
+    }
     if (explicitRegionKey && !regionKeys.includes(explicitRegionKey)) regionKeys.push(explicitRegionKey);
     if (!countryOption && !regionKeys.length && rawGeo.length) {
       const primaryLabel = regionName || countryName || countryCode;
@@ -520,6 +543,8 @@ function normalizeCatalog(payload) {
       item: base,
       artwork,
       countryCode,
+      countryName: countryOption?.label || countryName || countryCode,
+      regionName,
       regionText,
       regionParts: uniqueText(displayRegionValues),
       regionKeys,
@@ -560,16 +585,74 @@ function extractCurrentId(value) {
 
 function normalizeSnapshot(value) {
   if (!isObject(value)) return null;
-  const scope = typeof value.scope === 'string' && SCOPES.has(value.scope) ? value.scope : 'recommended';
   const limitText = (input, max = 300) => typeof input === 'string' ? input.slice(0, max) : '';
   const number = input => Number.isFinite(Number(input)) && Number(input) > 0 ? Number(input) : 0;
+  const rawScope = typeof value.scope === 'string' ? value.scope : 'recommended';
+  const legacyRegion = limitText(value.region, 160);
+  const legacyCity = limitText(value.city, 160);
+  let scope = 'recommended';
+  let category = limitText(value.category, 160);
+  let subcategory = limitText(value.subcategory, 160);
+  let regionGroup = value.regionGroup === 'domestic' || value.regionGroup === 'global' ? value.regionGroup : '';
+  let regionKey = limitText(value.regionKey, 160);
+  let pendingRegion = false;
+
+  const adoptCategory = () => {
+    scope = 'category';
+    const style = musicStyleLabel(category);
+    if (style && normKey(category) !== normKey(MUSIC_CATEGORY)) {
+      subcategory = subcategory || style;
+      category = MUSIC_CATEGORY;
+    }
+  };
+
+  if (rawScope === 'domestic') {
+    scope = 'region'; regionGroup = 'domestic'; regionKey = ''; category = ''; subcategory = '';
+  } else if (rawScope === 'global') {
+    scope = 'region'; regionGroup = 'global'; regionKey = ''; category = ''; subcategory = '';
+  } else if (rawScope === 'city') {
+    scope = 'region'; regionGroup = 'domestic'; regionKey = legacyCity; pendingRegion = Boolean(legacyCity);
+    category = ''; subcategory = '';
+  } else if (rawScope === 'favorites' || rawScope === 'recent') {
+    scope = rawScope; category = ''; subcategory = ''; regionGroup = ''; regionKey = '';
+  } else if (rawScope === 'category') {
+    if (category) adoptCategory();
+    else if (legacyRegion) {
+      scope = 'region'; regionKey = legacyRegion; pendingRegion = true;
+    }
+  } else if (rawScope === 'region') {
+    scope = 'region';
+    if (!regionGroup && !regionKey) scope = 'recommended';
+    else if (!regionGroup) pendingRegion = true;
+  } else if (rawScope === 'recommended') {
+    if (category) adoptCategory();
+    else if (regionGroup || regionKey) {
+      scope = 'region';
+      if (!regionGroup) pendingRegion = true;
+    } else if (legacyRegion) {
+      scope = 'region'; regionKey = legacyRegion; pendingRegion = true;
+    }
+  } else if (category) {
+    adoptCategory();
+  } else if (legacyRegion) {
+    scope = 'region'; regionKey = legacyRegion; pendingRegion = true;
+  }
+
+  if (scope === 'category' && !category) scope = 'recommended';
+  if (scope === 'category' || scope === 'recommended') {
+    regionGroup = ''; regionKey = ''; pendingRegion = false;
+  }
+  if (scope === 'region') { category = ''; subcategory = ''; }
   return {
+    v: 2,
     scope,
     query: limitText(value.query),
-    region: limitText(value.region, 160),
     language: limitText(value.language, 160),
-    category: limitText(value.category, 160),
-    city: limitText(value.city, 160),
+    category,
+    subcategory,
+    regionGroup,
+    regionKey,
+    pendingRegion,
     scrollY: number(value.scrollY),
     scrollTop: number(value.scrollTop),
     navScrollLeft: number(value.navScrollLeft),
@@ -594,14 +677,21 @@ export function mountRadio(root, h, api, session, options = {}) {
   const state = {
     scope: initial?.scope || 'recommended',
     query: initial?.query || '',
-    region: initial?.region || '',
     language: initial?.language || '',
     category: initial?.category || '',
-    city: initial?.city || '',
+    subcategory: initial?.subcategory || '',
+    regionGroup: initial?.regionGroup || '',
+    regionKey: initial?.regionKey || '',
+    pendingRegion: Boolean(initial?.pendingRegion),
   };
   let catalog = { entries: [], regions: [], languages: [], categories: [], cities: [], countryCodeByName: new Map() };
   let remoteFacets = { countries: [], languages: [], categories: [] };
-  let filterOptions = { regions: [], languages: [], categories: [], cities: [] };
+  let filterOptions = { languages: [] };
+  let directory = { categories: [], regions: { domestic: [], global: [], totals: { domestic: 0, global: 0 } } };
+  const directoryNodes = new Map();
+  const branchRecords = new Map();
+  const expandedBranches = new Set();
+  let directoryOpen = false;
   let loading = true;
   let loaded = false;
   let errorMessage = '';
@@ -658,7 +748,8 @@ export function mountRadio(root, h, api, session, options = {}) {
 
   const listenerOffs = new Set();
   const resultOffs = [];
-  const categoryOffs = [];
+  const directoryOffs = [];
+  const filterChipOffs = [];
   const feedbackOffs = [];
   const onlineOffs = [];
   const onlineFeedbackOffs = [];
@@ -667,8 +758,6 @@ export function mountRadio(root, h, api, session, options = {}) {
   const onlineCardRecords = new Map();
   const recentCardRecords = new Map();
   const knownEntries = new Map();
-  const navButtons = new Map();
-  const categoryButtons = new Map();
 
   function bind(target, type, handler, local) {
     if (!target || typeof target.addEventListener !== 'function') return () => {};
@@ -720,60 +809,217 @@ export function mountRadio(root, h, api, session, options = {}) {
   function capture() {
     const scroll = readScroll();
     return {
-      v: 1,
+      v: 2,
       scope: state.scope,
       query: state.query.slice(0, 300),
-      region: state.region,
       language: state.language,
       category: state.category,
-      city: state.city,
+      subcategory: state.subcategory,
+      regionGroup: state.regionGroup,
+      regionKey: state.regionKey,
       ...scroll,
     };
   }
 
-  function updateNav() {
-    for (const [scope, button] of navButtons) {
-      const active = scope === state.scope;
-      setClassFlag(button, 'is-active', active);
-      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+  function clearDirectorySelection() {
+    state.category = '';
+    state.subcategory = '';
+    state.regionGroup = '';
+    state.regionKey = '';
+    state.pendingRegion = false;
+  }
+
+  function hasActiveFilters() {
+    return Boolean(text(state.query) || text(state.language) || state.scope !== 'recommended');
+  }
+
+  function nodeLabel() {
+    if (state.scope === 'category') return state.subcategory ? `${state.category} · ${state.subcategory}` : state.category;
+    if (state.scope === 'region') {
+      const group = state.regionGroup === 'domestic' ? '国内' : state.regionGroup === 'global' ? '海外' : '地区';
+      return state.regionKey ? `${group} · ${state.regionKey}` : group;
     }
+    if (state.scope === 'favorites') return '收藏';
+    if (state.scope === 'recent') return '最近收听';
+    return '推荐';
+  }
+
+  function updateNav() {
+    for (const [, record] of directoryNodes) {
+      const active = Boolean(record.isCurrent && record.isCurrent());
+      setClassFlag(record.button, 'is-active', active);
+      if (record.isAncestor) setClassFlag(record.button, 'is-ancestor', !active && record.isAncestor());
+      if (active) record.button.setAttribute('aria-current', 'true');
+      else record.button.removeAttribute('aria-current');
+      record.button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    for (const [branchId, record] of branchRecords) {
+      const expanded = expandedBranches.has(branchId);
+      record.toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      record.toggle.setAttribute('aria-label', `${expanded ? '收起' : '展开'}${record.label}`);
+      record.sublist.hidden = !expanded;
+    }
+    if (refs.drawerToggle) {
+      refs.drawerToggle.setAttribute('aria-expanded', directoryOpen ? 'true' : 'false');
+    }
+    if (refs.drawerToggleLabel) refs.drawerToggleLabel.textContent = `目录：${nodeLabel()}`;
   }
 
   function updateSearchClear() {
     if (refs.searchClear) refs.searchClear.hidden = !state.query;
-    if (refs.clearFilters) refs.clearFilters.hidden = !(state.query || state.region || state.language || state.category || state.city || state.scope !== 'recommended');
   }
 
-  function resolveRegionSelection(value) {
-    const raw = text(value);
-    if (!raw) return '';
-    const option = findCountryOption(filterOptions.regions, raw);
-    if (option) return option.key;
-    const mappedCode = catalog.countryCodeByName.get(normKey(raw));
-    if (mappedCode) {
-      const mapped = filterOptions.regions.find(item => item.code === mappedCode);
-      return mapped?.key || mappedCode;
+  function activeFilterChips() {
+    const chips = [];
+    if (state.scope === 'category' && state.category) {
+      const path = state.subcategory ? `${state.category} › ${state.subcategory}` : state.category;
+      chips.push({ kind: 'node', label: `内容分类：${path}` });
+    } else if (state.scope === 'region') {
+      const group = state.regionGroup === 'domestic' ? '国内' : state.regionGroup === 'global' ? '海外' : '';
+      const path = [group, state.regionKey].filter(Boolean).join(' › ') || '全部地区';
+      chips.push({ kind: 'node', label: `地区：${path}` });
+    } else if (state.scope === 'favorites') {
+      chips.push({ kind: 'node', label: '收藏' });
+    } else if (state.scope === 'recent') {
+      chips.push({ kind: 'node', label: '最近收听' });
     }
-    return raw;
+    if (state.language) chips.push({ kind: 'language', label: `语言：${state.language}` });
+    if (state.query) chips.push({ kind: 'query', label: `搜索：${state.query}` });
+    return chips;
   }
 
-  function countryCodeForSearch() {
-    const key = resolveRegionSelection(state.region);
-    if (!key) return '';
-    const option = findCountryOption(filterOptions.regions, key);
-    if (option?.code) return option.code;
-    const mapped = catalog.countryCodeByName.get(normKey(key));
-    if (mapped) return mapped;
-    return /^[a-z]{2,8}$/i.test(key) ? key.toUpperCase() : key;
+  function renderActiveFilters() {
+    releaseScoped(filterChipOffs);
+    if (!refs.activeFilters) return;
+    const chips = activeFilterChips();
+    refs.activeFilters.replaceChildren();
+    refs.activeFilters.hidden = chips.length === 0;
+    if (refs.clearFilters) refs.clearFilters.hidden = chips.length === 0;
+    for (const chip of chips) {
+      const button = h('button', {
+        type: 'button',
+        class: 'radio-filter-chip',
+        'data-radio-filter-chip': chip.kind,
+        'aria-label': `移除筛选：${chip.label}`,
+      },
+        h('span', { class: 'radio-filter-chip-label' }, chip.label),
+        h('span', { class: 'radio-filter-chip-x', 'aria-hidden': 'true' }, '×'),
+      );
+      bind(button, 'click', () => removeFilterChip(chip.kind), filterChipOffs);
+      refs.activeFilters.append(button);
+    }
+    if (chips.length && refs.clearFilters) refs.activeFilters.append(refs.clearFilters);
+  }
+
+  function removeFilterChip(kind) {
+    if (kind === 'language') {
+      state.language = '';
+    } else if (kind === 'query') {
+      state.query = '';
+      if (refs.search) refs.search.value = '';
+    } else {
+      state.scope = 'recommended';
+      clearDirectorySelection();
+    }
+    syncFilterControls();
+    updateNav();
+    renderResults();
+    scheduleOnlineSearch();
+  }
+
+  function resetAllFilters() {
+    state.scope = 'recommended';
+    state.query = '';
+    state.language = '';
+    clearDirectorySelection();
+    if (refs.search) refs.search.value = '';
+    syncFilterControls();
+    updateNav();
+    renderResults();
+    scheduleOnlineSearch();
+  }
+
+  function selectDirectoryNode(node) {
+    if (destroyed || !isObject(node)) return;
+    const scope = SCOPES.has(node.scope) ? node.scope : 'recommended';
+    state.scope = scope;
+    if (scope === 'category') {
+      state.category = text(node.category) || state.category;
+      state.subcategory = text(node.subcategory);
+      state.regionGroup = '';
+      state.regionKey = '';
+      state.pendingRegion = false;
+      if (state.category) expandedBranches.add('category:' + normKey(state.category));
+    } else if (scope === 'region') {
+      state.regionGroup = node.regionGroup === 'domestic' || node.regionGroup === 'global'
+        ? node.regionGroup
+        : '';
+      state.regionKey = text(node.regionKey);
+      state.category = '';
+      state.subcategory = '';
+      state.pendingRegion = false;
+      if (state.regionGroup) expandedBranches.add('region:' + state.regionGroup);
+    } else {
+      clearDirectorySelection();
+    }
+    if (directoryOpen) setDirectoryOpen(false);
+    updateNav();
+    renderResults();
+    scheduleOnlineSearch();
+  }
+
+  function toggleBranch(branchId) {
+    if (!branchId) return;
+    if (expandedBranches.has(branchId)) expandedBranches.delete(branchId);
+    else expandedBranches.add(branchId);
+    updateNav();
+  }
+
+  function activeDirectoryButton() {
+    for (const [, record] of directoryNodes) {
+      if (record.isCurrent && record.isCurrent()) return record.button;
+    }
+    return null;
+  }
+
+  function setDirectoryOpen(open) {
+    directoryOpen = Boolean(open);
+    if (refs.sidebar) setClassFlag(refs.sidebar, 'is-open', directoryOpen);
+    if (refs.drawerToggle) refs.drawerToggle.setAttribute('aria-expanded', directoryOpen ? 'true' : 'false');
+    if (directoryOpen) {
+      const target = activeDirectoryButton() || directoryNodes.values().next().value?.button || null;
+      target?.focus?.();
+    } else {
+      refs.drawerToggle?.focus?.();
+    }
+  }
+
+  function regionSearchCountryCode() {
+    if (state.scope !== 'region') return '';
+    if (state.regionGroup === 'domestic') {
+      if (state.regionKey) {
+        const child = directory.regions.domestic.find(item => normKey(item.key) === normKey(state.regionKey));
+        if (child?.code) return String(child.code).toUpperCase();
+      }
+      return 'CN';
+    }
+    if (state.regionGroup === 'global') {
+      if (state.regionKey) {
+        const child = directory.regions.global.find(item => normKey(item.key) === normKey(state.regionKey));
+        if (child?.code) return String(child.code).toUpperCase();
+      }
+      return '';
+    }
+    return '';
   }
 
   function onlineCriteria() {
     const query = text(state.query);
-    const countryCode = countryCodeForSearch();
+    const countryCode = regionSearchCountryCode();
     const language = text(state.language);
-    const genre = text(state.category);
+    const genre = state.scope === 'category' ? text(state.subcategory || state.category) : '';
     return {
-      active: query.length >= 2 || Boolean(text(state.region) || language || genre),
+      active: query.length >= 2 || Boolean(countryCode || language || genre),
       query,
       countryCode,
       language,
@@ -782,18 +1028,8 @@ export function mountRadio(root, h, api, session, options = {}) {
   }
 
   function syncFilterControls() {
-    if (refs.regionSelect) {
-      const selected = resolveRegionSelection(state.region);
-      refs.regionSelect.value = filterOptions.regions.some(option => option.key === selected) ? selected : '';
-    }
     if (refs.languageSelect) {
       refs.languageSelect.value = filterOptions.languages.some(option => option.key === state.language) ? state.language : '';
-    }
-    if (refs.categorySelect) {
-      refs.categorySelect.value = filterOptions.categories.some(option => option.key === state.category) ? state.category : '';
-    }
-    if (refs.citySelect) {
-      refs.citySelect.value = catalog.cities.some(option => option.key === state.city) ? state.city : '';
     }
   }
 
@@ -941,85 +1177,442 @@ export function mountRadio(root, h, api, session, options = {}) {
 
   function rebuildFilterOptions() {
     filterOptions = {
-      regions: mergeCountryOptions(remoteFacets.countries, catalog.regions),
       languages: mergeTextOptions(remoteFacets.languages, catalog.languages),
-      categories: mergeTextOptions(remoteFacets.categories, catalog.categories),
-      cities: catalog.cities,
     };
-    rebuildSelect(refs.regionSelect, '全部地区', filterOptions.regions);
     rebuildSelect(refs.languageSelect, '全部语言', filterOptions.languages);
-    rebuildSelect(refs.categorySelect, '全部分类', filterOptions.categories);
-    rebuildSelect(refs.citySelect, '全部城市', catalog.cities);
-    if (loaded) {
-      const region = resolveRegionSelection(state.region);
-      if (region && filterOptions.regions.some(option => option.key === region)) state.region = region;
-      else if (state.region && filterOptions.regions.length && !findCountryOption(filterOptions.regions, state.region)) state.region = '';
-      if (state.language) {
-        const matchedLanguage = filterOptions.languages.find(option => normKey(option.key) === normKey(state.language) || normKey(option.label) === normKey(state.language));
-        if (matchedLanguage) state.language = matchedLanguage.key;
-        else if (filterOptions.languages.length) state.language = '';
-      }
-      if (state.category) {
-        const matchedCategory = filterOptions.categories.find(option => normKey(option.key) === normKey(state.category) || normKey(option.label) === normKey(state.category));
-        if (matchedCategory) state.category = matchedCategory.key;
-        else if (filterOptions.categories.length) state.category = '';
-      }
-      if (!catalog.cities.some(option => option.key === state.city)) state.city = '';
+    if (loaded && state.language) {
+      const matched = filterOptions.languages.find(option => normKey(option.key) === normKey(state.language) || normKey(option.label) === normKey(state.language));
+      if (matched) state.language = matched.key;
+      else if (filterOptions.languages.length) state.language = '';
     }
-    if (refs.cityFilter) refs.cityFilter.hidden = !catalog.cities.length && state.scope !== 'city';
     syncFilterControls();
   }
 
-  function syncCategoryButtons() {
-    for (const [key, record] of categoryButtons) {
-      const active = key === state.category;
-      setClassFlag(record.card, 'is-active', active);
-      record.card.setAttribute('aria-pressed', active ? 'true' : 'false');
+  function categoryLabelsOf(entry) {
+    const labels = [];
+    const seen = new Set();
+    for (const value of [
+      ...(Array.isArray(entry?.categoryLabels) ? entry.categoryLabels : []),
+      ...(Array.isArray(entry?.categoryKeys) ? entry.categoryKeys : []),
+    ]) {
+      const label = text(value);
+      if (!label) continue;
+      const key = normKey(label);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      labels.push(label);
     }
+    return labels;
   }
 
-  function renderCategories() {
-    releaseScoped(categoryOffs);
-    categoryButtons.clear();
-    refs.categoryGrid.replaceChildren();
-    refs.categoriesSection.hidden = !catalog.categories.length;
-    if (!catalog.categories.length) return;
-    for (const category of catalog.categories) {
-      const count = catalog.entries.filter(entry => entry.categoryKeys.includes(category.key)).length;
-      const card = h('button', {
-        type: 'button',
-        class: 'radio-category-card',
-        'data-radio-category': category.key,
-        'aria-pressed': state.category === category.key ? 'true' : 'false',
-      },
-        h('span', { class: 'radio-category-dot', 'aria-hidden': 'true' }),
-        h('span', { class: 'radio-category-copy' },
-          h('strong', {}, category.label),
-          count > 0 ? h('small', {}, `${count} 个电台`) : null,
-        ),
-      );
-      bind(card, 'click', () => {
-        state.category = state.category === category.key ? '' : category.key;
-        if (state.scope === 'favorites' || state.scope === 'recent') state.scope = 'recommended';
-        syncCategoryButtons();
-        syncFilterControls();
-        renderResults();
-        scheduleOnlineSearch();
-      }, categoryOffs);
-      categoryButtons.set(category.key, { card });
-      refs.categoryGrid.append(card);
+  /**
+   * Split a station's tags into real content types plus music sub-styles.
+   * Style tags only attach to the 音乐 branch when the station is music; a
+   * non-music station that happens to carry 精选 stays under its own type.
+   */
+  function entryMusicProfile(entry) {
+    const labels = categoryLabelsOf(entry);
+    const contents = [];
+    const styles = [];
+    for (const label of labels) {
+      const style = musicStyleLabel(label);
+      if (style) {
+        if (!styles.includes(style)) styles.push(style);
+      } else if (!contents.some(item => normKey(item) === normKey(label))) {
+        contents.push(label);
+      }
     }
-    syncCategoryButtons();
+    const hasMusic = contents.some(label => normKey(label) === normKey(MUSIC_CATEGORY));
+    const music = hasMusic || (styles.length > 0 && contents.length === 0);
+    if (music && !hasMusic) contents.push(MUSIC_CATEGORY);
+    return { contents, styles: music ? styles : [], music };
+  }
+
+  function domesticRegionLabel(entry) {
+    const raw = text(entry?.regionName);
+    const normalized = normKey(raw);
+    if (!raw || DOMESTIC_FALLBACK_REGION_KEYS.has(normalized)) return DOMESTIC_REGION_FALLBACK;
+    // A country-level region (e.g. 中国 or CN) collapses into 全国/其他, while a
+    // real province/region that happens to share its name with the country stays.
+    if (!DOMESTIC_GEO_RE.test(raw)
+      && (normalized === normKey(entry?.countryName) || normalized === normKey(entry?.countryCode))) {
+      return DOMESTIC_REGION_FALLBACK;
+    }
+    return raw;
+  }
+
+  function globalRegionLabel(entry) {
+    return text(entry?.countryName) || text(entry?.regionName) || text(entry?.countryCode) || '海外其他';
+  }
+
+  function entryIsDomestic(entry) {
+    // Stations without any geographic metadata fall into 国内 → 全国/其他
+    // rather than disappearing from every region node.
+    return Boolean(entry?.domestic) || (!entry?.domestic && !entry?.global);
+  }
+
+  function buildDirectory(entries) {
+    const categoryMap = new Map();
+    for (const entry of entries) {
+      const profile = entryMusicProfile(entry);
+      for (const label of profile.contents) {
+        const key = normKey(label);
+        let item = categoryMap.get(key);
+        if (!item) {
+          item = { key: label, label, count: 0, styles: new Map() };
+          categoryMap.set(key, item);
+        }
+        item.count += 1;
+      }
+      if (profile.music && profile.styles.length) {
+        const musicItem = categoryMap.get(normKey(MUSIC_CATEGORY));
+        if (musicItem) {
+          for (const style of profile.styles) {
+            const styleKey = normKey(style);
+            musicItem.styles.set(styleKey, (musicItem.styles.get(styleKey) || 0) + 1);
+          }
+        }
+      }
+    }
+    const categories = [...categoryMap.values()]
+      .filter(item => item.count > 0)
+      .map(item => ({
+        key: item.key,
+        label: item.label,
+        count: item.count,
+        children: MUSIC_STYLES
+          .filter(style => item.styles.has(normKey(style)))
+          .map(style => ({ key: style, label: style, count: item.styles.get(normKey(style)) })),
+      }));
+    categories.sort((left, right) => right.count - left.count);
+
+    const domestic = new Map();
+    const global = new Map();
+    let domesticTotal = 0;
+    let globalTotal = 0;
+    for (const entry of entries) {
+      if (entryIsDomestic(entry)) {
+        domesticTotal += 1;
+        const label = domesticRegionLabel(entry);
+        let item = domestic.get(normKey(label));
+        if (!item) {
+          item = { key: label, label, count: 0, code: '' };
+          domestic.set(normKey(label), item);
+        }
+        item.count += 1;
+        if (!item.code && text(entry.countryCode)) item.code = text(entry.countryCode);
+      } else if (entry.global) {
+        globalTotal += 1;
+        const label = globalRegionLabel(entry);
+        let item = global.get(normKey(label));
+        if (!item) {
+          item = { key: label, label, count: 0, code: '' };
+          global.set(normKey(label), item);
+        }
+        item.count += 1;
+        if (!item.code && text(entry.countryCode)) item.code = text(entry.countryCode);
+      }
+    }
+    const sortRegions = map => [...map.values()].sort((left, right) => right.count - left.count);
+    return {
+      categories,
+      regions: {
+        domestic: sortRegions(domestic),
+        global: sortRegions(global),
+        totals: { domestic: domesticTotal, global: globalTotal },
+      },
+    };
+  }
+
+  function resolvePendingRegion() {
+    if (!state.pendingRegion || state.scope !== 'region') {
+      state.pendingRegion = false;
+      return;
+    }
+    if (!catalog.entries.length) return;
+    const raw = normKey(state.regionKey);
+    if (!raw) {
+      if (!state.regionGroup) state.regionGroup = 'domestic';
+      state.pendingRegion = false;
+      return;
+    }
+
+    const finish = (group, key) => {
+      state.regionGroup = group;
+      state.regionKey = key;
+      state.pendingRegion = false;
+    };
+    const findChild = (group, label) => directory.regions[group]
+      .find(item => normKey(item.key) === normKey(label) || normKey(item.label) === normKey(label));
+
+    // 1) Country-level values that cover a whole group (legacy v1 region="CN" etc.).
+    if (['cn', 'chn', 'china', '中国', '中国大陆', '中国内地', '国内'].some(value => normKey(value) === raw)) {
+      finish('domestic', '');
+      return;
+    }
+    // 2) HK/MO/TW aliases: 中国香港/中国台湾 must resolve to their 香港/台湾
+    //    sub-node rather than falling back to the whole domestic group.
+    const regionAliases = [
+      { key: '香港', names: ['香港', '中国香港', 'hk', 'hkg'] },
+      { key: '澳门', names: ['澳门', '中国澳门', 'mo', 'macau', 'macao'] },
+      { key: '台湾', names: ['台湾', '中国台湾', 'tw', 'twn'] },
+    ];
+    for (const alias of regionAliases) {
+      if (!alias.names.some(name => normKey(name) === raw)) continue;
+      const child = findChild('domestic', alias.key);
+      finish('domestic', child ? child.key : '');
+      return;
+    }
+    // 3) Direct province/country name match (e.g. 河北 / 美国).
+    for (const group of ['domestic', 'global']) {
+      const child = findChild(group, state.regionKey);
+      if (child) {
+        finish(group, child.key);
+        return;
+      }
+    }
+    // 4) Legacy country code (US/GB/...) mapped through the country facets,
+    //    preferring the matching overseas child label; never use ambiguous
+    //    per-child codes because many domestic provinces share CN.
+    const countryOption = (catalog.regions || []).find(option => option.code && normKey(option.code) === raw);
+    if (countryOption) {
+      if (['cn', 'chn', 'china'].includes(raw)) {
+        finish('domestic', '');
+        return;
+      }
+      const child = findChild('global', countryOption.label) || findChild('domestic', countryOption.label);
+      if (child) {
+        finish(child && directory.regions.global.includes(child) ? 'global' : 'domestic', child.key);
+        return;
+      }
+    }
+    // 5) Old city-scope snapshot: map the city to the region bucket of its station.
+    const cityEntry = catalog.entries.find(entry =>
+      normKey(entry.cityLabel) === raw || normKey(entry.cityKey) === raw);
+    if (cityEntry) {
+      const group = entryIsDomestic(cityEntry) ? 'domestic' : 'global';
+      const label = group === 'domestic' ? domesticRegionLabel(cityEntry) : globalRegionLabel(cityEntry);
+      const child = findChild(group, label);
+      finish(group, child ? child.key : '');
+      return;
+    }
+    if (!state.regionGroup) state.regionGroup = 'domestic';
+    state.regionKey = '';
+    state.pendingRegion = false;
+  }
+
+  function ensureActiveBranchExpanded() {
+    if (state.scope === 'category' && state.category) expandedBranches.add('category:' + normKey(state.category));
+    if (state.scope === 'region' && state.regionGroup) expandedBranches.add('region:' + state.regionGroup);
+  }
+
+  function renderDirectory() {
+    releaseScoped(directoryOffs);
+    directoryNodes.clear();
+    branchRecords.clear();
+    if (!refs.nav) return;
+    refs.nav.replaceChildren();
+    if (catalog.entries.length) {
+      directory = buildDirectory(catalog.entries);
+      resolvePendingRegion();
+    } else {
+      directory = { categories: [], regions: { domestic: [], global: [], totals: { domestic: 0, global: 0 } } };
+    }
+    ensureActiveBranchExpanded();
+
+    const addNavButton = (id, attrs, label, count, onSelect, activeCheck, ancestorCheck) => {
+      const children = [h('span', { class: 'radio-nav-label' }, label)];
+      if (Number.isFinite(count) && count > 0) children.push(h('span', { class: 'radio-nav-count' }, String(count)));
+      const button = h('button', {
+        type: 'button',
+        class: 'radio-nav-item',
+        'aria-pressed': 'false',
+        ...attrs,
+      }, ...children);
+      bind(button, 'click', event => {
+        event?.preventDefault?.();
+        onSelect();
+      }, directoryOffs);
+      directoryNodes.set(id, {
+        button,
+        isCurrent: activeCheck,
+        ...(ancestorCheck ? { isAncestor: ancestorCheck } : {}),
+      });
+      return button;
+    };
+
+    refs.nav.append(addNavButton(
+      'recommended',
+      { 'data-radio-scope': 'recommended' },
+      '推荐', 0,
+      () => selectDirectoryNode({ scope: 'recommended' }),
+      () => state.scope === 'recommended',
+    ));
+
+    if (directory.categories.length) {
+      const categoryGroup = h('div', { class: 'radio-nav-group', 'data-radio-group': 'categories' });
+      categoryGroup.append(h('div', { class: 'radio-nav-heading' }, '内容分类'));
+      for (const category of directory.categories) {
+        const branchId = 'category:' + normKey(category.key);
+        const parentButton = addNavButton(
+          branchId,
+          {
+            class: 'radio-nav-item radio-nav-branch-button',
+            'data-radio-scope': 'category',
+            'data-radio-category': category.key,
+          },
+          category.label, category.count,
+          () => selectDirectoryNode({ scope: 'category', category: category.key }),
+          () => state.scope === 'category' && normKey(state.category) === normKey(category.key) && !state.subcategory,
+          () => state.scope === 'category' && normKey(state.category) === normKey(category.key) && Boolean(state.subcategory),
+        );
+        if (!category.children.length) {
+          categoryGroup.append(parentButton);
+          continue;
+        }
+        const row = h('div', { class: 'radio-nav-branch-row' }, parentButton);
+        const toggle = h('button', {
+          type: 'button',
+          class: 'radio-nav-toggle',
+          'data-radio-branch-toggle': branchId,
+          'aria-expanded': 'false',
+          'aria-label': `展开${category.label}风格`,
+        }, '›');
+        bind(toggle, 'click', event => {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          toggleBranch(branchId);
+        }, directoryOffs);
+        row.append(toggle);
+        const sublist = h('div', {
+          class: 'radio-nav-sublist',
+          'data-radio-branch': branchId,
+          hidden: true,
+        });
+        for (const style of category.children) {
+          sublist.append(addNavButton(
+            'subcategory:' + normKey(category.key) + ':' + normKey(style.key),
+            {
+              class: 'radio-nav-item radio-nav-subitem',
+              'data-radio-scope': 'category',
+              'data-radio-category': category.key,
+              'data-radio-subcategory': style.key,
+            },
+            style.label, style.count,
+            () => selectDirectoryNode({ scope: 'category', category: category.key, subcategory: style.key }),
+            () => state.scope === 'category' && normKey(state.category) === normKey(category.key) && normKey(state.subcategory) === normKey(style.key),
+          ));
+        }
+        branchRecords.set(branchId, { toggle, sublist, label: `${category.label}风格` });
+        categoryGroup.append(h('div', { class: 'radio-nav-branch', 'data-radio-branch-id': branchId }, row, sublist));
+      }
+      refs.nav.append(categoryGroup);
+    }
+
+    const regionGroups = [
+      { key: 'domestic', label: '国内', children: directory.regions.domestic, total: directory.regions.totals.domestic },
+      { key: 'global', label: '海外', children: directory.regions.global, total: directory.regions.totals.global },
+    ].filter(group => group.children.length > 0 || group.total > 0);
+    if (regionGroups.length) {
+      const regionGroup = h('div', { class: 'radio-nav-group', 'data-radio-group': 'regions' });
+      regionGroup.append(h('div', { class: 'radio-nav-heading' }, '地区'));
+      for (const group of regionGroups) {
+        const branchId = 'region:' + group.key;
+        const parentButton = addNavButton(
+          branchId,
+          {
+            class: 'radio-nav-item radio-nav-branch-button',
+            'data-radio-scope': 'region',
+            'data-radio-region-group': group.key,
+          },
+          group.label, group.total,
+          () => selectDirectoryNode({ scope: 'region', regionGroup: group.key, regionKey: '' }),
+          () => state.scope === 'region' && state.regionGroup === group.key && !state.regionKey,
+          () => state.scope === 'region' && state.regionGroup === group.key && Boolean(state.regionKey),
+        );
+        if (!group.children.length) {
+          regionGroup.append(parentButton);
+          continue;
+        }
+        const row = h('div', { class: 'radio-nav-branch-row' }, parentButton);
+        const toggle = h('button', {
+          type: 'button',
+          class: 'radio-nav-toggle',
+          'data-radio-branch-toggle': branchId,
+          'aria-expanded': 'false',
+          'aria-label': `展开${group.label}地区`,
+        }, '›');
+        bind(toggle, 'click', event => {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          toggleBranch(branchId);
+        }, directoryOffs);
+        row.append(toggle);
+        const sublist = h('div', { class: 'radio-nav-sublist', 'data-radio-branch': branchId, hidden: true });
+        for (const child of group.children) {
+          sublist.append(addNavButton(
+            'region:' + group.key + ':' + normKey(child.key),
+            {
+              class: 'radio-nav-item radio-nav-subitem',
+              'data-radio-scope': 'region',
+              'data-radio-region-group': group.key,
+              'data-radio-region-key': child.key,
+            },
+            child.label, child.count,
+            () => selectDirectoryNode({ scope: 'region', regionGroup: group.key, regionKey: child.key }),
+            () => state.scope === 'region' && state.regionGroup === group.key && normKey(state.regionKey) === normKey(child.key),
+          ));
+        }
+        branchRecords.set(branchId, { toggle, sublist, label: `${group.label}地区` });
+        regionGroup.append(h('div', { class: 'radio-nav-branch', 'data-radio-branch-id': branchId }, row, sublist));
+      }
+      refs.nav.append(regionGroup);
+    }
+
+    refs.nav.append(addNavButton(
+      'favorites',
+      { 'data-radio-scope': 'favorites' },
+      '收藏', 0,
+      () => selectDirectoryNode({ scope: 'favorites' }),
+      () => state.scope === 'favorites',
+    ));
+    refs.nav.append(addNavButton(
+      'recent',
+      { 'data-radio-scope': 'recent' },
+      '最近收听', 0,
+      () => selectDirectoryNode({ scope: 'recent' }),
+      () => state.scope === 'recent',
+    ));
+    updateNav();
   }
 
   function matchesFilters(entry) {
-    const query = normKey(state.query);
-    const region = resolveRegionSelection(state.region);
+    if (state.scope === 'category') {
+      if (state.category) {
+        const profile = entryMusicProfile(entry);
+        if (!profile.contents.some(label => normKey(label) === normKey(state.category))) return false;
+        if (state.subcategory && !profile.styles.some(style => normKey(style) === normKey(state.subcategory))) return false;
+      }
+    } else if (state.scope === 'region') {
+      if (state.regionGroup === 'domestic') {
+        if (!entryIsDomestic(entry)) return false;
+        if (state.regionKey) {
+          const key = normKey(state.regionKey);
+          const inRegionKeys = (entry.regionKeys || []).some(value => normKey(value) === key);
+          if (!inRegionKeys && normKey(domesticRegionLabel(entry)) !== key) return false;
+        }
+      } else if (state.regionGroup === 'global') {
+        if (!entry.global) return false;
+        if (state.regionKey) {
+          const key = normKey(state.regionKey);
+          const inRegionKeys = (entry.regionKeys || []).some(value => normKey(value) === key);
+          if (!inRegionKeys && normKey(globalRegionLabel(entry)) !== key) return false;
+        }
+      }
+    }
     const language = normKey(state.language);
-    if (region && !entry.regionKeys.includes(region)) return false;
     if (language && !(entry.languageKeys || []).some(value => value === language || value.includes(language))) return false;
-    if (state.category && !entry.categoryKeys.includes(state.category)) return false;
-    if (state.city && entry.cityKey !== state.city) return false;
+    const query = normKey(state.query);
     if (query && !entry.searchText.includes(query)) return false;
     return true;
   }
@@ -1027,13 +1620,7 @@ export function mountRadio(root, h, api, session, options = {}) {
   function filteredEntries() {
     if (state.scope === 'favorites') return favoriteEntries.filter(matchesFilters);
     if (state.scope === 'recent') return recentEntries.filter(matchesFilters);
-    return catalog.entries.filter(entry => {
-      if (state.scope === 'domestic' && !entry.domestic) return false;
-      if (state.scope === 'global' && !entry.global) return false;
-      if (state.scope === 'city' && !entry.cityKey) return false;
-      if (state.scope === 'category' && !entry.categoryKeys.length) return false;
-      return matchesFilters(entry);
-    });
+    return catalog.entries.filter(matchesFilters);
   }
 
   function emptyCopy(total) {
@@ -1049,7 +1636,7 @@ export function mountRadio(root, h, api, session, options = {}) {
     }
     if (!loaded) return ['目录中还没有电台', '请稍后刷新，或等待电台来源完成配置。'];
     if (!total) return ['目录中还没有电台', '请稍后刷新，或等待电台来源完成配置。'];
-    return ['没有找到匹配的电台', '试试更换关键词，或清除地区、语言、分类筛选。'];
+    return ['没有找到匹配的电台', '试试更换关键词、语言，或在左侧目录切换分类与地区。'];
   }
 
   function entryStreams(entry) {
@@ -1298,7 +1885,7 @@ export function mountRadio(root, h, api, session, options = {}) {
     updateNav();
     updateSearchClear();
     syncFilterControls();
-    syncCategoryButtons();
+    renderActiveFilters();
 
     if (loading) {
       refs.resultSummary.textContent = '正在加载目录';
@@ -1339,31 +1926,13 @@ export function mountRadio(root, h, api, session, options = {}) {
       const actions = [];
       if (state.scope === 'favorites' || state.scope === 'recent') {
         const back = h('button', { type: 'button', class: 'radio-button', 'data-radio-action': 'back-recommended' }, '返回全部电台');
-        bind(back, 'click', () => {
-          state.scope = 'recommended';
-          state.query = '';
-          state.region = '';
-          state.language = '';
-          state.category = '';
-          state.city = '';
-          refs.search.value = '';
-          renderResults();
-          scheduleOnlineSearch();
-        }, feedbackOffs);
+        bind(back, 'click', () => { resetAllFilters(); }, feedbackOffs);
         actions.push(back);
-      } else if (state.query || state.region || state.language || state.category || state.city || state.scope !== 'recommended') {
+      } else if (hasActiveFilters()) {
         const clear = h('button', { type: 'button', class: 'radio-button', 'data-radio-action': 'clear-filters' }, '清除筛选');
         bind(clear, 'click', () => {
-          state.scope = 'recommended';
-          state.query = '';
-          state.region = '';
-          state.language = '';
-          state.category = '';
-          state.city = '';
-          refs.search.value = '';
-          renderResults();
-          scheduleOnlineSearch();
-          refs.search.focus?.();
+          resetAllFilters();
+          refs.search?.focus?.();
         }, feedbackOffs);
         actions.push(clear);
       }
@@ -1638,8 +2207,9 @@ export function mountRadio(root, h, api, session, options = {}) {
         errorMessage = '';
         readLibraryState();
         rebuildFilterOptions();
-        renderCategories();
+        renderDirectory();
         renderResults();
+        scheduleOnlineSearch();
         applyPendingScroll();
       } catch (err) {
         if (destroyed || seq !== requestSeq) return;
@@ -1741,10 +2311,12 @@ export function mountRadio(root, h, api, session, options = {}) {
       loading = false;
       loaded = true;
       errorMessage = '';
+      const pendingRegionBefore = state.pendingRegion;
       readLibraryState();
       rebuildFilterOptions();
-      renderCategories();
+      renderDirectory();
       renderResults();
+      if (pendingRegionBefore) scheduleOnlineSearch();
       applyPendingScroll();
     } catch (err) {
       if (destroyed || seq !== autoRefreshSeq) return;
@@ -1765,10 +2337,12 @@ export function mountRadio(root, h, api, session, options = {}) {
     if (!next) return;
     state.scope = next.scope;
     state.query = next.query;
-    state.region = next.region;
     state.language = next.language;
     state.category = next.category;
-    state.city = next.city;
+    state.subcategory = next.subcategory;
+    state.regionGroup = next.regionGroup;
+    state.regionKey = next.regionKey;
+    state.pendingRegion = next.pendingRegion;
     if (refs.search) refs.search.value = state.query;
     pendingScroll = {
       scrollY: next.scrollY,
@@ -1776,6 +2350,7 @@ export function mountRadio(root, h, api, session, options = {}) {
       navScrollLeft: next.navScrollLeft,
     };
     rebuildFilterOptions();
+    renderDirectory();
     renderResults();
     scheduleOnlineSearch();
     if (loaded && !loading) applyPendingScroll();
@@ -1792,39 +2367,10 @@ export function mountRadio(root, h, api, session, options = {}) {
   // Persistent shell
   // ---------------------------------------------------------------------------
 
-  const navSpecs = [
-    ['recommended', '推荐'],
-    ['domestic', '国内'],
-    ['global', '全球'],
-    ['city', '城市'],
-    ['category', '分类'],
-    ['favorites', '收藏'],
-    ['recent', '最近收听'],
-  ];
-
-  const nav = h('nav', { class: 'radio-nav', 'aria-label': '电台分类视图' });
+  const nav = h('nav', { class: 'radio-nav radio-nav-tree', 'aria-label': '电台目录' });
   refs.nav = nav;
-  for (const [scope, label] of navSpecs) {
-    const button = h('button', {
-      type: 'button',
-      class: 'radio-nav-item',
-      'data-radio-scope': scope,
-      'aria-pressed': 'false',
-    }, label);
-    bind(button, 'click', () => {
-      state.scope = scope;
-      state.region = '';
-      state.language = '';
-      state.category = '';
-      state.city = '';
-      renderResults();
-      scheduleOnlineSearch();
-    });
-    navButtons.set(scope, button);
-    nav.append(button);
-  }
 
-  const sidebar = h('aside', { class: 'radio-sidebar' },
+  refs.sidebar = h('aside', { id: 'radio-directory-panel', class: 'radio-sidebar' },
     h('div', { class: 'radio-brand' },
       h('span', { class: 'radio-brand-mark', 'aria-hidden': 'true' }, 'FM'),
       h('span', { class: 'radio-brand-copy' },
@@ -1860,6 +2406,17 @@ export function mountRadio(root, h, api, session, options = {}) {
     class: 'radio-button radio-refresh-button',
     'data-radio-action': 'refresh',
   }, '刷新目录');
+  refs.drawerToggleLabel = h('span', { class: 'radio-drawer-toggle-label' }, '目录：推荐');
+  refs.drawerToggle = h('button', {
+    type: 'button',
+    class: 'radio-drawer-toggle',
+    'data-radio-action': 'toggle-directory',
+    'aria-expanded': 'false',
+    'aria-controls': 'radio-directory-panel',
+  },
+    h('span', { class: 'radio-drawer-toggle-icon', 'aria-hidden': 'true' }, '☰'),
+    refs.drawerToggleLabel,
+  );
   refs.playbackNotice = h('p', { class: 'radio-playback-notice', role: 'status', 'aria-live': 'polite', hidden: true });
 
   const hero = h('header', { class: 'radio-hero' },
@@ -1898,29 +2455,13 @@ export function mountRadio(root, h, api, session, options = {}) {
     refs.recentGrid,
   );
 
-  refs.categoryGrid = h('div', { class: 'radio-category-grid' });
-  refs.categoriesSection = h('section', { class: 'radio-categories', 'aria-labelledby': 'radio-category-title' },
-    h('div', { class: 'radio-section-head' },
-      h('div', {},
-        h('h2', { id: 'radio-category-title' }, '分类'),
-        h('p', {}, '按内容类型浏览'),
-      ),
-    ),
-    refs.categoryGrid,
-  );
-
-  refs.regionSelect = h('select', { class: 'radio-select', 'aria-label': '按地区筛选' },
-    h('option', { value: '' }, '全部地区'));
   refs.languageSelect = h('select', { class: 'radio-select', 'aria-label': '按语言筛选' },
     h('option', { value: '' }, '全部语言'));
-  refs.categorySelect = h('select', { class: 'radio-select', 'aria-label': '按分类筛选' },
-    h('option', { value: '' }, '全部分类'));
-  refs.citySelect = h('select', { class: 'radio-select', 'aria-label': '按城市筛选' },
-    h('option', { value: '' }, '全部城市'));
-  refs.cityFilter = h('label', { class: 'radio-filter' },
-    h('span', {}, '城市'),
-    refs.citySelect,
-  );
+  refs.activeFilters = h('div', {
+    class: 'radio-active-filters',
+    'data-radio-active-filters': '',
+    hidden: true,
+  });
   refs.clearFilters = h('button', {
     type: 'button',
     class: 'radio-button radio-clear-filters',
@@ -1941,20 +2482,11 @@ export function mountRadio(root, h, api, session, options = {}) {
     ),
     h('div', { class: 'radio-filters' },
       h('label', { class: 'radio-filter' },
-        h('span', {}, '地区'),
-        refs.regionSelect,
-      ),
-      h('label', { class: 'radio-filter' },
         h('span', {}, '语言'),
         refs.languageSelect,
       ),
-      h('label', { class: 'radio-filter' },
-        h('span', {}, '分类'),
-        refs.categorySelect,
-      ),
-      refs.cityFilter,
-      refs.clearFilters,
     ),
+    refs.activeFilters,
     refs.status,
     refs.playbackNotice,
     refs.feedback,
@@ -1986,13 +2518,13 @@ export function mountRadio(root, h, api, session, options = {}) {
   );
 
   const main = h('div', { class: 'radio-main' },
+    refs.drawerToggle,
     hero,
     recentSection,
-    refs.categoriesSection,
     refs.stationsSection,
     refs.onlineSection,
   );
-  const view = h('div', { class: 'radio-app' }, sidebar, main);
+  const view = h('div', { class: 'radio-app' }, refs.sidebar, main);
 
   // Persistent event bindings.
   bind(refs.search, 'input', () => {
@@ -2013,38 +2545,18 @@ export function mountRadio(root, h, api, session, options = {}) {
     refs.search.focus?.();
   });
   bind(refs.refreshButton, 'click', () => { void refresh(); });
-  bind(refs.regionSelect, 'change', () => {
-    state.region = refs.regionSelect.value || '';
-    if (state.scope === 'domestic' || state.scope === 'global' || state.scope === 'city') {
-      state.scope = 'recommended';
-    }
-    renderResults();
-    scheduleOnlineSearch();
-  });
+  bind(refs.drawerToggle, 'click', () => { setDirectoryOpen(!directoryOpen); });
   bind(refs.languageSelect, 'change', () => {
     state.language = refs.languageSelect.value || '';
     renderResults();
     scheduleOnlineSearch();
   });
-  bind(refs.categorySelect, 'change', () => {
-    state.category = refs.categorySelect.value || '';
-    renderResults();
-    scheduleOnlineSearch();
-  });
-  bind(refs.citySelect, 'change', () => {
-    state.city = refs.citySelect.value || '';
-    renderResults();
-  });
-  bind(refs.clearFilters, 'click', () => {
-    state.scope = 'recommended';
-    state.query = '';
-    state.region = '';
-    state.language = '';
-    state.category = '';
-    state.city = '';
-    refs.search.value = '';
-    renderResults();
-    scheduleOnlineSearch();
+  bind(refs.clearFilters, 'click', () => { resetAllFilters(); });
+  bind(view, 'keydown', event => {
+    if (event?.key === 'Escape' && directoryOpen) {
+      setDirectoryOpen(false);
+      refs.drawerToggle?.focus?.();
+    }
   });
   bind(refs.grid, 'keydown', event => {
     const key = event?.key;
@@ -2093,7 +2605,7 @@ export function mountRadio(root, h, api, session, options = {}) {
     } catch { /* library updates remain optional */ }
   }
   if (refs.search) refs.search.value = state.query;
-  updateNav();
+  renderDirectory();
   updateSearchClear();
   renderResults();
   renderOnline();
@@ -2155,7 +2667,8 @@ export function mountRadio(root, h, api, session, options = {}) {
     try { libraryUnsubscribe?.(); } catch { /* ignore library unsubscribe failures */ }
     libraryUnsubscribe = null;
     releaseScoped(resultOffs);
-    releaseScoped(categoryOffs);
+    releaseScoped(directoryOffs);
+    releaseScoped(filterChipOffs);
     releaseScoped(feedbackOffs);
     releaseScoped(onlineOffs);
     releaseScoped(onlineFeedbackOffs);
@@ -2168,8 +2681,8 @@ export function mountRadio(root, h, api, session, options = {}) {
     onlineCardRecords.clear();
     recentCardRecords.clear();
     knownEntries.clear();
-    categoryButtons.clear();
-    navButtons.clear();
+    directoryNodes.clear();
+    branchRecords.clear();
     root.replaceChildren();
   }
 

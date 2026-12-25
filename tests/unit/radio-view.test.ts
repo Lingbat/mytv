@@ -276,6 +276,71 @@ function makeCatalog() {
   };
 }
 
+function makeDirectoryCatalog() {
+  const stream = (id: string, codec = "mp3") => [
+    { id, codec, bitrateKbps: 128, protocol: "progressive", hls: false },
+  ];
+  return {
+    stations: [
+      {
+        id: "rst_cn", type: "radio", title: "中国之声", sourceId: "builtin:cn", sourceItemId: "cn-1",
+        isLive: true, countryCode: "CN", countryName: "中国大陆", region: "全国", city: "北京",
+        genres: ["新闻", "评论"], languages: ["普通话"], frequency: "FM 106.1",
+        artwork: "/api/radio/artwork/rst_cn",
+        streams: [{ id: "s1", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false }],
+      },
+      {
+        id: "rst_music", type: "radio", title: "音乐广播", sourceId: "builtin:cn", sourceItemId: "cn-2",
+        isLive: true, countryCode: "CN", countryName: "中国大陆", region: "上海", city: "上海",
+        genres: ["音乐", "流行"], languages: ["普通话"], frequency: "FM 101.7",
+        streams: stream("s3"),
+      },
+      {
+        id: "rst_jazz", type: "radio", title: "Jazz FM", sourceId: "builtin:us", sourceItemId: "us-1",
+        isLive: true, countryCode: "US", countryName: "美国", region: "纽约州", city: "纽约",
+        genres: ["音乐", "爵士"], languages: ["英语"], frequency: "91.5 MHz",
+        streams: stream("s4"),
+      },
+      {
+        id: "rst_talk", type: "radio", title: "Tokyo Talk", sourceId: "builtin:jp", sourceItemId: "jp-1",
+        isLive: true, countryCode: "JP", countryName: "日本", region: "", city: "东京",
+        genres: ["新闻", "谈话"], languages: ["日语"], streams: [],
+      },
+      {
+        id: "rst_hebei", type: "radio", title: "河北音乐广播", sourceId: "builtin:cn", sourceItemId: "cn-3",
+        isLive: true, countryCode: "CN", countryName: "中国大陆", region: "河北", city: "石家庄",
+        genres: ["音乐", "流行", "经典"], languages: ["普通话"], streams: stream("s5"),
+      },
+      {
+        id: "rst_dance", type: "radio", title: "EuroDance 90 radio", sourceId: "builtin:fr", sourceItemId: "fr-1",
+        isLive: true, countryCode: "FR", countryName: "法国", region: "", city: "",
+        genres: ["舞曲", "电子", "90年代"], languages: ["法语"], streams: stream("s6"),
+      },
+      {
+        id: "rst_bridge", type: "radio", title: "Bridge Radio 华语 HITS", sourceId: "builtin:hk", sourceItemId: "hk-1",
+        isLive: true, countryCode: "HK", countryName: "中国香港", region: "香港", city: "",
+        genres: ["流行", "华语"], languages: ["中文", "英语"], streams: stream("s7"),
+      },
+      {
+        id: "rst_curated", type: "radio", title: "体育精选台", sourceId: "builtin:cn", sourceItemId: "cn-4",
+        isLive: true, countryCode: "CN", countryName: "中国大陆", region: "北京", city: "北京",
+        genres: ["体育", "精选"], languages: ["普通话"], streams: stream("s8"),
+      },
+      {
+        id: "rst_taipei", type: "radio", title: "台北健康電台", sourceId: "builtin:tw", sourceItemId: "tw-1",
+        isLive: true, countryCode: "TW", countryName: "中国台湾", region: "台湾", city: "台北",
+        genres: ["音乐", "资讯"], languages: ["中文"], streams: stream("s9"),
+      },
+    ],
+    facets: {
+      countries: ["中国大陆", "美国", "日本", "法国", "中国香港", "中国台湾"],
+      languages: ["普通话", "英语", "日语", "法语", "中文"],
+      genres: ["音乐", "新闻", "评论", "谈话", "体育", "资讯", "流行", "经典", "爵士", "电子", "舞曲", "90年代", "华语", "精选"],
+    },
+    generatedAt: "2026-12-25T00:00:00.000Z",
+  };
+}
+
 function makeOnlineStation(overrides: Record<string, unknown> = {}) {
   return {
     id: "rst_online",
@@ -461,17 +526,26 @@ describe("radio view", () => {
     releaseCatalog(makeCatalog());
     await settle();
 
-    for (const label of ["推荐", "国内", "全球", "城市", "分类", "收藏", "最近收听"]) {
-      expect(byAttr(root, "data-radio-scope").some(button => button.textContent === label)).toBe(true);
+    for (const label of ["推荐", "收藏", "最近收听"]) {
+      expect(byAttr(root, "data-radio-scope").some(button => button.textContent.includes(label))).toBe(true);
     }
     expect(root.textContent).toContain("还没有最近收听");
-    expect(byAttr(root, "data-radio-category")).toHaveLength(4);
+    expect(root.textContent).toContain("内容分类");
+    expect(root.textContent).toContain("地区");
+    expect(findAll(root, node => (node.className || "").includes("radio-category-card"))).toHaveLength(0);
+    expect(byAttr(root, "data-radio-group", "categories")).toHaveLength(1);
+    expect(byAttr(root, "data-radio-group", "regions")).toHaveLength(1);
+    const topCategories = byAttr(root, "data-radio-category").filter(button => !button.getAttribute("data-radio-subcategory"));
+    expect(topCategories.map(button => button.getAttribute("data-radio-category"))).toEqual(expect.arrayContaining(["音乐", "新闻", "评论", "谈话"]));
+    expect(topCategories).toHaveLength(4);
+    expect(byAttr(root, "data-radio-scope", "region").some(button => button.getAttribute("data-radio-region-group") === "domestic" && !button.getAttribute("data-radio-region-key"))).toBe(true);
+    expect(byAttr(root, "data-radio-region-key", "上海")).toHaveLength(1);
+    expect(byAttr(root, "data-radio-region-key", "全国/其他")).toHaveLength(1);
     expect(localCards(root)).toHaveLength(4);
     expect(byAttr(root, "data-radio-section", "online")[0].hidden).toBe(true);
 
-    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0] as any;
-    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
-    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.textContent)).toEqual(["全部地区", "中国大陆", "美国", "日本"]);
+    expect(byAttr(root, "aria-label", "按地区筛选")).toHaveLength(0);
+    expect(byAttr(root, "aria-label", "按分类筛选")).toHaveLength(0);
     const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
     expect(languageSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "普通话", "英语", "日语"]);
 
@@ -518,8 +592,9 @@ describe("radio view", () => {
     await settle();
     expect(facetsFailed.root.textContent).not.toContain("无法加载电台目录");
     expect(localCards(facetsFailed.root)).toHaveLength(4);
-    const regionSelect = byAttr(facetsFailed.root, "aria-label", "按地区筛选")[0] as any;
-    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
+    expect(byAttr(facetsFailed.root, "aria-label", "按地区筛选")).toHaveLength(0);
+    expect(byAttr(facetsFailed.root, "data-radio-region-key", "上海")).toHaveLength(1);
+    expect(byAttr(facetsFailed.root, "data-radio-region-key", "全国/其他")).toHaveLength(1);
     const languageSelect = byAttr(facetsFailed.root, "aria-label", "按语言筛选")[0] as any;
     expect(languageSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "普通话", "英语", "日语"]);
     expect(searchCalls(facetsFailed.api)).toHaveLength(0);
@@ -555,7 +630,7 @@ describe("radio view", () => {
     bothFailed.view.destroy();
   });
 
-  it("filters locally by text, region, language, category, and sidebar scopes without unintended online traffic", async () => {
+  it("filters locally by text, directory category/region nodes, and language without unintended online traffic", async () => {
     vi.useFakeTimers();
     const { root, api, view } = mountWith(makeCatalog(), createSession(), { search: makeSearchResponse([]) });
     await settle();
@@ -568,22 +643,34 @@ describe("radio view", () => {
     clearSearch.click();
     expect(localCards(root)).toHaveLength(4);
 
-    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0] as any;
-    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
-    regionSelect.value = "US";
-    fire(regionSelect, "change");
-    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    // 地区 > 国内 parent selects all domestic stations and auto-expands its children.
+    const domestic = byAttr(root, "data-radio-region-group", "domestic").find(button => !button.getAttribute("data-radio-region-key"))!;
+    domestic.click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_cn", "rst_music"]);
+    expect(domestic.getAttribute("aria-current")).toBe("true");
+    const domesticToggle = byAttr(root, "data-radio-branch-toggle", "region:domestic")[0];
+    expect(domesticToggle.getAttribute("aria-expanded")).toBe("true");
+    const shanghai = byAttr(root, "data-radio-region-key", "上海")[0];
+    expect(shanghai.parentNode?.hidden).toBe(false);
+    shanghai.click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_music"]);
+    expect(shanghai.getAttribute("aria-current")).toBe("true");
+    expect(domestic.getAttribute("aria-current")).toBeNull();
+    expect(domestic.classList.contains("is-ancestor")).toBe(true);
     byAction(root, "clear-filters")!.click();
     await vi.advanceTimersByTimeAsync(400);
     expect(searchCalls(api)).toHaveLength(0);
+    expect(localCards(root)).toHaveLength(4);
 
-    byAttr(root, "data-radio-category", "音乐")[0].click();
+    // 内容分类 parents live only in the left directory tree.
+    const music = byAttr(root, "data-radio-category", "音乐").find(button => !button.getAttribute("data-radio-subcategory"))!;
+    music.click();
     expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_music", "rst_jazz"]);
-    expect(byAttr(root, "data-radio-category", "音乐")[0].getAttribute("aria-pressed")).toBe("true");
-    byAttr(root, "data-radio-category", "音乐")[0].click();
+    expect(music.getAttribute("aria-current")).toBe("true");
     byAction(root, "clear-filters")!.click();
     await vi.advanceTimersByTimeAsync(400);
     expect(searchCalls(api)).toHaveLength(0);
+    expect(localCards(root)).toHaveLength(4);
 
     const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
     expect(languageSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "普通话", "英语", "日语"]);
@@ -594,10 +681,11 @@ describe("radio view", () => {
     await vi.advanceTimersByTimeAsync(400);
     expect(searchCalls(api)).toHaveLength(0);
 
-    byAttr(root, "data-radio-scope", "domestic")[0].click();
-    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_cn", "rst_music"]);
-    byAttr(root, "data-radio-scope", "global")[0].click();
+    // 地区 > 海外 parent selects global stations.
+    const global = byAttr(root, "data-radio-region-group", "global").find(button => !button.getAttribute("data-radio-region-key"))!;
+    global.click();
     expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz", "rst_talk"]);
+    expect(global.getAttribute("aria-current")).toBe("true");
     byAttr(root, "data-radio-scope", "favorites")[0].click();
     expect(localCards(root)).toHaveLength(0);
     expect(root.textContent).toContain("暂无收藏");
@@ -652,24 +740,15 @@ describe("radio view", () => {
     view.destroy();
   });
 
-  it("triggers online search when region, language, or category filters are active", async () => {
+  it("triggers online search from directory category/region nodes and the language filter", async () => {
     vi.useFakeTimers();
     const { root, api, view } = mountWith(makeCatalog(), createSession(), {
       search: makeSearchResponse([makeOnlineStation()]),
     });
     await settle();
 
-    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0] as any;
-    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
-    regionSelect.value = "US";
-    fire(regionSelect, "change");
-    const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
-    languageSelect.value = "英语";
-    fire(languageSelect, "change");
-    const categorySelect = byAttr(root, "aria-label", "按分类筛选")[0] as any;
-    categorySelect.value = "音乐";
-    fire(categorySelect, "change");
-
+    const music = byAttr(root, "data-radio-category", "音乐").find(button => !button.getAttribute("data-radio-subcategory"))!;
+    music.click();
     await vi.advanceTimersByTimeAsync(349);
     expect(searchCalls(api)).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
@@ -677,23 +756,54 @@ describe("radio view", () => {
     let calls = searchCalls(api);
     expect(calls).toHaveLength(1);
     expect(calls[0].params.get("q")).toBe("");
-    expect(calls[0].params.get("countryCode")).toBe("US");
-    expect(calls[0].params.get("language")).toBe("英语");
+    expect(calls[0].params.get("countryCode")).toBe("");
+    expect(calls[0].params.get("language")).toBe("");
     expect(calls[0].params.get("genre")).toBe("音乐");
     expect(calls[0].params.get("page")).toBe("1");
     expect(calls[0].params.get("limit")).toBe("16");
 
-    byAction(root, "clear-filters")!.click();
-    await vi.advanceTimersByTimeAsync(400);
-    expect(searchCalls(api)).toHaveLength(1);
-    byAttr(root, "data-radio-category", "新闻")[0].click();
+    const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
+    languageSelect.value = "英语";
+    fire(languageSelect, "change");
     await vi.advanceTimersByTimeAsync(350);
     await settle();
     calls = searchCalls(api);
     expect(calls).toHaveLength(2);
     expect(calls[1].params.get("countryCode")).toBe("");
-    expect(calls[1].params.get("language")).toBe("");
-    expect(calls[1].params.get("genre")).toBe("新闻");
+    expect(calls[1].params.get("language")).toBe("英语");
+    expect(calls[1].params.get("genre")).toBe("音乐");
+
+    const global = byAttr(root, "data-radio-region-group", "global").find(button => !button.getAttribute("data-radio-region-key"))!;
+    global.click();
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    const usa = byAttr(root, "data-radio-region-key", "美国")[0];
+    expect(usa.parentNode?.hidden).toBe(false);
+    usa.click();
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    calls = searchCalls(api);
+    const last = calls[calls.length - 1];
+    expect(last.params.get("countryCode")).toBe("US");
+    expect(last.params.get("language")).toBe("英语");
+    expect(last.params.get("genre")).toBe("");
+
+    const beforeClear = searchCalls(api).length;
+    byAction(root, "clear-filters")!.click();
+    await vi.advanceTimersByTimeAsync(400);
+    await settle();
+    expect(searchCalls(api)).toHaveLength(beforeClear);
+    expect(byAttr(root, "data-radio-scope", "recommended")[0].getAttribute("aria-current")).toBe("true");
+
+    const news = byAttr(root, "data-radio-category", "新闻").find(button => !button.getAttribute("data-radio-subcategory"))!;
+    news.click();
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    calls = searchCalls(api);
+    const newsCall = calls[calls.length - 1];
+    expect(newsCall.params.get("countryCode")).toBe("");
+    expect(newsCall.params.get("language")).toBe("");
+    expect(newsCall.params.get("genre")).toBe("新闻");
     view.destroy();
   });
 
@@ -1009,7 +1119,7 @@ describe("radio view", () => {
     view.destroy();
   });
 
-  it("captures and restores filter, language, scope, and scroll state without storing URLs or station ids", async () => {
+  it("captures and restores the directory node, language, query and scroll state without URLs or station ids", async () => {
     const previousWindow = (globalThis as any).window;
     const fakeWindow = { scrollY: 480, scrollTo: vi.fn() };
     (globalThis as any).window = fakeWindow;
@@ -1020,27 +1130,28 @@ describe("radio view", () => {
       const first = mountWith(catalog, session);
       await settle();
 
-      const search = await typeQuery(first.root, "美");
-      const regionSelect = byAttr(first.root, "aria-label", "按地区筛选")[0] as any;
-      regionSelect.value = "US";
-      fire(regionSelect, "change");
+      await typeQuery(first.root, "美");
+      const global = byAttr(first.root, "data-radio-region-group", "global").find(button => !button.getAttribute("data-radio-region-key"))!;
+      global.click();
+      const usa = byAttr(first.root, "data-radio-region-key", "美国")[0];
+      usa.click();
       const languageSelect = byAttr(first.root, "aria-label", "按语言筛选")[0] as any;
       languageSelect.value = "英语";
       fire(languageSelect, "change");
-      const categorySelect = byAttr(first.root, "aria-label", "按分类筛选")[0] as any;
-      categorySelect.value = "音乐";
-      fire(categorySelect, "change");
       first.root.scrollTop = 312;
-      const nav = findAll(first.root, node => node.className === "radio-nav")[0];
+      const nav = findAll(first.root, node => (node.className || "").split(/\s+/).includes("radio-nav"))[0];
       nav.scrollLeft = 88;
 
       const snapshot = first.view.capture();
       expect(snapshot).toMatchObject({
-        scope: "recommended",
+        v: 2,
+        scope: "region",
         query: "美",
-        region: "US",
         language: "英语",
-        category: "音乐",
+        category: "",
+        subcategory: "",
+        regionGroup: "global",
+        regionKey: "美国",
         scrollY: 480,
         scrollTop: 312,
         navScrollLeft: 88,
@@ -1066,17 +1177,33 @@ describe("radio view", () => {
       await settle();
 
       expect((byAttr(secondRoot, "aria-label", "搜索电台")[0] as any).value).toBe("美");
-      expect((byAttr(secondRoot, "aria-label", "按地区筛选")[0] as any).value).toBe("US");
       expect((byAttr(secondRoot, "aria-label", "按语言筛选")[0] as any).value).toBe("英语");
-      expect((byAttr(secondRoot, "aria-label", "按分类筛选")[0] as any).value).toBe("音乐");
+      expect(byAttr(secondRoot, "data-radio-region-key", "美国")[0].getAttribute("aria-current")).toBe("true");
       expect(localCards(secondRoot).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
       expect(secondRoot.scrollTop).toBe(312);
-      expect(findAll(secondRoot, node => node.className === "radio-nav")[0].scrollLeft).toBe(88);
+      expect(findAll(secondRoot, node => (node.className || "").split(/\s+/).includes("radio-nav"))[0].scrollLeft).toBe(88);
       expect(fakeWindow.scrollTo).toHaveBeenCalledWith({ top: 480, left: 0, behavior: "auto" });
 
-      await secondView.restore({ ...snapshot, region: "美国" });
+      // Legacy v1 snapshots map onto the new tree nodes.
+      await secondView.restore({ v: 1, scope: "recommended", query: "美", region: "美国", language: "英语", category: "", city: "", scrollY: 0, scrollTop: 0, navScrollLeft: 0 });
       await settle();
-      expect((byAttr(secondRoot, "aria-label", "按地区筛选")[0] as any).value).toBe("US");
+      expect(byAttr(secondRoot, "data-radio-region-key", "美国")[0].getAttribute("aria-current")).toBe("true");
+      expect(localCards(secondRoot).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+
+      await secondView.restore({ v: 1, scope: "domestic", query: "", region: "", language: "", category: "", city: "" });
+      await settle();
+      expect(byAttr(secondRoot, "data-radio-region-group", "domestic").find(button => !button.getAttribute("data-radio-region-key"))?.getAttribute("aria-current")).toBe("true");
+      expect(localCards(secondRoot).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_cn", "rst_music"]);
+
+      await secondView.restore({ v: 1, scope: "category", query: "", region: "", language: "", category: "音乐", city: "" });
+      await settle();
+      expect(byAttr(secondRoot, "data-radio-category", "音乐").find(button => !button.getAttribute("data-radio-subcategory"))?.getAttribute("aria-current")).toBe("true");
+      expect(localCards(secondRoot).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_music", "rst_jazz"]);
+
+      await secondView.restore({ v: 1, scope: "recommended", query: "", region: "US", language: "", category: "", city: "" });
+      await settle();
+      expect(byAttr(secondRoot, "data-radio-region-key", "美国")[0].getAttribute("aria-current")).toBe("true");
+      expect(localCards(secondRoot).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
       secondView.destroy();
     } finally {
       if (previousWindow === undefined) delete (globalThis as any).window;
@@ -1113,17 +1240,23 @@ describe("radio view", () => {
     view.destroy();
   });
 
-  it("cleans up card and filter listeners after a loaded catalog is destroyed", async () => {
+  it("cleans up card, filter and directory listeners after a loaded catalog is destroyed", async () => {
     const { root, view, session } = mountWith(makeCatalog());
     await settle();
     const card = localCards(root)[0];
-    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0];
+    const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0];
+    const directoryButton = byAttr(root, "data-radio-scope", "recommended")[0];
+    const branchToggle = byAttr(root, "data-radio-branch-toggle", "region:domestic")[0];
     expect(card.addListenerCalls).toBeGreaterThanOrEqual(1);
-    expect(regionSelect.addListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(languageSelect.addListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(directoryButton.addListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(branchToggle.addListenerCalls).toBeGreaterThanOrEqual(1);
 
     view.destroy();
     expect(card.removeListenerCalls).toBeGreaterThanOrEqual(1);
-    expect(regionSelect.removeListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(languageSelect.removeListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(directoryButton.removeListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(branchToggle.removeListenerCalls).toBeGreaterThanOrEqual(1);
     expect(session.unsubscribe).toHaveBeenCalledTimes(1);
     expect(root.children).toHaveLength(0);
   });
@@ -1134,6 +1267,11 @@ it("keeps the styles scoped to the radio page and leaves the global audio dock a
   expect(css).toContain(".radio-page .radio-app");
   expect(css).toContain(".radio-page .radio-online");
   expect(css).toContain(".radio-page .radio-online-notice-stale");
+  expect(css).toContain(".radio-page .radio-nav-tree");
+  expect(css).toContain(".radio-page .radio-nav-sublist");
+  expect(css).toContain(".radio-page .radio-drawer-toggle");
+  expect(css).toContain(".radio-page .radio-active-filters");
+  expect(css).not.toContain(".radio-category-card");
   expect(css).toMatch(/padding:[^;]*calc\([^;]*env\(safe-area-inset-bottom/);
   expect(css).not.toMatch(/(^|\n)\s*(body|html|:root)\b/);
   expect(css).not.toContain("#audio-dock-root");
@@ -1452,5 +1590,292 @@ describe("radio view 0.14.4 health checks and periodic refresh", () => {
       if (previousDocument === undefined) delete (globalThis as any).document;
       else (globalThis as any).document = previousDocument;
     }
+  });
+});
+
+describe("radio view left directory tree", () => {
+  it("renders a two-level content category tree with counts, hidden empty nodes and music styles", async () => {
+    const { root, view } = mountWith(makeDirectoryCatalog(), createSession());
+    await settle();
+
+    // The old category card grid is gone; categories only live in the sidebar tree.
+    expect(findAll(root, node => (node.className || "").includes("radio-category-card"))).toHaveLength(0);
+    expect(findAll(root, node => (node.className || "").includes("radio-categories"))).toHaveLength(0);
+    expect(byAttr(root, "data-radio-group", "categories")).toHaveLength(1);
+
+    const topButtons = byAttr(root, "data-radio-category").filter(button => !button.getAttribute("data-radio-subcategory"));
+    expect(topButtons.map(button => button.getAttribute("data-radio-category"))).toEqual([
+      "音乐", "新闻", "评论", "谈话", "体育", "资讯",
+    ]);
+    const musicParent = topButtons[0];
+    expect(musicParent.textContent).toContain("6");
+    expect(topButtons[1].textContent).toContain("2");
+    // Empty categories/styles are hidden.
+    expect(topButtons.some(button => button.getAttribute("data-radio-category") === "精选")).toBe(false);
+
+    const toggle = byAttr(root, "data-radio-branch-toggle", "category:音乐")[0];
+    const sublist = byAttr(root, "data-radio-branch", "category:音乐")[0];
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(sublist.hidden).toBe(true);
+
+    toggle.click();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(sublist.hidden).toBe(false);
+    const styles = byAttr(root, "data-radio-subcategory").filter(button => button.getAttribute("data-radio-category") === "音乐");
+    expect(styles.map(button => button.getAttribute("data-radio-subcategory"))).toEqual([
+      "流行", "经典", "爵士", "电子", "舞曲", "90年代", "华语",
+    ]);
+    expect(styles[0].textContent).toContain("3");
+    expect(styles.some(button => button.getAttribute("data-radio-subcategory") === "精选")).toBe(false);
+
+    styles[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual([
+      "rst_music", "rst_hebei", "rst_bridge",
+    ]);
+    expect(styles[0].getAttribute("aria-current")).toBe("true");
+    expect(musicParent.classList.contains("is-ancestor")).toBe(true);
+    expect(musicParent.getAttribute("aria-current")).toBeNull();
+    const nodeChip = byAttr(root, "data-radio-filter-chip", "node")[0];
+    expect(nodeChip.textContent).toContain("内容分类：音乐 › 流行");
+
+    // 体育精选台 carries 精选 but is not music: it stays under 体育 only.
+    byAction(root, "clear-filters")!.click();
+    const sports = byAttr(root, "data-radio-category", "体育")[0];
+    sports.click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_curated"]);
+    expect(byAttr(root, "data-radio-category", "体育")[0].getAttribute("aria-current")).toBe("true");
+    view.destroy();
+  });
+
+  it("builds the region tree from station.region and filters domestic/overseas nodes", async () => {
+    const { root, view } = mountWith(makeDirectoryCatalog(), createSession());
+    await settle();
+
+    const regionsGroup = byAttr(root, "data-radio-group", "regions")[0];
+    expect(regionsGroup.textContent).toContain("国内");
+    expect(regionsGroup.textContent).toContain("海外");
+    const domesticToggle = byAttr(root, "data-radio-branch-toggle", "region:domestic")[0];
+    const domesticSublist = byAttr(root, "data-radio-branch", "region:domestic")[0];
+    expect(domesticToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(domesticSublist.hidden).toBe(true);
+
+    domesticToggle.click();
+    expect(domesticToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(domesticSublist.hidden).toBe(false);
+    const domesticKeys = byAttr(root, "data-radio-region-key")
+      .filter(button => button.getAttribute("data-radio-region-group") === "domestic")
+      .map(button => button.getAttribute("data-radio-region-key"));
+    expect(domesticKeys).toEqual(expect.arrayContaining(["上海", "河北", "全国/其他", "香港", "台湾", "北京"]));
+
+    // station.region (河北) is merged into region options/regionKeys and filters for real.
+    byAttr(root, "data-radio-region-key", "河北")[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_hebei"]);
+    expect(byAttr(root, "data-radio-region-key", "河北")[0].getAttribute("aria-current")).toBe("true");
+    expect(byAttr(root, "data-radio-filter-chip", "node")[0].textContent).toContain("地区：国内 › 河北");
+
+    const domesticParent = byAttr(root, "data-radio-region-group", "domestic")
+      .find(button => !button.getAttribute("data-radio-region-key"))!;
+    domesticParent.click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual([
+      "rst_cn", "rst_music", "rst_hebei", "rst_bridge", "rst_curated", "rst_taipei",
+    ]);
+    expect(domesticParent.getAttribute("aria-current")).toBe("true");
+
+    const globalToggle = byAttr(root, "data-radio-branch-toggle", "region:global")[0];
+    const globalParent = byAttr(root, "data-radio-region-group", "global")
+      .find(button => !button.getAttribute("data-radio-region-key"))!;
+    globalParent.click();
+    expect(globalToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual([
+      "rst_jazz", "rst_talk", "rst_dance",
+    ]);
+    const globalKeys = byAttr(root, "data-radio-region-key")
+      .filter(button => button.getAttribute("data-radio-region-group") === "global")
+      .map(button => button.getAttribute("data-radio-region-key"));
+    expect(globalKeys).toEqual(expect.arrayContaining(["美国", "日本", "法国"]));
+
+    byAttr(root, "data-radio-region-key", "法国")[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_dance"]);
+    expect(byAttr(root, "data-radio-region-key", "法国")[0].getAttribute("aria-current")).toBe("true");
+    globalParent.click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual([
+      "rst_jazz", "rst_talk", "rst_dance",
+    ]);
+    view.destroy();
+  });
+
+  it("shows removable active-filter breadcrumbs and a clear action", async () => {
+    const { root, view } = mountWith(makeDirectoryCatalog(), createSession());
+    await settle();
+    expect(byAttr(root, "data-radio-filter-chip")).toHaveLength(0);
+    expect(byAction(root, "clear-filters")).toBeFalsy();
+
+    const music = byAttr(root, "data-radio-category", "音乐").find(button => !button.getAttribute("data-radio-subcategory"))!;
+    music.click();
+    const style = byAttr(root, "data-radio-subcategory", "流行")[0];
+    expect(style.parentNode?.hidden).toBe(false);
+    style.click();
+    const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
+    languageSelect.value = "英语";
+    fire(languageSelect, "change");
+
+    let chips = byAttr(root, "data-radio-filter-chip");
+    expect(chips.map(chip => chip.getAttribute("data-radio-filter-chip"))).toEqual(["node", "language"]);
+    expect(chips[0].textContent).toContain("内容分类：音乐 › 流行");
+    expect(chips[1].textContent).toContain("语言：英语");
+    expect(byAction(root, "clear-filters")).toBeTruthy();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_bridge"]);
+
+    chips[1].click();
+    chips = byAttr(root, "data-radio-filter-chip");
+    expect(chips.map(chip => chip.getAttribute("data-radio-filter-chip"))).toEqual(["node"]);
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_music", "rst_hebei", "rst_bridge"]);
+
+    chips[0].click();
+    expect(byAttr(root, "data-radio-filter-chip")).toHaveLength(0);
+    expect(byAction(root, "clear-filters")).toBeFalsy();
+    expect(byAttr(root, "data-radio-scope", "recommended")[0].getAttribute("aria-current")).toBe("true");
+    expect(localCards(root)).toHaveLength(9);
+
+    await typeQuery(root, "河北");
+    const searchChips = byAttr(root, "data-radio-filter-chip");
+    expect(searchChips.map(chip => chip.getAttribute("data-radio-filter-chip"))).toEqual(["query"]);
+    expect(searchChips[0].textContent).toContain("搜索：河北");
+    searchChips[0].click();
+    expect((byAttr(root, "aria-label", "搜索电台")[0] as any).value).toBe("");
+    expect(localCards(root)).toHaveLength(9);
+    view.destroy();
+  });
+
+  it("maps legacy v1 region codes and Chinese region names onto the right tree nodes", async () => {
+    const { root, view } = mountWith(makeDirectoryCatalog(), createSession());
+    await settle();
+    const legacy = (region: string) => ({
+      v: 1, scope: "recommended", query: "", region, language: "", category: "", city: "",
+    });
+    const domesticParent = () => byAttr(root, "data-radio-region-group", "domestic")
+      .find(button => !button.getAttribute("data-radio-region-key"))!;
+
+    await view.restore(legacy("CN"));
+    await settle();
+    expect(domesticParent().getAttribute("aria-current")).toBe("true");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual([
+      "rst_cn", "rst_music", "rst_hebei", "rst_bridge", "rst_curated", "rst_taipei",
+    ]);
+
+    await view.restore(legacy("中国香港"));
+    await settle();
+    expect(byAttr(root, "data-radio-region-key", "香港")[0].getAttribute("aria-current")).toBe("true");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_bridge"]);
+
+    await view.restore(legacy("中国台湾"));
+    await settle();
+    expect(byAttr(root, "data-radio-region-key", "台湾")[0].getAttribute("aria-current")).toBe("true");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_taipei"]);
+
+    await view.restore(legacy("US"));
+    await settle();
+    expect(byAttr(root, "data-radio-region-key", "美国")[0].getAttribute("aria-current")).toBe("true");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    view.destroy();
+  });
+
+  it("re-runs online search with the resolved region code after the catalog finishes loading", async () => {
+    vi.useFakeTimers();
+    let releaseCatalog!: (value: unknown) => void;
+    const api = vi.fn((path: string) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") return new Promise(resolve => { releaseCatalog = resolve; });
+      if (pathname === "/api/radio/facets") return Promise.resolve(makeFacets());
+      if (pathname === "/api/radio/search") return Promise.resolve(makeSearchResponse([makeOnlineStation()]));
+      throw new Error("unexpected request " + path);
+    });
+    const root = new FakeNode("main");
+    const view = mountRadio(root as any, fakeH as any, api as any, createSession() as any, {
+      initial: { v: 1, scope: "recommended", query: "", region: "US", language: "", category: "", city: "" },
+    });
+    await settle();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(searchCalls(api)).toHaveLength(0);
+
+    releaseCatalog(makeCatalog());
+    await settle();
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    const calls = searchCalls(api);
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    const last = calls[calls.length - 1];
+    expect(last.params.get("countryCode")).toBe("US");
+    expect(last.params.get("genre")).toBe("");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    expect(byAttr(root, "data-radio-region-key", "美国")[0].getAttribute("aria-current")).toBe("true");
+    view.destroy();
+  });
+
+  it("places stations without any geographic fields under 国内 → 全国/其他", async () => {
+    const { root, view } = mountWith({
+      stations: [{
+        id: "rst_nogeo", type: "radio", title: "无地区电台", genres: ["音乐"],
+        languages: ["普通话"],
+        streams: [{ id: "s_nogeo", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false }],
+      }],
+    }, createSession());
+    await settle();
+    const domesticParent = byAttr(root, "data-radio-region-group", "domestic")
+      .find(button => !button.getAttribute("data-radio-region-key"))!;
+    expect(domesticParent).toBeTruthy();
+    expect(domesticParent.textContent).toContain("1");
+    expect(byAttr(root, "data-radio-region-key", "全国/其他")).toHaveLength(1);
+    domesticParent.click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_nogeo"]);
+    view.destroy();
+  });
+
+  it("exposes an accessible directory drawer and keyboard-operable tree controls", async () => {
+    const { root, view } = mountWith(makeDirectoryCatalog(), createSession());
+    await settle();
+
+    const drawerToggle = byAction(root, "toggle-directory")!;
+    expect(drawerToggle.tagName).toBe("BUTTON");
+    expect(drawerToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(drawerToggle.getAttribute("aria-controls")).toBe("radio-directory-panel");
+    const sidebar = byAttr(root, "id", "radio-directory-panel")[0];
+    expect(sidebar.classList.contains("is-open")).toBe(false);
+
+    drawerToggle.click();
+    expect(drawerToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(sidebar.classList.contains("is-open")).toBe(true);
+    expect(drawerToggle.textContent).toContain("目录：推荐");
+    // Opening moves focus into the drawer so forward Tab traverses the tree.
+    const recommended = byAttr(root, "data-radio-scope", "recommended")[0];
+    expect(recommended.focused).toBe(true);
+
+    const music = byAttr(root, "data-radio-category", "音乐").find(button => !button.getAttribute("data-radio-subcategory"))!;
+    music.click();
+    expect(drawerToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(sidebar.classList.contains("is-open")).toBe(false);
+    expect(music.getAttribute("aria-current")).toBe("true");
+    expect(drawerToggle.textContent).toContain("目录：音乐");
+    // Selecting a node closes the drawer and restores focus to the toggle.
+    expect(drawerToggle.focused).toBe(true);
+
+    drawerToggle.click();
+    expect(sidebar.classList.contains("is-open")).toBe(true);
+    expect(music.focused).toBe(true);
+    fire(music, "keydown", { key: "Escape" });
+    expect(drawerToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(sidebar.classList.contains("is-open")).toBe(false);
+    expect(drawerToggle.focused).toBe(true);
+
+    for (const node of [...byAttr(root, "data-radio-scope"), ...byAttr(root, "data-radio-branch-toggle")]) {
+      expect(node.tagName).toBe("BUTTON");
+      expect(node.disabled).toBe(false);
+    }
+    const musicToggle = byAttr(root, "data-radio-branch-toggle", "category:音乐")[0];
+    expect(musicToggle.getAttribute("aria-expanded")).toBe("true");
+    musicToggle.click();
+    expect(musicToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(byAttr(root, "data-radio-branch", "category:音乐")[0].hidden).toBe(true);
+    view.destroy();
   });
 });

@@ -49,6 +49,10 @@
     radial-gradient(180px 120px at 12% 0%, rgba(94, 234, 212, .1), transparent 70%),
     linear-gradient(180deg, rgba(21, 34, 51, .94), rgba(11, 17, 25, .97));
   box-shadow: var(--shadow-sm, 0 12px 32px rgba(2, 6, 12, .35));
+  max-height: calc(100vh - 100px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 .radio-page .radio-brand {
@@ -94,6 +98,121 @@
   display: grid;
   gap: 4px;
   min-width: 0;
+}
+
+.radio-page .radio-nav-tree {
+  gap: 3px;
+}
+
+.radio-page .radio-nav-group {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.radio-page .radio-nav-heading {
+  padding: 9px 10px 2px;
+  color: var(--text-faint, #72859b);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: .08em;
+}
+
+.radio-page .radio-nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radio-page .radio-nav-count {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 176, 204, .08);
+  color: var(--text-faint, #72859b);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.radio-page .radio-nav-branch {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.radio-page .radio-nav-branch-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.radio-page .radio-nav-branch-row .radio-nav-branch-button {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.radio-page .radio-nav-toggle {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-faint, #72859b);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color .16s ease, background .16s ease, transform .16s ease;
+}
+
+.radio-page .radio-nav-toggle:hover,
+.radio-page .radio-nav-toggle:focus-visible {
+  background: rgba(148, 176, 204, .08);
+  color: var(--text, #e8eef6);
+}
+
+.radio-page .radio-nav-toggle:focus-visible {
+  outline: 2px solid var(--accent, #5eead4);
+  outline-offset: 2px;
+}
+
+.radio-page .radio-nav-toggle[aria-expanded="true"] {
+  color: var(--accent, #5eead4);
+  transform: rotate(90deg);
+}
+
+.radio-page .radio-nav-sublist {
+  display: grid;
+  gap: 2px;
+  margin: 0 0 3px 11px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border, rgba(148, 176, 204, .14));
+}
+
+.radio-page .radio-nav-subitem {
+  min-height: 32px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.radio-page .radio-nav-item.is-ancestor {
+  color: var(--accent, #5eead4);
+  background: rgba(94, 234, 212, .06);
+}
+
+.radio-page .radio-nav-item[aria-current="true"] {
+  border-color: var(--accent-border, rgba(94, 234, 212, .28));
+  background: var(--accent-soft, rgba(94, 234, 212, .1));
+  color: var(--accent, #5eead4);
 }
 
 .radio-page .radio-nav-item {
@@ -409,80 +528,6 @@
   display: none;
 }
 
-/* 分类卡片 */
-
-.radio-page .radio-categories {
-  min-width: 0;
-}
-
-.radio-page .radio-category-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 10px;
-  min-width: 0;
-}
-
-.radio-page .radio-category-card {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  min-width: 0;
-  min-height: 66px;
-  padding: 12px 13px;
-  border: 1px solid var(--border, rgba(148, 176, 204, .14));
-  border-radius: 15px;
-  background: linear-gradient(135deg, rgba(22, 39, 54, .88), rgba(13, 22, 34, .94));
-  color: var(--text, #e8eef6);
-  text-align: left;
-  cursor: pointer;
-  transition: transform .16s ease, border-color .16s ease, background .16s ease, box-shadow .16s ease;
-}
-
-.radio-page .radio-category-card:hover {
-  transform: translateY(-2px);
-  border-color: var(--accent-border, rgba(94, 234, 212, .28));
-  background: linear-gradient(135deg, rgba(27, 57, 63, .94), rgba(15, 29, 40, .96));
-}
-
-.radio-page .radio-category-card.is-active,
-.radio-page .radio-category-card[aria-pressed="true"] {
-  border-color: var(--accent, #5eead4);
-  background: linear-gradient(135deg, rgba(37, 93, 88, .58), rgba(14, 33, 39, .95));
-  box-shadow: 0 0 0 1px rgba(94, 234, 212, .13);
-}
-
-.radio-page .radio-category-dot {
-  width: 34px;
-  height: 34px;
-  flex: 0 0 34px;
-  border: 1px solid rgba(94, 234, 212, .24);
-  border-radius: 11px;
-  background:
-    radial-gradient(circle at 36% 34%, #99f6e4 0 4px, transparent 4.5px),
-    radial-gradient(circle at 64% 64%, rgba(56, 189, 248, .75) 0 5px, transparent 5.5px),
-    linear-gradient(145deg, rgba(94, 234, 212, .2), rgba(56, 189, 248, .08));
-}
-
-.radio-page .radio-category-copy {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.radio-page .radio-category-copy strong {
-  overflow: hidden;
-  font-size: 13.5px;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.radio-page .radio-category-copy small {
-  color: var(--text-muted, #9eb0c5);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
 /* 筛选与状态 */
 
 .radio-page .radio-stations {
@@ -551,8 +596,92 @@
 }
 
 .radio-page .radio-clear-filters {
-  min-height: 39px;
+  min-height: 30px;
   margin-left: auto;
+}
+
+.radio-page .radio-drawer-toggle {
+  display: none;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 13px;
+  border: 1px solid var(--border-strong, rgba(148, 176, 204, .28));
+  border-radius: 14px;
+  background: rgba(11, 17, 25, .72);
+  color: var(--text, #e8eef6);
+  font-size: 13.5px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+
+.radio-page .radio-drawer-toggle:hover,
+.radio-page .radio-drawer-toggle[aria-expanded="true"] {
+  border-color: var(--accent, #5eead4);
+  color: var(--accent, #5eead4);
+}
+
+.radio-page .radio-drawer-toggle:focus-visible {
+  outline: 2px solid var(--accent, #5eead4);
+  outline-offset: 2px;
+}
+
+.radio-page .radio-drawer-toggle-icon {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.radio-page .radio-drawer-toggle-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radio-page .radio-active-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 0 0 10px;
+}
+
+.radio-page .radio-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 4px 9px 4px 11px;
+  border: 1px solid var(--accent-border, rgba(94, 234, 212, .28));
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(94, 234, 212, .1));
+  color: var(--accent, #5eead4);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.radio-page .radio-filter-chip:hover {
+  border-color: var(--accent, #5eead4);
+}
+
+.radio-page .radio-filter-chip:focus-visible {
+  outline: 2px solid var(--accent, #5eead4);
+  outline-offset: 2px;
+}
+
+.radio-page .radio-filter-chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.radio-page .radio-filter-chip-x {
+  font-size: 14px;
+  line-height: 1;
+  opacity: .75;
 }
 
 .radio-page .radio-status {
@@ -988,11 +1117,21 @@
     padding-top: 16px;
   }
 
+  .radio-page .radio-drawer-toggle {
+    display: flex;
+  }
+
   .radio-page .radio-sidebar {
+    display: none;
     position: static;
-    display: block;
-    padding: 11px;
+    max-height: none;
+    overflow: visible;
+    padding: 12px;
     border-radius: 17px;
+  }
+
+  .radio-page .radio-sidebar.is-open {
+    display: flex;
   }
 
   .radio-page .radio-brand,
@@ -1001,44 +1140,21 @@
   }
 
   .radio-page .radio-nav {
-    display: flex;
-    gap: 6px;
-    overflow-x: auto;
-    padding: 1px 1px 3px;
-    scrollbar-width: thin;
-    scroll-snap-type: x proximity;
-    -webkit-overflow-scrolling: touch;
+    display: grid;
+    gap: 3px;
+    overflow: visible;
+    padding: 0;
   }
 
   .radio-page .radio-nav-item {
-    flex: 0 0 auto;
-    width: auto;
+    width: 100%;
     min-height: 38px;
-    padding: 7px 13px;
-    border-color: var(--border, rgba(148, 176, 204, .14));
-    border-radius: 999px;
-    background: rgba(7, 11, 17, .28);
-    font-size: 13px;
-    text-align: center;
-    white-space: nowrap;
-    scroll-snap-align: start;
-  }
-}
-
-@media (max-width: 720px) {
-  .radio-page .radio-category-grid {
-    display: flex;
-    gap: 9px;
-    overflow-x: auto;
-    padding: 1px 1px 5px;
-    scrollbar-width: thin;
-    scroll-snap-type: x proximity;
-    -webkit-overflow-scrolling: touch;
+    font-size: 13.5px;
   }
 
-  .radio-page .radio-category-card {
-    flex: 0 0 148px;
-    scroll-snap-align: start;
+  .radio-page .radio-nav-subitem {
+    min-height: 34px;
+    font-size: 12.5px;
   }
 }
 
@@ -1107,7 +1223,7 @@
 
   .radio-page .radio-filters {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
     align-items: end;
     gap: 8px;
   }
@@ -1194,8 +1310,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .radio-page .radio-nav-item,
+  .radio-page .radio-nav-toggle,
+  .radio-page .radio-filter-chip,
   .radio-page .radio-button,
-  .radio-page .radio-category-card,
   .radio-page .radio-station-card,
   .radio-page .radio-search {
     transition: none;
