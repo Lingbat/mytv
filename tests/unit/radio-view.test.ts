@@ -1139,3 +1139,318 @@ it("keeps the styles scoped to the radio page and leaves the global audio dock a
   expect(css).not.toContain("#audio-dock-root");
   expect(css).toMatch(/@media \(max-width: 640px\)[\s\S]*grid-template-columns: minmax\(0, 1fr\)/);
 });
+
+describe("radio view 0.14.4 health checks and periodic refresh", () => {
+  function newStation(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "rst_new",
+      type: "radio",
+      title: "新音乐台",
+      sourceId: "builtin:new",
+      sourceItemId: "new-1",
+      isLive: true,
+      countryCode: "CN",
+      countryName: "中国大陆",
+      region: "北京",
+      city: "北京",
+      genres: ["音乐"],
+      languages: ["普通话"],
+      streams: [{ id: "s_new", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false }],
+      ...overrides,
+    };
+  }
+
+  it("checks the active stream on demand and renders a sanitized health result", async () => {
+    const catalog = makeCatalog();
+    const api = vi.fn(async (path: string, _init?: any) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") return catalog;
+      if (pathname === "/api/radio/facets") return makeFacets();
+      if (pathname === "/api/radio/search") return makeSearchResponse([]);
+      if (pathname === "/api/radio/health") {
+        return {
+          health: {
+            stationId: "rst_cn",
+            streamId: "s2",
+            status: "ok",
+            checkedAt: 1_798_200_000_000,
+            latencyMs: 321.4,
+            httpStatus: 200,
+            errorCode: null,
+            cached: false,
+            url: "https://secret.example/live",
+            headers: { Authorization: "Bearer top-secret" },
+          },
+        };
+      }
+      throw new Error("unexpected request " + path);
+    });
+    const session = createSession({ id: "rst_cn", item: catalog.stations[0] });
+    session.getState.mockImplementation(() => ({
+      current: { id: "rst_cn" },
+      queue: [catalog.stations[0]],
+      index: 0,
+      streamId: "s2",
+    }));
+    const { root, view } = mountWith(catalog, session, { api });
+    await settle();
+
+    const healthButtons = byAttr(root, "data-radio-action", "health");
+    expect(healthButtons.map(button => button.getAttribute("data-radio-id"))).toEqual(["rst_cn", "rst_music", "rst_jazz"]);
+    const chinaButton = healthButtons[0];
+    expect(chinaButton.getAttribute("aria-label")).toBe("检查线路：中国之声");
+
+    chinaButton.click();
+    await settle();
+    const calls = requestCalls(api, "/api/radio/health");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init).toMatchObject({
+      method: "POST",
+      body: { stationId: "rst_cn", streamId: "s2" },
+    });
+    expect(chinaButton.disabled).toBe(false);
+    expect(chinaButton.getAttribute("aria-busy")).toBe("false");
+
+    const status = byAttr(root, "data-radio-health-status")[0];
+    expect(status.hidden).toBe(false);
+    expect(status.textContent).toBe("线路可用 · 321 ms");
+    expect(status.getAttribute("data-health-status")).toBe("ok");
+    expect(status.getAttribute("role")).toBe("status");
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.parentNode?.tagName).not.toBe("BUTTON");
+    expect(allAttributeText(root)).not.toContain("secret.example");
+    expect(allAttributeText(root)).not.toContain("top-secret");
+    view.destroy();
+  });
+
+  it("uses the first stream when the station is not playing and maps failed checks safely", async () => {
+    const catalog = makeCatalog();
+    let call = 0;
+    let resolvePending!: (value: unknown) => void;
+    const api = vi.fn((path: string, _init?: any) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") return Promise.resolve(catalog);
+      if (pathname === "/api/radio/facets") return Promise.resolve(makeFacets());
+      if (pathname === "/api/radio/search") return Promise.resolve(makeSearchResponse([]));
+      if (pathname === "/api/radio/health") {
+        call += 1;
+        if (call === 1) {
+          return new Promise(resolve => { resolvePending = resolve; });
+        }
+        return Promise.reject(new Error("network down"));
+      }
+      throw new Error("unexpected request " + path);
+    });
+    const { root, view } = mountWith(catalog, createSession(), { api });
+    await settle();
+
+    const button = byAttr(root, "data-radio-action", "health")[0];
+    button.click();
+    expect(button.disabled).toBe(true);
+    expect(byAttr(root, "data-radio-health-status")[0].hidden).toBe(false);
+    expect(byAttr(root, "data-radio-health-status")[0].textContent).toBe("正在检查线路…");
+    button.click();
+    expect(requestCalls(api, "/api/radio/health")).toHaveLength(1);
+    expect(requestCalls(api, "/api/radio/health")[0].init.body).toEqual({ stationId: "rst_cn", streamId: "s1" });
+
+    resolvePending({
+      health: {
+        stationId: "rst_cn",
+        streamId: "s1",
+        status: "failed",
+        checkedAt: 1,
+        latencyMs: null,
+        httpStatus: 503,
+        errorCode: "http_503",
+        cached: true,
+      },
+    });
+    await settle();
+    const status = byAttr(root, "data-radio-health-status")[0];
+    expect(status.getAttribute("data-health-status")).toBe("failed");
+    expect(status.textContent).toBe("线路暂不可用（HTTP 503）（近期结果）");
+    expect(button.disabled).toBe(false);
+
+    button.click();
+    await settle();
+    expect(requestCalls(api, "/api/radio/health")).toHaveLength(2);
+    expect(status.textContent).toBe("线路检查失败，请稍后重试");
+
+    // A later re-render keeps the most recent saved health result for the same stream.
+    await view.refresh();
+    await settle();
+    const statusAfterRefresh = byAttr(root, "data-radio-health-status")[0];
+    expect(statusAfterRefresh.hidden).toBe(false);
+    expect(statusAfterRefresh.textContent).toBe("线路检查失败，请稍后重试");
+    view.destroy();
+  });
+
+  it("aborts an in-flight health check when the view is destroyed", async () => {
+    const catalog = makeCatalog();
+    let pendingSignal: AbortSignal | null = null;
+    const api = vi.fn((path: string, init: any = {}) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") return Promise.resolve(catalog);
+      if (pathname === "/api/radio/facets") return Promise.resolve(makeFacets());
+      if (pathname === "/api/radio/search") return Promise.resolve(makeSearchResponse([]));
+      if (pathname === "/api/radio/health") {
+        pendingSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            reject(error);
+          });
+        });
+      }
+      throw new Error("unexpected request " + path);
+    });
+    const { root, view } = mountWith(catalog, createSession(), { api });
+    await settle();
+    byAttr(root, "data-radio-action", "health")[0].click();
+    expect(pendingSignal).toBeTruthy();
+    expect(pendingSignal!.aborted).toBe(false);
+    view.destroy();
+    expect(pendingSignal!.aborted).toBe(true);
+    await settle();
+  });
+
+  it("silently refreshes the catalog on an interval without loading flicker or interrupting playback", async () => {
+    vi.useFakeTimers();
+    let releaseSecond!: (value: unknown) => void;
+    let catalogCalls = 0;
+    const api = vi.fn((path: string) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") {
+        catalogCalls += 1;
+        if (catalogCalls === 1) return Promise.resolve(makeCatalog());
+        if (catalogCalls === 2) return new Promise(resolve => { releaseSecond = resolve; });
+        return Promise.reject(new Error("temporary outage"));
+      }
+      if (pathname === "/api/radio/facets") return Promise.resolve(makeFacets());
+      if (pathname === "/api/radio/search") return Promise.resolve(makeSearchResponse([]));
+      throw new Error("unexpected request " + path);
+    });
+    const session = createSession({ id: "rst_cn", item: makeCatalog().stations[0] });
+    const { root, view } = mountWith(makeCatalog(), session, { api, mountOptions: { autoRefreshMs: 1000 } });
+    await settle();
+    expect(catalogCalls).toBe(1);
+    expect(localCards(root)).toHaveLength(4);
+    expect(localCards(root)[0].classList.contains("is-current")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(catalogCalls).toBe(2);
+    expect(root.textContent).not.toContain("正在加载电台目录");
+    expect(localCards(root)).toHaveLength(4);
+
+    const refreshed = makeCatalog();
+    (refreshed.stations as any[]).push(newStation());
+    releaseSecond(refreshed);
+    await settle();
+    expect(localCards(root)).toHaveLength(5);
+    expect(root.textContent).toContain("新音乐台");
+    expect(session.setQueue).not.toHaveBeenCalled();
+    expect(session.playItem).not.toHaveBeenCalled();
+    expect((session.getState() as any).current.id).toBe("rst_cn");
+    expect(localCards(root)[0].classList.contains("is-current")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(catalogCalls).toBe(3);
+    expect(localCards(root)).toHaveLength(5);
+    expect(root.textContent).not.toContain("无法加载电台目录");
+    expect(session.setQueue).not.toHaveBeenCalled();
+
+    view.destroy();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(catalogCalls).toBe(3);
+  });
+
+  it("silent refresh updates saved favorite entries to the latest public streams", async () => {
+    vi.useFakeTimers();
+    const catalog = makeCatalog();
+    const updated = makeCatalog();
+    (updated.stations as any[])[0] = {
+      ...updated.stations[0],
+      streams: [{ id: "s9", codec: "aac", bitrateKbps: 96, protocol: "progressive", hls: false }],
+    };
+    let catalogCalls = 0;
+    const api = vi.fn((path: string) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") {
+        catalogCalls += 1;
+        return Promise.resolve(catalogCalls === 1 ? catalog : updated);
+      }
+      if (pathname === "/api/radio/facets") return Promise.resolve(makeFacets());
+      if (pathname === "/api/radio/search") return Promise.resolve(makeSearchResponse([]));
+      throw new Error("unexpected request " + path);
+    });
+    const library = {
+      available: true,
+      getFavorites: vi.fn(() => [catalog.stations[0]]),
+      getRecent: vi.fn(() => []),
+      toggleFavorite: vi.fn(),
+      subscribe: vi.fn(() => () => {}),
+    };
+    const session = createSession();
+    const { root, view } = mountWith(catalog, session, { api, mountOptions: { library, autoRefreshMs: 1000 } });
+    await settle();
+    expect(catalogCalls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(catalogCalls).toBe(2);
+
+    byAttr(root, "data-radio-scope", "favorites")[0].click();
+    const favoriteCard = localCards(root)[0];
+    expect(favoriteCard.getAttribute("data-radio-id")).toBe("rst_cn");
+    favoriteCard.click();
+    expect(session.setQueue).toHaveBeenCalledTimes(1);
+    const playedItem = (session.setQueue.mock.calls[0][0] as any[])[0];
+    expect(playedItem.streams).toEqual([{ id: "s9", codec: "aac", bitrateKbps: 96, protocol: "progressive", hls: false }]);
+    view.destroy();
+  });
+
+  it("skips periodic refresh while the document is hidden and resumes when visible", async () => {
+    vi.useFakeTimers();
+    const previousDocument = (globalThis as any).document;
+    const doc: any = {
+      hidden: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    (globalThis as any).document = doc;
+    try {
+      let catalogCalls = 0;
+      const api = vi.fn((path: string) => {
+        const { path: pathname } = requestInfo(path);
+        if (pathname === "/api/radio/catalog") {
+          catalogCalls += 1;
+          return Promise.resolve(makeCatalog());
+        }
+        if (pathname === "/api/radio/facets") return Promise.resolve(makeFacets());
+        if (pathname === "/api/radio/search") return Promise.resolve(makeSearchResponse([]));
+        throw new Error("unexpected request " + path);
+      });
+      const { view } = mountWith(makeCatalog(), createSession(), { api, mountOptions: { autoRefreshMs: 1000 } });
+      await settle();
+      expect(catalogCalls).toBe(1);
+      expect(doc.addEventListener).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(catalogCalls).toBe(1);
+
+      doc.hidden = false;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(catalogCalls).toBe(2);
+
+      view.destroy();
+      expect(doc.removeEventListener).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(catalogCalls).toBe(2);
+    } finally {
+      if (previousDocument === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = previousDocument;
+    }
+  });
+});

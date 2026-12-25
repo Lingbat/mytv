@@ -1,6 +1,6 @@
 # MyTV 统一音频架构（0.14 电台 / 0.15 音乐）
 
-> 状态：0.14.0–0.14.3.2 本地实现基线。本文固定模块边界与数据契约；来源抽样证据见
+> 状态：0.14.0–0.14.4 本地实现基线。本文固定模块边界与数据契约；来源抽样证据见
 > `docs/audio-source-sampling.md`，阶段验收见 `docs/audio-handoff.md` 与
 > `docs/audio-0.14.*-validation.md`。
 
@@ -66,6 +66,17 @@ session.destroy()                        // 退出登录、账号切换、页面
 音频源并释放旧租约。`AudioSession` 同步系统 `MediaMetadata`，播放/暂停由音频元素与浏览器
 默认媒体会话承载；用户已在 B 测试中确认蓝牙耳机播放/暂停控制通过。
 
+0.14.4 起 `AudioSession` 还负责以下稳定性边界：
+
+- **租约续租**：`/api/play` 返回 `leaseExpiresAt`（租约空闲 TTL，短于令牌 TTL）；按到期时间的
+  60% 调度 `POST /api/play/renew`，最长 60 秒一次。续租响应返回新的 `leaseExpiresAt` 并重新
+  调度；单次续租 10 秒客户端超时、瞬时失败不打断播放并 5 秒后重试；401/403/`lease_invalid`
+  立即换新租约重连；暂停、停止、销毁与影视互斥都会清理续租定时器，不后台续租。
+- **有界重连与备用线路**：当前线路最多重试 2 次；耗尽后按公开 `streams` 顺序尝试尚未失败
+  的下一条线路（复用同一租约，不新增并发槽），全部线路失败才进入 `error` 并释放租约。
+  任一线路真正进入 `playing` 后清空本轮失败集合，`retry()`/手动选线重置整个集合。
+- 页面层定时刷新只静默替换目录元数据，不切台、不重置 `AudioSession`、不打断播放。
+
 ### 全局 AudioDock
 
 `public/assets/audio-dock.js` 挂在应用壳内、页面根节点之外，随路由切换保持存活。
@@ -113,7 +124,10 @@ session.destroy()                        // 退出登录、账号切换、页面
 删除来源及其版本/线路/健康记录；内置种子可启停和编辑显示信息，但不可删除、更新内容或
 更换地址。
 电台管理页直接挂载电台范围 A/B 配置同步，导出接口支持 `?type=radio`；所有配置包默认拒绝
-覆盖内置来源（预览返回 `existing_builtin_source`）。
+覆盖内置来源（预览返回 `existing_builtin_source`）。0.14.4 起电台 M3U 重建回填完整公开
+元数据（国家/地区/城市/频率/主页/简介等），并把 `UPSTREAM_HEADER_ALLOWLIST` 的
+`user-agent`、`referer`、`origin`、`accept`、`accept-language` 全部以 `#EXTVLCOPT` 往返
+导出/导入；预览/导入响应、审计与 DOM 仍不暴露地址或请求头。
 
 稳定 ID 由来源与原生 ID 派生，不随版本刷新改变；线路 ID 由台 ID 与规范化地址派生。
 去重时综合来源、原生 ID、名称、地区、频率与线路，不按名称强制合并。
@@ -124,8 +138,17 @@ session.destroy()                        // 退出登录、账号切换、页面
 - `POST /api/play`：兼容既有 `{channelId, lineIndex}`；音频使用
   `{audioType: "radio", itemId: "rst_...", streamId: "str_...", leaseId?}`。
   Worker 每次复核来源启用状态、当前版本、台与线路归属，再复用统一租约和令牌签发。
+- `POST /api/play/renew`：仅延长当前用户 + 当前会话持有的有效租约，返回
+  `{ leaseId, leaseExpiresAt }`，不签发新播放地址；过期/他人/他会话租约返回 403
+  `lease_invalid`，不复活过期租约，也不超过会话到期时间。
 - `POST /api/play/stop`：释放当前账号的租约，幂等。
 - `POST /api/play/started`：仅记录固定类型；0.14 允许 `radio`，不记录台名、搜索词或地址。
+- `POST /api/radio/health`：登录 + CSRF 的按需线路检查，body
+  `{ stationId, streamId }`；仅检查当前 active 线路，手动跟随最多 3 次重定向且每一跳用
+  `assertSafeUrl` 做 URL + fail-closed DoH DNS 安全校验，6 秒总超时，必须读到首个非空响应
+  分片才算 `ok`；结果写入 `radio_health` 并缓存 30 秒，同 isolate 内并发探测合并为一次。
+  响应只含 `stationId/streamId/status/checkedAt/latencyMs/httpStatus/errorCode/cached`，
+  不返回上游地址、请求头或原始错误正文。
 
 令牌仍由现有 `/p/<token>` 同源代理消费，只包含加密后的上游资源；浏览器不接触上游地址。
 沿用公网地址校验、协议限制、流式读取、Range 与 HLS 清单重写，不开放任意 URL 代理。
@@ -149,10 +172,12 @@ session.destroy()                        // 退出登录、账号切换、页面
 - `0.14.3.1`：直播页技术统计降噪、空格播放/暂停、折叠态换台、Document PiP/内嵌浮动小窗，
   以及 A/B 便携配置同步初版。
 - `0.14.3.2`：电台管理编辑/内容更新/删除（保护内置源）、电台范围 A/B 同步入口与导出类型过滤。
-- `0.14.4`：续租、自动重连、备用线路、定时刷新与按需健康检查。
-- `0.14.5`：睡眠定时、锁屏/蓝牙媒体键能力矩阵补强与遥控选台（基础 MediaMetadata 与
-  蓝牙播放/暂停已随 0.14.3 系列工作）。
-- `0.14.6`：UI 打磨、全量回归、长播与发布验收。
+- `0.14.4`：续租、自动重连、备用线路、定时刷新、按需健康检查、15 个音乐电台内置源与
+  电台 A/B 配置同步保真增强——已本地实现与验收（见 `docs/audio-0.14.4-validation.md`）。
+- `0.14.5`（可选，低优先级）：睡眠定时、锁屏/蓝牙媒体键能力矩阵补强与遥控选台（基础
+  MediaMetadata 与蓝牙播放/暂停已随 0.14.3 系列工作；遥控用于未来电视端配合手机端控制，
+  按用户决定不强制、暂缓）。
+- `0.14.6`：UI 打磨、全量回归、长播与 B/A 发布验收（待 0.14.4 在 B 实测确认后推进）。
 
 ## 6. 0.15 音乐预留
 

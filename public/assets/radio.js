@@ -6,6 +6,8 @@ const DOMESTIC_GEO_RE = /(北京|上海|天津|重庆|河北|山西|辽宁|吉�
 const ONLINE_SEARCH_DEBOUNCE_MS = 350;
 const ONLINE_SEARCH_LIMIT = 16;
 const ONLINE_SEARCH_TIMEOUT_MS = 8000;
+const AUTO_REFRESH_MS = 5 * 60 * 1000;
+const HEALTH_CHECK_CLIENT_TIMEOUT_MS = 12000;
 
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const text = value => {
@@ -604,6 +606,14 @@ export function mountRadio(root, h, api, session, options = {}) {
   let loaded = false;
   let errorMessage = '';
   let destroyed = false;
+  let autoRefreshMs = Number(options.autoRefreshMs);
+  if (!Number.isFinite(autoRefreshMs) || autoRefreshMs < 0) autoRefreshMs = AUTO_REFRESH_MS;
+  let autoRefreshTimer = 0;
+  let autoRefreshSeq = 0;
+  let autoRefreshController = null;
+  let visibilityOff = null;
+  const healthControllers = new Map();
+  const healthResults = new Map();
   let requestSeq = 0;
   let activeController = null;
   let activeLoad = null;
@@ -1042,6 +1052,112 @@ export function mountRadio(root, h, api, session, options = {}) {
     return ['没有找到匹配的电台', '试试更换关键词，或清除地区、语言、分类筛选。'];
   }
 
+  function entryStreams(entry) {
+    const item = isObject(entry?.item) ? entry.item : {};
+    const raw = Array.isArray(item.streams) ? item.streams : Array.isArray(item.lines) ? item.lines : [];
+    return raw.filter(stream => isObject(stream)
+      && text(stream.id)
+      && stream.enabled !== false
+      && stream.disabled !== true);
+  }
+
+  function healthStreamId(entry) {
+    const streams = entryStreams(entry);
+    if (!streams.length) return '';
+    let sessionStream = '';
+    try {
+      const snapshot = session?.getState?.();
+      if (snapshot && extractCurrentId(snapshot) === entry.id) sessionStream = text(snapshot.streamId);
+    } catch { /* ignore session read failures */ }
+    return streams.some(stream => stream.id === sessionStream) ? sessionStream : streams[0].id;
+  }
+
+  function healthResultKey(entry) {
+    const streamId = healthStreamId(entry);
+    return streamId ? `${entry.id}|${streamId}` : '';
+  }
+
+  function setHealthDisplay(record, state, message) {
+    if (!record || !record.healthStatus) return;
+    const value = text(message);
+    record.healthStatus.hidden = !value;
+    record.healthStatus.textContent = value;
+    record.healthStatus.setAttribute('data-health-status', state || '');
+    if (record.healthButton) {
+      record.healthButton.disabled = state === 'checking';
+      record.healthButton.setAttribute('aria-busy', state === 'checking' ? 'true' : 'false');
+    }
+  }
+
+  function formatHealthMessage(health) {
+    if (!isObject(health)) return '线路检查失败，请稍后重试';
+    if (health.status === 'ok') {
+      const parts = ['线路可用'];
+      const latency = Number(health.latencyMs);
+      if (Number.isFinite(latency) && latency >= 0) parts.push(`${Math.round(latency)} ms`);
+      if (health.cached === true) parts.push('近期结果');
+      return parts.join(' · ');
+    }
+    const cachedNote = health.cached === true ? '（近期结果）' : '';
+    if (health.errorCode === 'timeout') return `线路检查超时${cachedNote}`;
+    const httpStatus = Number(health.httpStatus);
+    if (Number.isInteger(httpStatus) && httpStatus >= 100) {
+      return `线路暂不可用（HTTP ${httpStatus}）${cachedNote}`;
+    }
+    if (health.errorCode === 'empty_body') return `线路没有返回音频${cachedNote}`;
+    return `线路暂不可用${cachedNote}`;
+  }
+
+  function checkStationHealth(entry, record) {
+    if (destroyed || !entry || !record || healthControllers.has(entry.id)) return;
+    const streamId = healthStreamId(entry);
+    if (!streamId) return;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    healthControllers.set(entry.id, controller);
+    const key = `${entry.id}|${streamId}`;
+    setHealthDisplay(record, 'checking', '正在检查线路…');
+    let timedOut = false;
+    const timeoutTimer = controller
+      ? setTimeout(() => {
+        timedOut = true;
+        try { controller.abort(); } catch { /* ignore abort failures */ }
+      }, HEALTH_CHECK_CLIENT_TIMEOUT_MS)
+      : 0;
+    let request;
+    try {
+      request = api('/api/radio/health', {
+        method: 'POST',
+        body: { stationId: entry.id, streamId },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } catch (err) {
+      request = Promise.reject(err);
+    }
+    Promise.resolve(request).then(payload => {
+      if (destroyed || healthControllers.get(entry.id) !== controller) return;
+      const health = isObject(payload?.health) ? payload.health : payload;
+      const state = health?.status === 'ok' ? 'ok' : 'failed';
+      const message = formatHealthMessage(health);
+      healthResults.set(key, { state, message });
+      setHealthDisplay(record, state, message);
+    }).catch(err => {
+      if (destroyed || healthControllers.get(entry.id) !== controller) return;
+      if (timedOut) {
+        const message = '线路检查超时，请稍后重试';
+        healthResults.set(key, { state: 'failed', message });
+        setHealthDisplay(record, 'failed', message);
+        return;
+      }
+      if (controller?.signal?.aborted || err?.name === 'AbortError') return;
+      const message = '线路检查失败，请稍后重试';
+      healthResults.set(key, { state: 'failed', message });
+      setHealthDisplay(record, 'failed', message);
+    }).finally(() => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (healthControllers.get(entry.id) === controller) healthControllers.delete(entry.id);
+    });
+  }
+
   function createStationCard(entry, origin, offs, recordMap, queueEntries = [entry]) {
     knownEntries.set(entry.id, entry);
     const artworkFallback = h('span', { class: 'radio-artwork-fallback', 'aria-hidden': 'true' }, Array.from(entry.title)[0] || '电');
@@ -1113,10 +1229,41 @@ export function mountRadio(root, h, api, session, options = {}) {
         toggleFavorite(entry);
       }, offs);
     }
-    const shell = favoriteButton
-      ? h('div', { class: 'radio-station-shell', 'data-radio-id': entry.id }, card, favoriteButton)
+    let healthButton = null;
+    if (entryStreams(entry).length) {
+      healthButton = h('button', {
+        type: 'button',
+        class: 'radio-health-btn',
+        'data-radio-action': 'health',
+        'data-radio-id': entry.id,
+        'aria-label': '检查线路：' + entry.title,
+        title: '检查线路',
+      }, '测');
+      bind(healthButton, 'click', event => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        checkStationHealth(entry, recordMap.get(entry.id));
+      }, offs);
+    }
+    const healthStatus = healthButton
+      ? h('span', {
+        class: 'radio-health-status',
+        'data-radio-health-status': '',
+        role: 'status',
+        'aria-live': 'polite',
+        hidden: true,
+      })
+      : null;
+    const actions = [favoriteButton, healthButton].filter(Boolean);
+    const shell = actions.length
+      ? h('div', { class: 'radio-station-shell' }, card, ...actions, ...(healthStatus ? [healthStatus] : []))
       : card;
-    recordMap.set(entry.id, { card, badge, favoriteButton, shell });
+    const record = { card, badge, favoriteButton, healthButton, healthStatus, shell };
+    recordMap.set(entry.id, record);
+    if (healthButton) {
+      const saved = healthResults.get(healthResultKey(entry));
+      if (saved) setHealthDisplay(record, saved.state, saved.message);
+    }
     return shell;
   }
 
@@ -1485,6 +1632,7 @@ export function mountRadio(root, h, api, session, options = {}) {
         const payload = await api('/api/radio/catalog', controller ? { signal: controller.signal } : {});
         if (destroyed || seq !== requestSeq) return;
         catalog = normalizeCatalog(payload);
+        rememberCatalogEntries(catalog.entries);
         loading = false;
         loaded = true;
         errorMessage = '';
@@ -1539,6 +1687,76 @@ export function mountRadio(root, h, api, session, options = {}) {
   async function refresh() {
     if (destroyed) return;
     await Promise.all([loadCatalog(), loadFacets()]);
+  }
+
+  function pageHidden() {
+    try {
+      return typeof document !== 'undefined' && document.hidden === true;
+    } catch {
+      return false;
+    }
+  }
+
+  function clearAutoRefreshTimer() {
+    if (!autoRefreshTimer) return;
+    clearTimeout(autoRefreshTimer);
+    autoRefreshTimer = 0;
+  }
+
+  function scheduleAutoRefresh() {
+    if (destroyed || !autoRefreshMs) return;
+    clearAutoRefreshTimer();
+    autoRefreshTimer = setTimeout(() => {
+      autoRefreshTimer = 0;
+      if (destroyed) return;
+      if (pageHidden()) {
+        scheduleAutoRefresh();
+        return;
+      }
+      void silentCatalogRefresh().finally(() => {
+        if (!destroyed) scheduleAutoRefresh();
+      });
+    }, autoRefreshMs);
+  }
+
+  /**
+   * Periodic directory refresh. It never flips the page into the loading
+   * state: a failed refresh keeps the previous catalog and the playing
+   * session untouched, while a successful one swaps metadata in place.
+   */
+  async function silentCatalogRefresh() {
+    if (destroyed || autoRefreshController || loading) return;
+    if (typeof api !== 'function') return;
+    const seq = ++autoRefreshSeq;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    autoRefreshController = controller;
+    try {
+      const payload = await api('/api/radio/catalog', controller ? { signal: controller.signal } : {});
+      if (destroyed || seq !== autoRefreshSeq) return;
+      const next = normalizeCatalog(payload);
+      // Never replace a loaded catalog with an unexpected empty payload.
+      if (!next.entries.length && catalog.entries.length) return;
+      catalog = next;
+      rememberCatalogEntries(next.entries);
+      loading = false;
+      loaded = true;
+      errorMessage = '';
+      readLibraryState();
+      rebuildFilterOptions();
+      renderCategories();
+      renderResults();
+      applyPendingScroll();
+    } catch (err) {
+      if (destroyed || seq !== autoRefreshSeq) return;
+      if (controller?.signal?.aborted || err?.name === 'AbortError') return;
+      // Silent refresh failures keep the existing catalog and playback.
+    } finally {
+      if (autoRefreshController === controller) autoRefreshController = null;
+    }
+  }
+
+  function rememberCatalogEntries(entries) {
+    for (const entry of entries) knownEntries.set(entry.id, entry);
   }
 
   async function restore(snapshot) {
@@ -1882,12 +2100,29 @@ export function mountRadio(root, h, api, session, options = {}) {
   void loadCatalog();
   void loadFacets();
   scheduleOnlineSearch();
+  scheduleAutoRefresh();
+  const visibilityTarget = typeof document !== 'undefined' ? document : null;
+  const onVisibilityChange = () => {
+    if (destroyed) return;
+    if (pageHidden()) {
+      clearAutoRefreshTimer();
+      return;
+    }
+    if (!autoRefreshTimer) scheduleAutoRefresh();
+  };
+  if (visibilityTarget && typeof visibilityTarget.addEventListener === 'function') {
+    visibilityTarget.addEventListener('visibilitychange', onVisibilityChange);
+    visibilityOff = () => {
+      try { visibilityTarget.removeEventListener('visibilitychange', onVisibilityChange); } catch { /* ignore detached document */ }
+    };
+  }
 
   function destroy() {
     if (destroyed) return;
     destroyed = true;
     requestSeq += 1;
     facetsSeq += 1;
+    autoRefreshSeq += 1;
     if (activeController) {
       try { activeController.abort(); } catch { /* ignore aborts */ }
       activeController = null;
@@ -1899,6 +2134,18 @@ export function mountRadio(root, h, api, session, options = {}) {
     activeLoad = null;
     facetsLoad = null;
     cancelOnlineWork();
+    clearAutoRefreshTimer();
+    if (autoRefreshController) {
+      try { autoRefreshController.abort(); } catch { /* ignore aborts */ }
+      autoRefreshController = null;
+    }
+    for (const controller of healthControllers.values()) {
+      try { controller?.abort(); } catch { /* ignore aborts */ }
+    }
+    healthControllers.clear();
+    healthResults.clear();
+    try { visibilityOff?.(); } catch { /* ignore listener cleanup failures */ }
+    visibilityOff = null;
     if (playbackNoticeTimer) {
       clearTimeout(playbackNoticeTimer);
       playbackNoticeTimer = 0;

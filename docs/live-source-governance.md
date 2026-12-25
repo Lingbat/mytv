@@ -70,9 +70,16 @@ lineKey = opaqueHash(normalizedUrl, sortedRequiredHeaders, kind)
   50 项，正文总内容约 4.5 MiB，JSON 请求体上限 12 MiB。仅导出非内置且存在 active
   version 的直播源和电台源；内置种子、用户、收藏、历史、缓存、凭据与错误日志均不进入。
 - 直播源导出原文 `source_contents`；电台源当前没有原文表，从 active
-  `radio_stations`/`radio_streams` 重建可读 M3U，保留 `user-agent`/`referer` 必要
-  `#EXTVLCOPT` 头，并回填地区、语言、码率、编码、台标等可表达元数据。无法由 M3U 表达的
-  电台请求头不会跨环境保留，这是当前数据模型的已知边界。
+  `radio_stations`/`radio_streams` 重建可读 M3U。0.14.4 起回填完整公开元数据：
+  `tvg-id`、`tvg-name`、`tvg-logo`、`group-title`、`tvg-country`、`tvg-country-name`、
+  `tvg-region`、`tvg-city`、`tvg-frequency`、`tvg-homepage`、`tvg-description`、
+  `tvg-language`、`tvg-genre`、`tvg-codec`、`tvg-bitrate`。M3U 属性内嵌双引号会规范化为
+  单引号，这是文本格式的已知规范化。
+- 电台线路的上游请求头在 `UPSTREAM_HEADER_ALLOWLIST`（`user-agent`、`referer`、`origin`、
+  `accept`、`accept-language`）内全部以 `#EXTVLCOPT:http-*`（`http-user-agent`、
+  `http-referrer`、`http-origin`、`http-accept`、`http-accept-language`）往返导出/导入，
+  导入时仍经 `sanitizeUpstreamHeaders` 过滤；允许列表之外的请求头从不落库，也不会跨环境
+  保留。预览/导入响应、审计与 DOM 仍不包含这些头或地址。
 - 预览按目标环境返回 `create/update/unchanged/conflict`、增量频道/地址计数、重复率提示和
   脱敏错误原因；预览、导入响应、审计和页面 DOM 不返回或显示远程 URL、正文、请求头或
   令牌。导出是明确的管理员下载动作，导出文件内含上游地址/正文，必须由管理员保管。

@@ -10,6 +10,7 @@ const STATUSES = new Set([
 const DEFAULT_PAUSE_RELEASE_MS = 30000;
 const RETRY_DELAY_MS = 1000;
 const MAX_RETRIES = 2;
+const LEASE_RENEW_TIMEOUT_MS = 10000;
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -178,6 +179,7 @@ export function createAudioSession(options = {}) {
   let activeAbort = null;
   let retryTimer = null;
   let pauseTimer = null;
+  let leaseRenewTimer = null;
   let audio = null;
   let audioBindings = [];
   let hls = null;
@@ -185,6 +187,9 @@ export function createAudioSession(options = {}) {
   let mediaReady = false;
   let destroyed = false;
   let destroyPromise = null;
+  const renewLease = typeof opts.renewLease === 'function' ? opts.renewLease : null;
+  const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const failedStreams = new Set();
 
   const listeners = new Set();
   const releasedLeaseIds = new Set();
@@ -258,8 +263,10 @@ export function createAudioSession(options = {}) {
     const id = scheduleTimer(() => {
       if (kind === 'retry') {
         if (retryTimer === wrapper) retryTimer = null;
-      } else if (pauseTimer === wrapper) {
-        pauseTimer = null;
+      } else if (kind === 'pause') {
+        if (pauseTimer === wrapper) pauseTimer = null;
+      } else if (kind === 'renew') {
+        if (leaseRenewTimer === wrapper) leaseRenewTimer = null;
       }
       fn();
     }, delay);
@@ -284,6 +291,11 @@ export function createAudioSession(options = {}) {
   function clearPauseTimer() {
     clearTimerRecord(pauseTimer, cancelTimer);
     pauseTimer = null;
+  }
+
+  function clearLeaseRenew() {
+    clearTimerRecord(leaseRenewTimer, cancelTimer);
+    leaseRenewTimer = null;
   }
 
   function abortActive() {
@@ -454,11 +466,13 @@ export function createAudioSession(options = {}) {
     if (reportedGeneration === gen) return;
     reportedGeneration = gen;
     retryCount = 0;
+    failedStreams.clear();
     const kind = current.type;
     if (status !== 'playing') {
       setStatus('playing');
       emit();
     }
+    scheduleLeaseRenew(gen);
     if (!destroyed && typeof opts.onPlaybackStarted === 'function') {
       try {
         const result = opts.onPlaybackStarted(kind);
@@ -477,6 +491,7 @@ export function createAudioSession(options = {}) {
     } catch (error) {
       if (isCurrent(gen)) {
         if (error && error.name === 'NotAllowedError') {
+          clearLeaseRenew();
           setStatus('paused');
           emit();
           schedulePauseRelease();
@@ -492,6 +507,7 @@ export function createAudioSession(options = {}) {
       } catch (error) {
         if (isCurrent(gen)) {
           if (error && error.name === 'NotAllowedError') {
+            clearLeaseRenew();
             setStatus('paused');
             emit();
             schedulePauseRelease();
@@ -583,6 +599,7 @@ export function createAudioSession(options = {}) {
     if (!isCurrent(gen)) return;
     failureHandledGeneration = gen;
     clearRetryTimer();
+    clearLeaseRenew();
     teardownMedia();
     const lease = heldLeaseId;
     heldLeaseId = null;
@@ -598,6 +615,7 @@ export function createAudioSession(options = {}) {
       return;
     }
     failureHandledGeneration = gen;
+    clearLeaseRenew();
     teardownMedia();
     if (retryCount < MAX_RETRIES) {
       retryCount += 1;
@@ -615,11 +633,106 @@ export function createAudioSession(options = {}) {
       }, RETRY_DELAY_MS, 'retry');
       return;
     }
+
+    // The current line exhausted its bounded retries. Try the next public
+    // stream that has not already failed in this playback cycle.
+    const nextStream = current && Array.isArray(current.streams)
+      ? current.streams.find(stream => stream.id !== currentStreamId && !failedStreams.has(stream.id))
+      : null;
+    if (nextStream) {
+      if (currentStreamId) failedStreams.add(currentStreamId);
+      currentStreamId = nextStream.id;
+      retryCount = 0;
+      lineIndex = null;
+      lineCount = null;
+      expiresAt = null;
+      setStatus('reconnecting');
+      emit();
+      retryTimer = trackTimer(() => {
+        if (destroyed || gen !== generation || !current) return;
+        void beginAttempt({
+          item: current,
+          streamId: currentStreamId,
+          leaseId: heldLeaseId,
+          preserveRetry: true,
+          startStatus: 'reconnecting',
+        });
+      }, RETRY_DELAY_MS, 'retry');
+      return;
+    }
+
     const lease = heldLeaseId;
     heldLeaseId = null;
     setStatus('error');
     emit();
     void releaseLeaseSafe(lease, false);
+  }
+
+  function scheduleLeaseRenew(gen, overrideDelay = null) {
+    if (!renewLease || destroyed || !heldLeaseId || leaseRenewTimer) return;
+    if (status !== 'playing' && status !== 'buffering' && status !== 'reconnecting') return;
+    const remaining = expiresAt === null ? null : expiresAt - nowFn();
+    const computed = overrideDelay !== null
+      ? overrideDelay
+      : remaining === null || !Number.isFinite(remaining) || remaining <= 0
+        ? null
+        : Math.max(1000, Math.min(60000, Math.floor(remaining * 0.6)));
+    if (computed === null) return;
+    const delay = Math.max(1000, Math.min(60000, Math.floor(computed)));
+    leaseRenewTimer = trackTimer(async () => {
+      if (destroyed || gen !== generation || !heldLeaseId || !current) return;
+      if (status !== 'playing' && status !== 'buffering' && status !== 'reconnecting') return;
+      const leaseId = heldLeaseId;
+      try {
+        const result = await renewWithTimeout(leaseId);
+        if (!isCurrent(gen) || heldLeaseId !== leaseId) return;
+        const nextExpiry = finiteNumber(result && (result.leaseExpiresAt ?? result.expiresAt));
+        if (nextExpiry !== null) {
+          expiresAt = nextExpiry;
+          emit();
+          scheduleLeaseRenew(gen);
+        } else {
+          // A renewal response without an explicit expiry must not silently
+          // stop future renewals; retry on a conservative cadence.
+          emit();
+          scheduleLeaseRenew(gen, 30000);
+        }
+      } catch (error) {
+        if (!isCurrent(gen) || heldLeaseId !== leaseId) return;
+        if (error && (error.status === 401 || error.status === 403 || error.code === 'lease_invalid')) {
+          heldLeaseId = null;
+          handleFailure(gen, error);
+          return;
+        }
+        // Keep the current stream playing on transient renewal failures and
+        // try again shortly; the proxy still revalidates each media request.
+        scheduleLeaseRenew(gen, 5000);
+      }
+    }, delay, 'renew');
+  }
+
+  function renewWithTimeout(leaseId) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('renew_timeout'));
+      }, LEASE_RENEW_TIMEOUT_MS);
+      Promise.resolve()
+        .then(() => renewLease(leaseId))
+        .then(value => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }, error => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        });
+    });
   }
 
   function schedulePauseRelease() {
@@ -654,9 +767,13 @@ export function createAudioSession(options = {}) {
     const gen = ++generation;
     clearRetryTimer();
     clearPauseTimer();
+    clearLeaseRenew();
     abortActive();
     teardownMedia();
-    if (!preserveRetry) retryCount = 0;
+    if (!preserveRetry) {
+      retryCount = 0;
+      failedStreams.clear();
+    }
     failureHandledGeneration = -1;
     reportedGeneration = -1;
     currentStreamId = chooseStreamId(item, streamId);
@@ -703,9 +820,10 @@ export function createAudioSession(options = {}) {
       if (resolvedStreamId) currentStreamId = resolvedStreamId;
       lineIndex = Number.isInteger(resolved.lineIndex) ? resolved.lineIndex : null;
       lineCount = Number.isInteger(resolved.lineCount) ? resolved.lineCount : null;
-      const expiry = finiteNumber(resolved.expiresAt);
+      const expiry = finiteNumber(resolved.leaseExpiresAt) ?? finiteNumber(resolved.expiresAt);
       expiresAt = expiry !== null ? expiry : null;
       emit();
+      scheduleLeaseRenew(gen);
 
       bindAudio(gen);
       const stream = item.streams.find(entry => entry.id === currentStreamId) || null;
@@ -849,6 +967,7 @@ export function createAudioSession(options = {}) {
       generation += 1;
       clearRetryTimer();
       clearPauseTimer();
+      clearLeaseRenew();
       abortActive();
       teardownMedia();
       lineIndex = null;
@@ -911,6 +1030,7 @@ export function createAudioSession(options = {}) {
     generation += 1;
     abortActive();
     clearRetryTimer();
+    clearLeaseRenew();
     if (wasPlaying && mediaReady && audio) {
       try {
         audio.pause?.();
@@ -931,6 +1051,7 @@ export function createAudioSession(options = {}) {
     generation += 1;
     clearRetryTimer();
     clearPauseTimer();
+    clearLeaseRenew();
     abortActive();
     teardownMedia();
     const lease = heldLeaseId;
@@ -997,6 +1118,7 @@ export function createAudioSession(options = {}) {
     generation += 1;
     clearRetryTimer();
     clearPauseTimer();
+    clearLeaseRenew();
     abortActive();
     teardownMedia();
     const lease = heldLeaseId;
@@ -1017,6 +1139,7 @@ export function createAudioSession(options = {}) {
     generation += 1;
     clearRetryTimer();
     clearPauseTimer();
+    clearLeaseRenew();
     abortActive();
     teardownMedia();
     const lease = heldLeaseId;

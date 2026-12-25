@@ -413,6 +413,11 @@ function ensureAudioSession() {
       keepalive,
       body: {leaseId},
     }),
+    renewLease: leaseId => apiRequest('/api/play/renew', {
+      method: 'POST',
+      redirectOn401: false,
+      body: {leaseId},
+    }),
     onPlaybackStarted: kind => reportPlaybackStart(kind),
     onBeforePlay: async () => {
       // Starting unified audio is the symmetric half of media mutex: stop the

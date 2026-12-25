@@ -748,8 +748,8 @@ describe("radio route", () => {
     expect(response?.status).toBe(200);
     expect(response?.headers.get("cache-control")).toBe("no-store");
     const body = await response!.json() as Awaited<ReturnType<typeof getRadioCatalog>>;
-    // The production route also seeds the six verified 0.14.0 built-ins.
-    expect(body.stations).toHaveLength(7);
+    // The production route seeds the six 0.14.0 built-ins plus 15 verified music stations.
+    expect(body.stations).toHaveLength(22);
     const listed = body.stations.find((station) => station.id === stationId);
     expect(listed).toBeTruthy();
     expect(listed!.streams[0]).toMatchObject({

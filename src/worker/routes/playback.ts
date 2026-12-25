@@ -24,6 +24,7 @@ import {
 /**
  * Playback routes:
  *   POST /api/play       issue a lease-backed top-level `/p/<token>` URL
+ *   POST /api/play/renew renew a live lease without issuing a new media URL
  *   POST /api/play/stop  release one of the current user's leases (idempotent)
  *
  * Unknown paths return null; wrong methods on an owned path throw 405.
@@ -273,6 +274,9 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
       kind: lookup.resource.kind,
       url: `/p/${signed.token}`,
       expiresAt: signed.expiresAt,
+      // Lease idle TTL is shorter than the token TTL; clients schedule renewal
+      // from this value so a long-running stream never loses its lease.
+      leaseExpiresAt: Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at),
     });
   }
 
@@ -376,7 +380,37 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     kind: line.kind,
     url: `/p/${signed.token}`,
     expiresAt: signed.expiresAt,
+    leaseExpiresAt: Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at),
   });
+}
+
+async function handleRenew(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  await requireCsrf(request, auth);
+  const body = await readJson<StopBody>(request, PLAY_BODY_LIMIT);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new HttpError(400, "invalid_request", "请求内容格式不正确");
+  }
+  const { leaseId } = body;
+  if (
+    typeof leaseId !== "string" ||
+    !leaseId ||
+    leaseId.length > PLAYBACK_MAX_LEASE_ID_LENGTH
+  ) {
+    throw new HttpError(400, "invalid_lease", "播放会话标识无效");
+  }
+  const now = Date.now();
+  const expiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
+  const renewed = await env.DB.prepare(
+    `UPDATE playback_leases SET last_seen_at = ?, expires_at = ?
+     WHERE id = ? AND user_id = ? AND session_hash = ? AND expires_at > ?`,
+  )
+    .bind(now, expiresAt, leaseId, auth.user.id, auth.sessionHash, now)
+    .run();
+  if (Number(renewed.meta?.changes ?? 0) === 0) {
+    throw new HttpError(403, "lease_invalid", "播放会话已失效，请重新获取播放地址");
+  }
+  return json({ leaseId, leaseExpiresAt: expiresAt });
 }
 
 async function handleStop(request: Request, env: Env): Promise<Response> {
@@ -422,6 +456,10 @@ export async function playbackRoutes(
       params: [Date.now() - 3000, auth.user.id, action],
     }).run();
     return json({ ok: true });
+  }
+  if (pathname === "/api/play/renew") {
+    requireMethod(request, ["POST"]);
+    return handleRenew(request, env);
   }
   if (pathname !== "/api/play" && pathname !== "/api/play/stop") return null;
   requireMethod(request, ["POST"]);

@@ -143,3 +143,73 @@ node scripts/check-radio-source-samples.mjs --mode live --duration 30
 - 新增 `scripts/check-radio-source-samples.mjs`：可复现的 30 秒本地对照 + Radio Browser 小样本探测与脱敏报告。
 - 新增本文件 `docs/audio-source-sampling.md`：本轮口径、分母、环境、逐台结果与结论。
 - `docs/audio-handoff.md` 保持未改动（原有未跟踪文件）；未修改 `package.json`、`public/*`、`src/*`、`migrations/*`、`tests/*`。
+
+---
+
+# 0.14.4 音乐电台扩展抽样（jiexiang-radio / Radio Browser）
+
+## 结论
+
+- **2026-12-25 13:33–13:36 Asia/Shanghai，对 39 个音乐/音乐相关候选做真实 30 秒 ffmpeg PCM 探测：15 个通过并导入内置源，24 个失败、未导入。** 未测 0。
+- 通过标准与首轮一致并更严格：`ffmpeg -readrate 1` 解码 16 kHz / mono / s16le PCM，`decodedSec ≥ 29`、首末 PCM 墙钟跨度 ≥ 27.5 秒、且最大 PCM 间隔 ≤ 3 秒；超时 50 秒（30s + 20s 余量）终止。**HTTP 200、清单可解析、或只解出少量音频都不算通过。**
+- 15 个通过台已写入 `src/worker/lib/radio-builtin.ts` 的两个新内置源：
+  - `builtin:radio-music-cn:0.14.4`「国内音乐广播」7 台（优先 20）
+  - `builtin:radio-music-global:0.14.4`「RadioDroid 音乐台」8 台（优先 30）
+- 原 0.14.0 首轮源 `builtin:radio-browser:0.14.0`（6 台）保持不变；目录合计 21 台（6 + 15）。
+
+## 候选来源与分母
+
+| 来源 | 候选数 | 通过 | 说明 |
+|---|---:|---:|---|
+| qtfm / 蜻蜓FM 直链预设（经 jiexiang-radio README 与 `presets/qingting-radio.m3u`） | 9 | 1 | `lhttp.qtfm.cn/live/<id>/64k.mp3` |
+| hacks.tools FM 目录（经 jiexiang-radio `presets/fm-radio.m3u`） | 19 | 6 | 国内音乐广播，多为 HLS/AAC |
+| radio-browser 音乐标签（多地区 `tag=music` 小分页） | 11 | 8 | 全球音乐源 |
+| **合计** | **39** | **15** | 失败 24（no_audio 11、http_error 6、discontinuous 4、timeout 3） |
+
+## 通过的 15 个台（公开台名，不含播放地址）
+
+| # | 台名 | 组别 | 来源 | 实测编码 | 首音 ms | PCM 解码 s | 最大间隔 ms | 结论 |
+|---:|---|---|---|---|---:|---:|---:|---|
+| 1 | 北京音乐广播 | 音乐广播 | qtfm | mp3 | 5401 | 30 | ≤3000 | 通过 |
+| 2 | CRI HIT FM (广州) | 音乐广播 | hacks.tools | aac | 349 | 30 | ≤3000 | 通过 |
+| 3 | 山东音乐广播 | 音乐广播 | hacks.tools | aac | 2799 | 30 | ≤3000 | 通过 |
+| 4 | 山东经典音乐广播 | 音乐广播 | hacks.tools | aac | 2760 | 30 | ≤3000 | 通过 |
+| 5 | 云南音乐广播 | 音乐广播 | hacks.tools | aac | 799 | 30 | ≤3000 | 通过 |
+| 6 | 内蒙古音乐之声 | 音乐广播 | hacks.tools | aac | 296 | 30 | ≤3000 | 通过 |
+| 7 | 安徽音乐广播 | 音乐广播 | hacks.tools | aac | 286 | 30 | ≤3000 | 通过 |
+| 8 | Radio Meuh | 电子 | radio-browser | mp3 | 1481 | 30 | ≤3000 | 通过 |
+| 9 | EuroDance 90 radio | 舞曲 | radio-browser | mp3 | 2530 | 30 | ≤3000 | 通过 |
+| 10 | Classic Vinyl HD | 经典 | radio-browser | mp3 | 1645 | 30 | ≤3000 | 通过 |
+| 11 | Ambient Modern | 氛围 | radio-browser | mp3 | 1580 | 30 | ≤3000 | 通过 |
+| 12 | CAPITAL UK | 流行 | radio-browser | aac | 1726 | 30 | ≤3000 | 通过 |
+| 13 | Bridge Radio 华语 HITS | 华语流行 | radio-browser | mp3 | 2077 | 30 | ≤3000 | 通过 |
+| 14 | Radio ICRT | 流行 | radio-browser | aac | 4242 | 30 | ≤3000 | 通过 |
+| 15 | 台北健康電台 | 流行 | radio-browser | mp3 | 1263 | 30 | ≤3000 | 通过 |
+
+15 个通过台的 PCM 墙钟跨度 29,488–36,222 ms，最大 PCM 间隔 2,318 ms；均满足 30 秒持续推进。
+
+## 失败的 24 个候选（不导入）
+
+| 失败阶段 | 数量 | 候选（公开台名） |
+|---|---:|---|
+| `no_audio` | 11 | 500首华语经典、CRI HIT FM (北京)、北京经典969、苏州都市音乐广播、宁波音乐广播、惠州音乐广播、宜昌音乐生活广播、山西音乐广播、四川岷江音乐、France Musique Classique Plus、France Musique La Baroque |
+| `http_error` | 6 | CNR音乐之声、CNR经典音乐广播、厦门音乐广播、哈尔滨古典音乐广播、武汉音乐广播、PLANET ROCK |
+| `discontinuous` | 4 | 江苏经典流行音乐广播、广东音乐之声、两广之声音乐台、四川音乐广播 |
+| `timeout` | 3 | Fm891线上音乐台、AsiaFM亚洲粤语台、四川城市之音 |
+
+`discontinuous` 中包括解码到接近 30 秒但中途 PCM 间隔超过 3 秒或墙钟跨度不足的台；它们没有被计入“可听”，也没有写入内置源。失败只代表本轮单机单时间窗口结果，不等于永久不可用。
+
+## 口径与限制
+
+- 主机与运行时同首轮：macOS Darwin 25.4.0，Node `v26.8.2`，FFmpeg `9.0.1`；本机网络单链路，不是浏览器播放器验证，也不是多地网络探测。
+- 探测参数：`ffmpeg -hide_banner -nostdin -loglevel info -rw_timeout 12000000 -readrate 1 -i <url> -vn -map 0:a:0 -ac 1 -ar 16000 -t 30 -f s16le -flush_packets 1 pipe:1`；并发 8，单台超时 50 秒。
+- 仅做 ffmpeg 直连探测；未带电台专属请求头，也未经 MyTV Worker 代理或浏览器 hls.js 验证。真正的 B 站点实播与 30 秒以上连续播放由后续线上验收确认。
+- 抽样为临时本地脚本（`/tmp/sample-music.mjs`、结果 `/tmp/music-samples.json`），不入库播放地址；入库的只有通过台的公开元数据与服务端地址（`src/worker/lib/radio-builtin.ts`）。
+- 版权与致谢：RadioDroid（AGPL-3.0）与 radio-browser.info 目录；jiexiang-radio（README 声明 MIT）的 qtfm / hacks.tools 预设线索；hacks.tools FM 目录；fanmingming/live 台标库。MyTV 只复用公开电台元数据与流地址，不嵌入上述项目源码或 hls.js 之外的三方运行时。
+
+## 改动文件
+
+- `src/worker/lib/radio-builtin.ts`：新增 `MUSIC_CN_STATIONS`（7）、`MUSIC_GLOBAL_STATIONS`（8）、`ensureBuiltinMusicRadio` 与来源致谢注释。
+- `src/worker/routes/radio.ts` / `src/worker/routes/radio-admin.ts`：目录与后台列表在读取前同时 seed 两个音乐内置源。
+- `tests/unit/radio-builtin.test.ts`、`radio-playback.test.ts`、`radio-store.test.ts`、`radio-admin.test.ts`：内置源数量、脱敏、幂等与目录总数（21）更新。
+- 本文件：补充 0.14.4 音乐电台扩展抽样记录。

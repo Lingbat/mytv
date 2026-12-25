@@ -130,6 +130,7 @@ def intercept(route):
                 "lineCount": 1,
                 "streamId": body.get("streamId"),
                 "expiresAt": 4102444800000,
+                "leaseExpiresAt": 4102444800000,
             })
         lease = body.get("leaseId") or "lease-video-1"
         events.append({"type": "play", "audioType": "video", "channelId": body.get("channelId"), "leaseId": lease})
@@ -142,10 +143,27 @@ def intercept(route):
             "lineCount": 1,
             "expiresAt": 4102444800000,
         })
+    if path == "/api/play/renew":
+        body = request.post_data_json or {}
+        events.append({"type": "renew", "leaseId": body.get("leaseId")})
+        return route.fulfill(json={"leaseId": body.get("leaseId"), "leaseExpiresAt": 4102444800000})
     if path == "/api/play/stop":
         body = request.post_data_json or {}
         events.append({"type": "stop", "leaseId": body.get("leaseId")})
         return route.fulfill(json={"ok": True})
+    if path == "/api/radio/health":
+        body = request.post_data_json or {}
+        events.append({"type": "health", "stationId": body.get("stationId"), "streamId": body.get("streamId")})
+        return route.fulfill(json={"health": {
+            "stationId": body.get("stationId"),
+            "streamId": body.get("streamId"),
+            "status": "ok",
+            "checkedAt": 1798200000000,
+            "latencyMs": 128,
+            "httpStatus": 200,
+            "errorCode": None,
+            "cached": False,
+        }})
     if path == "/api/play/started":
         body = request.post_data_json or {}
         events.append({"type": "started", "kind": body.get("kind")})
@@ -232,6 +250,14 @@ def check_browser(engine):
     assert "本地 HLS 对照台" in page.locator(".radio-app").inner_text()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     no_sensitive_storage(page)
+
+    page.locator('[data-radio-action="health"]').first.click()
+    page.wait_for_function("document.querySelector('[data-radio-health-status]')?.textContent.includes('线路可用')")
+    health_event = next(e for e in events if e["type"] == "health")
+    assert health_event["stationId"] == "rst_local_1", health_event
+    assert health_event["streamId"] == "str_local_hls", health_event
+    assert "128 ms" in page.locator('[data-radio-health-status]').first.inner_text()
+    print("PASS on-demand radio health check shows sanitized latency")
 
     page.locator(".radio-station-card").first.click()
     audio = page.locator("audio[data-mytv-audio]")

@@ -133,8 +133,13 @@ def intercept(route):
         events.append({"type": "play", "itemId": body.get("itemId"), "streamId": body.get("streamId"), "leaseId": lease})
         return route.fulfill(json={
             "url": f"/p/radio-demo.m3u8?ticket={len(events)}", "leaseId": lease, "kind": "hls",
-            "lineIndex": 0, "lineCount": 1, "streamId": body.get("streamId"), "expiresAt": 4102444800000,
+            "lineIndex": 0, "lineCount": 1, "streamId": body.get("streamId"),
+            "expiresAt": 4102444800000, "leaseExpiresAt": 4102444800000,
         })
+    if path == "/api/play/renew":
+        body = request.post_data_json or {}
+        events.append({"type": "renew", "leaseId": body.get("leaseId")})
+        return route.fulfill(json={"leaseId": body.get("leaseId"), "leaseExpiresAt": 4102444800000})
     if path == "/api/play/stop":
         body = request.post_data_json or {}
         events.append({"type": "stop", "leaseId": body.get("leaseId")})

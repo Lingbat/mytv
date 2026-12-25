@@ -149,6 +149,13 @@ function parseVlcOption(line: string): [string, string] | null {
   ) {
     return ["referer", value];
   }
+  // Allowlisted upstream request headers that have no standard #EXTVLCOPT
+  // name still round-trip through our own portable M3U export/import.
+  if (key === "origin" || key === "http-origin") return ["origin", value];
+  if (key === "accept" || key === "http-accept") return ["accept", value];
+  if (key === "accept-language" || key === "http-accept-language") {
+    return ["accept-language", value];
+  }
   return null;
 }
 

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Env } from "../../src/worker/env";
-import { ensureBuiltinRadio } from "../../src/worker/lib/radio-builtin";
+import { ensureBuiltinMusicRadio, ensureBuiltinRadio } from "../../src/worker/lib/radio-builtin";
 import { getRadioCatalog, resolveRadioPlayback } from "../../src/worker/lib/radio-store";
 
 class SqliteD1 {
@@ -72,5 +72,58 @@ describe("0.14.0 built-in verified radio source", () => {
     await ensureBuiltinRadio(env);
     expect((await getRadioCatalog(env)).stations).toHaveLength(0);
     expect(db.prepare("SELECT COUNT(*) AS c FROM radio_versions").get()).toEqual({ c: 1 });
+  });
+});
+
+
+describe("0.14.4 built-in music radio sources", () => {
+  it("seeds 15 sustained music stations across two sources, hides URLs, and stays idempotent", async () => {
+    const { db, env } = openDb();
+    await ensureBuiltinRadio(env);
+    await ensureBuiltinMusicRadio(env);
+    await ensureBuiltinMusicRadio(env);
+    const catalog = await getRadioCatalog(env);
+    expect(catalog.stations).toHaveLength(21);
+    const musicTitles = [
+      "北京音乐广播", "CRI HIT FM (广州)", "山东音乐广播", "山东经典音乐广播",
+      "云南音乐广播", "内蒙古音乐之声", "安徽音乐广播", "Radio Meuh",
+      "EuroDance 90 radio", "Classic Vinyl HD", "Ambient Modern", "CAPITAL UK",
+      "Bridge Radio 华语 HITS", "Radio ICRT", "台北健康電台",
+    ];
+    expect(catalog.stations.map((station) => station.title)).toEqual(
+      expect.arrayContaining(musicTitles),
+    );
+    const musicSources = db.prepare(
+      "SELECT id, name, priority, active_version_id FROM radio_sources WHERE id LIKE 'builtin:radio-music-%' ORDER BY priority",
+    ).all() as Array<{ id: string; name: string; priority: number; active_version_id: string }>;
+    expect(musicSources).toHaveLength(2);
+    expect(musicSources.map((source) => source.name)).toEqual(["国内音乐广播", "RadioDroid 音乐台"]);
+    expect((db.prepare("SELECT COUNT(*) AS c FROM radio_versions").get() as { c: number }).c).toBe(3);
+    const serialized = JSON.stringify(catalog);
+    for (const forbidden of [
+      "radiomeuh.ice.infomaniak.ch",
+      "stream-eurodance90.fr/radio",
+      "icecast.walmradio.com:8443/classic",
+      "radio.stereoscenic.com/mod-h",
+      "media-ssl.musicradio.com",
+      "das-edge11-live365-dal03.cdnstream.com",
+      "n27a-eu.rcs.revma.com",
+      "fm901.cityfm.tw:8080",
+      "lhttp.qtfm.cn",
+      "satellitepull.cnr.cn",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+    expect(serialized).not.toMatch(/"url"\s*:/);
+  });
+
+  it("keeps admin disable state authoritative for music built-ins", async () => {
+    const { db, env } = openDb();
+    await ensureBuiltinMusicRadio(env);
+    db.prepare("UPDATE radio_sources SET enabled = 0 WHERE id = 'builtin:radio-music-cn:0.14.4'").run();
+    await ensureBuiltinMusicRadio(env);
+    const catalog = await getRadioCatalog(env);
+    expect(catalog.stations).toHaveLength(8);
+    expect(catalog.stations.every((station) => !station.title.includes("山东"))).toBe(true);
   });
 });

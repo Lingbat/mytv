@@ -1,10 +1,11 @@
 import type { Env } from "../env";
-import { HttpError, json } from "../lib/http";
+import { HttpError, json, readJson } from "../lib/http";
 import { getRadioCatalog } from "../lib/radio-store";
-import { ensureBuiltinRadio } from "../lib/radio-builtin";
+import { ensureBuiltinMusicRadio, ensureBuiltinRadio } from "../lib/radio-builtin";
 import { getRadioBrowserFacets, searchRadioBrowser } from "../lib/radio-browser";
 import { fetchRadioArtwork } from "../lib/radio-art";
-import { requireAuth } from "../lib/session";
+import { checkRadioStreamHealth } from "../lib/radio-health";
+import { requireAuth, requireCsrf } from "../lib/session";
 
 const RADIO_ART_PREFIX = "/api/radio/art/";
 
@@ -22,6 +23,7 @@ function queryParam(params: URLSearchParams, ...names: string[]): string | undef
  *   GET /api/radio/search
  *   GET /api/radio/facets
  *   GET /api/radio/art/:stationId
+ *   POST /api/radio/health (authenticated + CSRF; lightweight reachability probe)
  *
  * Only public station metadata and stream summaries leave the Worker.
  * Upstream stream URLs, request headers and raw artwork/favicon addresses stay
@@ -36,9 +38,30 @@ export async function radioRoutes(
   const isSearch = pathname === "/api/radio/search";
   const isFacets = pathname === "/api/radio/facets";
   const isArt = pathname.startsWith(RADIO_ART_PREFIX);
-  if (!isCatalog && !isSearch && !isFacets && !isArt) return null;
+  const isHealth = pathname === "/api/radio/health";
+  if (!isCatalog && !isSearch && !isFacets && !isArt && !isHealth) return null;
 
   const method = request.method.toUpperCase();
+  if (isHealth) {
+    if (method !== "POST") {
+      throw new HttpError(405, "method_not_allowed", "请求方法不支持");
+    }
+    const auth = await requireAuth(request, env);
+    await requireCsrf(request, auth);
+    const body = await readJson<{ stationId?: unknown; streamId?: unknown }>(request, 2048);
+    if (
+      !body ||
+      typeof body.stationId !== "string" ||
+      !body.stationId ||
+      body.stationId.length > 128 ||
+      typeof body.streamId !== "string" ||
+      !body.streamId ||
+      body.streamId.length > 128
+    ) {
+      throw new HttpError(400, "invalid_radio_health_request", "电台健康检查参数无效");
+    }
+    return json({ health: await checkRadioStreamHealth(env, body.stationId, body.streamId) });
+  }
   if (method !== "GET") {
     throw new HttpError(405, "method_not_allowed", "请求方法不支持");
   }
@@ -47,6 +70,7 @@ export async function radioRoutes(
 
   if (isCatalog) {
     await ensureBuiltinRadio(env);
+    await ensureBuiltinMusicRadio(env);
     return json(await getRadioCatalog(env));
   }
 

@@ -254,10 +254,15 @@ interface SeedRadioStation {
   sourceItemId: string;
   title: string;
   countryCode?: string;
+  countryName?: string;
   region?: string;
+  city?: string;
   languages?: string[];
   genres?: string[];
+  frequency?: string;
+  homepage?: string;
   artwork?: string;
+  description?: string;
   streams: SeedRadioStream[];
 }
 
@@ -323,7 +328,7 @@ async function seedRadioSource(
          (version_id, station_id, source_item_id, channel_index, title,
           country_code, country_name, region, city, languages_json, genres_json,
           frequency, homepage, artwork, description, is_live)
-       VALUES (?, ?, ?, ?, ?, ?, '', ?, '', ?, ?, '', '', ?, '', 1)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
     ).run(
       versionId,
       stationId,
@@ -331,10 +336,15 @@ async function seedRadioSource(
       channelIndex,
       station.title,
       station.countryCode ?? "",
+      station.countryName ?? "",
       station.region ?? "",
+      station.city ?? "",
       JSON.stringify(station.languages ?? []),
       JSON.stringify(station.genres ?? []),
+      station.frequency ?? "",
+      station.homepage ?? "",
       station.artwork ?? "",
+      station.description ?? "",
     );
     for (let lineIndex = 0; lineIndex < station.streams.length; lineIndex += 1) {
       const stream = station.streams[lineIndex];
@@ -729,6 +739,132 @@ describe("source config export", () => {
 
     const audits = db.prepare("SELECT COUNT(*) AS count FROM audit_log").get() as { count: number };
     expect(Number(audits.count)).toBe(0);
+  });
+
+  it("round-trips full radio station metadata and allowlisted request headers across A/B import", async () => {
+    const source = openDatabase();
+    await seedRadioSource(source.db, {
+      id: "rsrc_full_meta",
+      name: "完整元数据电台",
+      inputKind: "text",
+      stations: [
+        {
+          sourceItemId: "station-full",
+          title: "完整电台",
+          countryCode: "CN",
+          countryName: "中国",
+          region: "上海",
+          city: "上海",
+          languages: ["中文"],
+          genres: ["音乐", "流行"],
+          frequency: "FM 101.7",
+          homepage: "https://homepage.example/fm1017",
+          artwork: "https://logo.example/full.png",
+          description: '音乐广播 "经典" 频率',
+          streams: [
+            {
+              url: "https://full-stream.example/live.mp3",
+              headers: {
+                "user-agent": "FullUASecret",
+                referer: "https://full-ref.example/ref",
+                origin: "https://origin.example",
+                accept: "audio/mpeg",
+                "accept-language": "zh-CN,zh;q=0.9",
+              },
+              codec: "MP3",
+              bitrateKbps: 128,
+            },
+          ],
+        },
+      ],
+    });
+
+    const pkg = await exportSourceConfig(source.env, "radio");
+    expect(pkg.items).toHaveLength(1);
+    const item = pkg.items[0];
+    expect(item.content).toContain('tvg-country="CN"');
+    expect(item.content).toContain('tvg-country-name="中国"');
+    expect(item.content).toContain('tvg-region="上海"');
+    expect(item.content).toContain('tvg-city="上海"');
+    expect(item.content).toContain('tvg-frequency="FM 101.7"');
+    expect(item.content).toContain('tvg-homepage="https://homepage.example/fm1017"');
+    expect(item.content).toContain("tvg-description=\"音乐广播 '经典' 频率\"");
+    expect(item.content).toContain("#EXTVLCOPT:http-user-agent=FullUASecret");
+    expect(item.content).toContain("#EXTVLCOPT:http-referrer=https://full-ref.example/ref");
+    expect(item.content).toContain("#EXTVLCOPT:http-origin=https://origin.example");
+    expect(item.content).toContain("#EXTVLCOPT:http-accept=audio/mpeg");
+    expect(item.content).toContain("#EXTVLCOPT:http-accept-language=zh-CN,zh;q=0.9");
+
+    // The plain parser keeps the new allowlisted headers on the stream.
+    const parsed = parseRadioPlaylist(item.content);
+    expect(parsed.stations[0].streams[0].headers).toEqual({
+      "user-agent": "FullUASecret",
+      referer: "https://full-ref.example/ref",
+      origin: "https://origin.example",
+      accept: "audio/mpeg",
+      "accept-language": "zh-CN,zh;q=0.9",
+    });
+
+    const target = openDatabase();
+    seedUser(target.db, "admin", "admin");
+    await seedSession(target.db, "admin", "admin-token", "csrf-admin");
+
+    const previewResponse = await callWorker(target.env, "/api/admin/source-config/preview", {
+      method: "POST",
+      body: { package: pkg },
+    });
+    expect(previewResponse.status).toBe(200);
+    const preview = await jsonOf<SourceConfigPreviewResult>(previewResponse);
+    expect(preview.summary).toMatchObject({ total: 1, create: 1 });
+    expectNoConfigLeak(preview, ["FullUASecret", "origin.example", "full-ref.example", "full-stream.example"]);
+
+    const importResponse = await callWorker(target.env, "/api/admin/source-config/import", {
+      method: "POST",
+      body: { package: pkg, confirm: true },
+    });
+    expect(importResponse.status).toBe(200);
+    const imported = await jsonOf<SourceConfigPreviewResult>(importResponse);
+    expect(imported.summary).toMatchObject({ total: 1, create: 1 });
+    expectNoConfigLeak(imported, ["FullUASecret", "origin.example", "full-ref.example", "full-stream.example"]);
+
+    const targetSource = target.db
+      .prepare("SELECT id, active_version_id FROM radio_sources WHERE name = '完整元数据电台'")
+      .get() as { id: string; active_version_id: string };
+    const station = target.db
+      .prepare(
+        `SELECT title, country_code, country_name, region, city, languages_json, genres_json,
+                frequency, homepage, artwork, description
+         FROM radio_stations WHERE version_id = ?`,
+      )
+      .get(targetSource.active_version_id) as Record<string, unknown>;
+    expect(station).toEqual({
+      title: "完整电台",
+      country_code: "CN",
+      country_name: "中国",
+      region: "上海",
+      city: "上海",
+      languages_json: JSON.stringify(["中文"]),
+      genres_json: JSON.stringify(["音乐", "流行"]),
+      frequency: "FM 101.7",
+      homepage: "https://homepage.example/fm1017",
+      artwork: "https://logo.example/full.png",
+      // M3U attributes cannot carry embedded double quotes; they normalize to single quotes.
+      description: "音乐广播 '经典' 频率",
+    });
+
+    const stream = target.db
+      .prepare("SELECT url, headers_json, codec, bitrate_kbps FROM radio_streams WHERE version_id = ?")
+      .get(targetSource.active_version_id) as Record<string, unknown>;
+    expect(stream.url).toBe("https://full-stream.example/live.mp3");
+    expect(stream.codec).toBe("MP3");
+    expect(Number(stream.bitrate_kbps)).toBe(128);
+    expect(JSON.parse(String(stream.headers_json))).toEqual({
+      "user-agent": "FullUASecret",
+      referer: "https://full-ref.example/ref",
+      origin: "https://origin.example",
+      accept: "audio/mpeg",
+      "accept-language": "zh-CN,zh;q=0.9",
+    });
   });
 });
 

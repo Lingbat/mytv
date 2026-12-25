@@ -17,7 +17,7 @@ import {
   type RadioWritableInputKind,
 } from "../lib/radio-admin-store";
 import { requireAdmin, requireCsrf } from "../lib/session";
-import { ensureBuiltinRadio } from "../lib/radio-builtin";
+import { ensureBuiltinMusicRadio, ensureBuiltinRadio } from "../lib/radio-builtin";
 
 const PREFIX = "/api/admin/radio";
 /** JSON envelope can be ~2x the text size due to escaping; parser enforces 1 MiB. */
@@ -155,6 +155,7 @@ async function handlePreview(
 
 async function handleList(env: Env): Promise<Response> {
   await ensureBuiltinRadio(env);
+  await ensureBuiltinMusicRadio(env);
   return json({ sources: await listRadioAdminSources(env) });
 }
 

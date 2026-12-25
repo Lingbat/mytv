@@ -364,15 +364,16 @@ describe("createAudioSession", () => {
     expect(session.getState().status).toBe("idle");
   });
 
-  it("retries at most twice and enters unsupported without retrying", async () => {
+  it("retries at most twice on a single-stream station and enters error", async () => {
     vi.useFakeTimers();
     const harness = createHarness();
     harness.audio.play = vi.fn(async () => {
       throw new Error("network down");
     });
-    const { session, resolveStream } = harness;
+    const { session, resolveStream, releaseLease } = harness;
+    const singleLine = radio({ streams: [radio().streams[0]] });
 
-    await session.playItem(radio());
+    await session.playItem(singleLine);
     expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 1 });
     expect(resolveStream).toHaveBeenCalledTimes(1);
 
@@ -384,8 +385,15 @@ describe("createAudioSession", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(resolveStream).toHaveBeenCalledTimes(3);
     expect(session.getState().status).toBe("error");
+    expect(releaseLease).toHaveBeenCalledWith("lease-rst_1-str_1", { keepalive: false });
 
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(resolveStream).toHaveBeenCalledTimes(3);
     vi.useRealTimers();
+  });
+
+  it("enters unsupported without retrying", async () => {
+    vi.useFakeTimers();
     const unsupportedResolve = vi.fn(async () => ({
       url: "/p/unsupported-secret",
       leaseId: "lease-u",
@@ -400,6 +408,9 @@ describe("createAudioSession", () => {
     expect(unsupportedHarness.session.getState().status).toBe("unsupported");
     expect(unsupportedResolve).toHaveBeenCalledTimes(1);
     expect(unsupportedHarness.audio.play).not.toHaveBeenCalled();
+    expect(unsupportedHarness.releaseLease).toHaveBeenCalledWith("lease-u", { keepalive: false });
+
+    vi.useRealTimers();
   });
 
   it("cancels a pending retry on pause", async () => {
@@ -489,5 +500,305 @@ describe("createAudioSession", () => {
     expect(audio.src).toBe("");
     expect(mediaSession.metadata).toBeNull();
     expect(session.getState()).toMatchObject({ status: "idle", current: null, queue: [], index: -1 });
+  });
+});
+
+describe("0.14.4 lease renewal and multi-line fallback", () => {
+  function renewalHarness(options: Record<string, any> = {}) {
+    const clock = { value: 1_000_000 };
+    const renewLease = options.renewLease ?? vi.fn(async (leaseId: string) => ({
+      leaseId,
+      leaseExpiresAt: clock.value + 120_000,
+    }));
+    const resolveStream = options.resolveStream ?? vi.fn(async (item: any, context: any) => ({
+      url: `/p/${item.id}-${context.streamId}-token`,
+      leaseId: `lease-${item.id}-${context.streamId}`,
+      kind: "progressive",
+      expiresAt: clock.value + 3_600_000,
+      leaseExpiresAt: clock.value + 120_000,
+      lineIndex: 0,
+      lineCount: item.streams.length,
+      streamId: context.streamId,
+    }));
+    const harness = createHarness({
+      renewLease,
+      resolveStream,
+      now: () => clock.value,
+    });
+    async function advance(ms: number) {
+      clock.value += ms;
+      await vi.advanceTimersByTimeAsync(ms);
+    }
+    return { ...harness, renewLease, resolveStream, clock, advance };
+  }
+
+  it("renews the lease before its idle expiry and reschedules from the new expiry", async () => {
+    vi.useFakeTimers();
+    const harness = renewalHarness();
+    const { session, renewLease, advance } = harness;
+
+    await session.playItem(radio());
+    expect(session.getState()).toMatchObject({
+      status: "playing",
+      streamId: "str_1",
+      expiresAt: 1_000_000 + 120_000,
+    });
+    expect(renewLease).not.toHaveBeenCalled();
+
+    await advance(59_999);
+    expect(renewLease).not.toHaveBeenCalled();
+    await advance(1);
+    expect(renewLease).toHaveBeenCalledTimes(1);
+    expect(renewLease).toHaveBeenCalledWith("lease-rst_1-str_1");
+    expect(session.getState().status).toBe("playing");
+
+    // 60% of the renewed 120s idle TTL is 72s, capped at the 60s renewal ceiling.
+    await advance(59_999);
+    expect(renewLease).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(renewLease).toHaveBeenCalledTimes(2);
+
+    await session.stop();
+    await advance(120_000);
+    expect(renewLease).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps playing after a transient renewal failure and retries after 5 seconds", async () => {
+    vi.useFakeTimers();
+    const clock = { value: 2_000_000 };
+    const renewLease = vi.fn()
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockImplementation(async (leaseId: string) => ({
+        leaseId,
+        leaseExpiresAt: clock.value + 120_000,
+      }));
+    const harness = renewalHarness({
+      renewLease,
+      resolveStream: vi.fn(async (item: any, context: any) => ({
+        url: `/p/${item.id}-${context.streamId}-token`,
+        leaseId: `lease-${item.id}-${context.streamId}`,
+        kind: "progressive",
+        expiresAt: clock.value + 3_600_000,
+        leaseExpiresAt: clock.value + 120_000,
+        lineIndex: 0,
+        lineCount: 2,
+        streamId: context.streamId,
+      })),
+    });
+    const { session, audio } = harness;
+
+    await session.playItem(radio());
+    await harness.advance(60_000);
+    expect(renewLease).toHaveBeenCalledTimes(1);
+    expect(session.getState().status).toBe("playing");
+    expect(audio.pause).not.toHaveBeenCalled();
+
+    await harness.advance(4_999);
+    expect(renewLease).toHaveBeenCalledTimes(1);
+    await harness.advance(1);
+    expect(renewLease).toHaveBeenCalledTimes(2);
+    expect(session.getState().status).toBe("playing");
+
+    await session.pause();
+    await harness.advance(120_000);
+    expect(renewLease).toHaveBeenCalledTimes(2);
+  });
+
+  it("reconnects with a fresh lease when renewal reports the lease is no longer valid", async () => {
+    vi.useFakeTimers();
+    const invalid = Object.assign(new Error("lease invalid"), { status: 403, code: "lease_invalid" });
+    const renewLease = vi.fn()
+      .mockRejectedValueOnce(invalid)
+      .mockImplementation(async (leaseId: string) => ({
+        leaseId,
+        leaseExpiresAt: 1_000_000 + 60_000 + 1_000 + 120_000,
+      }));
+    let issued = 0;
+    const resolveStream = vi.fn(async (item: any, context: any) => {
+      issued += 1;
+      return {
+        url: `/p/${item.id}-${context.streamId}-token`,
+        leaseId: issued === 1 ? "lease-old-str_1" : "lease-fresh-str_1",
+        kind: "progressive",
+        expiresAt: 1_000_000 + 60_000 + 1_000 + 3_600_000,
+        leaseExpiresAt: 1_000_000 + 60_000 + 1_000 + 120_000,
+        lineIndex: 0,
+        lineCount: 2,
+        streamId: context.streamId,
+      };
+    });
+    const harness = renewalHarness({ renewLease, resolveStream });
+    const { session, audio } = harness;
+
+    await session.playItem(radio());
+    expect(resolveStream).toHaveBeenCalledTimes(1);
+    expect(resolveStream.mock.calls[0][1].leaseId).toBeNull();
+
+    await harness.advance(60_000);
+    expect(renewLease).toHaveBeenCalledWith("lease-old-str_1");
+    expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 1 });
+
+    await harness.advance(1_000);
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(resolveStream.mock.calls[1][1]).toMatchObject({ streamId: "str_1", leaseId: null });
+    expect(session.getState().status).toBe("playing");
+    expect(harness.releaseLease).not.toHaveBeenCalled();
+    expect(audio.pause).toHaveBeenCalled();
+
+    await harness.advance(60_000);
+    expect(renewLease).toHaveBeenLastCalledWith("lease-fresh-str_1");
+    expect(renewLease).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries renewal after a hung renew request times out instead of stopping the chain", async () => {
+    vi.useFakeTimers();
+    const harness = renewalHarness();
+    harness.renewLease.mockImplementationOnce(() => new Promise(() => {}));
+
+    await harness.session.playItem(radio());
+    await harness.advance(60_000);
+    expect(harness.renewLease).toHaveBeenCalledTimes(1);
+    expect(harness.session.getState().status).toBe("playing");
+
+    // The hung request is cut off after 10s and treated as a transient failure.
+    await harness.advance(10_000);
+    expect(harness.renewLease).toHaveBeenCalledTimes(1);
+    expect(harness.session.getState().status).toBe("playing");
+
+    await harness.advance(5_000);
+    expect(harness.renewLease).toHaveBeenCalledTimes(2);
+    expect(harness.session.getState().status).toBe("playing");
+    await harness.session.pause();
+  });
+
+  it("pauses, stops and destroys do not keep renewing in the background", async () => {
+    vi.useFakeTimers();
+    const paused = renewalHarness();
+    await paused.session.playItem(radio());
+    await paused.session.pause();
+    await paused.advance(120_000);
+    expect(paused.renewLease).not.toHaveBeenCalled();
+
+    const stopped = renewalHarness();
+    await stopped.session.playItem(radio());
+    await stopped.session.stop();
+    await stopped.advance(120_000);
+    expect(stopped.renewLease).not.toHaveBeenCalled();
+
+    const destroyed = renewalHarness();
+    await destroyed.session.playItem(radio());
+    await destroyed.session.destroy();
+    await destroyed.advance(120_000);
+    expect(destroyed.renewLease).not.toHaveBeenCalled();
+    expect(destroyed.releaseLease).toHaveBeenCalledWith("lease-rst_1-str_1", { keepalive: false });
+  });
+
+  it("does not schedule renewals when no future expiry is known", async () => {
+    vi.useFakeTimers();
+    const renewLease = vi.fn(async (leaseId: string) => ({ leaseId }));
+    const resolveStream = vi.fn(async (item: any, context: any) => ({
+      url: `/p/${item.id}-${context.streamId}-token`,
+      leaseId: `lease-${item.id}-${context.streamId}`,
+      kind: "progressive",
+      streamId: context.streamId,
+      lineIndex: 0,
+      lineCount: 2,
+    }));
+    const harness = renewalHarness({ renewLease, resolveStream });
+    await harness.session.playItem(radio());
+    expect(harness.session.getState().expiresAt).toBeNull();
+    await harness.advance(120_000);
+    expect(renewLease).not.toHaveBeenCalled();
+    expect(harness.session.getState().status).toBe("playing");
+  });
+
+  it("switches to the next public stream after the current line exhausts its retries", async () => {
+    vi.useFakeTimers();
+    const harness = createHarness();
+    const { session, resolveStream, audio, onPlaybackStarted } = harness;
+    resolveStream.mockImplementation(async (item: any, context: any) => ({
+      url: `/p/${item.id}-${context.streamId}-token`,
+      leaseId: "lease-shared-line",
+      kind: context.streamId === "str_2" ? "hls" : "progressive",
+      expiresAt: 123456,
+      streamId: context.streamId,
+      lineIndex: context.streamId === "str_2" ? 1 : 0,
+      lineCount: 2,
+    }));
+    audio.play = vi.fn(async () => {
+      if (session.getState().streamId === "str_1") throw new Error("network down");
+      audio.paused = false;
+    });
+
+    await session.playItem(radio());
+    expect(resolveStream).toHaveBeenCalledTimes(1);
+    expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 1, streamId: "str_1" });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 2, streamId: "str_1" });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveStream).toHaveBeenCalledTimes(3);
+    expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 0, streamId: "str_2" });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveStream).toHaveBeenCalledTimes(4);
+    expect(resolveStream.mock.calls[3][1]).toMatchObject({
+      streamId: "str_2",
+      leaseId: "lease-shared-line",
+    });
+    expect(session.getState()).toMatchObject({
+      status: "playing",
+      streamId: "str_2",
+      lineIndex: 1,
+      lineCount: 2,
+      retryCount: 0,
+    });
+    expect(onPlaybackStarted).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends in error after every line fails and bounds the total attempts", async () => {
+    vi.useFakeTimers();
+    const harness = createHarness();
+    const { session, resolveStream, releaseLease } = harness;
+    harness.audio.play = vi.fn(async () => {
+      throw new Error("network down");
+    });
+
+    await session.playItem(radio());
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(resolveStream).toHaveBeenCalledTimes(6);
+    expect(resolveStream.mock.calls.map(call => call[1].streamId)).toEqual([
+      "str_1", "str_1", "str_1", "str_2", "str_2", "str_2",
+    ]);
+    expect(session.getState().status).toBe("error");
+    expect(releaseLease).toHaveBeenCalledWith("lease-rst_1-str_1", { keepalive: false });
+
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(resolveStream).toHaveBeenCalledTimes(6);
+  });
+
+  it("manual retry resets the failed-line set and starts a fresh bounded cycle", async () => {
+    vi.useFakeTimers();
+    const harness = createHarness();
+    const { session, resolveStream } = harness;
+    harness.audio.play = vi.fn(async () => {
+      throw new Error("network down");
+    });
+
+    await session.playItem(radio());
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(session.getState().status).toBe("error");
+    expect(resolveStream).toHaveBeenCalledTimes(6);
+
+    await session.retry();
+    expect(session.getState().status).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(resolveStream).toHaveBeenCalledTimes(12);
+    expect(resolveStream.mock.calls.slice(6).map(call => call[1].streamId)).toEqual([
+      "str_2", "str_2", "str_2", "str_1", "str_1", "str_1",
+    ]);
+    expect(session.getState().status).toBe("error");
   });
 });

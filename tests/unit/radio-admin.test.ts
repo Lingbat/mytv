@@ -582,8 +582,8 @@ describe("radio admin routes", () => {
     const initial = await callRoute(env, "/api/admin/radio/sources");
     expect(initial.status).toBe(200);
     const initialBody = await readJson<{ sources: Array<Record<string, unknown>> }>(initial);
-    expect(initialBody.sources).toHaveLength(1);
-    expect(initialBody.sources[0]).toMatchObject({ builtin: true, canRefresh: false });
+    expect(initialBody.sources).toHaveLength(3);
+    expect(initialBody.sources.every((source) => source.builtin === true && source.canRefresh === false)).toBe(true);
 
     await expect(
       callRoute(env, "/api/admin/radio/preview", {

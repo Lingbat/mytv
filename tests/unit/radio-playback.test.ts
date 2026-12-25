@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Env } from "../../src/worker/env";
 import { sha256Hex } from "../../src/worker/lib/crypto";
-import { ensureBuiltinRadio } from "../../src/worker/lib/radio-builtin";
+import { ensureBuiltinMusicRadio, ensureBuiltinRadio } from "../../src/worker/lib/radio-builtin";
 import { assertRadioPlaybackActive, getRadioCatalog } from "../../src/worker/lib/radio-store";
 import worker from "../../src/worker/index";
 
@@ -68,6 +68,7 @@ beforeEach(async () => {
     ENCRYPTION_SECRET: "radio-encryption-secret",
   } as unknown as Env;
   await ensureBuiltinRadio(env);
+  await ensureBuiltinMusicRadio(env);
 });
 
 afterEach(() => db.close());
@@ -77,7 +78,7 @@ describe("0.14 radio catalog and playback lease integration", () => {
     const response = await api("/api/radio/catalog");
     expect(response.status).toBe(200);
     const payload = await response.json() as any;
-    expect(payload.stations).toHaveLength(6);
+    expect(payload.stations).toHaveLength(21);
     expect(payload.stations[0]).toMatchObject({ type: "radio", isLive: true });
     const text = JSON.stringify(payload);
     expect(text).not.toMatch(/qtfm|revma|streamguys|radioparadise\.com\/aac|akamaized/);
@@ -144,5 +145,109 @@ describe("0.14 radio catalog and playback lease integration", () => {
     });
     expect(response.status).toBe(400);
     expect((await response.json() as any).error.code).toBe("unsupported_audio_type");
+  });
+
+  it("renews an owned radio lease without issuing a new URL or touching other leases", async () => {
+    const catalog = await getRadioCatalog(env);
+    const station = catalog.stations[0];
+    const issuedResponse = await api("/api/play", {
+      audioType: "radio",
+      itemId: station.id,
+      streamId: station.streams[0].id,
+    });
+    expect(issuedResponse.status).toBe(200);
+    const issued = await issuedResponse.json() as any;
+    expect(typeof issued.leaseId).toBe("string");
+    expect(typeof issued.leaseExpiresAt).toBe("number");
+    expect(issued.leaseExpiresAt).toBeLessThanOrEqual(issued.expiresAt);
+    expect(issued.leaseExpiresAt).toBeGreaterThan(Date.now() + 60_000);
+    expect(issued.leaseExpiresAt).toBeLessThanOrEqual(Date.now() + 120_500);
+
+    const past = Date.now() - 30_000;
+    db.prepare("UPDATE playback_leases SET last_seen_at = ?, expires_at = ? WHERE id = ?")
+      .run(past, Date.now() + 10_000, issued.leaseId);
+
+    const renewedResponse = await api("/api/play/renew", { leaseId: issued.leaseId });
+    expect(renewedResponse.status).toBe(200);
+    const renewed = await renewedResponse.json() as any;
+    expect(renewed).toEqual({
+      leaseId: issued.leaseId,
+      leaseExpiresAt: expect.any(Number),
+    });
+    expect(renewed.leaseExpiresAt).toBeGreaterThan(Date.now() + 60_000);
+    expect(JSON.stringify(renewed)).not.toMatch(/\/p\/|qtfm|token|headers?/i);
+
+    const row = db.prepare("SELECT last_seen_at, expires_at, version_id, line_index FROM playback_leases WHERE id = ?")
+      .get(issued.leaseId) as Record<string, unknown>;
+    expect(Number(row.expires_at)).toBe(renewed.leaseExpiresAt);
+    expect(Number(row.last_seen_at)).toBeGreaterThan(past);
+    expect(row.version_id).toMatch(/^radio:rv_/);
+    expect(row.line_index).toBe(0);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM playback_leases").get()).toEqual({ c: 1 });
+
+    // Never extends past the owning session expiry.
+    const sessionRow = db.prepare("SELECT token_hash FROM sessions WHERE user_id = 'member'").get() as { token_hash: string };
+    const cap = Date.now() + 30_000;
+    db.prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = ?").run(cap, sessionRow.token_hash);
+    const cappedResponse = await api("/api/play/renew", { leaseId: issued.leaseId });
+    expect(cappedResponse.status).toBe(200);
+    const capped = await cappedResponse.json() as any;
+    expect(capped.leaseExpiresAt).toBeLessThanOrEqual(cap);
+    expect(capped.leaseExpiresAt).toBeGreaterThan(Date.now() + 10_000);
+  });
+
+  it("rejects renew without auth, CSRF, a valid body, ownership, or a live lease", async () => {
+    const catalog = await getRadioCatalog(env);
+    const station = catalog.stations[0];
+    const issuedResponse = await api("/api/play", {
+      audioType: "radio",
+      itemId: station.id,
+      streamId: station.streams[0].id,
+    });
+    const issued = await issuedResponse.json() as any;
+
+    const getResponse = await api("/api/play/renew", undefined, "GET");
+    expect(getResponse.status).toBe(405);
+
+    const noAuth = await worker.fetch(new Request("https://mytv.test/api/play/renew", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-csrf-token": CSRF },
+      body: JSON.stringify({ leaseId: issued.leaseId }),
+    }), env);
+    expect(noAuth.status).toBe(401);
+
+    const noCsrf = await worker.fetch(new Request("https://mytv.test/api/play/renew", {
+      method: "POST",
+      headers: { cookie: `mytv_session=${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ leaseId: issued.leaseId }),
+    }), env);
+    expect(noCsrf.status).toBe(403);
+    expect((await noCsrf.json() as any).error.code).toBe("csrf_failed");
+
+    for (const body of [{}, { leaseId: "" }, { leaseId: 42 }, { leaseId: "x".repeat(129) }]) {
+      const invalid = await api("/api/play/renew", body);
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as any).error.code).toBe("invalid_lease");
+    }
+
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO playback_leases
+         (id, user_id, session_hash, version_id, channel_index, line_index,
+          created_at, last_seen_at, expires_at)
+       VALUES ('lease-foreign', 'member', 'another-session-hash', 'radio:rv_other', 0, 0, ?, ?, ?)`,
+    ).run(now, now, now + 60_000);
+    const foreign = await api("/api/play/renew", { leaseId: "lease-foreign" });
+    expect(foreign.status).toBe(403);
+    expect((await foreign.json() as any).error.code).toBe("lease_invalid");
+    expect((db.prepare("SELECT expires_at FROM playback_leases WHERE id = 'lease-foreign'").get() as any).expires_at)
+      .toBe(now + 60_000);
+
+    db.prepare("UPDATE playback_leases SET expires_at = ? WHERE id = ?").run(Date.now() - 1_000, issued.leaseId);
+    const expired = await api("/api/play/renew", { leaseId: issued.leaseId });
+    expect(expired.status).toBe(403);
+    expect((await expired.json() as any).error.code).toBe("lease_invalid");
+    const expiredRow = db.prepare("SELECT expires_at FROM playback_leases WHERE id = ?").get(issued.leaseId) as any;
+    expect(Number(expiredRow.expires_at)).toBeLessThan(Date.now());
   });
 });

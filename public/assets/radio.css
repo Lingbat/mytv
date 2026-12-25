@@ -756,11 +756,14 @@
 
 .radio-page .radio-station-shell {
   position: relative;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
 }
 
 .radio-page .radio-station-shell .radio-station-card {
-  height: 100%;
+  flex: 1 1 auto;
+  height: auto;
   padding-right: 42px;
 }
 
@@ -793,6 +796,61 @@
 .radio-page .radio-favorite-btn:focus-visible {
   outline: 2px solid var(--accent, #5eead4);
   outline-offset: 2px;
+}
+
+.radio-page .radio-health-btn {
+  position: absolute;
+  top: 46px;
+  right: 10px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--border, rgba(148, 176, 204, .16));
+  border-radius: 50%;
+  background: rgba(8, 14, 22, .72);
+  color: var(--text-muted, #9eb0c5);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.radio-page .radio-health-btn:hover,
+.radio-page .radio-health-btn:focus-visible {
+  border-color: var(--accent, #5eead4);
+  color: var(--accent, #5eead4);
+  background: rgba(11, 29, 33, .9);
+}
+
+.radio-page .radio-health-btn:focus-visible {
+  outline: 2px solid var(--accent, #5eead4);
+  outline-offset: 2px;
+}
+
+.radio-page .radio-health-btn[disabled] {
+  opacity: .55;
+  cursor: progress;
+}
+
+.radio-page .radio-health-status {
+  display: block;
+  max-width: 100%;
+  margin: 4px 4px 0;
+  color: var(--text-muted, #9eb0c5);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.radio-page .radio-health-status[data-health-status="ok"] {
+  color: var(--accent, #5eead4);
+}
+
+.radio-page .radio-health-status[data-health-status="failed"] {
+  color: #fca5a5;
 }
 
 .radio-page .radio-artwork {

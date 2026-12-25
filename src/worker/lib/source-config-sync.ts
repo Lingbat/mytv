@@ -154,10 +154,15 @@ interface RadioStationExportRow {
   channel_index: number;
   title: string;
   country_code: string;
+  country_name: string;
   region: string;
+  city: string;
   languages_json: string;
   genres_json: string;
+  frequency: string;
+  homepage: string;
   artwork: string;
+  description: string;
 }
 
 interface RadioStreamExportRow {
@@ -601,7 +606,12 @@ function reconstructRadioM3u(
     if (station.artwork) stationAttrs.push(`tvg-logo="${m3uAttr(station.artwork)}"`);
     if (groupTitle) stationAttrs.push(`group-title="${m3uAttr(groupTitle)}"`);
     if (station.country_code) stationAttrs.push(`tvg-country="${m3uAttr(station.country_code)}"`);
+    if (station.country_name) stationAttrs.push(`tvg-country-name="${m3uAttr(station.country_name)}"`);
     if (station.region) stationAttrs.push(`tvg-region="${m3uAttr(station.region)}"`);
+    if (station.city) stationAttrs.push(`tvg-city="${m3uAttr(station.city)}"`);
+    if (station.frequency) stationAttrs.push(`tvg-frequency="${m3uAttr(station.frequency)}"`);
+    if (station.homepage) stationAttrs.push(`tvg-homepage="${m3uAttr(station.homepage)}"`);
+    if (station.description) stationAttrs.push(`tvg-description="${m3uAttr(station.description)}"`);
     if (languages.length > 0) stationAttrs.push(`tvg-language="${m3uAttr(languages.join(','))}"`);
     if (genres.length > 0) stationAttrs.push(`tvg-genre="${m3uAttr(genres.join(','))}"`);
 
@@ -618,11 +628,20 @@ function reconstructRadioM3u(
       }
       lines.push(`#EXTINF:-1 ${extinfAttrs.join(" ")},${title}`);
       const headers = parseHeadersJson(stream.headers_json);
-      if (headers["user-agent"]) {
-        lines.push(`#EXTVLCOPT:http-user-agent=${headers["user-agent"]}`);
-      }
-      if (headers.referer) {
-        lines.push(`#EXTVLCOPT:http-referrer=${headers.referer}`);
+      // Emit every allowlisted upstream request header so a radio source
+      // round-trips across A/B without losing anti-hotlink configuration.
+      const vlcHeaders: Array<[string, string]> = [
+        ["user-agent", "http-user-agent"],
+        ["referer", "http-referrer"],
+        ["origin", "http-origin"],
+        ["accept", "http-accept"],
+        ["accept-language", "http-accept-language"],
+      ];
+      for (const [name, option] of vlcHeaders) {
+        const value = headers[name];
+        if (!value) continue;
+        const safeValue = String(value).replace(/[\r\n]+/g, " ").trim();
+        if (safeValue) lines.push(`#EXTVLCOPT:${option}=${safeValue}`);
       }
       if (stream.url) lines.push(stream.url);
     }
@@ -636,7 +655,8 @@ async function reconstructRadioVersionContent(
 ): Promise<string> {
   const stationResult = await env.DB.prepare(
     `SELECT station_id, source_item_id, channel_index, title, country_code,
-            region, languages_json, genres_json, artwork
+            country_name, region, city, languages_json, genres_json,
+            frequency, homepage, artwork, description
      FROM radio_stations
      WHERE version_id = ?
      ORDER BY channel_index ASC, station_id ASC`,
