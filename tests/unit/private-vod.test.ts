@@ -18,6 +18,7 @@ class FakeNode extends EventTarget {
   ownerDocument: FakeDocument | null = null;
   hidden = false;
   disabled = false;
+  checked = false;
   paused = true;
   value = "";
   selected = false;
@@ -2463,11 +2464,13 @@ describe("VOD ordinary playback resilience", () => {
     harness.cleanup();
   });
 
-  it("播放中长时间 waiting 只计一次超时，暂停清理后恢复计时，重试保留进度", async () => {
+  it("默认自动换源开启；播放中长时间卡顿先同源断点重连，快速再次卡顿才提示重试", async () => {
     vi.useFakeTimers();
     const playback = createPlaybackApi();
     const harness = createVodHistoryHarness(playback.api);
     const video = await openOrdinaryPlayback(harness);
+    const auto = findAll(harness.root, node => node.getAttribute("aria-label") === "自动换源")[0];
+    expect(auto.checked).toBe(true);
     video.duration = 120;
     video.readyState = 4;
     video.currentTime = 24;
@@ -2476,19 +2479,13 @@ describe("VOD ordinary playback resilience", () => {
 
     video.readyState = 2;
     mediaEvent(video, "waiting");
-    vi.advanceTimersByTime(5000);
-    mediaEvent(video, "waiting");
-    vi.advanceTimersByTime(10001);
-    await flush(20);
-    expect(playback.grants).toBe(1);
-    expect(playback.stops).toEqual(["lease-1"]);
-    expect(findButton(harness.root, "重试本集")!.hidden).toBe(false);
-    expect(findClass(harness.root, "vnote").find(node => node.textContent.includes("卡顿"))?.textContent).toContain("24");
-
-    video.currentTime = 0;
-    findButton(harness.root, "重试本集")!.dispatchEvent(new Event("click"));
+    vi.advanceTimersByTime(15001);
     await flush(20);
     expect(playback.grants).toBe(2);
+    expect(playback.stops).toEqual(["lease-1"]);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(true);
+
+    video.currentTime = 0;
     mediaEvent(video, "loadedmetadata");
     expect(video.currentTime).toBe(24);
 
@@ -2497,21 +2494,65 @@ describe("VOD ordinary playback resilience", () => {
     mediaEvent(video, "playing");
     video.readyState = 2;
     mediaEvent(video, "waiting");
+    vi.advanceTimersByTime(15001);
+    await flush(20);
+    expect(playback.grants).toBe(2);
+    expect(findButton(harness.root, "重试本集")!.hidden).toBe(false);
+    expect(findClass(harness.root, "vnote").find(node => node.textContent.includes("卡顿"))?.textContent).toContain("59");
+    harness.cleanup();
+  });
+
+  it("暂停会清理播放中卡顿计时，不会误触发换源或重连", async () => {
+    vi.useFakeTimers();
+    const playback = createPlaybackApi();
+    const harness = createVodHistoryHarness(playback.api);
+    const video = await openOrdinaryPlayback(harness);
+    video.duration = 120;
+    video.readyState = 4;
+    video.currentTime = 59;
+    mediaEvent(video, "loadedmetadata");
+    mediaEvent(video, "playing");
+    video.readyState = 2;
+    mediaEvent(video, "waiting");
     vi.advanceTimersByTime(5000);
     video.paused = true;
     mediaEvent(video, "pause");
     vi.advanceTimersByTime(15001);
     await flush(20);
+    expect(playback.grants).toBe(1);
     expect(findButton(harness.root, "重试本集")!.hidden).toBe(true);
-    expect(playback.grants).toBe(2);
+    harness.cleanup();
+  });
 
-    video.paused = false;
-    mediaEvent(video, "play");
-    vi.advanceTimersByTime(15001);
-    await flush(20);
-    expect(findButton(harness.root, "重试本集")!.hidden).toBe(false);
-    expect(playCalls(playback.requests)).toHaveLength(2);
-    expect(findClass(harness.root, "vnote").find(node => node.textContent.includes("卡顿"))?.textContent).toContain("59");
+  it("详情页按后台线路健康度排序并默认选择最健康的片源，来源与插件收拢在播放器面板", async () => {
+    const playback = createPlaybackApi();
+    const api = vi.fn(async (path: string, init?: Record<string, any>) => {
+      if (path === "/api/v1/sources") {
+        return {
+          version: 1,
+          sources: [
+            { id: "iq", name: "爱奇资源", kind: "vod", builtin: true, health: { score: 35, attempts: 10, wins: 4, avgFirstFrameMs: 1800 } },
+            { id: "yt", name: "优选资源", kind: "vod", builtin: false, health: { score: 86, attempts: 10, wins: 9, avgFirstFrameMs: 600 } },
+          ],
+        };
+      }
+      return playback.api(path, init);
+    });
+    const harness = createVodHistoryHarness(api);
+    await flush(80);
+    findClass(harness.root, "vcard")[0].dispatchEvent(new Event("click"));
+    await flush(80);
+    expect(findClass(harness.root, "vrecovery")).toHaveLength(1);
+    expect(findClass(harness.root, "vsubs")).toHaveLength(0);
+    const panel = findClass(harness.root, "vsource-list")[0];
+    expect(panel.textContent).toContain("健康度 86/100");
+    expect(panel.textContent).toContain("健康度 35/100");
+
+    findButton(harness.root, "第1集")!.dispatchEvent(new Event("click"));
+    await flush(40);
+    const calls = playCalls(playback.requests);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init?.body?.channelId).toBe("vod:yt-1");
     harness.cleanup();
   });
 

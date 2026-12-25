@@ -83,6 +83,18 @@ describe("聚合搜索范围配置", () => {
     expect(selectAggregateSources("u-default", normalSources, FAVORITE_SOURCES)).toEqual([]);
   });
 
+  it("普通来源健康摘要只随内存目录返回，不写入本地聚合配置", () => {
+    const sources = [{
+      id: "a",
+      kind: "vod",
+      name: "来源 A",
+      health: { score: 88, attempts: 5, wins: 5, failures: 0, successRate: 1, avgFirstFrameMs: 500, lastSeenAt: 123 },
+    }];
+    const result = selectAggregateSources("u-health", sources, "");
+    expect(result[0].health).toMatchObject({ score: 88, attempts: 5, wins: 5, avgFirstFrameMs: 500 });
+    expect(globalThis.localStorage.getItem(aggregateStorageKey("u-health"))).toBeNull();
+  });
+
   it("配置按 uid 分开保存，常用与参与聚合独立，优先级数字越大越先", () => {
     saveAggregateSettings("u1", {
       version: 1,

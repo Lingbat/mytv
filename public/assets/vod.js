@@ -1,6 +1,6 @@
 import {hlsPolicy} from './hls-policy.js';
 import {mountHgHubPanel} from './hghub-panel.js';
-import {probeBackup,sourceHealth,bufferSeconds} from './vod-recovery.js';
+import {probeBackup,sourceHealth,bufferSeconds,backendHealthScore,compareHealthScore,pickPreferredAggregateEntry} from './vod-recovery.js';
 import {canRecoverMedia} from './failover-match.js';
 import {observePlayback} from './playback-baseline.js';
 import {createAggregateView} from './aggregate-view.js';
@@ -59,6 +59,14 @@ function snapshotItem(item){
     .filter(o=>o&&text(o.id)&&text(o.source))
     .slice(0,16)
     .map(o=>({id:o.id,source:o.source,sourceId:sourceIdOf(o)}));
+  const plugins=(Array.isArray(item.plugins)?item.plugins:[])
+    .filter(p=>p&&text(p.sourceId)&&text(p.itemId))
+    .slice(0,16)
+    .map(p=>({
+      sourceId:String(p.sourceId).slice(0,160),
+      pluginId:text(p.pluginId)?String(p.pluginId).slice(0,128):'',
+      itemId:String(p.itemId).slice(0,160),
+    }));
   return {
     id:item.id,playId:text(item.playId)?item.playId:item.id,sourceId:sourceIdOf(item),name:item.name,
     pic:text(item.pic)?item.pic:'',year:text(item.year)?item.year:'',type:text(item.type)?item.type:'',
@@ -71,6 +79,7 @@ function snapshotItem(item){
     desc:text(item.desc)?item.desc.slice(0,4000):'',language:text(item.language)?item.language:'',
     duration:text(item.duration)?item.duration:'',pubdate:text(item.pubdate)?item.pubdate:'',
     options:options.length?options:[{id:item.id,source:text(item.source)?item.source:'',sourceId:sourceIdOf(item)}],
+    plugins,
   };
 }
 
@@ -3015,6 +3024,77 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   const box=(cls,...kids)=>h('div',{class:cls},kids);
   const button=(label,fn,cls='',dataset=null)=>h('button',{type:'button',class:cls,...(dataset?{dataset}:{}),on:{click:fn}},label);
   const note=text=>h('p',{class:'vnote',role:'status'},text);
+  const sourceDirectory=new Map();
+  let sourceDirectoryPromise=null;
+  function loadSourceDirectory(){
+    if(!sourceDirectoryPromise){
+      sourceDirectoryPromise=Promise.resolve()
+        .then(()=>api('/api/v1/sources'))
+        .then(data=>{
+          if(Array.isArray(data?.sources)){
+            for(const source of data.sources)if(text(source?.id))sourceDirectory.set(source.id,source);
+          }
+          return sourceDirectory;
+        })
+        .catch(()=>sourceDirectory);
+    }
+    return sourceDirectoryPromise;
+  }
+  function rememberDirectorySources(entries){
+    for(const entry of Array.isArray(entries)?entries:[]){
+      const source=entry?.source;
+      if(!source||!text(source.id))continue;
+      sourceDirectory.set(source.id,{...(sourceDirectory.get(source.id)||{}),...source});
+    }
+  }
+  function normalizeGroupOptions(entries){
+    const options=[];
+    for(const entry of Array.isArray(entries)?entries:[]){
+      if(entry?.source?.kind!=='vod'||!text(entry.item?.id))continue;
+      const own=Array.isArray(entry.item.options)&&entry.item.options.length
+        ?entry.item.options
+        :[{id:entry.item.id,source:text(entry.source.name)?entry.source.name:'片源',sourceId:entry.source.id}];
+      for(const option of own){
+        if(!option||!text(option.id))continue;
+        options.push({...option,sourceId:sourceIdOf(option)||entry.source.id,source:text(option.source)?option.source:(text(entry.source.name)?entry.source.name:'片源')});
+      }
+    }
+    return merge(options);
+  }
+  function normalizePluginEntries(entries){
+    const output=[],seen=new Set();
+    for(const entry of Array.isArray(entries)?entries:[]){
+      const source=entry?.source,item=entry?.item;
+      if(!source||source.kind!=='hpp'||!text(source.id)||!text(item?.id))continue;
+      const key=source.id+'\0'+item.id;
+      if(seen.has(key))continue;
+      seen.add(key);
+      const installId=text(source.pluginId)?source.pluginId:source.id.replace(/^hpp:/,'');
+      output.push({
+        source:{id:source.id,kind:'hpp',name:text(source.name)?source.name:'HPP 插件',pluginId:installId,priority:Number(source.priority)||0},
+        item:{id:item.id,name:text(item.name)?item.name:'',year:text(item.year)?item.year:'',type:text(item.type)?item.type:'',pic:text(item.pic)?item.pic:''},
+      });
+    }
+    return output;
+  }
+  function pluginSnapshots(entries){
+    return normalizePluginEntries(entries).map(({source,item})=>({
+      sourceId:source.id,pluginId:source.pluginId,itemId:item.id,
+    }));
+  }
+  function pluginEntriesFromSnapshots(values,fallbackName=''){
+    const entries=[];
+    for(const row of Array.isArray(values)?values:[]){
+      if(!row||!text(row.sourceId)||!text(row.itemId))continue;
+      const source=sourceDirectory.get(row.sourceId)||{
+        id:row.sourceId,kind:'hpp',name:'HPP 插件',
+        pluginId:text(row.pluginId)?row.pluginId:row.sourceId.replace(/^hpp:/,''),priority:0,
+      };
+      entries.push({source,item:{id:row.itemId,name:fallbackName,year:'',type:'',pic:''}});
+    }
+    return normalizePluginEntries(entries);
+  }
+  void loadSourceDirectory();
   function acceptHgLibraryItems(items){
     hgLibraryItems=items;
     hgLibraryLoaded=true;
@@ -3063,7 +3143,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     candidateSets.clear();candidateKey='';
     if(dialog?.classList?.contains('aggregate-choice')){dialog.close();dialog.remove();dialog=null;}
   }
-  const aggregate=createAggregateView({uid,h,api,poster,open:openCandidate,choose:chooseCandidate,
+  const aggregate=createAggregateView({uid,h,api,poster,open:openAggregateGroup,
     advance:n=>go('搜索',0,n)});
   const picker=createVodPicker(h,api,changeSource,{uid,onSettingsChange(){
     aggregate.stop(true);invalidateCandidates();
@@ -3085,16 +3165,25 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         ()=>{close();openCandidate(entry,entries)},'aggregate-choice-row')),button('取消',close));
     root.append(dialog);dialog.showModal();
   }
+  function openAggregateGroup(entries){
+    if(closed||privateView?.isActive())return;
+    const list=(Array.isArray(entries)?entries:[]).filter(entry=>entry?.source&&entry?.item);
+    const primary=pickPreferredAggregateEntry(list);
+    if(primary)openCandidate(primary,list);
+  }
   function openCandidate({source,item},entries=null){
     if(closed||privateView?.isActive())return;
     aggregate.stop();
+    const aggregateGroup=Array.isArray(entries)&&entries.length>0;
     let key='';
     if(entries){
       key='set-'+(++candidateSerial);
       candidateSets.set(key,entries);
+      rememberDirectorySources(entries);
       if(candidateSets.size>12)candidateSets.delete(candidateSets.keys().next().value);
     }
-    picker.restoreSelection(source.id);
+    if(!aggregateGroup)picker.restoreSelection(source.id);
+    else picker.restoreSelection(aggregateMode||'');
     if(source.kind==='hpp'){
       return changeSource(source.id,null,false,{pluginId:source.id.slice(4),itemId:item.id,name:item.name,query,page,key});
     }
@@ -3105,7 +3194,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       body.hidden=false;
       if(peopleView.elements?.entry)peopleView.elements.entry.hidden=false;
     }
-    scope=source.id;category='';aggregateMode='';paintNav();
+    if(aggregateGroup){scope='';category='';}
+    else {scope=source.id;category='';aggregateMode='';}
+    paintNav();
     const pending=detail(item,false,window.scrollY,null,new Set(),item.id);
     stepHistory.push();
     return pending;
@@ -4175,13 +4266,17 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       time:restorePlay&&Number.isFinite(restorePlay.time)?Math.max(0,restorePlay.time):0,
     };
     window.scrollTo(0,0);
-    // Preferences usually arrived long before the user opened a film. If the
-    // initial GET is still in flight, wait only briefly (and only on the first
-    // open, never on a forced/fallback provider); the detail page must never
-    // stay blank because of a slow or failed preferences request.
+    // Preferences and backend health usually arrived long before the user
+    // opened a film. Wait only briefly on the first open; the detail page must
+    // never stay blank because of a slow or failed side request.
     if(!forced&&tried.size===0){
-      await Promise.race([loadSourceMemory(api),new Promise(resolve=>setTimeout(resolve,350))]);
+      await Promise.race([
+        Promise.all([loadSourceMemory(api),loadSourceDirectory()]),
+        new Promise(resolve=>setTimeout(resolve,350)),
+      ]);
       if(id!==seq||closed)return;
+    }else{
+      void loadSourceDirectory();
     }
     const back=button('‹ 返回'+active,()=>{
       if(stepHistory?.back())return;
@@ -4192,22 +4287,57 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     },'vback',{vodAction:'back'});
     let prev=history().find(x=>same(item,x));
     let fav=favorites().find(x=>same(item,x));
-    const storedOptions=merge(item.options||[],fav?.options||[],prev?.options||[]);
+    const groupEntries=candidateSets.get(candidateKey)||[];
+    rememberDirectorySources(groupEntries);
+    const groupVodOptions=normalizeGroupOptions(groupEntries);
+    const restoredPlugins=pluginEntriesFromSnapshots(item?.plugins);
+    const groupPlugins=normalizePluginEntries(groupEntries.filter(entry=>entry?.source?.kind==='hpp'));
+    const pluginEntries=handoff?.plugins?.length
+      ?normalizePluginEntries(handoff.plugins)
+      :groupPlugins.length?groupPlugins:restoredPlugins;
+    for(const entry of pluginEntries){
+      sourceDirectory.set(entry.source.id,{...(sourceDirectory.get(entry.source.id)||{}),...entry.source});
+    }
+    const pluginSnapshotList=pluginSnapshots(pluginEntries);
+    const storedOptions=merge(item.options||[],groupVodOptions,fav?.options||[],prev?.options||[]);
     let options=scope ? storedOptions.filter(o=>o.id.startsWith(scope+'-')) : storedOptions;
     const pref=sync.list(L);
     const memoryKey=titleKey(item);
     const remembered=preferredVodSource(memoryKey);
-    function score(o){
-      const line=pref.find(l=>l.id===sourceIdOf(o)||l.id===o.source);
-      if(line?.failed>Date.now()-180000)return 1e7;
-      // The globally remembered provider for this title outranks per-device
-      // history/favorites and raw latency; a just-failed line still goes last.
-      if(remembered&&(sourceIdOf(o)===remembered||o.source===remembered))return -3;
-      if(o.id===prev?.playId)return -2;
-      if(o.id===fav?.playId)return -1;
-      return line?.latency||4000;
+    const observedAt=Date.now();
+    function descriptorFor(option){
+      const id=sourceIdOf(option);
+      return sourceDirectory.get(id)||null;
     }
-    options.sort((a,b)=>score(a)-score(b));
+    function healthInfo(option){
+      const descriptor=descriptorFor(option);
+      const backend=descriptor?.health??null;
+      const score=backendHealthScore(descriptor);
+      if(score!==null)return {score,origin:'backend',details:backend};
+      const line=pref.find(l=>l.id===sourceIdOf(option)||l.id===option.source);
+      const local=sourceHealth(line,observedAt);
+      if(local!==null)return {score:local,origin:'local',details:backend};
+      return {score:null,origin:'none',details:backend};
+    }
+    function compareOptions(a,b){
+      const ah=healthInfo(a),bh=healthInfo(b);
+      const health=compareHealthScore(ah.score,bh.score);
+      if(health!==0)return health;
+      const ap=Number(descriptorFor(a)?.priority)||0;
+      const bp=Number(descriptorFor(b)?.priority)||0;
+      if(ap!==bp)return bp-ap;
+      const arem=Boolean(remembered&&(sourceIdOf(a)===remembered||a.source===remembered));
+      const brem=Boolean(remembered&&(sourceIdOf(b)===remembered||b.source===remembered));
+      if(arem!==brem)return arem?-1:1;
+      if(a.id===prev?.playId&&b.id!==prev?.playId)return -1;
+      if(b.id===prev?.playId&&a.id!==prev?.playId)return 1;
+      if(a.id===fav?.playId&&b.id!==fav?.playId)return -1;
+      if(b.id===fav?.playId&&a.id!==fav?.playId)return 1;
+      const al=pref.find(l=>l.id===sourceIdOf(a)||l.id===a.source)?.latency||4000;
+      const bl=pref.find(l=>l.id===sourceIdOf(b)||l.id===b.source)?.latency||4000;
+      return al-bl;
+    }
+    options.sort(compareOptions);
     const source=forced||options.find(o=>!tried.has(o.id))?.id||item.id;
     tried.add(source);
     detailContext={...(detailContext||{}),source};
@@ -4228,14 +4358,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       go('搜索',0,1,{}, {record:false});
       stepHistory?.push();
     };
-    const choices=box('vsubs',options.map(o=>button(o.source,()=>{
-      if(o.id===source)return;
-      interruptRestore();
-      stepHistory?.replace();
-      void detail({...item,options},false,offset,position?.()||null,new Set(),o.id);
-      stepHistory?.push();
-    },o.id===source?'selected':'',{vodSource:o.id})));
-    body.replaceChildren(back,choices,note('正在获取选集…'));
+    body.replaceChildren(back,note('正在获取选集…'));
     async function alternate(position){
       if(id!==seq)return;
       if(scope){
@@ -4258,8 +4381,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         }catch{}
       }
       if(id!==seq)return;
-      if(next&&tried.size<=7)return detail({...item,options},resume,offset,position,tried,next.id,restorePlay);
-      body.replaceChildren(back,choices,note('暂时无法播放，或有多个同名结果，请手动确认片源。'),
+      if(next&&tried.size<=7)return detail({...item,options,plugins:pluginSnapshotList},resume,offset,position,tried,next.id,restorePlay);
+      body.replaceChildren(back,note('暂时无法播放，请重试或搜索同名影片。'),
         button('重新加载',retryDetail),button('搜索同名影片',searchSame));
     }
     let v;
@@ -4275,9 +4398,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     if(!forced&&canonicalKey!==memoryKey){
       const wanted=preferredVodSource(canonicalKey);
       const target=wanted&&wanted!==v.source?options.find(o=>(sourceIdOf(o)===wanted||o.source===wanted)&&!tried.has(o.id)):null;
-      if(target)return detail({...item,options},resume,offset,fallback,tried,target.id,restorePlay);
+      if(target)return detail({...item,options,plugins:pluginSnapshotList},resume,offset,fallback,tried,target.id,restorePlay);
     }
-    let data={...summary(v,scope?storedOptions:options),count:v.episodes.length};
+    let data={...summary(v,scope?storedOptions:options),count:v.episodes.length,plugins:pluginSnapshotList};
     if(id===seq){
       detailContext={
         ...(detailContext||{}),
@@ -4378,43 +4501,93 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     },'vprimary',{vodAction:'retry'});
     retry.hidden=true;
     const retryBar=box('vactions verror',retry);retryBar.hidden=true;
-    // The opt-in belongs to this detail session, never the account or a
-    // different episode reached via browser history.
-    const groupEntries=candidateSets.get(candidateKey)||[];
+    // One unified playback-source panel replaces both the old top source strip
+    // and the separate collapsed backup list. Backend health drives ordering;
+    // HPP plugins remain visible as manual choices in the same panel.
+    const switchCount=Number(handoff?.switchCount)||0;
     const knownSources=handoff?.sources||merge(
       ...(scope?[]:[options]),
-      ...groupEntries.filter(e=>e.source.kind==='vod').map(e=>e.item.options||[]));
+      ...groupEntries.filter(e=>e.source?.kind==='vod').map(e=>normalizeGroupOptions([e])));
     const backups=knownSources.filter(o=>sourceIdOf(o)!==sourceIdOf(v)&&/^[a-z]{2}-\d{1,10}$/.test(o.id));
-    const observedAt=Date.now();
-    const healthOf=o=>sourceHealth(pref.find(l=>l.id===sourceIdOf(o)||l.id===o.source),observedAt);
-    backups.sort((a,b)=>(healthOf(b)??50)-(healthOf(a)??50));
+    backups.sort(compareOptions);
     const canWarm=backups.length>0&&window.Hls?.isSupported?.()===true;
+    const healthOf=option=>healthInfo(option).score;
     const auto=h('input',{type:'checkbox','aria-label':'自动换源'});
-    auto.checked=!!handoff;
-    const probeLog=box('vrecovery-log');
-    const recovery=canWarm?box('vrecovery',
-      h('label',{},auto,' 自动换源'),
-      h('span',{},'仅本次观看 · 故障时最多检测两个备用源，会额外消耗流量'),
-      h('details',{},h('summary',{},'备用来源 · '+backups.length),probeLog)):null;
+    auto.checked=true;
+    const probeLog=box('vrecovery-log');probeLog.hidden=true;
     const probeRows=new Map();
     function showProbe(option,message){
       if(!probeRows.has(option.id)){
         const row=h('p',{});probeRows.set(option.id,row);probeLog.append(row);
       }
       probeRows.get(option.id).textContent=(option.source||sourceIdOf(option))+' · '+message;
+      probeLog.hidden=false;
     }
-    for(const option of backups){
-      const score=healthOf(option);
-      showProbe(option,score===null?'暂无有效样本':score===0?'近期失败':'起播健康度 '+score+'/100');
+    const sourceList=box('vsource-list');
+    const playbackChoices=[
+      ...options.map(option=>({kind:'vod',option,info:healthInfo(option),priority:Number(descriptorFor(option)?.priority)||0})),
+      ...pluginEntries.map(entry=>({kind:'hpp',entry,info:{score:null,origin:'none',details:null},priority:Number(entry.source.priority)||0})),
+    ];
+    playbackChoices.sort((left,right)=>{
+      const ah=left.kind==='vod'?left.info.score:null;
+      const bh=right.kind==='vod'?right.info.score:null;
+      const health=compareHealthScore(ah,bh);
+      if(health!==0)return health;
+      if(left.priority!==right.priority)return right.priority-left.priority;
+      return 0;
+    });
+    for(const choice of playbackChoices){
+      if(choice.kind==='hpp'){
+        const entry=choice.entry;
+        const selectPlugin=()=>{
+          const entriesForOpen=groupEntries.length?groupEntries:pluginEntries;
+          if(entriesForOpen.length)openCandidate(entry,entriesForOpen);
+        };
+        sourceList.append(box('vsource-item',
+          button(entry.source.name,selectPlugin,'',{vodSource:entry.source.id,vodSourceKind:'hpp'}),
+          h('span',{class:'vsource-kind'},'插件'),
+          h('span',{class:'vsource-health'},'手动打开')));
+        continue;
+      }
+      const option=choice.option;
+      const info=choice.info;
+      const selected=option.id===v.id;
+      const healthText=info.score===null
+        ?(info.details===null?'健康数据暂不可用':'暂无样本')
+        :info.score<=0?'近期失败':(info.origin==='backend'?'健康度 ':'本页健康度 ')+info.score+'/100';
+      const selectSource=()=>{
+        if(option.id===v.id)return;
+        interruptRestore();
+        stepHistory?.replace();
+        void detail({...item,options,plugins:pluginSnapshotList},false,offset,position?.()||null,new Set(),option.id);
+        stepHistory?.push();
+      };
+      const optionButton=button(option.source,selectSource,selected?'selected':'',{vodSource:option.id,vodSourceKind:'vod'});
+      const descriptor=descriptorFor(option);
+      const backend=descriptor?.health;
+      optionButton.title=backend&&Number(backend.attempts)>0
+        ?backend.wins+'/'+backend.attempts+' 次成功'+(backend.avgFirstFrameMs!==null?' · 平均首帧 '+Math.round(backend.avgFirstFrameMs)+' ms':'')
+        :'暂无健康样本';
+      sourceList.append(box('vsource-item'+(selected?' selected':''),
+        optionButton,
+        h('span',{class:'vsource-kind'},'片源'),
+        h('span',{class:'vsource-health'},healthText)));
     }
+    const recovery=box('vrecovery',
+      box('vrecovery-head',
+        h('label',{class:'vauto'},auto,' 自动换源'),
+        h('span',{class:'vsource-hint'},'按后台线路健康度自动选择；故障时可自动或手工换源')),
+      h('span',{class:'vsource-label'},'播放来源'),
+      sourceList,
+      probeLog);
     const diagnosis=box('vrecovery-log');
 
     let transferred=handoff?.warm||null;
     const stage=box('vstage',video,status,box('vactions',speed,
-      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),recovery,diagnosis,retryBar);
+      v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),diagnosis,retryBar);
     stage.hidden=true;
     v.episodes.forEach((t,n)=>episodes.append(button(t,()=>play(n,0),'',{vodEpisode:String(n)})));
-    body.replaceChildren(...[back,choices,bindBar,intro,stage,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes,tmdb].filter(Boolean));
+    body.replaceChildren(...[back,bindBar,intro,stage,recovery,box('vtitle vepisodehead',h('h2',{},'选集'),star,(v.episodes.length>1||v.status==='连载中')&&follow,note('共 '+v.episodes.length+' 集')),episodes,tmdb].filter(Boolean));
     // Silent, non-blocking enrichment. `id` is this detail view's sequence;
     // switching film/source or leaving the page increments seq and invalidates
     // this response. redirectOn401 is off so a failed meta call can never
@@ -4440,6 +4613,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       if(related.length)body.append(box('vsection',box('vtitle',h('h2',{},'相关推荐')),box('vgrid',related.map(x=>card(x)))));
     }).catch(()=>{});
 
+    const midplayRetryAt=new Map();
     let activeAttempt=null;
     async function play(n,time,switched=false,renewed=false,historyMode='push'){
       const requestKey=v.id+'\0'+n;
@@ -4517,10 +4691,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       let probe=null,probeTimer=null,probeCount=0;
       let failedSegment=null;
       let restricted=false;
-      const canTry=()=>current()&&!restricted&&!switched&&canWarm&&auto.checked&&lease&&!closed&&!document.hidden&&
+      const canTry=()=>current()&&!restricted&&canWarm&&auto.checked&&lease&&!closed&&!document.hidden&&
         !privateView?.isActive()&&!catalog.active&&!video.ended&&!video.seeking&&
         !window.navigator?.connection?.saveData&&Number.isFinite(video.duration)&&video.duration>0&&
-        backups.some(o=>!tried.has(o.id));
+        switchCount<2&&backups.some(o=>!tried.has(o.id));
       function discardProbe(){
         clearTimeout(probeTimer);probeTimer=null;
         const old=probe;probe=null;
@@ -4603,6 +4777,21 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         const label=reason==='forbidden'?'播放授权失败':reason==='startup'?'首帧加载超时（'+startupStage+'）':reason==='stall'?'播放长时间卡顿':message||({network:'媒体网络请求失败',decode:'媒体解码失败',segment:'媒体分片加载失败'}[reason]||'当前片源播放失败');
         status.textContent=label+(at.time>=0.5?'，已保留 '+clock(at.time)+' 进度':'')+'，请重试本集。';
       };
+      const retryKey=v.id+'\0'+n;
+      const retryCurrentOnStall=()=>{
+        if(!auto.checked||!mediaReady||!Number.isFinite(video.duration)||video.duration<=0)return false;
+        const last=midplayRetryAt.get(retryKey)||0;
+        if(Date.now()-last<30000)return false;
+        midplayRetryAt.set(retryKey,Date.now());
+        if(Number.isFinite(video.currentTime)&&video.currentTime>0.25)watchedTime=Number(video.currentTime);
+        const at=watchedTime;
+        status.textContent='播放卡顿，正在保留 '+clock(at)+' 进度并重连当前来源…';
+        const release=stop({keepPlayer:true});
+        Promise.resolve(release).catch(()=>{}).then(()=>{
+          if(seq===id&&!closed)void play(n,at,switched,false,'replace');
+        });
+        return true;
+      };
       async function recover(reason,message){
         const expectedLease=lease;
         const at=watchedTime;
@@ -4613,6 +4802,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
            !isPrefetchUsable({...result.warm,episode:result.index},{episode:result.index,leaseId:lease})||
            Math.max(at,failedSegment||0)>=result.warm.endSeconds){
           discardProbe();
+          if(reason==='stall'&&retryCurrentOnStall())return;
           showFailure(reason,message);return;
         }
         const {candidate,index}=result;
@@ -4622,8 +4812,8 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         if(scope){
           scope=candidate.sourceId;picker.restoreSelection(scope);paintNav();
         }
-        await detail({...candidate,options:scope?[{id:candidate.id,source:candidate.source}]:options},false,window.scrollY,null,tried,candidate.id,null,
-          {candidate,index,time:at,warm:result.warm,sources:knownSources});
+        await detail({...candidate,options:scope?[{id:candidate.id,source:candidate.source}]:options,plugins:pluginSnapshotList},false,window.scrollY,null,tried,candidate.id,null,
+          {candidate,index,time:at,warm:result.warm,sources:knownSources,plugins:pluginEntries,switchCount:switchCount+1});
       }
       const failure=(code=0,reason='error',message='')=>{
         if(!current()||handled)return;
@@ -4634,9 +4824,14 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           return;
         }
         if(canTry()&&canRecoverMedia({status:code,reason:reason==='stall'?'timeout':reason})){
-          void recover(reason,message).catch(()=>{if(current())showFailure(reason,message)});
+          void recover(reason,message).catch(()=>{
+            if(!current())return;
+            if(reason==='stall'&&retryCurrentOnStall())return;
+            showFailure(reason,message);
+          });
           return;
         }
+        if(reason==='stall'&&retryCurrentOnStall())return;
         showFailure(reason,message);
       };
       // Only completed media milestones buy extra time. Repeated waiting

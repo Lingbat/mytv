@@ -7,7 +7,7 @@ const identity = entry=>JSON.stringify([entry.source.id,entry.item.id]);
 const sourceKey = s=>JSON.stringify([s.id,s.pluginId,s.version,s.apiHost,s.mediaHost]);
 
 // One instance per mounted account. No keywords or results in browser storage.
-export function createAggregateView({uid,h,api,poster,open,choose,advance}) {
+export function createAggregateView({uid,h,api,poster,open,advance}) {
   let controller=null;
   const cache=new Map();
   function stop(clear=false){
@@ -110,7 +110,7 @@ export function createAggregateView({uid,h,api,poster,open,choose,advance}) {
           const card=button([cover,h('strong',{},item.name),hint],()=>{
             const live=cards.get(card);
             if(!live)return;
-            if(live.items.length===1)open(live.items[0]);else choose(live.items);
+            open(live.items);
           },'vcard');
           card.dataset.vodKey='agg-'+key;
           row={card,badge,hint};
@@ -118,9 +118,11 @@ export function createAggregateView({uid,h,api,poster,open,choose,advance}) {
           grid.append(card);
         }
         const multiple=group.items.length>1;
+        const hasPlugin=group.items.some(entry=>entry.source.kind==='hpp');
+        const pluginOnly=hasPlugin&&group.items.every(entry=>entry.source.kind==='hpp');
         row.badge.hidden=!multiple;
-        row.badge.textContent=group.items.length+' 个来源';
-        row.hint.textContent=[item.year,item.type,multiple?'选择来源':first.source.name].filter(Boolean).join(' · ');
+        row.badge.textContent=group.items.length+(pluginOnly?' 个插件':hasPlugin?' 个来源/插件':' 个来源');
+        row.hint.textContent=[item.year,item.type,multiple?'查看详情':first.source.name].filter(Boolean).join(' · ');
         cards.set(row.card,group);
       }
       for(const [key,row] of byIdentity){

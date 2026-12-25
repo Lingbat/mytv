@@ -58,6 +58,27 @@ function sourceEligible(raw) {
   return !rating || rating === 'general';
 }
 
+function normalizeVodHealth(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const optionalNumber = (value, max = Number.MAX_SAFE_INTEGER) => {
+    if (value === null || value === undefined || value === '') return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.max(0, Math.min(max, number)) : null;
+  };
+  const score = raw.score === null || raw.score === undefined || !Number.isFinite(Number(raw.score))
+    ? null
+    : Math.max(0, Math.min(100, Math.round(Number(raw.score))));
+  return {
+    attempts: Math.floor(optionalNumber(raw.attempts) ?? 0),
+    wins: Math.floor(optionalNumber(raw.wins) ?? 0),
+    failures: Math.floor(optionalNumber(raw.failures) ?? 0),
+    successRate: optionalNumber(raw.successRate, 1),
+    avgFirstFrameMs: optionalNumber(raw.avgFirstFrameMs),
+    score,
+    lastSeenAt: optionalNumber(raw.lastSeenAt),
+  };
+}
+
 export function normalizeAggregateSource(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !sourceEligible(raw)) return null;
   const id = textValue(raw.id, 512);
@@ -65,7 +86,8 @@ export function normalizeAggregateSource(raw) {
   const name = textValue(raw.name, 160) || id;
   if (raw.kind === 'vod') {
     if (id.startsWith('hpp:')) return null;
-    return { id, kind: 'vod', name };
+    const health = normalizeVodHealth(raw.health);
+    return health ? { id, kind: 'vod', name, health } : { id, kind: 'vod', name };
   }
   if (raw.kind === 'hpp') {
     if (!id.startsWith('hpp:') || id.length <= 4) return null;

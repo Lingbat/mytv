@@ -47,6 +47,11 @@ if __name__ == "__main__":
             elapsed = monotonic() - start
             assert elapsed > 12 and events[:3] == ["/p/demo.m3u8", "/p/demo0.ts", "log"], events
             assert "stop" not in events and len(pending) == 1, events
+            page.set_viewport_size(dict(width=390,height=844))
+            skip_labels = page.locator('.vstage .vactions label')
+            assert skip_labels.count() >= 2
+            for index in range(skip_labels.count()):
+                assert skip_labels.nth(index).evaluate("el => { const s=getComputedStyle(el); return (s.display==='inline-flex' || s.display==='flex') && s.whiteSpace==='nowrap' && s.alignItems==='center'; }")
             pending[0].fulfill(json={"ok": True})
             print("PASS ordinary HLS, playback advances with log pending", round(elapsed, 2), events)
         except Exception:

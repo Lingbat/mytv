@@ -47,10 +47,11 @@ with sync_playwright() as pw:
         video = page.locator('.vstage video')
         try:
             page.wait_for_function("document.querySelector('.vstage video')?.currentTime > 0.6")
+            assert page.locator('.vsubs').count() == 0
             auto = page.locator('.vrecovery input')
-            assert not auto.is_checked()
-            if enabled:
-                auto.check()
+            assert auto.is_checked()
+            if not enabled:
+                auto.uncheck()
             pending.pop().fulfill(status=404)
             if enabled:
                 page.wait_for_function("document.querySelector('.vstage')?.innerText.includes('已自动换源') && document.querySelector('.vstage video').currentTime > 2.3")

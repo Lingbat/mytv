@@ -60,6 +60,16 @@ export interface SourceCapabilities {
   health: boolean;
 }
 
+export interface VodSourceHealthSummary {
+  attempts: number;
+  wins: number;
+  failures: number;
+  successRate: number | null;
+  avgFirstFrameMs: number | null;
+  score: number | null;
+  lastSeenAt: number | null;
+}
+
 export interface VodSourceDescriptor {
   id: string;
   name: string;
@@ -68,6 +78,7 @@ export interface VodSourceDescriptor {
   builtin: boolean;
   adapter: "maccms";
   capabilities: SourceCapabilities;
+  health: VodSourceHealthSummary | null;
 }
 
 export interface HppSourceDescriptor {
@@ -161,6 +172,7 @@ const CATEGORY_FORWARD_KEYS = [
 ] as const;
 
 const HEALTH_ROW_LIMIT = 500;
+const VOD_LIST_HEALTH_LIMIT = 2000;
 const MAX_PATH_ID_LENGTH = 160;
 const MAX_HEALTH_BODY_BYTES = 1024;
 
@@ -170,6 +182,66 @@ interface HealthRow {
   wins: number;
   total_ms: number;
   seen: number;
+}
+
+interface HealthStatRow extends HealthRow {
+  kind: string;
+  ref: string;
+}
+
+function summarizeHealthRows(rows: HealthRow[]): VodSourceHealthSummary {
+  let attempts = 0;
+  let wins = 0;
+  let totalMs = 0;
+  let lastSeenAt = 0;
+  for (const row of rows) {
+    attempts += Math.max(0, Math.floor(Number(row.attempts) || 0));
+    wins += Math.max(0, Math.floor(Number(row.wins) || 0));
+    totalMs += Math.max(0, Math.floor(Number(row.total_ms) || 0));
+    lastSeenAt = Math.max(lastSeenAt, Number(row.seen) || 0);
+  }
+  wins = Math.min(wins, attempts);
+  const successRate = attempts > 0 ? wins / attempts : null;
+  const avgFirstFrameMs = wins > 0 ? Math.round(totalMs / wins) : null;
+  const score = attempts === 0
+    ? null
+    : wins === 0
+      ? 0
+      : Math.round(successRate! * (100 / (1 + (avgFirstFrameMs ?? 0) / 4000)));
+  return {
+    attempts,
+    wins,
+    failures: Math.max(0, attempts - wins),
+    successRate,
+    avgFirstFrameMs,
+    score,
+    lastSeenAt: attempts > 0 ? lastSeenAt : null,
+  };
+}
+
+function mergeHealthLines(rows: HealthRow[]): HealthRow[] {
+  const byIndex = new Map<number, HealthRow>();
+  for (const row of rows) {
+    const idx = Number(row.idx);
+    if (!Number.isInteger(idx) || idx < 0) continue;
+    const current = byIndex.get(idx) ?? { idx, attempts: 0, wins: 0, total_ms: 0, seen: 0 };
+    current.attempts += Math.max(0, Math.floor(Number(row.attempts) || 0));
+    current.wins += Math.max(0, Math.floor(Number(row.wins) || 0));
+    current.total_ms += Math.max(0, Math.floor(Number(row.total_ms) || 0));
+    current.seen = Math.max(current.seen, Number(row.seen) || 0);
+    byIndex.set(idx, current);
+  }
+  return [...byIndex.values()]
+    .map(row => ({ ...row, wins: Math.min(row.wins, row.attempts) }))
+    .sort((left, right) => left.idx - right.idx);
+}
+
+function healthRowsForSource(source: VodSourceDescriptor, rows: HealthStatRow[]): HealthStatRow[] {
+  const names = new Set([source.id, source.name].filter(Boolean));
+  return rows.filter(row =>
+    (row.kind === "vod-v1" && row.ref === source.id)
+    || (row.kind === "vod" && names.has(row.ref)),
+  );
 }
 
 function sourceNotFound(): HttpError {
@@ -258,7 +330,12 @@ function assertFilmBelongsToSource(sourceId: string, filmId: string): void {
   }
 }
 
-function describeVodSource(id: string, name: string, builtin: boolean): VodSourceDescriptor {
+function describeVodSource(
+  id: string,
+  name: string,
+  builtin: boolean,
+  health: VodSourceHealthSummary | null = null,
+): VodSourceDescriptor {
   return {
     id,
     name,
@@ -267,6 +344,7 @@ function describeVodSource(id: string, name: string, builtin: boolean): VodSourc
     builtin,
     adapter: "maccms",
     capabilities: { ...SERVER_VOD_CAPABILITIES },
+    health,
   };
 }
 
@@ -306,12 +384,45 @@ async function listEnabledVodDescriptors(env: Env): Promise<VodSourceDescriptor[
   return out;
 }
 
+async function loadVodHealthRows(env: Env): Promise<HealthStatRow[] | null> {
+  try {
+    const result = await env.DB.prepare(
+      `SELECT kind, ref, idx, attempts, wins, total_ms, seen
+       FROM line_stats
+       WHERE kind IN ('vod', 'vod-v1')
+       ORDER BY seen DESC
+       LIMIT ?`,
+    )
+      .bind(VOD_LIST_HEALTH_LIMIT)
+      .all<HealthStatRow>();
+    return (result.results ?? []).map(row => ({
+      kind: String(row.kind || ""),
+      ref: String(row.ref || ""),
+      idx: Number(row.idx),
+      attempts: Number(row.attempts),
+      wins: Number(row.wins),
+      total_ms: Number(row.total_ms),
+      seen: Number(row.seen),
+    }));
+  } catch {
+    // Optional list metadata: keep search usable and signal unavailable instead of faking 0 samples.
+    return null;
+  }
+}
+
 async function listEnabledSources(env: Env): Promise<SourceDescriptor[]> {
-  const [vod, hppPlugins] = await Promise.all([
+  const [vod, hppPlugins, healthRows] = await Promise.all([
     listEnabledVodDescriptors(env),
     listEnabledHppPlugins(env),
+    loadVodHealthRows(env),
   ]);
-  return [...vod, ...hppPlugins.map(describeHppSource)];
+  const withHealth = vod.map(source => ({
+    ...source,
+    health: healthRows === null
+      ? null
+      : summarizeHealthRows(healthRowsForSource(source, healthRows)),
+  }));
+  return [...withHealth, ...hppPlugins.map(describeHppSource)];
 }
 
 async function resolveEnabledSource(env: Env, id: string): Promise<SourceDescriptor | null> {
@@ -521,18 +632,21 @@ async function handleHealthGet(
   env: Env,
   source: VodSourceDescriptor,
 ): Promise<Response> {
-  let rows: HealthRow[];
+  let rows: HealthStatRow[];
   try {
     const result = await env.DB.prepare(
-      `SELECT idx, attempts, wins, total_ms, seen
+      `SELECT kind, ref, idx, attempts, wins, total_ms, seen
        FROM line_stats
-       WHERE kind = 'vod-v1' AND ref = ?
-       ORDER BY idx ASC
+       WHERE (kind = 'vod-v1' AND ref = ?)
+          OR (kind = 'vod' AND ref IN (?, ?))
+       ORDER BY idx ASC, seen DESC
        LIMIT ?`,
     )
-      .bind(source.id, HEALTH_ROW_LIMIT)
-      .all<HealthRow>();
+      .bind(source.id, source.id, source.name, HEALTH_ROW_LIMIT)
+      .all<HealthStatRow>();
     rows = (result.results ?? []).map(row => ({
+      kind: String(row.kind || ""),
+      ref: String(row.ref || ""),
       idx: Number(row.idx),
       attempts: Number(row.attempts),
       wins: Number(row.wins),
@@ -544,30 +658,28 @@ async function handleHealthGet(
     throw new HttpError(503, "health_unavailable", "健康统计暂不可用，请稍后重试");
   }
 
-  let attempts = 0;
-  let wins = 0;
-  let totalMs = 0;
-  let lastSeenAt = 0;
-  for (const row of rows) {
-    attempts += row.attempts;
-    wins += row.wins;
-    totalMs += row.total_ms;
-    if (row.seen > lastSeenAt) lastSeenAt = row.seen;
-  }
+  const matched = healthRowsForSource(source, rows);
+  const summary = summarizeHealthRows(matched);
+  const lines = mergeHealthLines(matched);
+  const totalMs = matched.reduce(
+    (sum, row) => sum + Math.max(0, Math.floor(Number(row.total_ms) || 0)),
+    0,
+  );
   return json({
     version: 1,
     sourceId: source.id,
     name: source.name,
     kind: "vod",
     execution: "server",
-    attempts,
-    wins,
-    failures: Math.max(0, attempts - wins),
-    successRate: attempts > 0 ? wins / attempts : null,
-    avgFirstFrameMs: wins > 0 ? Math.round(totalMs / wins) : null,
+    attempts: summary.attempts,
+    wins: summary.wins,
+    failures: summary.failures,
+    successRate: summary.successRate,
+    avgFirstFrameMs: summary.avgFirstFrameMs,
     totalMs,
-    lastSeenAt: attempts > 0 ? lastSeenAt : null,
-    lines: rows,
+    score: summary.score,
+    lastSeenAt: summary.lastSeenAt,
+    lines,
   });
 }
 
