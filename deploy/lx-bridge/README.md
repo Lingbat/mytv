@@ -21,6 +21,7 @@
 | `/v1/scripts` | `GET` | `/scripts` |
 | `/v1/resolve` | `POST` | `/resolve` |
 | `/v1/search` | `POST` | `/search` |
+| `/v1/entity` | `POST` | `/entity` |
 | `/v1/lyric` | `POST` | `/lyric` |
 
 - 所有请求必须带 `x-mytv-user`，格式为 `[A-Za-z0-9._:-]{1,128}`；Bridge 会把它转发给 ECS。

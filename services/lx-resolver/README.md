@@ -1,6 +1,8 @@
-# MyTV 音乐解析服务（0.15.1）
+# MyTV 音乐解析服务（0.15.1，0.15.4 增补实体能力）
 
 独立 Node 进程，在 QuickJS 沙箱中运行 **洛雪 LX** 与 **MusicFree** 双协议音源，供 MyTV Worker 通过内部 Bearer Token 调用。服务只监听回环地址、只返回临时解析结果，不保存音频文件，也不把第三方脚本放进仓库或 Pages 构建产物。
+
+0.15.4 起支持 MusicFree 实体搜索（专辑 `album` / 歌手 `artist` / 歌单 `sheet`，`playlist` 别名归一为 `sheet`）与实体详情 `POST /entity`，并在 `/scripts` 暴露插件声明的搜索/音质能力与可用动作。
 
 ## 1. 文件
 
@@ -49,11 +51,27 @@ node services/lx-resolver/server.mjs
     "platform": "kw,kg,tx,wy,mg,qs", "version": "1.7.3",
     "enabled": true, "priority": 200, "allowHosts": ["*.example.com"],
     "sha256": "...", "health": { "success": 3, "failure": 1, "lastStatus": 206 }
+  }, {
+    "id": "mf-qishui", "name": "汽水音乐", "protocol": "musicfree",
+    "platform": "qishui", "version": "1.9.64",
+    "enabled": true, "priority": 200, "allowHosts": ["*.example.com"],
+    "sha256": "...", "health": { "success": 0, "failure": 0 },
+    "actions": ["search", "getMediaSource", "getLyric", "getCover", "getAlbumInfo", "getArtistWorks", "getMusicSheetInfo"],
+    "supportedSearchType": ["music", "album", "artist", "sheet"],
+    "supportedQualities": ["standard", "high", "super"],
+    "defaultSearchType": "music"
   }]
 }
 ```
 
-`health` 为本进程内存统计（成功/失败/连续失败/延迟/最近 HTTP 状态），重启清空；`config` 不返回。
+- `health` 为本进程内存统计（成功/失败/连续失败/延迟/最近 HTTP 状态），重启清空；`config` 不返回。
+- `musicfree` 脚本条目额外返回能力字段（按插件实际导出计算，首次 `/scripts` 时懒加载一次并按脚本缓存，重载清空）：
+  - `actions`：白名单内插件实际导出的动作（`search` / `getMediaSource` / `getLyric` / `getCover` / `getAlbumInfo` / `getArtistWorks` / `getMusicSheetInfo` / `getPlaylistInfo`），缺失的动作不会出现在数组里。
+  - `supportedSearchType`：插件声明的搜索类型，始终为去重后的小写数组（兼容字符串或字符串数组声明，`playlist` 归一为 `sheet`；未声明时为 `[]`，调用方可按「未声明=沿用旧行为」处理）。
+  - `supportedQualities`：插件声明的音质，始终为去重后的小写数组；优先读标准字段 `supportedQualities`，兼容 `supportedQuality` / `supportedQualitys` / `qualities` / `qualitys`，也接受字符串声明。
+  - `defaultSearchType`：仅当插件声明了合法字符串时返回（`playlist` 同样归一为 `sheet`）。
+  - 插件加载失败（如缺少 `cheerio` 等模块）时 `/scripts` 仍返回 `200`，该条目能力数组为空，不返回错误详情或 `config`。
+- `lx` 脚本条目保持原有字段，不在此处执行 LX 初始化。
 
 ### `POST /resolve`
 
@@ -80,9 +98,9 @@ node services/lx-resolver/server.mjs
 
 ### `POST /search`
 
-请求：`{ protocol, platform?, scriptId?, keyword, page?, type? }`，`type` 支持 `music` / `album` / `artist`。
+请求：`{ protocol, platform?, scriptId?, keyword, page?, type? }`，`type` 支持 `music` / `album` / `artist` / `sheet` / `playlist`（`playlist` 归一为 `sheet`，默认 `music`）。
 
-成功返回：
+- `music`（歌曲）保持原有返回结构不变：
 
 ```json
 {
@@ -90,13 +108,79 @@ node services/lx-resolver/server.mjs
   "items": [{
     "protocol": "musicfree", "platform": "qishui", "scriptId": "mf-qishui",
     "platformId": "123", "title": "...", "artist": "...", "album": "...",
-    "artwork": "https://...", "durationMs": 269000, "meta": { }
+    "artwork": "https://...", "durationMs": 269000, "qualities": [],
+    "meta": { }
   }],
   "hasMore": true
 }
 ```
 
-`meta` 保留原插件/脚本条目，供 Worker 存库后下次取链传入。MusicFree 的 `{isEnd,data}` 与 LX 的数组/`{list}` 都会规范化；LX 未指定 `platform` 时只尝试声明了 `search` 动作的源。
+- `album` / `artist` / `sheet` 使用独立实体规范化，不要求音乐曲目的 `album` / `durationMs` 等字段：
+
+```json
+{
+  "ok": true,
+  "items": [{
+    "protocol": "musicfree", "platform": "qishui", "entityType": "album",
+    "scriptId": "mf-qishui", "platformId": "123", "title": "...",
+    "artist": "...", "artwork": "https://...", "description": "...",
+    "trackCount": 12, "meta": { }
+  }],
+  "hasMore": true
+}
+```
+
+- `entityType` 为归一后的类型（`album` / `artist` / `sheet`）；`artist` / `artwork` / `description` 缺失时为空字符串，`trackCount` 仅在插件给出合法非负数字/数字字符串时出现。
+- `meta` 保留原始插件条目（含 `meta` 子字段展开），供 Worker 存库后在 `/entity` 作为 `musicInfo` 回传。
+- MusicFree 调 `search(keyword, page, type)`（`type` 已归一，歌单传 `sheet`）；LX 将 `type` 透传到 `info.type`。
+- MusicFree 插件若声明了 `supportedSearchType` 且不包含请求的 type，会跳过该插件；所有候选都不支持时返回 `404 { ok:false, code:"no_source" }`。未声明 `supportedSearchType` 时视为兼容旧插件，仍调用 `search`。
+- 无 `platform` 的 MusicFree 聚合搜索（最多取前 8 个候选）会按 `platform + entityType + platformId` 去重合并并限制 50 条；LX 未指定 `platform` 时只尝试声明了 `search` 动作的源。
+- 单页规范化结果最多 50 条；上游返回超过 50 条或声明 `isEnd:false` / `hasMore:true` 时 `hasMore` 为 `true`。
+- MusicFree 的 `{isEnd,data}`、`{data:[...]}`、`{data:{list/songs/items}}`、`{list}`、`{songs}`、`{tracks}`、`{musicList}` 与 LX 的数组/`{list}` 都会规范化。
+
+### `POST /entity`
+
+请求：
+
+```json
+{
+  "protocol": "musicfree",
+  "platform": "qishui",
+  "scriptId": "mf-qishui",
+  "entityType": "album",
+  "entityId": "123",
+  "page": 1,
+  "musicInfo": { "id": "123", "title": "..." }
+}
+```
+
+- `entityType` 支持 `album` / `artist` / `sheet` / `playlist`（`playlist` 归一为 `sheet`）；`page` 默认 `1`，必须是 `1..10000` 的正整数；`musicInfo` 可选，必须是对象。
+- `entityInfo`：优先使用 `body.musicInfo`（保留全部原始字段），否则为 `{ id: entityId }`。
+- 按类型调用 MusicFree 动作：
+  - `album` → `getAlbumInfo(entityInfo, page)`
+  - `artist` → `getArtistWorks(entityInfo, page, "music")`
+  - `sheet` → `getMusicSheetInfo(entityInfo, page)`，插件没有该动作时回退 `getPlaylistInfo(entityInfo, page)`
+- 成功返回（曲目使用与 `/search` 音乐相同的规范化结构，`meta` 保留原始条目）：
+
+```json
+{
+  "ok": true,
+  "protocol": "musicfree",
+  "platform": "qishui",
+  "entityType": "album",
+  "entityId": "123",
+  "items": [{
+    "protocol": "musicfree", "platform": "qishui", "scriptId": "mf-qishui",
+    "platformId": "t1", "title": "...", "artist": "...", "album": "...",
+    "artwork": "https://...", "durationMs": 200000, "qualities": [], "meta": { }
+  }],
+  "hasMore": true
+}
+```
+
+- 详情响应支持：数组、`{data:[...]}`、`{data:{list/songs/items/tracks/musicList}}`、`{musicList:[...]}`、`{list:[...]}`、`{songs:[...]}`、`{tracks:[...]}`、`{isEnd:boolean}`（优先按 `isEnd` / `hasMore` / `more` / `total` 推导 `hasMore`，缺省按本页条数 ≥20 推断）；单页最多 50 条，超出时截断并置 `hasMore:true`。
+- 没有匹配脚本时返回 `404 { ok:false, code:"no_source" }`；有脚本但均未实现所需动作（或 `protocol=lx`）时返回 `200 { ok:false, code:"not_supported" }`；脚本声明/实现了动作但调用失败时按 `mapHostError` 映射（`timeout` 504、`upstream_unreachable`/`resolve_failed` 502 等）。
+- 响应与日志会脱敏：不返回上游直链完整查询串、插件 `config` 或 `musicInfo` 内容，错误信息中的 URL 仅保留 `协议//主机/路径`。
 
 ### `POST /lyric`
 
@@ -120,7 +204,9 @@ node services/lx-resolver/server.mjs
 - 支持 CommonJS 的 `module.exports` / `exports`，以及 `require("axios")`、`require("buffer")`、`require("process")` 的最小兼容层。
 - `axios` 支持 `get/post/put/patch/delete/head/options/request/create`、`params`、`headers`、`data`（JSON/表单/字符串/Buffer）、`timeout`、`responseType: "arraybuffer"` 与 `validateStatus`；响应提供 `data/status/statusText/headers`，非 2xx 抛出带 `response` 的 Axios 风格错误。
 - 全局提供 `Buffer.from/alloc/concat/isBuffer/byteLength`、`process`（`platform/arch/env/nextTick` 等）、`URL`/`URLSearchParams`、`setTimeout/clearTimeout/setInterval/clearInterval`、`console` 与 `getUserVariables()`（读取注册表 `config`）。
-- 支持动作：`search`、`getMediaSource`、`getLyric`、`getCover`。`getMediaSource` 接受字符串或 `{url, headers, kind?}`，返回规范化 `{url, headers, kind}`。
+- 支持动作：`search`、`getMediaSource`、`getLyric`、`getCover`、`getAlbumInfo`、`getArtistWorks`、`getMusicSheetInfo`、`getPlaylistInfo`（白名单；缺失动作不报错，只有实际调用且插件无该动作时由 resolver 按无能力处理）。`getMediaSource` 接受字符串或 `{url, headers, kind?}`，返回规范化 `{url, headers, kind}`。
+- 读取插件导出的 `supportedSearchType`、`supportedQualities`（兼容 `supportedQuality` 等）、`defaultSearchType`，校验为字符串/字符串数组后写入 `host.meta` 与 `host` 对象；`/scripts` 据此暴露能力，不暴露 `config`。
+- 详情动作约定：`getAlbumInfo(entityInfo, page)`、`getArtistWorks(entityInfo, page, "music")`、`getMusicSheetInfo(entityInfo, page)`、`getPlaylistInfo(entityInfo, page)`；插件返回的实体/曲目对象保留在 `meta` 中供后续取链或详情调用。
 - 与 LX 同样的脚本大小/内存/栈/超时/请求次数/响应大小/域名白名单限制，并在 `dispose()` 时清理所有挂起请求和定时器。
 - **已知限制**：未实现 `cheerio`、`crypto-js`、`dayjs`、`he` 等第三方 npm 模块；加载使用这些依赖的插件（例如部分 B 站插件）会报 `module_not_supported`。优先使用已验证的汽水、猫耳FM 等不依赖这些模块的插件，或后续单独补齐经审计的兼容层。
 

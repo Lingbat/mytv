@@ -244,6 +244,47 @@ const HEX_TRACKS = [
   { ...TRACKS[1], id: "mu_" + "2".repeat(32) },
 ];
 
+const ENTITIES = [
+  {
+    id: "me_artist_1",
+    entityType: "artist",
+    protocol: "lx",
+    platform: "tx",
+    trackId: "artist-1",
+    title: "周杰伦",
+    artist: "周杰伦",
+    artwork: "https://img.example/artist.jpg",
+    description: "华语流行歌手",
+    trackCount: 30,
+    scriptId: "private-script",
+    meta: { upstream: "https://upstream.example/private" },
+  },
+  {
+    id: "me_album_1",
+    entityType: "album",
+    protocol: "lx",
+    platform: "tx",
+    trackId: "album-1",
+    title: "十一月的萧邦",
+    artist: "周杰伦",
+    artwork: "",
+    description: "第六张录音室专辑",
+    trackCount: 2,
+  },
+  {
+    id: "me_playlist_1",
+    entityType: "playlist",
+    protocol: "lx",
+    platform: "wy",
+    trackId: "playlist-1",
+    title: "周杰伦精选",
+    artist: "编辑",
+    artwork: "",
+    description: "精选作品合集",
+    trackCount: 12,
+  },
+];
+
 function requestInfo(path: string, init?: any) {
   const url = new URL(String(path), "https://mytv.test");
   return { path: url.pathname, params: url.searchParams, raw: String(path), init };
@@ -353,7 +394,26 @@ function makeApi(overrides: any = {}) {
     if (pathname === "/api/music/search") {
       if (overrides.searchError) throw overrides.searchError;
       if (typeof overrides.search === "function") return overrides.search(params, init);
+      const type = params.get("type") || "music";
+      if (overrides.searchByType && type in overrides.searchByType) {
+        return overrides.searchByType[type];
+      }
       return overrides.search ?? { items: TRACKS, hasMore: false, total: 2 };
+    }
+    if (pathname.startsWith("/api/music/entity/")) {
+      const id = decodeURIComponent(pathname.slice("/api/music/entity/".length));
+      const error = typeof overrides.entityError === "function"
+        ? overrides.entityError(id, params)
+        : overrides.entityError;
+      if (error) throw error;
+      if (typeof overrides.entity === "function") return overrides.entity(id, params, init);
+      if (overrides.entity) return overrides.entity;
+      if (Array.isArray(overrides.entities)) {
+        const entity = overrides.entities.find((item: any) => item.id === id);
+        if (entity) return { entity, tracks: TRACKS, hasMore: false };
+      }
+      const entity = ENTITIES.find(item => item.id === id) || null;
+      return { entity, tracks: entity ? TRACKS : [], hasMore: false };
     }
     if (pathname === "/api/music/playlists") {
       if (overrides.playlistsError) throw overrides.playlistsError;
@@ -466,6 +526,22 @@ function platformSelect(root: FakeNode) {
   return byAttr(root, "aria-label", "音乐平台")[0] as FakeNode;
 }
 
+function searchTypeButton(root: FakeNode, type: string) {
+  return byAttr(root, "data-music-search-type", type)[0] as FakeNode;
+}
+
+function sortSelect(root: FakeNode) {
+  return byAttr(root, "data-music-sort")[0] as FakeNode;
+}
+
+function entityCards(root: FakeNode) {
+  return byAttr(root, "data-music-entity");
+}
+
+function entityCard(root: FakeNode, id: string) {
+  return byAttr(root, "data-music-entity", id)[0] as FakeNode;
+}
+
 function tabButton(root: FakeNode, tab: string) {
   return byAttr(root, "data-music-tab", tab)[0];
 }
@@ -493,6 +569,17 @@ async function submitSearch(root: FakeNode, value: string) {
 async function openTab(root: FakeNode, tab: string) {
   fire(tabButton(root, tab), "click");
   await settle();
+}
+
+async function chooseSearchType(root: FakeNode, type: string) {
+  fire(searchTypeButton(root, type), "click");
+  await settle();
+}
+
+function chooseSort(root: FakeNode, value: string) {
+  const select = sortSelect(root);
+  select.value = value;
+  fire(select, "change");
 }
 
 /* ================================ 静态接线 ================================ */
@@ -1103,15 +1190,18 @@ describe("music view", () => {
     view.destroy();
   });
 
-  it("提交搜索调用 /api/music/search?q=&page=&limit=&platform= 并渲染结果字段", async () => {
+  it("提交搜索调用 /api/music/search?q=&type=music&page=&limit=&platform= 并渲染结果字段", async () => {
     const { root, api, view } = mountWith();
     await submitSearch(root, "起风了");
     const calls = requestCalls(api, "/api/music/search");
     expect(calls).toHaveLength(1);
     expect(calls[0].params.get("q")).toBe("起风了");
+    expect(calls[0].params.get("type")).toBe("music");
     expect(calls[0].params.get("page")).toBe("1");
     expect(calls[0].params.get("limit")).toBe("20");
     expect(calls[0].params.get("platform")).toBeNull();
+    expect(searchTypeButton(root, "music").getAttribute("aria-pressed")).toBe("true");
+    expect(sortSelect(root).value).toBe("relevance");
 
     const rows = trackRows(root);
     expect(rows).toHaveLength(2);
@@ -1196,6 +1286,553 @@ describe("music view", () => {
     await submitSearch(unavailable.root, "起风了");
     expect(byAttr(unavailable.root, "role", "alert")[0].textContent).toContain("音乐解析服务暂不可用，请稍后重试。");
     unavailable.view.destroy();
+  });
+
+  it("歌曲/歌手/专辑/歌单类型切换按 type 请求并渲染实体卡片，空关键词不请求", async () => {
+    const api = makeApi({
+      searchByType: {
+        music: { items: TRACKS, hasMore: false, total: 2 },
+        artist: { items: [ENTITIES[0]], hasMore: false, total: 1 },
+        album: { items: [ENTITIES[1]], hasMore: false, total: 1 },
+        playlist: { items: [ENTITIES[2]], hasMore: false, total: 1 },
+      },
+    });
+    const { root, view } = mountWith({ api });
+    await submitSearch(root, "周杰伦");
+    expect(requestCalls(api, "/api/music/search").at(-1)!.params.get("type")).toBe("music");
+    expect(trackRows(root)).toHaveLength(2);
+
+    await chooseSearchType(root, "artist");
+    let call = requestCalls(api, "/api/music/search").at(-1)!;
+    expect(call.params.get("q")).toBe("周杰伦");
+    expect(call.params.get("type")).toBe("artist");
+    expect(searchTypeButton(root, "artist").getAttribute("aria-pressed")).toBe("true");
+    expect(searchTypeButton(root, "music").getAttribute("aria-pressed")).toBe("false");
+    expect(trackRows(root)).toHaveLength(0);
+    expect(entityCards(root)).toHaveLength(1);
+    const artistCard = entityCard(root, "me_artist_1");
+    expect(artistCard.textContent).toContain("周杰伦");
+    expect(artistCard.textContent).toContain("华语流行歌手");
+    expect(artistCard.textContent).toContain("30 首");
+    expect(artistCard.textContent).toContain("QQ 音乐");
+    expect(artistCard.textContent).toContain("查看详情");
+    expect(root.textContent).not.toContain("private-script");
+    expect(root.textContent).not.toContain("upstream.example");
+
+    await chooseSearchType(root, "album");
+    call = requestCalls(api, "/api/music/search").at(-1)!;
+    expect(call.params.get("type")).toBe("album");
+    expect(call.params.get("q")).toBe("周杰伦");
+    expect(entityCard(root, "me_album_1").textContent).toContain("十一月的萧邦");
+    expect(entityCard(root, "me_album_1").textContent).toContain("2 首");
+
+    await chooseSearchType(root, "playlist");
+    call = requestCalls(api, "/api/music/search").at(-1)!;
+    expect(call.params.get("type")).toBe("playlist");
+    expect(entityCard(root, "me_playlist_1").textContent).toContain("周杰伦精选");
+    expect(entityCard(root, "me_playlist_1").textContent).toContain("编辑");
+    expect(entityCard(root, "me_playlist_1").textContent).toContain("网易云");
+
+    fire(searchTypeButton(root, "playlist"), "keydown", { key: "ArrowLeft" });
+    await settle();
+    expect(searchTypeButton(root, "album").getAttribute("aria-pressed")).toBe("true");
+    expect(searchTypeButton(root, "album").focused).toBe(true);
+    expect(requestCalls(api, "/api/music/search").at(-1)!.params.get("type")).toBe("album");
+
+    await chooseSearchType(root, "music");
+    fire(byAction(root, "clear-search"), "click");
+    await settle();
+    const before = requestCalls(api, "/api/music/search").length;
+    await chooseSearchType(root, "artist");
+    expect(requestCalls(api, "/api/music/search")).toHaveLength(before);
+    expect(root.textContent).toContain("搜索歌手");
+    view.destroy();
+  });
+
+  it("切换类型时忽略旧类型迟到结果，避免串类型", async () => {
+    let releaseMusic: (value: any) => void = () => {};
+    let musicInit: any = null;
+    const pendingMusic = new Promise<any>(resolve => { releaseMusic = resolve; });
+    const api = makeApi({
+      search: (params: URLSearchParams, init: any) => {
+        if (params.get("type") === "music") {
+          musicInit = init;
+          return pendingMusic;
+        }
+        return { items: [ENTITIES[0]], hasMore: false, total: 1 };
+      },
+    });
+    const { root, view } = mountWith({ api });
+    const input = searchInput(root);
+    input.value = "周杰伦";
+    fire(input, "input");
+    fire(searchForm(root), "submit");
+    await settle(2);
+    await chooseSearchType(root, "artist");
+    expect(entityCards(root)).toHaveLength(1);
+    expect(musicInit?.signal?.aborted).toBe(true);
+
+    releaseMusic({ items: TRACKS, hasMore: false, total: 2 });
+    await settle();
+    expect(entityCards(root)).toHaveLength(1);
+    expect(trackRows(root)).toHaveLength(0);
+    expect(view.capture()).toMatchObject({ searchType: "artist" });
+    view.destroy();
+  });
+
+  it("实体卡片进入详情，支持播放全部、单曲播放、收藏、分页去重与返回原搜索状态", async () => {
+    const thirdTrack = {
+      ...TRACKS[0],
+      id: "mu_track_3",
+      title: "晴天",
+      platform: "wy",
+      trackId: "186016",
+      qualities: ["320k"],
+    };
+    const api = makeApi({
+      searchByType: {
+        music: { items: TRACKS, hasMore: false, total: 2 },
+        album: { items: [ENTITIES[1]], hasMore: false, total: 1 },
+      },
+      entity: (id: string, params: URLSearchParams) => {
+        const page = Number(params.get("page") || "1");
+        expect(id).toBe("me_album_1");
+        return {
+          entity: ENTITIES[1],
+          tracks: page === 1 ? [TRACKS[0], TRACKS[1]] : [TRACKS[1], thirdTrack],
+          hasMore: page === 1,
+        };
+      },
+    });
+    const { root, session, library, view } = mountWith({ api });
+    const platform = platformSelect(root);
+    platform.value = "tx";
+    fire(platform, "change");
+    await submitSearch(root, "周杰伦");
+    await chooseSearchType(root, "album");
+    expect(entityCards(root)).toHaveLength(1);
+    const searchCallsBeforeDetail = requestCalls(api, "/api/music/search").length;
+
+    fire(entityCard(root, "me_album_1"), "click");
+    await settle(20);
+    const detailCalls = requestCalls(api, "/api/music/entity/me_album_1");
+    expect(detailCalls).toHaveLength(1);
+    expect(detailCalls[0].params.get("page")).toBe("1");
+    expect(byAttr(root, "data-music-entity-detail", "me_album_1")).toHaveLength(1);
+    expect(root.textContent).toContain("十一月的萧邦");
+    expect(root.textContent).toContain("第六张录音室专辑");
+    expect(root.textContent).toContain("2 首");
+    expect(root.textContent).toContain("QQ 音乐");
+    expect(trackRows(root)).toHaveLength(2);
+    expect(byAttr(root, "data-music-favorite", "mu_track_2")).toHaveLength(1);
+    expect(byAttr(root, "data-music-collection-add", "mu_track_2")).toHaveLength(1);
+
+    fire(byAction(root, "play-entity-all"), "click");
+    await settle();
+    expect(session.setQueue).toHaveBeenCalledTimes(1);
+    const [allItems, allTarget] = session.setQueue.mock.calls[0] as [any[], number];
+    expect(allTarget).toBe(0);
+    expect(allItems.map(item => item.id)).toEqual(["mu_track_1", "mu_track_2"]);
+
+    fire(trackButton(root, "mu_track_2"), "click");
+    await settle();
+    expect(session.setQueue).toHaveBeenCalledTimes(2);
+    const [singleItems, singleTarget] = session.setQueue.mock.calls[1] as [any[], number];
+    expect(singleTarget).toBe(1);
+    expect(singleItems.map(item => item.id)).toEqual(["mu_track_1", "mu_track_2"]);
+    fire(favoriteButton(root, "mu_track_2"), "click");
+    await settle();
+    expect(library.toggleFavorite).toHaveBeenCalledTimes(1);
+
+    fire(byAction(root, "load-more-entity"), "click");
+    await settle();
+    const pagedCalls = requestCalls(api, "/api/music/entity/me_album_1");
+    expect(pagedCalls).toHaveLength(2);
+    expect(pagedCalls[1].params.get("page")).toBe("2");
+    expect(trackRows(root).map(node => node.getAttribute("data-music-id"))).toEqual([
+      "mu_track_1",
+      "mu_track_2",
+      "mu_track_3",
+    ]);
+    expect(byAction(root, "load-more-entity")).toBeFalsy();
+
+    fire(byAction(root, "entity-back"), "click");
+    await settle();
+    expect(entityCards(root)).toHaveLength(1);
+    expect(searchInput(root).value).toBe("周杰伦");
+    expect(platformSelect(root).value).toBe("tx");
+    expect(searchTypeButton(root, "album").getAttribute("aria-pressed")).toBe("true");
+    expect(sortSelect(root).value).toBe("name");
+    expect(requestCalls(api, "/api/music/search")).toHaveLength(searchCallsBeforeDetail);
+    view.destroy();
+  });
+
+  it("实体详情覆盖加载中、普通错误重试与加载更多失败重试", async () => {
+    let release: (value: any) => void = () => {};
+    const pending = new Promise<any>(resolve => { release = resolve; });
+    const loadingApi = makeApi({
+      searchByType: {
+        music: { items: TRACKS, hasMore: false, total: 2 },
+        album: { items: [ENTITIES[1]], hasMore: false, total: 1 },
+      },
+      entity: () => pending,
+    });
+    const loading = mountWith({ api: loadingApi });
+    await submitSearch(loading.root, "周杰伦");
+    await chooseSearchType(loading.root, "album");
+    fire(entityCard(loading.root, "me_album_1"), "click");
+    await settle(2);
+    expect(loading.root.textContent).toContain("正在加载专辑详情…");
+    release({ entity: ENTITIES[1], tracks: TRACKS, hasMore: false });
+    await settle(20);
+    expect(trackRows(loading.root)).toHaveLength(2);
+    loading.view.destroy();
+
+    let pageOneFailures = 1;
+    let pageTwoFailures = 1;
+    const errorApi = makeApi({
+      searchByType: {
+        music: { items: TRACKS, hasMore: false, total: 2 },
+        album: { items: [ENTITIES[1]], hasMore: false, total: 1 },
+      },
+      entity: (_id: string, params: URLSearchParams) => {
+        const page = Number(params.get("page") || "1");
+        if (page === 1 && pageOneFailures > 0) {
+          pageOneFailures -= 1;
+          throw Object.assign(new Error("详情服务暂不可用"), { status: 502, code: "music_entity_error" });
+        }
+        if (page === 2 && pageTwoFailures > 0) {
+          pageTwoFailures -= 1;
+          throw Object.assign(new Error("加载更多暂不可用"), { status: 502, code: "music_entity_error" });
+        }
+        return page === 1
+          ? { entity: ENTITIES[1], tracks: [TRACKS[0]], hasMore: true }
+          : { entity: ENTITIES[1], tracks: [TRACKS[1]], hasMore: false };
+      },
+    });
+    const failed = mountWith({ api: errorApi });
+    await submitSearch(failed.root, "周杰伦");
+    await chooseSearchType(failed.root, "album");
+    fire(entityCard(failed.root, "me_album_1"), "click");
+    await settle();
+    let alert = byAttr(failed.root, "role", "alert")[0];
+    expect(alert.textContent).toContain("详情加载失败");
+    expect(alert.textContent).toContain("详情服务暂不可用");
+    fire(byAction(failed.root, "retry-entity"), "click");
+    await settle();
+    expect(trackRows(failed.root)).toHaveLength(1);
+    fire(byAction(failed.root, "load-more-entity"), "click");
+    await settle();
+    alert = byAttr(failed.root, "role", "alert")[0];
+    expect(alert.textContent).toContain("加载更多失败");
+    expect(alert.textContent).toContain("加载更多暂不可用");
+    expect(trackRows(failed.root)).toHaveLength(1);
+    fire(byAction(failed.root, "retry-entity-more"), "click");
+    await settle();
+    expect(trackRows(failed.root)).toHaveLength(2);
+    expect(byAction(failed.root, "load-more-entity")).toBeFalsy();
+    failed.view.destroy();
+  });
+
+  it("实体详情 404 不支持与未找到展示专用空态并支持重试，空曲目禁用播放全部", async () => {
+    let failures = 1;
+    const api = makeApi({
+      searchByType: {
+        music: { items: TRACKS, hasMore: false, total: 2 },
+        artist: { items: [ENTITIES[0]], hasMore: false, total: 1 },
+      },
+      entity: () => {
+        if (failures > 0) {
+          failures -= 1;
+          throw Object.assign(new Error("not supported"), {
+            status: 404,
+            code: "music_entity_not_supported",
+          });
+        }
+        return { entity: ENTITIES[0], tracks: TRACKS, hasMore: false };
+      },
+    });
+    const unsupported = mountWith({ api });
+    await submitSearch(unsupported.root, "周杰伦");
+    await chooseSearchType(unsupported.root, "artist");
+    fire(entityCard(unsupported.root, "me_artist_1"), "click");
+    await settle();
+    expect(unsupported.root.textContent).toContain("当前平台暂不支持该类型");
+    expect(byAttr(unsupported.root, "role", "alert")).toHaveLength(0);
+    fire(byAction(unsupported.root, "retry-entity"), "click");
+    await settle(20);
+    expect(trackRows(unsupported.root)).toHaveLength(2);
+    unsupported.view.destroy();
+
+    const missing = mountWith({
+      api: makeApi({
+        searchByType: {
+          music: { items: TRACKS, hasMore: false, total: 2 },
+          album: { items: [ENTITIES[1]], hasMore: false, total: 1 },
+        },
+        entityError: Object.assign(new Error("not found"), {
+          status: 404,
+          code: "music_entity_not_found",
+        }),
+      }),
+    });
+    await submitSearch(missing.root, "不存在");
+    await chooseSearchType(missing.root, "album");
+    fire(entityCard(missing.root, "me_album_1"), "click");
+    await settle();
+    expect(missing.root.textContent).toContain("未找到该专辑");
+    expect(byAttr(missing.root, "role", "alert")).toHaveLength(0);
+    missing.view.destroy();
+
+    const empty = mountWith({
+      api: makeApi({
+        searchByType: {
+          music: { items: TRACKS, hasMore: false, total: 2 },
+          playlist: { items: [ENTITIES[2]], hasMore: false, total: 1 },
+        },
+        entity: { entity: ENTITIES[2], tracks: [], hasMore: false },
+      }),
+    });
+    await submitSearch(empty.root, "空歌单");
+    await chooseSearchType(empty.root, "playlist");
+    fire(entityCard(empty.root, "me_playlist_1"), "click");
+    await settle();
+    expect(empty.root.textContent).toContain("暂无可播放曲目");
+    expect((byAction(empty.root, "play-entity-all") as FakeNode).disabled).toBe(true);
+    empty.view.destroy();
+  });
+
+  it("实体搜索 404 不支持/未找到不显示通用搜索失败，并保留重试", async () => {
+    let unsupportedFailures = 1;
+    const unsupportedApi = makeApi({
+      search: (params: URLSearchParams) => {
+        if (params.get("type") === "artist" && unsupportedFailures > 0) {
+          unsupportedFailures -= 1;
+          throw Object.assign(new Error("not supported"), {
+            status: 404,
+            code: "music_entity_not_supported",
+          });
+        }
+        return { items: [ENTITIES[0]], hasMore: false, total: 1 };
+      },
+    });
+    const unsupported = mountWith({ api: unsupportedApi });
+    await submitSearch(unsupported.root, "周杰伦");
+    await chooseSearchType(unsupported.root, "artist");
+    expect(unsupported.root.textContent).toContain("当前平台暂不支持该类型");
+    expect(byAttr(unsupported.root, "role", "alert")).toHaveLength(0);
+    fire(byAction(unsupported.root, "retry-search"), "click");
+    await settle();
+    expect(entityCards(unsupported.root)).toHaveLength(1);
+    unsupported.view.destroy();
+
+    const notFound = mountWith({
+      api: makeApi({
+        search: (params: URLSearchParams) => {
+          if (params.get("type") === "album") {
+            throw Object.assign(new Error("not found"), {
+              status: 404,
+              code: "music_entity_not_found",
+            });
+          }
+          return { items: TRACKS, hasMore: false, total: 2 };
+        },
+      }),
+    });
+    await submitSearch(notFound.root, "不存在");
+    await chooseSearchType(notFound.root, "album");
+    expect(notFound.root.textContent).toContain("没有找到相关专辑");
+    expect(byAttr(notFound.root, "role", "alert")).toHaveLength(0);
+    expect(byAction(notFound.root, "retry-search")).toBeTruthy();
+    notFound.view.destroy();
+  });
+
+  it("歌曲按相关度/时长/音质稳定排序，平台筛选与排序状态重新搜索后保持", async () => {
+    const tracks = [
+      { ...TRACKS[0], id: "sort_a", title: "A", durationMs: 200000, qualities: ["128k"] },
+      { ...TRACKS[1], id: "sort_b", title: "B", durationMs: 100000, qualities: ["320k"] },
+      { ...TRACKS[0], id: "sort_c", title: "C", durationMs: 100000, qualities: ["320k"], platform: "tx" },
+    ];
+    const api = makeApi({
+      search: (params: URLSearchParams) => {
+        if (params.get("platform") === "tx") return { items: [tracks[2]], hasMore: false, total: 1 };
+        return { items: tracks, hasMore: false, total: tracks.length };
+      },
+    });
+    const { root, view } = mountWith({ api });
+    await submitSearch(root, "排序");
+    const ids = () => trackRows(root).map(node => node.getAttribute("data-music-id"));
+    expect(ids()).toEqual(["sort_a", "sort_b", "sort_c"]);
+
+    chooseSort(root, "duration_asc");
+    expect(ids()).toEqual(["sort_b", "sort_c", "sort_a"]);
+    chooseSort(root, "duration_desc");
+    expect(ids()).toEqual(["sort_a", "sort_b", "sort_c"]);
+    chooseSort(root, "quality_desc");
+    expect(ids()).toEqual(["sort_b", "sort_c", "sort_a"]);
+
+    const platform = platformSelect(root);
+    platform.value = "tx";
+    fire(platform, "change");
+    await settle();
+    const filtered = requestCalls(api, "/api/music/search").at(-1)!;
+    expect(filtered.params.get("type")).toBe("music");
+    expect(filtered.params.get("platform")).toBe("tx");
+    expect(sortSelect(root).value).toBe("quality_desc");
+    expect(ids()).toEqual(["sort_c"]);
+    chooseSort(root, "relevance");
+    fire(searchForm(root), "submit");
+    await settle();
+    expect(requestCalls(api, "/api/music/search").at(-1)!.params.get("platform")).toBe("tx");
+    expect(sortSelect(root).value).toBe("relevance");
+    view.destroy();
+  });
+
+  it("实体默认按名称稳定排序，支持曲目数降序、平台筛选和排序快照", async () => {
+    const entities = [
+      { ...ENTITIES[0], id: "ent_b1", title: "B", trackCount: 5 },
+      { ...ENTITIES[0], id: "ent_a", title: "A", trackCount: 3 },
+      { ...ENTITIES[0], id: "ent_b2", title: "B", trackCount: 5 },
+    ];
+    const api = makeApi({
+      search: (params: URLSearchParams) => {
+        if (params.get("type") === "music") return { items: TRACKS, hasMore: false, total: 2 };
+        return { items: entities, hasMore: false, total: entities.length };
+      },
+    });
+    const { root, view } = mountWith({ api });
+    await submitSearch(root, "排序");
+    await chooseSearchType(root, "artist");
+    const entityIds = () => entityCards(root).map(node => node.getAttribute("data-music-entity"));
+    expect(sortSelect(root).value).toBe("name");
+    expect(entityIds()).toEqual(["ent_a", "ent_b1", "ent_b2"]);
+
+    chooseSort(root, "track_count_desc");
+    expect(entityIds()).toEqual(["ent_b1", "ent_b2", "ent_a"]);
+    const platform = platformSelect(root);
+    platform.value = "tx";
+    fire(platform, "change");
+    await settle();
+    const filtered = requestCalls(api, "/api/music/search").at(-1)!;
+    expect(filtered.params.get("type")).toBe("artist");
+    expect(filtered.params.get("platform")).toBe("tx");
+    expect(sortSelect(root).value).toBe("track_count_desc");
+    fire(searchForm(root), "submit");
+    await settle();
+    expect(requestCalls(api, "/api/music/search").at(-1)!.params.get("type")).toBe("artist");
+    expect(sortSelect(root).value).toBe("track_count_desc");
+    expect(view.capture()).toMatchObject({ searchType: "artist", sort: "track_count_desc", platform: "tx" });
+    view.destroy();
+  });
+
+  it("四种搜索类型的加载更多均追加去重", async () => {
+    const thirdTrack = { ...TRACKS[0], id: "mu_track_3", title: "晴天", platform: "wy" };
+    const secondArtist = { ...ENTITIES[0], id: "me_artist_2", title: "陈奕迅", trackCount: 20 };
+    const secondAlbum = { ...ENTITIES[1], id: "me_album_2", title: "叶惠美", trackCount: 2 };
+    const secondPlaylist = { ...ENTITIES[2], id: "me_playlist_2", title: "华语经典", trackCount: 8 };
+    const cases: Array<{ type: string; first: any[]; second: any[]; expected: string[] }> = [
+      { type: "music", first: [TRACKS[0], TRACKS[1]], second: [TRACKS[1], thirdTrack], expected: ["mu_track_1", "mu_track_2", "mu_track_3"] },
+      { type: "artist", first: [ENTITIES[0]], second: [ENTITIES[0], secondArtist], expected: ["me_artist_1", "me_artist_2"] },
+      { type: "album", first: [ENTITIES[1]], second: [ENTITIES[1], secondAlbum], expected: ["me_album_1", "me_album_2"] },
+      { type: "playlist", first: [ENTITIES[2]], second: [ENTITIES[2], secondPlaylist], expected: ["me_playlist_1", "me_playlist_2"] },
+    ];
+
+    for (const testCase of cases) {
+      const api = makeApi({
+        search: (params: URLSearchParams) => {
+          if (params.get("type") !== testCase.type) return { items: [], hasMore: false, total: 0 };
+          const page = Number(params.get("page") || "1");
+          return page === 1
+            ? { items: testCase.first, hasMore: true, total: testCase.expected.length }
+            : { items: testCase.second, hasMore: false, total: testCase.expected.length };
+        },
+      });
+      const mounted = mountWith({ api });
+      await submitSearch(mounted.root, "分页");
+      if (testCase.type !== "music") await chooseSearchType(mounted.root, testCase.type);
+      expect(mounted.root.textContent).toContain("搜索结果");
+      fire(byAction(mounted.root, "load-more-search"), "click");
+      await settle();
+      const lastCall = requestCalls(api, "/api/music/search").at(-1)!;
+      expect(lastCall.params.get("type")).toBe(testCase.type);
+      expect(lastCall.params.get("page")).toBe("2");
+      const ids = testCase.type === "music"
+        ? trackRows(mounted.root).map(node => node.getAttribute("data-music-id"))
+        : entityCards(mounted.root).map(node => node.getAttribute("data-music-entity"));
+      expect(ids).toHaveLength(testCase.expected.length);
+      expect(new Set(ids).size).toBe(testCase.expected.length);
+      expect([...ids].sort()).toEqual([...testCase.expected].sort());
+      expect(byAction(mounted.root, "load-more-search")).toBeFalsy();
+      mounted.view.destroy();
+    }
+  });
+
+  it("搜索/详情快照恢复查询、类型、排序、平台和已加载结果，旧快照默认 music/relevance", async () => {
+    const api = makeApi({
+      searchByType: {
+        music: { items: TRACKS, hasMore: false, total: 2 },
+        album: { items: [ENTITIES[1]], hasMore: false, total: 1 },
+      },
+      entity: { entity: ENTITIES[1], tracks: TRACKS, hasMore: false },
+    });
+    const first = mountWith({ api });
+    const platform = platformSelect(first.root);
+    platform.value = "tx";
+    fire(platform, "change");
+    await submitSearch(first.root, "周杰伦");
+    await chooseSearchType(first.root, "album");
+    chooseSort(first.root, "track_count_desc");
+    fire(entityCard(first.root, "me_album_1"), "click");
+    await settle(20);
+    const snapshot = first.view.capture();
+    expect(snapshot).toMatchObject({
+      v: 1,
+      tab: "search",
+      query: "周杰伦",
+      platform: "tx",
+      searchType: "album",
+      sort: "track_count_desc",
+      entityId: "me_album_1",
+      entityType: "album",
+    });
+    first.view.destroy();
+
+    const restored = mountWith({ api, initial: snapshot });
+    await settle(30);
+    expect(byAttr(restored.root, "data-music-entity-detail", "me_album_1")).toHaveLength(1);
+    expect(trackRows(restored.root)).toHaveLength(2);
+    expect(searchInput(restored.root).value).toBe("周杰伦");
+    expect(platformSelect(restored.root).value).toBe("tx");
+    expect(searchTypeButton(restored.root, "album").getAttribute("aria-pressed")).toBe("true");
+    expect(sortSelect(restored.root).value).toBe("track_count_desc");
+    fire(byAction(restored.root, "entity-back"), "click");
+    await settle();
+    expect(entityCards(restored.root)).toHaveLength(1);
+    expect(searchInput(restored.root).value).toBe("周杰伦");
+    expect(platformSelect(restored.root).value).toBe("tx");
+    restored.view.destroy();
+
+    const inPlace = mountWith({ api });
+    await settle();
+    await inPlace.view.restore(snapshot);
+    await settle(20);
+    expect(byAttr(inPlace.root, "data-music-entity-detail", "me_album_1")).toHaveLength(1);
+    expect(trackRows(inPlace.root)).toHaveLength(2);
+    expect(searchTypeButton(inPlace.root, "album").getAttribute("aria-pressed")).toBe("true");
+    expect(sortSelect(inPlace.root).value).toBe("track_count_desc");
+    inPlace.view.destroy();
+
+    const oldApi = makeApi();
+    const old = mountWith({
+      api: oldApi,
+      initial: { v: 1, tab: "search", query: "起风了", platform: "", playlistId: "", collectionId: "" },
+    });
+    await settle(20);
+    expect(searchTypeButton(old.root, "music").getAttribute("aria-pressed")).toBe("true");
+    expect(sortSelect(old.root).value).toBe("relevance");
+    expect(byAttr(old.root, "data-music-entity-detail")).toHaveLength(0);
+    expect(requestCalls(oldApi, "/api/music/search")[0].params.get("type")).toBe("music");
+    old.view.destroy();
   });
 
   it("点击曲目以 music AudioItem 写入 AudioSession 队列并播放，同时记录最近收听", async () => {

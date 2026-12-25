@@ -10,6 +10,7 @@ const ROUTES = new Map([
   ["scripts", { method: "GET", upstream: "/scripts" }],
   ["resolve", { method: "POST", upstream: "/resolve" }],
   ["search", { method: "POST", upstream: "/search" }],
+  ["entity", { method: "POST", upstream: "/entity" }],
   ["lyric", { method: "POST", upstream: "/lyric" }],
 ]);
 

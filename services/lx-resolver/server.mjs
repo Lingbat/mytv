@@ -39,7 +39,14 @@ export const DEFAULT_MAX_CACHE_ENTRIES = 1_000;
 export const MAX_SCRIPT_BYTES = Math.max(LX_LIMITS.scriptBytes, MUSICFREE_LIMITS.scriptBytes);
 
 const SUPPORTED_PROTOCOLS = new Set(["lx", "musicfree"]);
-const SUPPORTED_SEARCH_TYPES = new Set(["music", "album", "artist"]);
+const SUPPORTED_SEARCH_TYPES = new Set(["music", "album", "artist", "sheet"]);
+const ENTITY_TYPES = new Set(["album", "artist", "sheet"]);
+const MUSICFREE_ENTITY_ACTIONS = Object.freeze({
+  album: Object.freeze(["getAlbumInfo"]),
+  artist: Object.freeze(["getArtistWorks"]),
+  sheet: Object.freeze(["getMusicSheetInfo", "getPlaylistInfo"]),
+});
+const MAX_RESULT_ITEMS = 50;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PLATFORM_REFERERS = {
   kw: "https://www.kuwo.cn/",
@@ -160,6 +167,32 @@ function validateProtocol(value) {
     throw new ResolverError("invalid_request", "protocol 必须是 lx 或 musicfree", 400);
   }
   return protocol;
+}
+
+function parseSearchType(value) {
+  const raw = (value === undefined || value === null ? "music" : String(value)).trim().toLowerCase();
+  if (!raw) return "music";
+  const type = raw === "playlist" ? "sheet" : raw;
+  if (!SUPPORTED_SEARCH_TYPES.has(type)) {
+    throw new ResolverError("invalid_request", "type 必须是 music/album/artist/sheet/playlist", 400);
+  }
+  return type;
+}
+
+function parseEntityType(value) {
+  const raw = String(value ?? "").trim().toLowerCase();
+  const type = raw === "playlist" ? "sheet" : raw;
+  if (!ENTITY_TYPES.has(type)) {
+    throw new ResolverError("invalid_request", "entityType 必须是 album/artist/sheet/playlist", 400);
+  }
+  return type;
+}
+
+function musicFreeSupportsSearchType(host, type) {
+  const declared = Array.isArray(host?.supportedSearchType) ? host.supportedSearchType : [];
+  if (declared.length === 0) return true;
+  if (declared.includes(type)) return true;
+  return type === "sheet" && declared.includes("playlist");
 }
 
 function parsePlatformValue(raw) {
@@ -610,7 +643,7 @@ function normalizeArtist(value) {
 function normalizeArtwork(value) {
   if (typeof value === "string") return value;
   if (value && typeof value === "object") {
-    return String(value.url || value.src || value.picUrl || value.pic || "");
+    return String(value.url || value.src || value.picUrl || value.pic || value.cover || value.avatar || value.icon || "");
   }
   return "";
 }
@@ -698,38 +731,138 @@ function normalizeSearchItem(raw, context) {
   };
 }
 
-function normalizeSearchResponse(raw, context, page) {
+function readTrackCount(raw) {
+  const keys = ["trackCount", "track_count", "musicCount", "songCount", "songsCount", "worksCount", "totalCount", "total", "count", "size"];
+  const containers = [raw, isPlainObject(raw?.meta) ? raw.meta : null];
+  for (const container of containers) {
+    if (!isPlainObject(container)) continue;
+    for (const key of keys) {
+      const value = container[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
+      if (typeof value === "string" && /^\d{1,9}$/.test(value.trim())) return Number(value.trim());
+    }
+  }
+  return undefined;
+}
+
+function normalizeEntityItem(raw, context) {
+  if (!isPlainObject(raw)) return null;
+  const platformIdRaw = pickFirstString(raw, [
+    "platformId", "id", "albumId", "artistId", "sheetId", "playlistId", "mid", "hash", "rid", "songmid", "songMid", "songId", "musicId",
+  ]);
+  const title = pickFirstString(raw, [
+    "title", "name", "albumName", "artistName", "sheetName", "playlistName", "nickname",
+  ]);
+  if (!title) return null;
+  const platformId = platformIdRaw || sha256(stableStringify(raw)).slice(0, 24);
+  const artist = normalizeArtist(
+    raw.artist ?? raw.singer ?? raw.ar ?? raw.artists ?? raw.author ?? raw.creator ?? raw.artistName,
+  );
+  const artwork = normalizeArtwork(
+    raw.artwork ?? raw.cover ?? raw.pic ?? raw.img ?? raw.picture ?? raw.picUrl ?? raw.coverUrl ?? raw.imgUrl
+      ?? raw.avatar ?? raw.icon ?? raw.meta?.picture,
+  );
+  const description = pickFirstString(raw, ["description", "desc", "introduction", "intro", "summary", "remark"]).slice(0, 2000);
+  const trackCount = readTrackCount(raw);
+  const meta = isPlainObject(raw.meta) ? { ...raw, ...raw.meta } : { ...raw };
+  const item = {
+    protocol: context.protocol,
+    platform: context.platform,
+    entityType: context.entityType,
+    scriptId: context.scriptId,
+    platformId: String(platformId).slice(0, 256),
+    title,
+    artist,
+    artwork,
+    description,
+    meta,
+  };
+  if (trackCount !== undefined) item.trackCount = trackCount;
+  return item;
+}
+
+function coerceResponseValue(raw) {
   let value = raw;
   if (typeof value === "string") {
     try { value = JSON.parse(value); } catch { value = {}; }
   }
-  let rawItems = [];
-  if (Array.isArray(value)) {
-    rawItems = value;
-  } else if (isPlainObject(value)) {
-    if (Array.isArray(value.data)) rawItems = value.data;
-    else if (Array.isArray(value.list)) rawItems = value.list;
-    else if (Array.isArray(value.songs)) rawItems = value.songs;
-    else if (Array.isArray(value.items)) rawItems = value.items;
-    else if (isPlainObject(value.data)) {
-      rawItems = value.data.list || value.data.songs || value.data.items || [];
-      if (!Array.isArray(rawItems)) rawItems = [];
+  return value;
+}
+
+function pickListFromContainer(container) {
+  if (Array.isArray(container)) return container;
+  if (!isPlainObject(container)) return null;
+  for (const key of ["data", "musicList", "list", "songs", "tracks", "items"]) {
+    if (Array.isArray(container[key])) return container[key];
+  }
+  return null;
+}
+
+function extractListItems(value) {
+  if (Array.isArray(value)) return value;
+  if (!isPlainObject(value)) return [];
+  const direct = pickListFromContainer(value);
+  if (direct) return direct;
+  for (const key of ["data", "result", "detail", "albumInfo", "artistInfo", "sheetInfo"]) {
+    const wrapper = value[key];
+    if (!isPlainObject(wrapper)) continue;
+    const nested = pickListFromContainer(wrapper);
+    if (nested) return nested;
+    if (isPlainObject(wrapper.data)) {
+      const deep = pickListFromContainer(wrapper.data);
+      if (deep) return deep;
     }
   }
-  let hasMore;
-  if (isPlainObject(value)) {
-    if (typeof value.hasMore === "boolean") hasMore = value.hasMore;
-    else if (typeof value.isEnd === "boolean") hasMore = !value.isEnd;
-    else if (typeof value.more === "boolean") hasMore = value.more;
-    else if (Number.isFinite(Number(value.total))) hasMore = page * rawItems.length < Number(value.total);
-  }
-  if (hasMore === undefined) hasMore = rawItems.length >= 20;
+  return [];
+}
+
+function resolveHasMore(value, page, rawCount, limit = MAX_RESULT_ITEMS) {
+  const readFlag = (source) => {
+    if (!isPlainObject(source)) return undefined;
+    if (typeof source.hasMore === "boolean") return source.hasMore;
+    if (typeof source.isEnd === "boolean") return !source.isEnd;
+    if (typeof source.more === "boolean") return source.more;
+    if (source.total !== undefined && source.total !== null && Number.isFinite(Number(source.total))) {
+      return page * rawCount < Number(source.total);
+    }
+    return undefined;
+  };
+  let hasMore = readFlag(value);
+  if (hasMore === undefined && isPlainObject(value)) hasMore = readFlag(value.data);
+  if (hasMore === undefined) hasMore = rawCount >= 20;
+  if (rawCount > limit) hasMore = true;
+  return hasMore;
+}
+
+function normalizeItemList(rawItems, context, normalizeItem) {
   const items = [];
   for (const item of rawItems) {
-    const normalized = normalizeSearchItem(item, context);
+    const normalized = normalizeItem(item, context);
     if (normalized) items.push(normalized);
+    if (items.length >= MAX_RESULT_ITEMS) break;
   }
-  return { items, hasMore };
+  return items;
+}
+
+function normalizeSearchResponse(raw, context, page) {
+  const value = coerceResponseValue(raw);
+  const rawItems = extractListItems(value);
+  const hasMore = resolveHasMore(value, page, rawItems.length, MAX_RESULT_ITEMS);
+  return { items: normalizeItemList(rawItems, context, normalizeSearchItem), hasMore };
+}
+
+function normalizeEntitySearchResponse(raw, context, page) {
+  const value = coerceResponseValue(raw);
+  const rawItems = extractListItems(value);
+  const hasMore = resolveHasMore(value, page, rawItems.length, MAX_RESULT_ITEMS);
+  return { items: normalizeItemList(rawItems, context, normalizeEntityItem), hasMore };
+}
+
+function normalizeEntityDetailResponse(raw, context, page) {
+  const value = coerceResponseValue(raw);
+  const rawItems = extractListItems(value);
+  const hasMore = resolveHasMore(value, page, rawItems.length, MAX_RESULT_ITEMS);
+  return { items: normalizeItemList(rawItems, context, normalizeSearchItem), hasMore };
 }
 
 function normalizeLyric(raw) {
@@ -819,6 +952,22 @@ function isAuthorized(header, expectedToken) {
   return timingSafeEqual(expectedDigest, providedDigest);
 }
 
+async function mapWithConcurrency(items, limit, mapper) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: concurrency }, async () => {
+    for (;;) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      results[index] = await mapper(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 export async function createResolverService(options = {}) {
   if (!options.stateDir) {
     throw new ResolverError("registry_invalid", "creation 需要 LX_STATE_DIR", 500);
@@ -857,6 +1006,7 @@ export async function createResolverService(options = {}) {
   const stats = new Map();
   const cache = new Map();
   const inflight = new Map();
+  const capabilityCache = new Map();
 
   const log = (level, event, fields) => emitLog(logger, now, level, event, fields);
 
@@ -994,6 +1144,20 @@ export async function createResolverService(options = {}) {
     return candidates;
   };
 
+  const describeMusicFreeCapabilities = (host) => ({
+    actions: Array.isArray(host.actions) ? host.actions.slice() : [],
+    supportedSearchType: Array.isArray(host.supportedSearchType) ? host.supportedSearchType.slice() : [],
+    supportedQualities: Array.isArray(host.supportedQualities) ? host.supportedQualities.slice() : [],
+    ...(host.defaultSearchType ? { defaultSearchType: host.defaultSearchType } : {}),
+  });
+
+  const rememberMusicFreeCapabilities = (script, host) => {
+    const capabilities = describeMusicFreeCapabilities(host);
+    script.meta = { ...script.meta, ...capabilities };
+    if (!capabilityCache.has(script.id)) capabilityCache.set(script.id, Promise.resolve(capabilities));
+    return capabilities;
+  };
+
   const createHost = async (script) => {
     const limits = {
       ...(script.protocol === "lx" ? LX_LIMITS : MUSICFREE_LIMITS),
@@ -1009,7 +1173,37 @@ export async function createResolverService(options = {}) {
       meta: { ...script.meta },
       ...(dnsLookup ? { dnsLookup } : {}),
     };
-    return script.protocol === "lx" ? createLxHost(hostOptions) : createMusicFreeHost(hostOptions);
+    if (script.protocol === "lx") return createLxHost(hostOptions);
+    const host = await createMusicFreeHost(hostOptions);
+    rememberMusicFreeCapabilities(script, host);
+    return host;
+  };
+
+  // /scripts 对 MusicFree 插件按实际导出计算能力：首次查询时加载一次并缓存，
+  // 加载失败不阻断 /scripts（返回空能力），也不在此处执行 LX 脚本初始化。
+  const introspectMusicFreeCapabilities = (script) => {
+    if (script.protocol !== "musicfree") return Promise.resolve({ actions: [] });
+    const cached = capabilityCache.get(script.id);
+    if (cached) return cached;
+    const task = (async () => {
+      let host = null;
+      try {
+        host = await createHost(script);
+        return rememberMusicFreeCapabilities(script, host);
+      } catch (error) {
+        log("warn", "capability_inspect_failed", {
+          scriptId: script.id,
+          protocol: script.protocol,
+          code: String(error?.code || "inspect_failed"),
+          message: sanitizeText(error?.message || "能力探测失败", 200),
+        });
+        return { actions: [], supportedSearchType: [], supportedQualities: [] };
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    })();
+    capabilityCache.set(script.id, task);
+    return task;
   };
 
   const pruneCache = () => {
@@ -1253,31 +1447,35 @@ export async function createResolverService(options = {}) {
     if (!Number.isInteger(pageRaw) || pageRaw < 1 || pageRaw > 10_000) {
       throw new ResolverError("invalid_request", "page 必须是正整数", 400);
     }
-    const type = body.type === undefined ? "music" : String(body.type);
-    if (!SUPPORTED_SEARCH_TYPES.has(type)) {
-      throw new ResolverError("invalid_request", "type 必须是 music/album/artist", 400);
-    }
+    const type = parseSearchType(body.type);
+    const entityType = ENTITY_TYPES.has(type) ? type : "";
     const candidates = selectCandidates(protocol, platform, scriptId, "auto");
     let lastError = null;
     let emptySuccess = null;
 
     const searchLxSource = async (host, candidate, source, page, qualities) => {
       const raw = await host.call("search", { source, info: { keyword, page, type } });
-      return normalizeSearchResponse(raw, {
+      const context = {
         protocol,
         platform: source,
         scriptId: candidate.id,
         qualities,
-      }, page);
+      };
+      return entityType
+        ? normalizeEntitySearchResponse(raw, { ...context, entityType }, page)
+        : normalizeSearchResponse(raw, context, page);
     };
 
     const searchMusicFree = async (host, candidate, page) => {
       const raw = await host.call("search", [keyword, page, type]);
-      return normalizeSearchResponse(raw, {
+      const context = {
         protocol,
         platform: platform || candidate.platforms[0],
         scriptId: candidate.id,
-      }, page);
+      };
+      return entityType
+        ? normalizeEntitySearchResponse(raw, { ...context, entityType }, page)
+        : normalizeSearchResponse(raw, context, page);
     };
 
     // MusicFree plugins are per-platform. An aggregate query (no platform)
@@ -1297,15 +1495,21 @@ export async function createResolverService(options = {}) {
             lastCandidateError = new ResolverError("no_source", "MusicFree 插件未实现 search", 404);
             continue;
           }
+          if (!musicFreeSupportsSearchType(host, type)) {
+            lastCandidateError = new ResolverError("no_source", `MusicFree 插件未声明 ${type} 搜索能力`, 404);
+            continue;
+          }
           const normalized = await searchMusicFree(host, candidate, pageRaw);
           anyOk = true;
           hasMore = hasMore || normalized.hasMore;
           for (const item of normalized.items) {
-            const key = `${item.platform}\u0000${item.platformId}`;
+            const key = entityType
+              ? `${item.platform}\u0000${item.entityType}\u0000${item.platformId}`
+              : `${item.platform}\u0000${item.platformId}`;
             if (seen.has(key)) continue;
             seen.add(key);
             merged.push(item);
-            if (merged.length >= 50) break;
+            if (merged.length >= MAX_RESULT_ITEMS) break;
           }
         } catch (error) {
           lastCandidateError = mapHostError(error);
@@ -1318,10 +1522,10 @@ export async function createResolverService(options = {}) {
         } finally {
           try { host?.dispose?.(); } catch { /* ignore */ }
         }
-        if (merged.length >= 50) break;
+        if (merged.length >= MAX_RESULT_ITEMS) break;
       }
       if (anyOk) {
-        const result = { items: merged, hasMore: hasMore || merged.length >= 50 };
+        const result = { items: merged, hasMore: hasMore || merged.length >= MAX_RESULT_ITEMS };
         log("info", "search_success", {
           protocol,
           platform: "",
@@ -1363,9 +1567,12 @@ export async function createResolverService(options = {}) {
               try {
                 const result = await searchLxSource(host, candidate, source, pageRaw, sourceInfo?.qualitys);
                 anyOk = true;
-                merged.push(...result.items);
+                for (const item of result.items) {
+                  if (merged.length >= MAX_RESULT_ITEMS) break;
+                  merged.push(item);
+                }
                 hasMore = hasMore || result.hasMore;
-                if (merged.length >= 50) break;
+                if (merged.length >= MAX_RESULT_ITEMS) break;
               } catch (error) {
                 lastSourceError = error;
               }
@@ -1376,6 +1583,10 @@ export async function createResolverService(options = {}) {
         } else {
           if (!host.has("search")) {
             lastError = new ResolverError("no_source", "MusicFree 插件未实现 search", 404);
+            continue;
+          }
+          if (!musicFreeSupportsSearchType(host, type)) {
+            lastError = new ResolverError("no_source", `MusicFree 插件未声明 ${type} 搜索能力`, 404);
             continue;
           }
           normalized = await searchMusicFree(host, candidate, pageRaw);
@@ -1405,6 +1616,107 @@ export async function createResolverService(options = {}) {
     }
     if (emptySuccess) return emptySuccess;
     throw lastError || new ResolverError("resolve_failed", "搜索失败", 502);
+  };
+
+  const entity = async (body = {}) => {
+    const protocol = validateProtocol(body.protocol);
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    let platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    if (!platform && scriptId) {
+      const script = catalog.scripts.find((item) => item.id === scriptId);
+      if (script && script.platforms.length === 1 && !script.platforms.includes("*")) platform = script.platforms[0];
+    }
+    platform = requireNonEmptyString(platform, "platform", 64).toLowerCase();
+    const entityType = parseEntityType(body.entityType);
+    const entityId = requireNonEmptyString(body.entityId, "entityId", 256);
+    const pageRaw = body.page === undefined ? 1 : Number(body.page);
+    if (!Number.isInteger(pageRaw) || pageRaw < 1 || pageRaw > 10_000) {
+      throw new ResolverError("invalid_request", "page 必须是正整数", 400);
+    }
+    let entityInfo;
+    if (body.musicInfo !== undefined && body.musicInfo !== null) {
+      if (!isPlainObject(body.musicInfo)) {
+        throw new ResolverError("invalid_request", "musicInfo 必须是对象", 400);
+      }
+      entityInfo = { ...body.musicInfo };
+    } else {
+      entityInfo = { id: entityId };
+    }
+
+    if (protocol === "lx") {
+      log("info", "entity_not_supported", { protocol, platform, entityType });
+      return { ok: false, code: "not_supported" };
+    }
+
+    const candidates = selectCandidates(protocol, platform, scriptId, "auto");
+    const actionNames = MUSICFREE_ENTITY_ACTIONS[entityType] || [];
+    let lastError = null;
+    let capabilitySeen = false;
+    let emptySuccess = null;
+
+    for (const candidate of candidates) {
+      let host = null;
+      try {
+        host = await createHost(candidate);
+        const action = actionNames.find((name) => host.has(name));
+        if (!action) continue;
+        capabilitySeen = true;
+        const raw = action === "getArtistWorks"
+          ? await host.call(action, [entityInfo, pageRaw, "music"])
+          : await host.call(action, [entityInfo, pageRaw]);
+        const normalized = normalizeEntityDetailResponse(raw, {
+          protocol,
+          platform: platform || candidate.platforms[0],
+          scriptId: candidate.id,
+        }, pageRaw);
+        if (normalized.items.length > 0) {
+          const result = {
+            ok: true,
+            protocol,
+            platform,
+            entityType,
+            entityId,
+            items: normalized.items,
+            hasMore: normalized.hasMore,
+          };
+          log("info", "entity_success", {
+            protocol,
+            platform,
+            entityType,
+            scriptId: candidate.id,
+            action,
+            items: result.items.length,
+            hasMore: result.hasMore,
+          });
+          return result;
+        }
+        emptySuccess = {
+          ok: true,
+          protocol,
+          platform,
+          entityType,
+          entityId,
+          items: [],
+          hasMore: normalized.hasMore,
+        };
+      } catch (error) {
+        lastError = mapHostError(error);
+        log("warn", "entity_script_failed", {
+          protocol,
+          platform,
+          entityType,
+          scriptId: candidate.id,
+          code: lastError.code,
+        });
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+
+    if (emptySuccess) return emptySuccess;
+    if (lastError) throw lastError;
+    if (!capabilitySeen) log("info", "entity_not_supported", { protocol, platform, entityType });
+    return { ok: false, code: "not_supported" };
   };
 
   const lyric = async (body = {}) => {
@@ -1466,21 +1778,34 @@ export async function createResolverService(options = {}) {
     return { ok: false, code: "not_supported" };
   };
 
-  const listScripts = () => catalog.scripts
-    .slice()
-    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
-    .map((script) => ({
-      id: script.id,
-      name: script.name,
-      protocol: script.protocol,
-      platform: script.platform,
-      version: script.version,
-      enabled: script.enabled,
-      priority: script.priority,
-      allowHosts: script.allowHosts.slice(),
-      sha256: script.sha256,
-      health: healthSnapshot(script.id),
-    }));
+  const listScripts = async () => {
+    const ordered = catalog.scripts
+      .slice()
+      .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+    return mapWithConcurrency(ordered, 2, async (script) => {
+      const entry = {
+        id: script.id,
+        name: script.name,
+        protocol: script.protocol,
+        platform: script.platform,
+        version: script.version,
+        enabled: script.enabled,
+        priority: script.priority,
+        allowHosts: script.allowHosts.slice(),
+        sha256: script.sha256,
+        health: healthSnapshot(script.id),
+      };
+      if (script.protocol !== "musicfree") return entry;
+      const capabilities = await introspectMusicFreeCapabilities(script);
+      return {
+        ...entry,
+        actions: capabilities.actions.slice(),
+        supportedSearchType: capabilities.supportedSearchType.slice(),
+        supportedQualities: capabilities.supportedQualities.slice(),
+        ...(capabilities.defaultSearchType ? { defaultSearchType: capabilities.defaultSearchType } : {}),
+      };
+    });
+  };
 
   const health = () => ({
     ok: true,
@@ -1496,6 +1821,7 @@ export async function createResolverService(options = {}) {
     cache.clear();
     inflight.clear();
     stats.clear();
+    capabilityCache.clear();
     log("info", "registry_reloaded", { scripts: catalog.scripts.length, enabled: catalog.scripts.filter((s) => s.enabled).length });
     return listScripts();
   };
@@ -1503,11 +1829,13 @@ export async function createResolverService(options = {}) {
   const close = () => {
     cache.clear();
     inflight.clear();
+    capabilityCache.clear();
   };
 
   return {
     resolve,
     search,
+    entity,
     lyric,
     health,
     listScripts,
@@ -1557,7 +1885,7 @@ export function createRequestHandler(service, options = {}) {
             status = 405;
             payload = { ok: false, code: "method_not_allowed", message: "仅支持 GET" };
           } else {
-            payload = { ok: true, scripts: service.listScripts() };
+            payload = { ok: true, scripts: await service.listScripts() };
             status = 200;
           }
         } else if (route === "/resolve") {
@@ -1576,6 +1904,15 @@ export function createRequestHandler(service, options = {}) {
           } else {
             const body = await readJsonBody(req, maxBodyBytes);
             payload = await service.search(body);
+            status = 200;
+          }
+        } else if (route === "/entity") {
+          if (method !== "POST") {
+            status = 405;
+            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
+          } else {
+            const body = await readJsonBody(req, maxBodyBytes);
+            payload = await service.entity(body);
             status = 200;
           }
         } else if (route === "/lyric") {

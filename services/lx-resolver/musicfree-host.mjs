@@ -23,7 +23,39 @@ export const MUSICFREE_ACTIONS = Object.freeze([
   "getMediaSource",
   "getLyric",
   "getCover",
+  "getAlbumInfo",
+  "getArtistWorks",
+  "getMusicSheetInfo",
+  "getPlaylistInfo",
 ]);
+
+const MUSICFREE_SEARCH_TYPE_ALIASES = Object.freeze({ playlist: "sheet" });
+
+function normalizeCapabilityToken(raw) {
+  if (typeof raw !== "string") return "";
+  const value = raw.trim().toLowerCase();
+  if (!value || value.length > 32) return "";
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(value)) return "";
+  return value;
+}
+
+function normalizeCapabilityList(raw, options = {}) {
+  const source = typeof raw === "string" ? [raw] : (Array.isArray(raw) ? raw : []);
+  const aliases = options.aliases && typeof options.aliases === "object" ? options.aliases : null;
+  const maxItems = Number.isInteger(options.maxItems) && options.maxItems > 0 ? options.maxItems : 16;
+  const out = [];
+  const seen = new Set();
+  for (const item of source) {
+    let value = normalizeCapabilityToken(item);
+    if (!value) continue;
+    if (aliases && typeof aliases[value] === "string") value = aliases[value];
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
 
 export const MUSICFREE_LIMITS = Object.freeze({
   ...LX_LIMITS,
@@ -594,13 +626,33 @@ export async function createMusicFreeHost(options = {}) {
       if (!exported || (typeof exported !== "object" && typeof exported !== "function")) {
         return JSON.stringify({ valid: false, actions: [] });
       }
+      const toStringList = (value) => {
+        const source = Array.isArray(value) ? value : (typeof value === "string" ? [value] : []);
+        const out = [];
+        for (const item of source) {
+          if (typeof item !== "string") continue;
+          const text = item.trim();
+          if (text) out.push(text);
+        }
+        return out;
+      };
       const actions = ${JSON.stringify(MUSICFREE_ACTIONS)}.filter((key) => typeof exported[key] === "function");
+      const qualitySource = exported.supportedQualities !== undefined
+        ? exported.supportedQualities
+        : (exported.supportedQuality !== undefined
+          ? exported.supportedQuality
+          : (exported.supportedQualitys !== undefined
+            ? exported.supportedQualitys
+            : (exported.qualities !== undefined ? exported.qualities : exported.qualitys)));
       return JSON.stringify({
         valid: true,
         name: typeof exported.name === "string" ? exported.name : "",
         platform: typeof exported.platform === "string" ? exported.platform : "",
         version: typeof exported.version === "string" ? exported.version : "",
         author: typeof exported.author === "string" ? exported.author : "",
+        supportedSearchType: toStringList(exported.supportedSearchType),
+        supportedQualities: toStringList(qualitySource),
+        defaultSearchType: typeof exported.defaultSearchType === "string" ? exported.defaultSearchType : "",
         actions,
       });
     })()`, "musicfree-meta.js");
@@ -623,6 +675,19 @@ export async function createMusicFreeHost(options = {}) {
     const actions = Array.isArray(descriptor.actions)
       ? descriptor.actions.filter((action) => MUSICFREE_ACTIONS.includes(action))
       : [];
+    const supportedSearchType = normalizeCapabilityList(descriptor.supportedSearchType, {
+      aliases: MUSICFREE_SEARCH_TYPE_ALIASES,
+    });
+    const supportedQualities = normalizeCapabilityList(descriptor.supportedQualities);
+    const defaultSearchTypeToken = normalizeCapabilityToken(descriptor.defaultSearchType);
+    const defaultSearchType = defaultSearchTypeToken
+      ? (MUSICFREE_SEARCH_TYPE_ALIASES[defaultSearchTypeToken] || defaultSearchTypeToken)
+      : "";
+    meta.actions = actions.slice();
+    meta.supportedSearchType = supportedSearchType.slice();
+    meta.supportedQualities = supportedQualities.slice();
+    if (defaultSearchType) meta.defaultSearchType = defaultSearchType;
+    else delete meta.defaultSearchType;
 
     const call = async (action, args = []) => {
       if (disposed) throw new MusicFreeHostError("disposed", "插件宿主已销毁");
@@ -698,6 +763,9 @@ export async function createMusicFreeHost(options = {}) {
       platform: meta.platform || "",
       version: meta.version || "",
       actions,
+      supportedSearchType: supportedSearchType.slice(),
+      supportedQualities: supportedQualities.slice(),
+      defaultSearchType,
       has(action) {
         return actions.includes(String(action || ""));
       },

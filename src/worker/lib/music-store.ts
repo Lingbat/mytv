@@ -36,6 +36,10 @@ const MAX_PLAYLIST_DESCRIPTION_LENGTH = 2000;
 const MAX_PLAYLIST_COVER_LENGTH = 2048;
 const MAX_PLAYLIST_ID_LENGTH = 128;
 const TRACK_ID_PATTERN = /^mu_[0-9a-f]{32}$/;
+const ENTITY_ID_PATTERN = /^me_[0-9a-f]{32}$/;
+const MAX_ENTITY_PLATFORM_ID_LENGTH = 256;
+const MAX_ENTITY_DESCRIPTION_LENGTH = 2000;
+const MAX_ENTITY_TRACK_COUNT = 1_000_000_000;
 const QUALITY_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const LX_ONLY_PLATFORM_CODES = new Set(["qs"]);
 const PLATFORM_ALIASES: Readonly<Record<MusicProtocol, Readonly<Record<string, string>>>> = {
@@ -44,6 +48,8 @@ const PLATFORM_ALIASES: Readonly<Record<MusicProtocol, Readonly<Record<string, s
 };
 
 export type MusicProtocol = "lx" | "musicfree";
+
+export type MusicEntityType = "album" | "artist" | "playlist";
 
 export interface MusicTrackDTO {
   id: string;
@@ -94,6 +100,41 @@ export interface MusicSearchResult {
   total?: number;
 }
 
+export interface MusicEntityDTO {
+  id: string;
+  entityType: MusicEntityType;
+  protocol: MusicProtocol;
+  platform: string;
+  trackId: string;
+  title: string;
+  artist: string;
+  artwork: string;
+  description: string;
+  trackCount: number;
+}
+
+export interface MusicEntitySearchOptions {
+  keyword: string;
+  page: number;
+  limit: number;
+  entityType: MusicEntityType;
+  platform?: string;
+  protocol?: MusicProtocol;
+  userId?: string;
+}
+
+export interface MusicEntitySearchResult {
+  items: MusicEntityDTO[];
+  hasMore: boolean;
+  total?: number;
+}
+
+export interface MusicEntityDetailResult {
+  entity: MusicEntityDTO;
+  tracks: MusicTrackDTO[];
+  hasMore: boolean;
+}
+
 export interface MusicLyricResult {
   lyric: string;
   tlyric: string;
@@ -137,6 +178,23 @@ interface MusicPlaylistRow {
   track_count?: number;
 }
 
+interface MusicEntityRow {
+  id: string;
+  entity_type: string;
+  protocol: string;
+  platform: string;
+  platform_id: string;
+  script_id: string;
+  title: string;
+  artist: string;
+  artwork: string;
+  description: string;
+  track_count: number;
+  meta_json: string;
+  created_at: number;
+  updated_at: number;
+}
+
 type UpsertMusicTrackRow = MusicTrackRow;
 
 interface ResolverEndpoint {
@@ -153,6 +211,8 @@ interface ResolverReply {
 
 const TRACK_COLUMNS = `id, protocol, platform, platform_id, script_id, title, artist,
   album, album_id, artwork, duration_ms, qualities_json, meta_json, created_at, updated_at`;
+const ENTITY_COLUMNS = `id, entity_type, protocol, platform, platform_id, script_id,
+  title, artist, artwork, description, track_count, meta_json, created_at, updated_at`;
 
 function resolverUnavailable(): HttpError {
   return new HttpError(503, "music_resolver_unavailable", "音乐解析服务暂不可用");
@@ -164,6 +224,18 @@ function resolverTimeout(): HttpError {
 
 function searchFailed(): HttpError {
   return new HttpError(502, "music_search_failed", "音乐搜索失败，请稍后重试");
+}
+
+function entityFailed(): HttpError {
+  return new HttpError(502, "music_entity_failed", "音乐实体详情获取失败，请稍后重试");
+}
+
+function entityNotFound(): HttpError {
+  return new HttpError(404, "music_entity_not_found", "音乐实体不存在");
+}
+
+function entityNotSupported(message = "当前平台暂不支持该音乐实体"): HttpError {
+  return new HttpError(404, "music_entity_not_supported", message);
 }
 
 function resolveFailed(): HttpError {
@@ -199,6 +271,14 @@ function multilineText(value: unknown, maxLength: number): string {
 
 function normalizeProtocol(value: unknown): MusicProtocol | null {
   return value === "lx" || value === "musicfree" ? value : null;
+}
+
+function normalizeEntityType(value: unknown): MusicEntityType | null {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (raw === "album" || raw === "artist" || raw === "playlist") return raw;
+  // The resolver speaks MusicFree's `sheet`; the Worker API exposes `playlist`.
+  if (raw === "sheet") return "playlist";
+  return null;
 }
 
 function normalizeQualities(raw: unknown): string[] {
@@ -245,7 +325,18 @@ const META_ESSENTIAL_KEYS = [
   "interval", "quality", "qualities", "qualitys", "source", "sourceId", "type",
 ];
 
-function safeJsonObject(raw: unknown): string {
+const ENTITY_META_ESSENTIAL_KEYS = [
+  "id", "platformId", "albumId", "artistId", "sheetId", "playlistId", "mid", "hash", "rid",
+  "name", "title", "albumName", "artistName", "sheetName", "playlistName", "nickname",
+  "artist", "singer", "creator", "author", "artwork", "cover", "pic", "img", "avatar", "icon",
+  "description", "desc", "intro", "introduction", "trackCount", "songCount", "count", "total",
+  "worksCount", "page", "source", "sourceId", "type", "protocol", "platform", "entityType",
+];
+
+function safeJsonObject(
+  raw: unknown,
+  essentialKeys: readonly string[] = META_ESSENTIAL_KEYS,
+): string {
   if (!isRecord(raw)) return "{}";
   try {
     const text = JSON.stringify(raw);
@@ -254,7 +345,7 @@ function safeJsonObject(raw: unknown): string {
     // Keep only the fields needed by getMediaSource/musicUrl rather than
     // silently storing an unusable empty object.
     const compact: Record<string, unknown> = {};
-    for (const key of META_ESSENTIAL_KEYS) {
+    for (const key of essentialKeys) {
       if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
       const value = raw[key];
       if (value === undefined) continue;
@@ -289,6 +380,26 @@ export async function musicTrackId(
 
 export function isMusicTrackId(value: unknown): value is string {
   return typeof value === "string" && TRACK_ID_PATTERN.test(value);
+}
+
+/**
+ * Stable public music entity id: me_ + first 32 hex chars of
+ * sha256(JSON.stringify([entityType, protocol, platform, platformId])).
+ */
+export async function musicEntityId(
+  entityType: MusicEntityType,
+  protocol: MusicProtocol,
+  platform: string,
+  platformId: string,
+): Promise<string> {
+  const digest = await sha256Hex(
+    JSON.stringify([entityType, protocol, platform, platformId]),
+  );
+  return `me_${digest.slice(0, 32)}`;
+}
+
+export function isMusicEntityId(value: unknown): value is string {
+  return typeof value === "string" && ENTITY_ID_PATTERN.test(value);
 }
 
 export function musicPlaybackVersionId(trackId: string): string {
@@ -407,7 +518,7 @@ async function readBoundedResolverText(response: Response): Promise<string> {
 
 async function postResolver(
   env: Env,
-  path: "/search" | "/resolve" | "/lyric",
+  path: "/search" | "/resolve" | "/lyric" | "/entity",
   payload: Record<string, unknown>,
   userId?: string,
 ): Promise<ResolverReply> {
@@ -461,7 +572,7 @@ async function postResolver(
   const body = isRecord(parsed) ? parsed : null;
   if (response.status === 401 || response.status === 403) throw resolverUnavailable();
   if (!body) {
-    if (path === "/lyric") {
+    if (path === "/lyric" || path === "/entity") {
       if (response.status === 503) throw resolverUnavailable();
       if (response.status === 504) throw resolverTimeout();
     } else if (response.status >= 500) {
@@ -472,10 +583,26 @@ async function postResolver(
   return { status: response.status, body };
 }
 
-function resolverFailure(reply: ResolverReply, context: "search" | "resolve" | "lyric"): HttpError {
+function resolverFailure(
+  reply: ResolverReply,
+  context: "search" | "resolve" | "lyric" | "entity" | "entity_search",
+): HttpError {
   const code = typeof reply.body?.code === "string" ? reply.body.code : "";
   if (code === "timeout") return resolverTimeout();
   if (reply.status === 503 || code === "resolver_unavailable") return resolverUnavailable();
+  if (context === "entity_search") {
+    if (code === "not_supported" || code === "no_source") {
+      return entityNotSupported("当前平台暂不支持该类型搜索");
+    }
+    if (reply.status === 504) return resolverTimeout();
+    return searchFailed();
+  }
+  if (context === "entity") {
+    if (code === "not_supported") return entityNotSupported();
+    if (code === "no_source") return entityNotFound();
+    if (reply.status === 504) return resolverTimeout();
+    return entityFailed();
+  }
   if (context === "search") return searchFailed();
   if (context === "lyric") {
     if (reply.status === 504) return resolverTimeout();
@@ -688,6 +815,327 @@ export async function searchMusicCatalog(
 
   if (emptyResult) return emptyResult;
   throw lastError ?? searchFailed();
+}
+
+function entityDtoFromRow(row: MusicEntityRow): MusicEntityDTO {
+  return {
+    id: row.id,
+    entityType: normalizeEntityType(row.entity_type) ?? "playlist",
+    protocol: normalizeProtocol(row.protocol) ?? "lx",
+    platform: row.platform,
+    trackId: row.platform_id,
+    title: row.title,
+    artist: row.artist,
+    artwork: row.artwork,
+    description: row.description,
+    trackCount: Number.isFinite(Number(row.track_count))
+      ? Math.max(0, Math.round(Number(row.track_count)))
+      : 0,
+  };
+}
+
+interface NormalizedEntity {
+  row: MusicEntityRow;
+  dto: MusicEntityDTO;
+}
+
+/** Join string arrays / `{name}` objects from raw plugin payloads into one line. */
+function entityText(value: unknown, maxLength: number): string {
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const entry of value) {
+      const text = entityText(entry, maxLength);
+      if (text) parts.push(text);
+    }
+    return parts.join(" / ").slice(0, maxLength);
+  }
+  if (isRecord(value)) {
+    return entityText(value.name ?? value.title ?? value.nickname, maxLength);
+  }
+  return singleLine(value, maxLength);
+}
+
+function entityArtwork(value: unknown): string {
+  if (isRecord(value)) {
+    return singleLine(
+      value.url ?? value.src ?? value.picUrl ?? value.pic ?? value.cover ?? value.avatar ?? value.icon,
+      MAX_ARTWORK_LENGTH,
+    );
+  }
+  return singleLine(value, MAX_ARTWORK_LENGTH);
+}
+
+function readEntityTrackCount(containers: readonly Record<string, unknown>[]): number {
+  for (const container of containers) {
+    const value = container.trackCount
+      ?? container.track_count
+      ?? container.songCount
+      ?? container.song_count
+      ?? container.count;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      return Math.min(Math.round(value), MAX_ENTITY_TRACK_COUNT);
+    }
+    if (typeof value === "string" && /^\d{1,9}$/.test(value.trim())) {
+      return Math.min(Number(value.trim()), MAX_ENTITY_TRACK_COUNT);
+    }
+  }
+  return 0;
+}
+
+async function normalizeEntityItem(
+  raw: unknown,
+  fallbackProtocol: MusicProtocol,
+  fallbackEntityType: MusicEntityType,
+): Promise<NormalizedEntity | null> {
+  if (!isRecord(raw)) return null;
+  const protocol = normalizeProtocol(raw.protocol) ?? fallbackProtocol;
+  const platform = singleLine(raw.platform, MAX_PLATFORM_LENGTH);
+  const platformId = singleLine(
+    raw.platformId ?? raw.platform_id ?? raw.id
+      ?? raw.albumId ?? raw.artistId ?? raw.sheetId ?? raw.playlistId,
+    MAX_ENTITY_PLATFORM_ID_LENGTH,
+  );
+  const title = entityText(
+    raw.title ?? raw.name ?? raw.albumName ?? raw.artistName ?? raw.sheetName ?? raw.playlistName,
+    MAX_TRACK_TEXT_LENGTH,
+  );
+  // Entity metadata without a platform id or title cannot be stored or resolved.
+  if (!platform || !platformId || !title) return null;
+
+  const entityType = normalizeEntityType(raw.entityType) ?? fallbackEntityType;
+  const scriptId = singleLine(raw.scriptId ?? raw.script_id, MAX_SCRIPT_ID_LENGTH);
+  const artist = entityText(
+    raw.artist ?? raw.singer ?? raw.creator ?? raw.author,
+    MAX_TRACK_TEXT_LENGTH,
+  );
+  const artwork = entityArtwork(raw.artwork ?? raw.cover ?? raw.pic ?? raw.img ?? raw.picture);
+  const description = multilineText(
+    raw.description ?? raw.desc ?? raw.intro ?? raw.introduction,
+    MAX_ENTITY_DESCRIPTION_LENGTH,
+  );
+  // The resolver merges the original plugin payload into `meta`; keep it
+  // server-side so the detail endpoint can hand it back as `musicInfo`.
+  const meta = isRecord(raw.meta)
+    ? raw.meta
+    : isRecord(raw.musicInfo)
+      ? raw.musicInfo
+      : raw;
+  const id = await musicEntityId(entityType, protocol, platform, platformId);
+  const now = Date.now();
+  const row: MusicEntityRow = {
+    id,
+    entity_type: entityType,
+    protocol,
+    platform,
+    platform_id: platformId,
+    script_id: scriptId,
+    title,
+    artist,
+    artwork,
+    description,
+    track_count: readEntityTrackCount([raw, meta]),
+    meta_json: safeJsonObject(meta, ENTITY_META_ESSENTIAL_KEYS),
+    created_at: now,
+    updated_at: now,
+  };
+  return { row, dto: entityDtoFromRow(row) };
+}
+
+async function upsertMusicEntities(env: Env, rows: MusicEntityRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  const statements = rows.map((row) => env.DB.prepare(
+    `INSERT INTO music_entities
+       (id, entity_type, protocol, platform, platform_id, script_id, title, artist,
+        artwork, description, track_count, meta_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(entity_type, protocol, platform, platform_id) DO UPDATE SET
+       script_id = CASE WHEN excluded.script_id <> '' THEN excluded.script_id ELSE music_entities.script_id END,
+       title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE music_entities.title END,
+       artist = CASE WHEN excluded.artist <> '' THEN excluded.artist ELSE music_entities.artist END,
+       artwork = CASE WHEN excluded.artwork <> '' THEN excluded.artwork ELSE music_entities.artwork END,
+       description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE music_entities.description END,
+       track_count = CASE WHEN excluded.track_count > 0 THEN excluded.track_count ELSE music_entities.track_count END,
+       meta_json = CASE WHEN excluded.meta_json NOT IN ('', '{}') THEN excluded.meta_json ELSE music_entities.meta_json END,
+       updated_at = excluded.updated_at`,
+  ).bind(
+    row.id,
+    row.entity_type,
+    row.protocol,
+    row.platform,
+    row.platform_id,
+    row.script_id,
+    row.title,
+    row.artist,
+    row.artwork,
+    row.description,
+    row.track_count,
+    row.meta_json,
+    row.created_at,
+    row.updated_at,
+  ));
+  await env.DB.batch(statements);
+}
+
+/**
+ * Normalize a resolver entity-search reply, upsert the entities into D1 and
+ * return public DTOs. Cache API is handled by the route layer.
+ */
+async function normalizeEntitySearchReply(
+  env: Env,
+  reply: ResolverReply,
+  fallbackProtocol: MusicProtocol,
+  fallbackEntityType: MusicEntityType,
+  limit: number,
+): Promise<MusicEntitySearchResult | null> {
+  if (!isResolverSuccess(reply) || !Array.isArray(reply.body?.items)) return null;
+  const rowsById = new Map<string, NormalizedEntity>();
+  for (const raw of reply.body.items as unknown[]) {
+    const normalized = await normalizeEntityItem(raw, fallbackProtocol, fallbackEntityType);
+    if (!normalized) continue;
+    // Later duplicate entries update metadata while preserving first position.
+    rowsById.set(normalized.row.id, normalized);
+  }
+  await upsertMusicEntities(env, [...rowsById.values()].map((entry) => entry.row));
+
+  const allItems = [...rowsById.values()].map((entry) => entry.dto);
+  const items = allItems.slice(0, limit);
+  const hasMore = reply.body?.hasMore === true || allItems.length > items.length;
+  const total = typeof reply.body?.total === "number"
+    && Number.isFinite(reply.body.total)
+    && reply.body.total >= 0
+    ? Math.round(reply.body.total)
+    : undefined;
+  return {
+    items,
+    hasMore,
+    ...(total === undefined ? {} : { total }),
+  };
+}
+
+/**
+ * Search albums/artists/playlists through the resolver (`/search` with the
+ * mapped type), upsert normalized entities and return public entity DTOs.
+ * Playlists map to MusicFree's `sheet` search type at the resolver boundary.
+ */
+export async function searchMusicEntities(
+  env: Env,
+  options: MusicEntitySearchOptions,
+): Promise<MusicEntitySearchResult> {
+  const explicitProtocol = options.protocol;
+  const primary = explicitProtocol ?? defaultMusicSearchProtocol(options.platform);
+  const protocols: MusicProtocol[] = explicitProtocol
+    ? [explicitProtocol]
+    : [primary, primary === "musicfree" ? "lx" : "musicfree"];
+  const resolverType = options.entityType === "playlist" ? "sheet" : options.entityType;
+  let emptyResult: MusicEntitySearchResult | null = null;
+  let lastError: HttpError | null = null;
+
+  for (const protocol of protocols) {
+    const platform = resolverPlatform(protocol, options.platform);
+    let reply: ResolverReply;
+    try {
+      reply = await postResolver(env, "/search", {
+        protocol,
+        ...(platform ? { platform } : {}),
+        keyword: options.keyword,
+        page: options.page,
+        type: resolverType,
+      }, options.userId);
+    } catch (error) {
+      const failure = error instanceof HttpError
+        ? error
+        : new HttpError(503, "music_resolver_unavailable", "音乐解析服务暂不可用");
+      if (
+        failure.code === "music_resolver_unavailable"
+        || failure.code === "music_resolver_timeout"
+      ) {
+        throw failure;
+      }
+      lastError = failure;
+      continue;
+    }
+
+    const normalized = await normalizeEntitySearchReply(
+      env,
+      reply,
+      protocol,
+      options.entityType,
+      options.limit,
+    );
+    if (!normalized) {
+      lastError = resolverFailure(reply, "entity_search");
+      continue;
+    }
+    if (normalized.items.length > 0 || !explicitProtocol) {
+      if (normalized.items.length > 0) return normalized;
+      if (!emptyResult) emptyResult = normalized;
+      continue;
+    }
+    return normalized;
+  }
+
+  if (emptyResult) return emptyResult;
+  throw lastError ?? searchFailed();
+}
+
+async function getMusicEntityRow(env: Env, entityId: string): Promise<MusicEntityRow | null> {
+  if (!isMusicEntityId(entityId)) return null;
+  return env.DB.prepare(
+    `SELECT ${ENTITY_COLUMNS} FROM music_entities WHERE id = ? LIMIT 1`,
+  )
+    .bind(entityId)
+    .first<MusicEntityRow>();
+}
+
+/**
+ * Load a stored album/artist/playlist, fetch its tracks from the resolver
+ * `/entity` endpoint, upsert those tracks into `music_tracks` (so they flow
+ * through the existing playback pipeline) and return the public payload.
+ */
+export async function getMusicEntityDetail(
+  env: Env,
+  entityId: string,
+  page: number,
+  userId?: string,
+): Promise<MusicEntityDetailResult> {
+  const row = await getMusicEntityRow(env, entityId);
+  if (!row) throw entityNotFound();
+  const entityType = normalizeEntityType(row.entity_type);
+  const protocol = normalizeProtocol(row.protocol);
+  if (!entityType || !protocol) throw entityNotFound();
+  const storedMeta = parseStoredMeta(row.meta_json);
+  const musicInfo: Record<string, unknown> = Object.keys(storedMeta).length > 0
+    ? storedMeta
+    : { id: row.platform_id };
+
+  const reply = await postResolver(env, "/entity", {
+    protocol,
+    platform: row.platform,
+    entityType: entityType === "playlist" ? "sheet" : entityType,
+    entityId: row.platform_id,
+    ...(row.script_id ? { scriptId: row.script_id } : {}),
+    page,
+    musicInfo,
+  }, userId);
+  if (!isResolverSuccess(reply) || !reply.body) {
+    throw resolverFailure(reply, "entity");
+  }
+
+  const rowsById = new Map<string, NormalizedTrack>();
+  const rawItems = Array.isArray(reply.body.items) ? reply.body.items as unknown[] : [];
+  for (const raw of rawItems) {
+    const normalized = await normalizeSearchItem(raw, protocol);
+    if (!normalized) continue;
+    // Later duplicate entries update metadata while preserving first position.
+    rowsById.set(normalized.row.id, normalized);
+  }
+  await upsertMusicTracks(env, [...rowsById.values()].map((entry) => entry.row));
+
+  return {
+    entity: entityDtoFromRow(row),
+    tracks: [...rowsById.values()].map((entry) => entry.dto),
+    hasMore: reply.body.hasMore === true,
+  };
 }
 
 async function getMusicTrackRow(env: Env, trackId: string): Promise<MusicTrackRow | null> {

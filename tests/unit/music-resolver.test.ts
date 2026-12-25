@@ -735,6 +735,658 @@ module.exports = {
     expect(response.body.items.map((item: any) => item.platform).sort()).toEqual(["a", "b"]);
     expect(response.body.items.map((item: any) => item.scriptId).sort()).toEqual(["mf-a", "mf-b"]);
   });
+
+  it("searches MusicFree albums/artists/sheets and serves entity details with paging and capabilities", async () => {
+    const secretConfig = "do-not-leak-musicfree-config";
+    const entityPlugin = `
+const axios = require("axios");
+module.exports = {
+  platform: "demo",
+  version: "3.1.0",
+  author: "unit-test",
+  supportedSearchType: ["music", "album", "artist", "sheet"],
+  supportedQualities: ["standard", "high", "super"],
+  defaultSearchType: "music",
+  async search(keyword, page, type) {
+    if (type === "music") {
+      return { isEnd: true, data: [{ id: "m-1", title: keyword, artist: "歌手" }] };
+    }
+    if (type === "album") {
+      return { isEnd: false, data: [{ id: "al-1", title: "专辑一", artist: "歌手", artwork: "https://cdn.example.test/al.jpg", description: "专辑简介", trackCount: 12 }] };
+    }
+    if (type === "artist") {
+      return { isEnd: true, data: [{ id: "ar-1", name: "歌手一", avatar: "https://cdn.example.test/ar.jpg", description: "歌手简介", musicCount: 30 }] };
+    }
+    if (type === "sheet") {
+      return { isEnd: true, data: [{ id: "sh-1", title: "歌单一", artwork: "https://cdn.example.test/sh.jpg", description: "歌单简介", songCount: 8 }] };
+    }
+    return { isEnd: true, data: [] };
+  },
+  async getAlbumInfo(albumItem, page) {
+    if (!albumItem || albumItem.id !== "al-1" || albumItem.fromMeta !== "yes") {
+      return { isEnd: true, musicList: [] };
+    }
+    const response = await axios.get("https://api.example.test/album", { params: { id: albumItem.id, page } });
+    return { isEnd: page >= 2, musicList: response.data.items };
+  },
+  async getArtistWorks(artistItem, page, type) {
+    const response = await axios.get("https://api.example.test/artist", { params: { id: artistItem.id, page, type } });
+    return { isEnd: false, data: response.data.items };
+  },
+  async getMusicSheetInfo(sheetItem, page) {
+    const response = await axios.get("https://api.example.test/sheet", { params: { id: sheetItem.id, page } });
+    return { isEnd: false, musicList: response.data.items };
+  },
+  async getPlaylistInfo() {
+    throw new Error("getPlaylistInfo should not run when getMusicSheetInfo exists");
+  },
+  async getMediaSource() {
+    return { url: "https://cdn.example.test/track.mp3" };
+  }
+};
+`;
+    const playlistPlugin = `
+const axios = require("axios");
+module.exports = {
+  platform: "pl",
+  version: "1.0.0",
+  supportedSearchType: ["music", "sheet"],
+  supportedQualities: "high",
+  async search() { return { isEnd: true, data: [] }; },
+  async getPlaylistInfo(playlistItem, page) {
+    const response = await axios.get("https://api.example.test/playlist", { params: { id: playlistItem.id, page } });
+    return { isEnd: true, list: response.data.items };
+  },
+  async getMediaSource() { return { url: "https://cdn.example.test/track.mp3" }; }
+};
+`;
+    const stateDir = await makeState([
+      {
+        id: "mf-entities",
+        protocol: "musicfree",
+        platform: "demo",
+        name: "合成实体插件",
+        version: "3.1.0",
+        priority: 200,
+        allowHosts: ["api.example.test", "cdn.example.test"],
+        config: { secret: secretConfig },
+        source: entityPlugin,
+      },
+      {
+        id: "mf-playlist",
+        protocol: "musicfree",
+        platform: "pl",
+        version: "1.0.0",
+        priority: 100,
+        allowHosts: ["api.example.test", "cdn.example.test"],
+        config: { token: "playlist-secret" },
+        source: playlistPlugin,
+      },
+    ]);
+    const calls: string[] = [];
+    const fetchImpl = async (url: string) => {
+      calls.push(url);
+      if (url.startsWith("https://api.example.test/album")) {
+        const page = new URL(url).searchParams.get("page");
+        return jsonResponse({
+          items: page === "2"
+            ? [{ id: "al-track-3", title: "曲目三", artist: "歌手", album: "专辑一", duration: 180 }]
+            : [
+              { id: "al-track-1", title: "曲目一", artist: "歌手", album: "专辑一", duration: 201, extra: { codec: "flac" }, rawOnly: "kept" },
+              { id: "al-track-2", title: "曲目二", artist: "歌手", album: "专辑一", interval: "03:20" },
+            ],
+        });
+      }
+      if (url.startsWith("https://api.example.test/artist")) {
+        return jsonResponse({
+          items: Array.from({ length: 55 }, (_, index) => ({
+            id: "ar-track-" + (index + 1),
+            title: "作品 " + (index + 1),
+            artist: "歌手一",
+            duration: 100 + index,
+          })),
+        });
+      }
+      if (url.startsWith("https://api.example.test/sheet")) {
+        return jsonResponse({
+          items: [
+            { id: "sh-track-1", title: "歌单曲目一", artist: "歌手甲", duration: 210, meta: { source: "sheet" } },
+            { id: "sh-track-2", title: "歌单曲目二", artist: "歌手乙", duration: 220 },
+          ],
+        });
+      }
+      if (url.startsWith("https://api.example.test/playlist")) {
+        return jsonResponse({
+          items: [{ id: "pl-track-1", title: "播放列表曲目", artist: "歌手丙", duration: 190 }],
+        });
+      }
+      throw new Error("unexpected fetch: " + url);
+    };
+    const { handler } = await makeService(stateDir, { fetchImpl });
+
+    const scriptsRes = await runRequest(handler, { url: "/scripts", headers: auth() });
+    expect(scriptsRes.status).toBe(200);
+    const entitiesEntry = scriptsRes.body.scripts.find((item: any) => item.id === "mf-entities");
+    expect(entitiesEntry).toMatchObject({
+      id: "mf-entities",
+      name: "合成实体插件",
+      protocol: "musicfree",
+      platform: "demo",
+      version: "3.1.0",
+      enabled: true,
+      priority: 200,
+      allowHosts: ["api.example.test", "cdn.example.test"],
+      supportedSearchType: ["music", "album", "artist", "sheet"],
+      supportedQualities: ["standard", "high", "super"],
+      defaultSearchType: "music",
+      health: { success: 0, failure: 0 },
+    });
+    expect(entitiesEntry.actions).toEqual(expect.arrayContaining([
+      "search",
+      "getMediaSource",
+      "getAlbumInfo",
+      "getArtistWorks",
+      "getMusicSheetInfo",
+      "getPlaylistInfo",
+    ]));
+    expect(entitiesEntry).not.toHaveProperty("config");
+    expect(entitiesEntry.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(scriptsRes.body.scripts)).not.toContain(secretConfig);
+    const playlistEntry = scriptsRes.body.scripts.find((item: any) => item.id === "mf-playlist");
+    expect(playlistEntry.actions).toEqual(expect.arrayContaining(["search", "getPlaylistInfo"]));
+    expect(playlistEntry.actions).not.toContain("getMusicSheetInfo");
+    expect(playlistEntry.supportedSearchType).toEqual(["music", "sheet"]);
+    expect(playlistEntry.supportedQualities).toEqual(["high"]);
+    expect(playlistEntry.defaultSearchType).toBeUndefined();
+    expect(JSON.stringify(scriptsRes.body.scripts)).not.toContain("playlist-secret");
+
+    const albumSearch = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "demo", keyword: "专辑", page: 1, type: "album" },
+    });
+    expect(albumSearch.status).toBe(200);
+    expect(albumSearch.body.ok).toBe(true);
+    expect(albumSearch.body.hasMore).toBe(true);
+    expect(albumSearch.body.items).toHaveLength(1);
+    expect(albumSearch.body.items[0]).toMatchObject({
+      protocol: "musicfree",
+      platform: "demo",
+      entityType: "album",
+      scriptId: "mf-entities",
+      platformId: "al-1",
+      title: "专辑一",
+      artist: "歌手",
+      artwork: "https://cdn.example.test/al.jpg",
+      description: "专辑简介",
+      trackCount: 12,
+    });
+    expect(albumSearch.body.items[0].meta).toMatchObject({ id: "al-1", title: "专辑一", artist: "歌手" });
+    expect(albumSearch.body.items[0].durationMs).toBeUndefined();
+
+    const artistSearch = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "demo", keyword: "歌手", page: 1, type: "artist" },
+    });
+    expect(artistSearch.status).toBe(200);
+    expect(artistSearch.body.items[0]).toMatchObject({
+      entityType: "artist",
+      platformId: "ar-1",
+      title: "歌手一",
+      artwork: "https://cdn.example.test/ar.jpg",
+      description: "歌手简介",
+      trackCount: 30,
+    });
+
+    const sheetSearch = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "demo", keyword: "歌单", page: 1, type: "sheet" },
+    });
+    expect(sheetSearch.status).toBe(200);
+    expect(sheetSearch.body.items[0]).toMatchObject({
+      entityType: "sheet",
+      platformId: "sh-1",
+      title: "歌单一",
+      artwork: "https://cdn.example.test/sh.jpg",
+      description: "歌单简介",
+      trackCount: 8,
+    });
+
+    // playlist 别名归一为 sheet 后透传给插件 search(keyword, page, "sheet")。
+    const playlistAliasSearch = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "demo", keyword: "歌单", page: 1, type: "playlist" },
+    });
+    expect(playlistAliasSearch.status).toBe(200);
+    expect(playlistAliasSearch.body.items[0]).toMatchObject({
+      entityType: "sheet",
+      platformId: "sh-1",
+      title: "歌单一",
+    });
+
+    const musicSearch = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "demo", keyword: "晴天", page: 1, type: "music" },
+    });
+    expect(musicSearch.status).toBe(200);
+    expect(musicSearch.body.items[0]).toMatchObject({
+      protocol: "musicfree",
+      platform: "demo",
+      scriptId: "mf-entities",
+      platformId: "m-1",
+      title: "晴天",
+      artist: "歌手",
+    });
+    expect(musicSearch.body.items[0].entityType).toBeUndefined();
+
+    calls.length = 0;
+    const albumDetail = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: {
+        protocol: "musicfree",
+        platform: "demo",
+        entityType: "album",
+        entityId: "al-1",
+        page: 1,
+        musicInfo: { id: "al-1", title: "专辑一", fromMeta: "yes" },
+      },
+    });
+    expect(albumDetail.status).toBe(200);
+    expect(albumDetail.body).toMatchObject({
+      ok: true,
+      protocol: "musicfree",
+      platform: "demo",
+      entityType: "album",
+      entityId: "al-1",
+      hasMore: true,
+    });
+    expect(albumDetail.body.items).toHaveLength(2);
+    expect(albumDetail.body.items[0]).toMatchObject({
+      protocol: "musicfree",
+      platform: "demo",
+      scriptId: "mf-entities",
+      platformId: "al-track-1",
+      title: "曲目一",
+      artist: "歌手",
+      album: "专辑一",
+      durationMs: 201000,
+    });
+    expect(albumDetail.body.items[0].meta).toMatchObject({
+      id: "al-track-1",
+      title: "曲目一",
+      extra: { codec: "flac" },
+      rawOnly: "kept",
+    });
+    expect(albumDetail.body.items[1].durationMs).toBe(200000);
+    const albumCall = calls.find((url) => url.startsWith("https://api.example.test/album"));
+    expect(albumCall).toBeTruthy();
+    expect(new URL(String(albumCall)).searchParams.get("page")).toBe("1");
+
+    calls.length = 0;
+    const albumPage2 = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: {
+        protocol: "musicfree",
+        platform: "demo",
+        entityType: "album",
+        entityId: "al-1",
+        page: 2,
+        musicInfo: { id: "al-1", title: "专辑一", fromMeta: "yes" },
+      },
+    });
+    expect(albumPage2.status).toBe(200);
+    expect(albumPage2.body.hasMore).toBe(false);
+    expect(albumPage2.body.items).toHaveLength(1);
+    expect(albumPage2.body.items[0]).toMatchObject({ platformId: "al-track-3", title: "曲目三", durationMs: 180000 });
+    const albumCallPage2 = calls.find((url) => url.startsWith("https://api.example.test/album"));
+    expect(new URL(String(albumCallPage2)).searchParams.get("page")).toBe("2");
+
+    calls.length = 0;
+    const artistDetail = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "demo", entityType: "artist", entityId: "ar-1", page: 1 },
+    });
+    expect(artistDetail.status).toBe(200);
+    expect(artistDetail.body.ok).toBe(true);
+    expect(artistDetail.body.items).toHaveLength(50);
+    expect(artistDetail.body.hasMore).toBe(true);
+    expect(artistDetail.body.items[0]).toMatchObject({
+      platformId: "ar-track-1",
+      title: "作品 1",
+      artist: "歌手一",
+      durationMs: 100000,
+    });
+    const artistCall = calls.find((url) => url.startsWith("https://api.example.test/artist"));
+    expect(artistCall).toBeTruthy();
+    const artistUrl = new URL(String(artistCall));
+    expect(artistUrl.searchParams.get("id")).toBe("ar-1");
+    expect(artistUrl.searchParams.get("type")).toBe("music");
+    expect(artistUrl.searchParams.get("page")).toBe("1");
+
+    calls.length = 0;
+    const sheetDetail = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: {
+        protocol: "musicfree",
+        platform: "demo",
+        entityType: "playlist",
+        entityId: "sh-1",
+        page: 1,
+        musicInfo: { id: "sh-1", title: "歌单一" },
+      },
+    });
+    expect(sheetDetail.status).toBe(200);
+    expect(sheetDetail.body).toMatchObject({ ok: true, entityType: "sheet", entityId: "sh-1", hasMore: true });
+    expect(sheetDetail.body.items).toHaveLength(2);
+    expect(sheetDetail.body.items[0]).toMatchObject({
+      platformId: "sh-track-1",
+      title: "歌单曲目一",
+      artist: "歌手甲",
+      durationMs: 210000,
+    });
+    expect(sheetDetail.body.items[0].meta).toMatchObject({ id: "sh-track-1", meta: { source: "sheet" }, source: "sheet" });
+    expect(calls.some((url) => url.startsWith("https://api.example.test/sheet"))).toBe(true);
+
+    calls.length = 0;
+    const playlistFallback = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "pl", entityType: "sheet", entityId: "pl-1", page: 1 },
+    });
+    expect(playlistFallback.status).toBe(200);
+    expect(playlistFallback.body).toMatchObject({
+      ok: true,
+      platform: "pl",
+      entityType: "sheet",
+      entityId: "pl-1",
+      hasMore: false,
+    });
+    expect(playlistFallback.body.items).toHaveLength(1);
+    expect(playlistFallback.body.items[0]).toMatchObject({ platformId: "pl-track-1", title: "播放列表曲目" });
+    expect(calls.some((url) => url.startsWith("https://api.example.test/playlist"))).toBe(true);
+
+    const unsupportedSearch = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "pl", keyword: "x", page: 1, type: "artist" },
+    });
+    expect(unsupportedSearch.status).toBe(404);
+    expect(unsupportedSearch.body).toMatchObject({ ok: false, code: "no_source" });
+  });
+
+  it("returns not_supported or no_source when MusicFree plugins lack entity capability", async () => {
+    const stateDir = await makeState([{
+      id: "mf-no-detail",
+      protocol: "musicfree",
+      platform: "nodetail",
+      allowHosts: ["cdn.example.test"],
+      source: `
+module.exports = {
+  platform: "nodetail",
+  version: "1.0.0",
+  supportedSearchType: ["music", "album"],
+  async search(keyword, page, type) {
+    return { isEnd: true, data: [{ id: "no-1", title: keyword, artist: "歌手" }] };
+  },
+  async getMediaSource() { return { url: "https://cdn.example.test/t.mp3" }; }
+};
+`,
+    }]);
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async () => { throw new Error("unexpected fetch"); },
+    });
+
+    const unauth = await runRequest(handler, { method: "POST", url: "/entity", body: {} });
+    expect(unauth.status).toBe(401);
+    const wrongMethod = await runRequest(handler, { url: "/entity", headers: auth() });
+    expect(wrongMethod.status).toBe(405);
+    const invalid = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "nodetail", entityType: "music", entityId: "x" },
+    });
+    expect(invalid.status).toBe(400);
+    expect(invalid.body).toMatchObject({ ok: false, code: "invalid_request" });
+
+    const detail = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "nodetail", entityType: "album", entityId: "al-1" },
+    });
+    expect(detail.status).toBe(200);
+    expect(detail.body).toEqual({ ok: false, code: "not_supported" });
+
+    const sheet = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "nodetail", entityType: "playlist", entityId: "sh-1" },
+    });
+    expect(sheet.status).toBe(200);
+    expect(sheet.body).toEqual({ ok: false, code: "not_supported" });
+
+    const lxEntity = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", entityType: "album", entityId: "al-1" },
+    });
+    expect(lxEntity.status).toBe(200);
+    expect(lxEntity.body).toEqual({ ok: false, code: "not_supported" });
+
+    const missingScript = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "missing", entityType: "album", entityId: "al-1" },
+    });
+    expect(missingScript.status).toBe(404);
+    expect(missingScript.body).toMatchObject({ ok: false, code: "no_source" });
+
+    const artistSearch = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "nodetail", keyword: "x", page: 1, type: "artist" },
+    });
+    expect(artistSearch.status).toBe(404);
+    expect(artistSearch.body).toMatchObject({ ok: false, code: "no_source" });
+
+    const supportedMusic = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "nodetail", keyword: "x", page: 1, type: "music" },
+    });
+    expect(supportedMusic.status).toBe(200);
+    expect(supportedMusic.body.items[0]).toMatchObject({ platformId: "no-1", title: "x" });
+  });
+
+  it("aggregates MusicFree entity searches without a platform, dedupes and keeps playlist alias", async () => {
+    const albumPlugin = (platform: string, title: string) => `
+module.exports = {
+  platform: ${JSON.stringify(platform)},
+  version: "1.0.0",
+  supportedSearchType: ["music", "album", "sheet"],
+  async search(keyword, page, type) {
+    if (type === "album") {
+      return { isEnd: false, data: [
+        { id: "same-id", title: ${JSON.stringify(title)} },
+        { id: "same-id", title: ${JSON.stringify(title)} },
+        { id: "extra-id", title: ${JSON.stringify(title)} + " 2" }
+      ] };
+    }
+    if (type === "sheet") {
+      return { isEnd: true, data: [{ id: "sheet-1", title: ${JSON.stringify(title)} + " 歌单" }] };
+    }
+    return { isEnd: true, data: [] };
+  },
+  async getMediaSource() { return { url: "https://cdn.example.test/t.mp3" }; }
+};
+`;
+    const stateDir = await makeState([
+      {
+        id: "mf-x",
+        protocol: "musicfree",
+        platform: "x",
+        priority: 200,
+        allowHosts: ["cdn.example.test"],
+        source: albumPlugin("x", "X 专辑"),
+      },
+      {
+        id: "mf-y",
+        protocol: "musicfree",
+        platform: "y",
+        priority: 100,
+        allowHosts: ["cdn.example.test"],
+        source: albumPlugin("y", "Y 专辑"),
+      },
+    ]);
+    const { handler } = await makeService(stateDir);
+
+    const albums = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", keyword: "专辑", page: 1, type: "album" },
+    });
+    expect(albums.status).toBe(200);
+    expect(albums.body.ok).toBe(true);
+    expect(albums.body.hasMore).toBe(true);
+    expect(albums.body.items).toHaveLength(4);
+    expect(albums.body.items.every((item: any) => item.entityType === "album")).toBe(true);
+    const keys = albums.body.items.map((item: any) => `${item.platform}:${item.platformId}`).sort();
+    expect(keys).toEqual(["x:extra-id", "x:same-id", "y:extra-id", "y:same-id"]);
+    expect(albums.body.items.map((item: any) => item.platform).sort()).toEqual(["x", "x", "y", "y"]);
+    expect(albums.body.items.map((item: any) => item.scriptId).sort()).toEqual(["mf-x", "mf-x", "mf-y", "mf-y"]);
+
+    const playlists = await runRequest(handler, {
+      method: "POST",
+      url: "/search",
+      headers: auth(),
+      body: { protocol: "musicfree", keyword: "歌单", page: 1, type: "playlist" },
+    });
+    expect(playlists.status).toBe(200);
+    expect(playlists.body.items).toHaveLength(2);
+    expect(playlists.body.items.every((item: any) => item.entityType === "sheet")).toBe(true);
+    expect(playlists.body.items.map((item: any) => item.title).sort()).toEqual(["X 专辑 歌单", "Y 专辑 歌单"]);
+  });
+
+  it("normalizes common entity detail shapes and maps script failures without leaking secrets", async () => {
+    const shapesPlugin = `
+module.exports = {
+  platform: "shapes",
+  version: "1.0.0",
+  supportedSearchType: ["music", "album"],
+  async getAlbumInfo(albumItem, page) {
+    const items = [{ id: "shape-" + albumItem.shape, title: "形状曲目", artist: "歌手" }];
+    if (albumItem.shape === "array") return items;
+    if (albumItem.shape === "data") return { isEnd: true, data: items };
+    if (albumItem.shape === "data-list") return { isEnd: true, data: { list: items } };
+    if (albumItem.shape === "data-songs") return { isEnd: true, data: { songs: items } };
+    if (albumItem.shape === "data-items") return { isEnd: true, data: { items: items } };
+    if (albumItem.shape === "musicList") return { isEnd: true, musicList: items };
+    if (albumItem.shape === "list") return { isEnd: true, list: items };
+    if (albumItem.shape === "songs") return { isEnd: true, songs: items };
+    if (albumItem.shape === "tracks") return { isEnd: true, tracks: items };
+    return { isEnd: true, musicList: [] };
+  }
+};
+`;
+    const failPlugin = `
+module.exports = {
+  platform: "fail",
+  version: "1.0.0",
+  supportedSearchType: ["music", "album"],
+  async getAlbumInfo() {
+    const error = new Error("upstream https://api.example.test/leak?token=top-secret-token failed");
+    error.code = "upstream_unreachable";
+    throw error;
+  }
+};
+`;
+    const stateDir = await makeState([
+      {
+        id: "mf-shapes",
+        protocol: "musicfree",
+        platform: "shapes",
+        allowHosts: ["cdn.example.test"],
+        source: shapesPlugin,
+      },
+      {
+        id: "mf-fail",
+        protocol: "musicfree",
+        platform: "fail",
+        allowHosts: ["cdn.example.test"],
+        config: { token: "config-secret-value" },
+        source: failPlugin,
+      },
+    ]);
+    const { handler, logs } = await makeService(stateDir, {
+      fetchImpl: async () => { throw new Error("unexpected fetch"); },
+    });
+
+    const shapes = ["array", "data", "data-list", "data-songs", "data-items", "musicList", "list", "songs", "tracks"];
+    for (const shape of shapes) {
+      const response = await runRequest(handler, {
+        method: "POST",
+        url: "/entity",
+        headers: auth(),
+        body: {
+          protocol: "musicfree",
+          platform: "shapes",
+          entityType: "album",
+          entityId: "album-1",
+          page: 1,
+          musicInfo: { id: "album-1", shape },
+        },
+      });
+      expect(response.status).toBe(200);
+      expect(response.body.ok).toBe(true);
+      expect(response.body.hasMore).toBe(false);
+      expect(response.body.items).toHaveLength(1);
+      expect(response.body.items[0]).toMatchObject({
+        platformId: "shape-" + shape,
+        title: "形状曲目",
+        artist: "歌手",
+      });
+    }
+
+    const failed = await runRequest(handler, {
+      method: "POST",
+      url: "/entity",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "fail", entityType: "album", entityId: "al-1", page: 1 },
+    });
+    expect(failed.status).toBe(502);
+    expect(failed.body).toMatchObject({ ok: false, code: "upstream_unreachable" });
+    const failedText = JSON.stringify(failed.body);
+    expect(failedText).not.toContain("top-secret-token");
+    expect(failedText).not.toContain("token=");
+    expect(logs.join("\n")).not.toContain("top-secret-token");
+    expect(logs.join("\n")).not.toContain("config-secret-value");
+  });
 });
 
 describe("MusicFree QuickJS host", () => {
@@ -886,6 +1538,103 @@ module.exports = {
       expect(host.logs.some((entry: any) => String(entry.text).includes("timer-fired"))).toBe(false);
       expect(host.disposed).toBe(true);
       await expect(host.call("getCover", [{}])).rejects.toMatchObject({ code: "disposed" });
+    }
+  });
+
+  it("exposes search/quality capabilities and detail actions in host meta", async () => {
+    const script = `
+module.exports = {
+  platform: "cap",
+  version: "1.2.0",
+  supportedSearchType: ["music", "album", "artist", "sheet"],
+  supportedQualities: ["standard", "high"],
+  defaultSearchType: "album",
+  async search() { return { isEnd: true, data: [] }; },
+  getAlbumInfo() { return { isEnd: true, musicList: [] }; },
+  getArtistWorks() { return { isEnd: true, data: [] }; },
+  getMusicSheetInfo() { return { isEnd: true, musicList: [] }; },
+  getPlaylistInfo() { return { isEnd: true, list: [] }; }
+};
+`;
+    const host = await createMusicFreeHost({
+      script,
+      filename: "cap.js",
+      fetchImpl: async () => jsonResponse({}),
+    });
+    try {
+      expect(host.actions).toEqual([
+        "search",
+        "getAlbumInfo",
+        "getArtistWorks",
+        "getMusicSheetInfo",
+        "getPlaylistInfo",
+      ]);
+      expect(host.supportedSearchType).toEqual(["music", "album", "artist", "sheet"]);
+      expect(host.supportedQualities).toEqual(["standard", "high"]);
+      expect(host.defaultSearchType).toBe("album");
+      expect(host.meta).toMatchObject({
+        platform: "cap",
+        version: "1.2.0",
+        supportedSearchType: ["music", "album", "artist", "sheet"],
+        supportedQualities: ["standard", "high"],
+        defaultSearchType: "album",
+        actions: ["search", "getAlbumInfo", "getArtistWorks", "getMusicSheetInfo", "getPlaylistInfo"],
+      });
+    } finally {
+      host.dispose();
+    }
+
+    const compatScript = `
+module.exports = {
+  platform: "compat",
+  supportedSearchType: "music",
+  supportedQuality: "high",
+  getCover() { return "https://cdn.example.test/c.jpg"; }
+};
+`;
+    const compatHost = await createMusicFreeHost({
+      script: compatScript,
+      filename: "compat.js",
+      fetchImpl: async () => jsonResponse({}),
+    });
+    try {
+      expect(compatHost.actions).toEqual(["getCover"]);
+      expect(compatHost.supportedSearchType).toEqual(["music"]);
+      expect(compatHost.supportedQualities).toEqual(["high"]);
+      expect(compatHost.defaultSearchType).toBe("");
+      expect(compatHost.meta).toMatchObject({ supportedSearchType: ["music"], supportedQualities: ["high"] });
+      expect(compatHost.meta).not.toHaveProperty("defaultSearchType");
+      expect(compatHost.has("getAlbumInfo")).toBe(false);
+      await expect(compatHost.call("getAlbumInfo", [{}])).rejects.toThrow(/Action not supported/);
+    } finally {
+      compatHost.dispose();
+    }
+
+    const aliasScript = `
+module.exports = {
+  platform: "alias",
+  supportedSearchType: ["music", "playlist", 42, "  "],
+  supportedQualities: ["high", "HIGH", ""],
+  defaultSearchType: "playlist",
+  getMusicSheetInfo() { return { isEnd: true, musicList: [] }; }
+};
+`;
+    const aliasHost = await createMusicFreeHost({
+      script: aliasScript,
+      filename: "alias.js",
+      fetchImpl: async () => jsonResponse({}),
+    });
+    try {
+      expect(aliasHost.supportedSearchType).toEqual(["music", "sheet"]);
+      expect(aliasHost.supportedQualities).toEqual(["high"]);
+      expect(aliasHost.defaultSearchType).toBe("sheet");
+      expect(aliasHost.meta).toMatchObject({
+        supportedSearchType: ["music", "sheet"],
+        supportedQualities: ["high"],
+        defaultSearchType: "sheet",
+      });
+    } finally {
+      aliasHost.dispose();
     }
   });
 });

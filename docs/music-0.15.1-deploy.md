@@ -19,14 +19,14 @@
 ### 解析服务接口
 
 - `GET /health`：免鉴权。
-- `GET /scripts`、`POST /resolve`、`POST /search`、`POST /lyric`：必须带 `Authorization: Bearer <LX_TOKEN>`。
+- `GET /scripts`、`POST /resolve`、`POST /search`、`POST /entity`、`POST /lyric`：必须带 `Authorization: Bearer <LX_TOKEN>`。
 - 服务只监听 `127.0.0.1`；默认端口 B `17895`，A 未来独立部署时才用 `17894`，且使用独立账号、目录、状态和 token。
 
 ### Bridge Worker 接口
 
 - Pages B 通过 service binding 调用内部入口 `https://lx-resolver.internal/v1/<op>`，并带 `x-mytv-user`。
-- 只允许五个操作：`/v1/health`、`/v1/scripts`（`GET`），以及 `/v1/resolve`、`/v1/search`、`/v1/lyric`（`POST`）。
-- Bridge 映射到 ECS：`/health`、`/scripts`、`/resolve`、`/search`、`/lyric`；每次调用都注入 Worker Secret `LX_TOKEN`，不把 Pages 侧 Authorization 或 Cookie 透传给 ECS。
+- 只允许六个操作：`/v1/health`、`/v1/scripts`（`GET`），以及 `/v1/resolve`、`/v1/search`、`/v1/entity`、`/v1/lyric`（`POST`）。
+- Bridge 映射到 ECS：`/health`、`/scripts`、`/resolve`、`/search`、`/entity`、`/lyric`；每次调用都注入 Worker Secret `LX_TOKEN`，不把 Pages 侧 Authorization 或 Cookie 透传给 ECS。
 - 校验 `x-mytv-user`（`[A-Za-z0-9._:-]{1,128}`）、JSON 请求体、`Content-Encoding`、查询串与路径白名单；请求体上限 `1 MiB`，上游超时 `20 s`，响应体上限 `4 MiB`；只保留安全 JSON 响应头，不记录直链、查询串、token 或请求正文。
 - 当前 ECS 自身 JSON 请求上限为 `256 KiB`；超过时 ECS 返回 `413`，Bridge 会安全地保留该错误。不要依赖 Bridge 的 1 MiB 上限发送更大的业务请求。
 

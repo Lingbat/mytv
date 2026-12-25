@@ -150,6 +150,76 @@
   color: var(--text, #e8eef6);
 }
 
+.music-page .music-search-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.music-page .music-search-types {
+  display: flex;
+  flex: 1 1 220px;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.music-page .music-search-type {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border, rgba(148, 176, 204, .14));
+  border-radius: 999px;
+  background: rgba(7, 11, 17, .45);
+  color: var(--text-muted, #9eb0c5);
+  font-size: .84rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, color .16s ease;
+}
+
+.music-page .music-search-type:hover {
+  border-color: var(--accent-border, rgba(94, 234, 212, .28));
+  color: var(--text, #e8eef6);
+}
+
+.music-page .music-search-type.is-active,
+.music-page .music-search-type[aria-pressed="true"] {
+  border-color: var(--accent-border, rgba(94, 234, 212, .28));
+  background: var(--accent-soft, rgba(94, 234, 212, .1));
+  color: var(--accent, #5eead4);
+}
+
+.music-page .music-sort-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-muted, #9eb0c5);
+  font-size: .82rem;
+}
+
+.music-page .music-sort-label {
+  white-space: nowrap;
+}
+
+.music-page .music-sort-select {
+  height: 34px;
+  min-width: 0;
+  max-width: 160px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong, rgba(148, 176, 204, .28));
+  border-radius: 10px;
+  background: rgba(7, 11, 17, .78);
+  color: var(--text, #e8eef6);
+}
+
 .music-page .music-button {
   display: inline-flex;
   align-items: center;
@@ -394,6 +464,14 @@
   gap: 6px 14px;
 }
 
+.music-page .music-section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .music-page .music-section-title {
   font-size: 1.05rem;
   line-height: 1.3;
@@ -402,6 +480,17 @@
 .music-page .music-result-summary {
   color: var(--text-faint, #72859b);
   font-size: .82rem;
+}
+
+.music-page .music-search-type-tag {
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border, rgba(94, 234, 212, .28));
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(94, 234, 212, .1));
+  color: var(--accent, #5eead4);
+  font-size: .72rem;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 .music-page .music-state {
@@ -676,6 +765,204 @@
   display: flex;
   justify-content: center;
   padding-top: 2px;
+}
+
+.music-page .music-search-empty .music-button,
+.music-page .music-entity-notice .music-button {
+  justify-self: start;
+  margin-top: 4px;
+}
+
+/* 歌手 / 专辑 / 歌单实体 */
+
+.music-page .music-entity-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.music-page .music-entity-item {
+  min-width: 0;
+}
+
+.music-page .music-entity-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border, rgba(148, 176, 204, .14));
+  border-radius: 16px;
+  background: rgba(21, 34, 51, .5);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, transform .16s ease;
+}
+
+.music-page .music-entity-card:hover {
+  border-color: var(--accent-border, rgba(94, 234, 212, .28));
+  background: rgba(21, 34, 51, .88);
+  transform: translateY(-1px);
+}
+
+.music-page .music-entity-cover {
+  width: 56px;
+  height: 56px;
+  flex: 0 0 56px;
+  border-radius: 13px;
+  object-fit: cover;
+  background: rgba(7, 11, 17, .6);
+}
+
+.music-page .music-entity-copy {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 3px;
+  min-width: 0;
+}
+
+.music-page .music-entity-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.music-page .music-entity-kind {
+  color: var(--accent, #5eead4);
+  font-size: .7rem;
+  font-weight: 800;
+  letter-spacing: .08em;
+}
+
+.music-page .music-entity-title {
+  display: block;
+  overflow: hidden;
+  color: var(--text, #e8eef6);
+  font-size: .96rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.music-page .music-entity-artist {
+  display: block;
+  overflow: hidden;
+  color: var(--text-muted, #9eb0c5);
+  font-size: .82rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.music-page .music-entity-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-muted, #9eb0c5);
+  font-size: .8rem;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.music-page .music-entity-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+  color: var(--text-faint, #72859b);
+  font-size: .76rem;
+}
+
+.music-page .music-entity-enter {
+  color: var(--accent, #5eead4);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.music-page .music-entity-detail {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.music-page .music-entity-detail-head {
+  display: flex;
+  align-items: center;
+}
+
+.music-page .music-entity-banner {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border, rgba(148, 176, 204, .14));
+  border-radius: 16px;
+  background:
+    radial-gradient(220px 120px at 6% 0%, rgba(94, 234, 212, .12), transparent 72%),
+    rgba(21, 34, 51, .55);
+}
+
+.music-page .music-entity-banner-cover {
+  width: 76px;
+  height: 76px;
+  border-radius: 16px;
+  object-fit: cover;
+  background: rgba(7, 11, 17, .6);
+}
+
+.music-page .music-entity-banner-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.music-page .music-entity-type-badge {
+  justify-self: start;
+  padding: 2px 9px;
+  border: 1px solid var(--accent-border, rgba(94, 234, 212, .28));
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(94, 234, 212, .1));
+  color: var(--accent, #5eead4);
+  font-size: .7rem;
+  font-weight: 800;
+  letter-spacing: .08em;
+}
+
+.music-page .music-entity-banner-copy .music-entity-artist {
+  white-space: normal;
+}
+
+.music-page .music-entity-banner-copy .music-entity-desc {
+  color: var(--text-muted, #9eb0c5);
+  font-size: .86rem;
+  line-height: 1.5;
+}
+
+.music-page .music-entity-banner-copy .music-entity-meta {
+  justify-content: flex-start;
+}
+
+.music-page .music-entity-banner-actions {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.music-page .music-entity-play-all {
+  border-color: rgba(45, 212, 191, .45);
+  background: rgba(94, 234, 212, .12);
+  color: var(--accent, #5eead4);
 }
 
 /* 共享歌单 */
@@ -1385,6 +1672,28 @@
     width: 100%;
   }
 
+  .music-page .music-search-options {
+    justify-content: flex-start;
+  }
+
+  .music-page .music-search-types {
+    flex: 1 1 100%;
+  }
+
+  .music-page .music-search-type {
+    flex: 1 1 calc(50% - 6px);
+  }
+
+  .music-page .music-sort-field {
+    flex: 1 1 100%;
+  }
+
+  .music-page .music-sort-select {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: none;
+  }
+
   .music-page .music-search-submit {
     grid-column: 1 / -1;
     width: 100%;
@@ -1441,6 +1750,21 @@
     grid-template-columns: 1fr;
   }
 
+  .music-page .music-entity-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .music-page .music-entity-banner {
+    grid-template-columns: 64px minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .music-page .music-entity-banner-cover {
+    width: 64px;
+    height: 64px;
+    border-radius: 14px;
+  }
+
   .music-page .music-home-welcome {
     grid-template-columns: auto minmax(0, 1fr);
   }
@@ -1476,6 +1800,8 @@
   .music-page .music-track,
   .music-page .music-fav,
   .music-page .music-playlist-card,
+  .music-page .music-search-type,
+  .music-page .music-entity-card,
   .music-page .music-collection-card,
   .music-page .music-collection-add,
   .music-page .music-collection-remove,

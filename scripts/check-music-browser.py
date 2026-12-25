@@ -52,6 +52,45 @@ TRACKS = [
     },
 ]
 
+ENTITIES = [
+    {
+        "id": "me_artist_1",
+        "entityType": "artist",
+        "protocol": "lx",
+        "platform": "tx",
+        "trackId": "artist-1",
+        "title": "周杰伦",
+        "artist": "周杰伦",
+        "artwork": "/icons/icon-192.png",
+        "description": "华语流行歌手",
+        "trackCount": 30,
+    },
+    {
+        "id": "me_album_1",
+        "entityType": "album",
+        "protocol": "lx",
+        "platform": "tx",
+        "trackId": "album-1",
+        "title": "十一月的萧邦",
+        "artist": "周杰伦",
+        "artwork": "",
+        "description": "第六张录音室专辑",
+        "trackCount": 2,
+    },
+    {
+        "id": "me_playlist_1",
+        "entityType": "playlist",
+        "protocol": "lx",
+        "platform": "wy",
+        "trackId": "playlist-1",
+        "title": "周杰伦精选",
+        "artist": "编辑",
+        "artwork": "",
+        "description": "精选作品合集",
+        "trackCount": 12,
+    },
+]
+
 fixtures = {
     "/api/me": {"user": {"id": "local", "username": "local"}, "csrfToken": "fixture"},
     "/api/privacy": {"pinSet": True, "unlocked": False},
@@ -83,10 +122,13 @@ def current_music_lease():
     return None
 
 
-def search_response(page_number):
-    if page_number <= 1:
-        return {"items": TRACKS[:2], "hasMore": True, "total": len(TRACKS)}
-    return {"items": TRACKS[2:], "hasMore": False, "total": len(TRACKS)}
+def search_response(entity_type, page_number):
+    if entity_type == "music":
+        if page_number <= 1:
+            return {"items": TRACKS[:2], "hasMore": True, "total": len(TRACKS)}
+        return {"items": TRACKS[2:], "hasMore": False, "total": len(TRACKS)}
+    items = [entity for entity in ENTITIES if entity["entityType"] == entity_type]
+    return {"items": items, "hasMore": False, "total": len(items)}
 
 
 def intercept(route):
@@ -98,15 +140,28 @@ def intercept(route):
     if path == "/api/music/search":
         query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
         page_number = int(query.get("page", "1") or "1")
+        entity_type = query.get("type", "music") or "music"
         record = {
             "type": "search",
             "q": query.get("q", ""),
+            "searchType": entity_type,
             "page": page_number,
             "limit": query.get("limit", ""),
             "platform": query.get("platform", ""),
         }
         events.append(record)
-        return route.fulfill(json=search_response(page_number))
+        return route.fulfill(json=search_response(entity_type, page_number))
+    if path.startswith("/api/music/entity/"):
+        entity_id = path.rsplit("/", 1)[-1]
+        query = parse_qs(url.query)
+        page_number = int((query.get("page") or ["1"])[0] or "1")
+        events.append({"type": "entity-detail", "id": entity_id, "page": page_number})
+        entity = next((item for item in ENTITIES if item["id"] == entity_id), None)
+        if entity is None:
+            return route.fulfill(status=404, json={
+                "error": {"code": "music_entity_not_found", "message": "音乐实体不存在"},
+            })
+        return route.fulfill(json={"entity": entity, "tracks": TRACKS[:2], "hasMore": False})
     if path == "/api/music/tracks":
         query = parse_qs(url.query)
         ids = [part for part in (query.get("ids") or [""])[0].split(",") if part]
@@ -263,6 +318,7 @@ def check_browser(engine):
     page.locator(".music-track").first.wait_for()
     search_event = [e for e in events if e["type"] == "search"][-1]
     assert search_event["q"] == "周杰伦", search_event
+    assert search_event["searchType"] == "music", search_event
     assert search_event["page"] == 1 and search_event["limit"] == "20", search_event
     assert search_event["platform"] == "", search_event
     assert page.locator(".music-track").count() == 2
@@ -281,6 +337,7 @@ def check_browser(engine):
     page.wait_for_function("document.querySelectorAll('.music-track').length === 2")
     platform_search = [e for e in events if e["type"] == "search"][-1]
     assert platform_search["platform"] == "tx" and platform_search["page"] == 1, platform_search
+    assert platform_search["searchType"] == "music", platform_search
     page.locator(".music-platform-select").select_option("")
     page.wait_for_function("document.querySelectorAll('.music-track').length === 2")
     print("PASS music search, platform filter and pagination")
@@ -358,6 +415,115 @@ def check_browser(engine):
     assert "夜曲" in page.locator(".music-track").first.inner_text()
     no_sensitive_storage(page)
     print("PASS music favorites and recent listening via AudioLibrary")
+
+    page.locator('[data-music-tab="search"]').click()
+    page.locator(".music-track").first.wait_for()
+    assert page.locator(".music-track").count() == 2
+    type_buttons = page.locator("[data-music-search-type]")
+    assert type_buttons.count() == 4
+    assert [type_buttons.nth(index).inner_text() for index in range(4)] == ["歌曲", "歌手", "专辑", "歌单"]
+    assert page.locator('[data-music-search-type="music"]').get_attribute("aria-pressed") == "true"
+    sort = page.locator("[data-music-sort]")
+    assert sort.input_value() == "relevance"
+
+    sort.select_option("duration_asc")
+    page.wait_for_function("document.querySelector('.music-track')?.getAttribute('data-music-id') === 'mu_22222222222222222222222222222222'")
+    sort.select_option("quality_desc")
+    page.wait_for_function("document.querySelector('.music-track')?.getAttribute('data-music-id') === 'mu_11111111111111111111111111111111'")
+    sort.select_option("relevance")
+    page.wait_for_function("document.querySelector('.music-track')?.getAttribute('data-music-id') === 'mu_11111111111111111111111111111111'")
+    print("PASS music result sorting by duration and quality")
+
+    page.locator('[data-music-search-type="artist"]').click()
+    artist_card = page.locator('[data-music-entity="me_artist_1"]')
+    artist_card.wait_for(state="visible")
+    artist_search = [e for e in events if e["type"] == "search"][-1]
+    assert artist_search["searchType"] == "artist" and artist_search["q"] == "周杰伦", artist_search
+    assert page.locator('[data-music-search-type="artist"]').get_attribute("aria-pressed") == "true"
+    assert "周杰伦" in artist_card.inner_text()
+    assert "华语流行歌手" in artist_card.inner_text()
+    assert "30 首" in artist_card.inner_text()
+    assert "QQ 音乐" in artist_card.inner_text()
+    assert sort.input_value() == "name"
+
+    page.locator('[data-music-search-type="album"]').click()
+    album_card = page.locator('[data-music-entity="me_album_1"]')
+    album_card.wait_for(state="visible")
+    album_search = [e for e in events if e["type"] == "search"][-1]
+    assert album_search["searchType"] == "album" and album_search["q"] == "周杰伦", album_search
+    page.locator(".music-platform-select").select_option("tx")
+    page.wait_for_function("!document.querySelector('.music-loading') && document.querySelector('[data-music-entity=\"me_album_1\"]')")
+    album_platform = [e for e in events if e["type"] == "search"][-1]
+    assert album_platform["searchType"] == "album" and album_platform["platform"] == "tx", album_platform
+    page.locator(".music-platform-select").select_option("")
+    page.wait_for_function("!document.querySelector('.music-loading') && document.querySelector('[data-music-entity=\"me_album_1\"]')")
+
+    page.locator('[data-music-search-type="playlist"]').click()
+    playlist_entity_card = page.locator('[data-music-entity="me_playlist_1"]')
+    playlist_entity_card.wait_for(state="visible")
+    playlist_search = [e for e in events if e["type"] == "search"][-1]
+    assert playlist_search["searchType"] == "playlist" and playlist_search["q"] == "周杰伦", playlist_search
+    assert "周杰伦精选" in playlist_entity_card.inner_text()
+    assert "编辑" in playlist_entity_card.inner_text()
+    assert "12 首" in playlist_entity_card.inner_text()
+    sort.select_option("track_count_desc")
+    assert sort.input_value() == "track_count_desc"
+    print("PASS music artist/album/playlist search cards, type switch and platform filter")
+
+    page.locator('[data-music-search-type="album"]').click()
+    album_card = page.locator('[data-music-entity="me_album_1"]')
+    album_card.wait_for(state="visible")
+    album_card.click()
+    entity_detail = page.locator('[data-music-entity-detail="me_album_1"]')
+    entity_detail.wait_for(state="visible")
+    page.wait_for_function("document.querySelectorAll('.music-track').length === 2")
+    entity_event = [e for e in events if e["type"] == "entity-detail"][-1]
+    assert entity_event["id"] == "me_album_1" and entity_event["page"] == 1, entity_event
+    assert "十一月的萧邦" in entity_detail.inner_text()
+    assert "第六张录音室专辑" in entity_detail.inner_text()
+    assert "2 首" in entity_detail.inner_text()
+    assert "QQ 音乐" in entity_detail.inner_text()
+    assert page.locator('[data-music-action="play-entity-all"]').is_visible()
+    assert page.locator('[data-music-favorite="mu_11111111111111111111111111111111"]').is_visible()
+    assert page.locator('[data-music-collection-add="mu_11111111111111111111111111111111"]').is_visible()
+
+    plays_before = sum(1 for e in events if e["type"] == "play" and e.get("audioType") == "music")
+    page.locator('[data-music-action="play-entity-all"]').click()
+    page.wait_for_function("document.querySelector('[data-music-entity-detail] [data-music-id=\"mu_11111111111111111111111111111111\"]')?.getAttribute('aria-current') === 'true'")
+    for _ in range(30):
+        plays = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"]
+        if len(plays) > plays_before and plays[-1].get("itemId") == "mu_11111111111111111111111111111111":
+            break
+        page.wait_for_timeout(100)
+    entity_play = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
+    assert entity_play["itemId"] == "mu_11111111111111111111111111111111", entity_play
+    page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 0.25 && !document.querySelector('audio[data-mytv-audio]').paused")
+    plays_before = sum(1 for e in events if e["type"] == "play" and e.get("audioType") == "music")
+    page.locator('[data-music-track="mu_22222222222222222222222222222222"]').click()
+    page.wait_for_function("document.querySelector('[data-music-entity-detail] [data-music-id=\"mu_22222222222222222222222222222222\"]')?.getAttribute('aria-current') === 'true'")
+    for _ in range(30):
+        plays = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"]
+        if len(plays) > plays_before and plays[-1].get("itemId") == "mu_22222222222222222222222222222222":
+            break
+        page.wait_for_timeout(100)
+    entity_single = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
+    assert entity_single["itemId"] == "mu_22222222222222222222222222222222", entity_single
+
+    search_count_before_back = sum(1 for e in events if e["type"] == "search")
+    page.locator('[data-music-action="entity-back"]').click()
+    page.locator('[data-music-entity="me_album_1"]').wait_for(state="visible")
+    assert sum(1 for e in events if e["type"] == "search") == search_count_before_back
+    assert page.locator(".music-search-input").input_value() == "周杰伦"
+    assert page.locator('[data-music-search-type="album"]').get_attribute("aria-pressed") == "true"
+    assert sort.input_value() == "track_count_desc"
+    no_sensitive_storage(page)
+    print("PASS entity detail, play all, single track playback and return to search state")
+
+    page.locator('[data-music-search-type="music"]').click()
+    page.wait_for_function("!document.querySelector('.music-loading') && document.querySelectorAll('.music-track').length === 2")
+    assert page.locator('[data-music-search-type="music"]').get_attribute("aria-pressed") == "true"
+    assert sort.input_value() == "relevance"
+    assert page.locator(".music-platform-select").input_value() == ""
 
     page.locator('[data-music-tab="search"]').click()
     page.locator(".music-track").first.wait_for()
@@ -450,6 +616,21 @@ def check_browser(engine):
     page.locator(".music-search-submit").click()
     page.locator(".music-track").first.wait_for()
     assert page.locator(".music-track").count() == 2
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert page.locator("[data-music-search-type]").count() == 4
+    assert page.locator("[data-music-sort]").is_visible()
+    page.locator('[data-music-search-type="artist"]').click()
+    mobile_entity_card = page.locator('[data-music-entity="me_artist_1"]')
+    mobile_entity_card.wait_for(state="visible")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert mobile_entity_card.bounding_box()["width"] <= 390
+    mobile_entity_card.click()
+    page.locator('[data-music-entity-detail="me_artist_1"]').wait_for(state="visible")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert page.locator('[data-music-action="play-entity-all"]').is_visible()
+    page.locator('[data-music-action="entity-back"]').click()
+    page.locator('[data-music-search-type="music"]').click()
+    page.wait_for_function("!document.querySelector('.music-loading') && document.querySelectorAll('.music-track').length === 2")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     page.locator('[data-music-collection-add="mu_11111111111111111111111111111111"]').click()
     mobile_picker = page.locator('[data-music-collection-dialog] [role="dialog"]')

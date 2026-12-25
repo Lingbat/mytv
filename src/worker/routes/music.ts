@@ -2,9 +2,11 @@ import type { Env } from "../env";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import {
   createMusicPlaylist,
+  getMusicEntityDetail,
   getMusicPlaylist,
   getMusicTrack,
   getMusicTracksByIds,
+  isMusicEntityId,
   isMusicTrackId,
   listMusicPlaylists,
   MUSIC_LYRIC_CACHE_TTL_MS,
@@ -12,7 +14,10 @@ import {
   parseMusicPlaylistInput,
   resolveMusicLyric,
   searchMusicCatalog,
+  searchMusicEntities,
   updateMusicPlaylist,
+  type MusicEntitySearchResult,
+  type MusicEntityType,
   type MusicLyricResult,
   type MusicProtocol,
   type MusicSearchResult,
@@ -21,7 +26,8 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
 
 /**
  * Authenticated music library endpoints.
- *   GET  /api/music/search
+ *   GET  /api/music/search?type=music|album|artist|playlist
+ *   GET  /api/music/entity/:id?page=1
  *   GET  /api/music/track/:id
  *   GET  /api/music/tracks?ids=...
  *   GET  /api/music/lyric/:trackId
@@ -36,6 +42,7 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
  */
 
 const SEARCH_PATH = "/api/music/search";
+const ENTITY_PREFIX = "/api/music/entity/";
 const TRACK_PREFIX = "/api/music/track/";
 const TRACKS_PATH = "/api/music/tracks";
 const LYRIC_PATH = "/api/music/lyric";
@@ -47,21 +54,27 @@ const LYRIC_CACHE_PATH_PREFIX = "/__mytv_internal/music/lyric/";
 const MAX_SEARCH_QUERY_LENGTH = 200;
 const MAX_PLATFORM_LENGTH = 64;
 const SEARCH_PAGE_MAX = 1000;
+const ENTITY_PAGE_MAX = 10000;
 const SEARCH_LIMIT_MAX = 50;
 const PLAYLIST_BODY_LIMIT = 128 * 1024;
 const MAX_BATCH_TRACK_IDS = 100;
+
+type MusicSearchType = "music" | MusicEntityType;
+
+type MusicSearchPayload = MusicSearchResult | MusicEntitySearchResult;
 
 interface SearchQuery {
   keyword: string;
   page: number;
   limit: number;
+  type: MusicSearchType;
   platform?: string;
   protocol?: MusicProtocol;
 }
 
 interface CachedSearchPayload {
   expiresAt: number;
-  payload: MusicSearchResult;
+  payload: MusicSearchPayload;
 }
 
 interface CachedLyricPayload {
@@ -135,10 +148,20 @@ function parseSearchQuery(params: URLSearchParams): SearchQuery {
     explicitProtocol = rawProtocol;
   }
 
+  let type: MusicSearchType = "music";
+  if (params.has("type")) {
+    const rawType = (params.get("type") || "").trim().toLowerCase();
+    if (rawType !== "music" && rawType !== "album" && rawType !== "artist" && rawType !== "playlist") {
+      throw new HttpError(400, "invalid_music_search", "音乐搜索类型参数无效");
+    }
+    type = rawType;
+  }
+
   return {
     keyword,
     page,
     limit,
+    type,
     ...(platform ? { platform } : {}),
     ...(explicitProtocol ? { protocol: explicitProtocol } : {}),
   };
@@ -150,6 +173,7 @@ function searchCacheKey(request: Request, query: SearchQuery): Request {
   url.searchParams.set("q", query.keyword);
   url.searchParams.set("page", String(query.page));
   url.searchParams.set("limit", String(query.limit));
+  url.searchParams.set("type", query.type);
   url.searchParams.set("protocol", query.protocol ?? "auto");
   if (query.platform) url.searchParams.set("platform", query.platform);
   return new Request(url.toString(), { method: "GET" });
@@ -158,7 +182,7 @@ function searchCacheKey(request: Request, query: SearchQuery): Request {
 async function readCachedSearch(
   cache: Cache | undefined,
   key: Request,
-): Promise<MusicSearchResult | null> {
+): Promise<MusicSearchPayload | null> {
   if (!cache) return null;
   try {
     const hit = await cache.match(key);
@@ -183,7 +207,7 @@ async function readCachedSearch(
 async function writeCachedSearch(
   cache: Cache | undefined,
   key: Request,
-  payload: MusicSearchResult,
+  payload: MusicSearchPayload,
 ): Promise<void> {
   if (!cache) return;
   try {
@@ -296,16 +320,37 @@ async function handleSearch(request: Request, env: Env): Promise<Response> {
   const key = searchCacheKey(request, query);
   const cached = await readCachedSearch(cache, key);
   if (cached) return json(cached);
-  const result = await searchMusicCatalog(env, {
+  const common = {
     keyword: query.keyword,
     page: query.page,
     limit: query.limit,
     ...(query.platform ? { platform: query.platform } : {}),
     ...(query.protocol ? { protocol: query.protocol } : {}),
     userId: auth.user.id,
-  });
+  };
+  const result: MusicSearchPayload = query.type === "music"
+    ? await searchMusicCatalog(env, common)
+    : await searchMusicEntities(env, { ...common, entityType: query.type });
   await writeCachedSearch(cache, key, result);
   return json(result);
+}
+
+async function handleEntityDetail(request: Request, env: Env, path: string): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  const entityId = decodePathId(
+    path.slice(ENTITY_PREFIX.length),
+    () => new HttpError(404, "music_entity_not_found", "音乐实体不存在"),
+  );
+  if (!isMusicEntityId(entityId)) {
+    throw new HttpError(404, "music_entity_not_found", "音乐实体不存在");
+  }
+  const params = new URL(request.url).searchParams;
+  const page = boundedInt(params.get("page"), 1, 1, ENTITY_PAGE_MAX);
+  if (page === null) {
+    throw new HttpError(400, "invalid_music_entity_page", "音乐实体分页参数无效");
+  }
+  const detail = await getMusicEntityDetail(env, entityId, page, auth.user.id);
+  return json(detail);
 }
 
 function decodePathId(raw: string, notFound: () => HttpError): string {
@@ -329,16 +374,26 @@ export async function musicRoutes(
 ): Promise<Response | null> {
   const path = normalizedPath(pathname);
   const isSearch = path === SEARCH_PATH;
+  const isEntity = path.startsWith(ENTITY_PREFIX);
   const isTracks = path === TRACKS_PATH;
   const isLyric = path === LYRIC_PATH || path.startsWith(LYRIC_PREFIX);
   const isTrack = path.startsWith(TRACK_PREFIX);
   const isPlaylists = path === PLAYLISTS_PATH;
   const isPlaylist = path.startsWith(PLAYLIST_PREFIX);
-  if (!isSearch && !isTracks && !isLyric && !isTrack && !isPlaylists && !isPlaylist) return null;
+  if (
+    !isSearch && !isEntity && !isTracks && !isLyric && !isTrack && !isPlaylists && !isPlaylist
+  ) {
+    return null;
+  }
 
   if (isSearch) {
     requireMethod(request, ["GET"]);
     return handleSearch(request, env);
+  }
+
+  if (isEntity) {
+    requireMethod(request, ["GET"]);
+    return handleEntityDetail(request, env, path);
   }
 
   if (isTracks) {

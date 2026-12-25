@@ -157,6 +157,60 @@ async function insertTrack(input: {
   return id;
 }
 
+
+async function expectedEntityId(
+  entityType: "album" | "artist" | "playlist",
+  protocol: "lx" | "musicfree",
+  platform: string,
+  platformId: string,
+): Promise<string> {
+  const digest = await sha256Hex(
+    JSON.stringify([entityType, protocol, platform, platformId]),
+  );
+  return `me_${digest.slice(0, 32)}`;
+}
+
+async function insertEntity(input: {
+  entityType?: "album" | "artist" | "playlist";
+  protocol?: "lx" | "musicfree";
+  platform: string;
+  platformId: string;
+  title: string;
+  artist?: string;
+  artwork?: string;
+  description?: string;
+  trackCount?: number;
+  scriptId?: string;
+  meta?: Record<string, unknown>;
+}): Promise<string> {
+  const entityType = input.entityType ?? "album";
+  const protocol = input.protocol ?? "musicfree";
+  const id = await expectedEntityId(entityType, protocol, input.platform, input.platformId);
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO music_entities
+       (id, entity_type, protocol, platform, platform_id, script_id, title, artist,
+        artwork, description, track_count, meta_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    entityType,
+    protocol,
+    input.platform,
+    input.platformId,
+    input.scriptId ?? "entity-script",
+    input.title,
+    input.artist ?? "周杰伦",
+    input.artwork ?? "https://img.example/entity.jpg",
+    input.description ?? "实体简介",
+    input.trackCount ?? 10,
+    JSON.stringify(input.meta ?? { id: input.platformId }),
+    now,
+    now,
+  );
+  return id;
+}
+
 async function seedSession(userId: string, token: string, csrf: string): Promise<void> {
   db.prepare(
     `INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at)
@@ -212,7 +266,11 @@ async function api(
 beforeEach(async () => {
   db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
-  for (const file of ["migrations/0001_init.sql", "migrations/0015_music.sql"]) {
+  for (const file of [
+    "migrations/0001_init.sql",
+    "migrations/0015_music.sql",
+    "migrations/0016_music_entities.sql",
+  ]) {
     db.exec(readFileSync(file, "utf8"));
   }
   db.prepare(
@@ -230,6 +288,8 @@ beforeEach(async () => {
   resolverFetch = vi.fn();
   env = {
     DB: d1 as unknown as D1Database,
+    SIGNING_SECRET: "music-routes-signing-secret",
+    ENCRYPTION_SECRET: "music-routes-encryption-secret",
     LX_RESOLVER: { fetch: resolverFetch } as unknown as NonNullable<Env["LX_RESOLVER"]>,
     LX_RESOLVER_TOKEN: "resolver-token",
   } as Env;
@@ -1015,5 +1075,1040 @@ describe("music tracks and playlists", () => {
     const unknown = await api(`/api/music/playlists/${await expectedTrackId("lx", "kw", "nope")}`);
     expect(unknown.status).toBe(404);
     expect((await unknown.json() as any).error.code).toBe("music_playlist_not_found");
+  });
+});
+
+describe("music entity search", () => {
+  it("requires auth and validates the search type", async () => {
+    const unauthorized = await api("/api/music/search?q=x&type=album", { token: null });
+    expect(unauthorized.status).toBe(401);
+    expect((await unauthorized.json() as any).error.code).toBe("unauthorized");
+
+    for (const type of ["album", "artist", "playlist"]) {
+      const missing = await api(`/api/music/search?type=${type}`);
+      expect(missing.status).toBe(400);
+      expect((await missing.json() as any).error.code).toBe("invalid_music_search");
+    }
+
+    for (const type of ["video", "sheet", "playlists", "ALBUM%20x", ""]) {
+      const invalid = await api(`/api/music/search?q=x&type=${type}`);
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as any).error.code).toBe("invalid_music_search");
+    }
+
+    const wrongMethod = await api("/api/music/search?q=x&type=album", {
+      method: "POST",
+      body: {},
+    });
+    expect(wrongMethod.status).toBe(405);
+    expect(resolverFetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps track DTOs for music and returns entity DTOs for album, artist and playlist", async () => {
+    const bodies: Array<Record<string, any>> = [];
+    mockResolver((url, init) => {
+      expect(url.pathname).toBe("/v1/search");
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      bodies.push(body);
+      if (body.type === "music") {
+        return resolverJson({
+          ok: true,
+          items: [{
+            protocol: "musicfree",
+            platform: "qishui",
+            scriptId: "song-script",
+            platformId: "song-1",
+            title: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            artwork: "https://img.example/song.jpg",
+            durationMs: 269000,
+            qualities: ["320k"],
+            meta: { songId: "song-1", internalToken: "song-secret" },
+          }],
+          hasMore: false,
+        });
+      }
+      if (body.type === "album") {
+        return resolverJson({
+          ok: true,
+          items: [{
+            protocol: "musicfree",
+            platform: "qishui",
+            entityType: "album",
+            scriptId: "album-script",
+            platformId: "album-1",
+            title: "叶惠美",
+            artist: "周杰伦",
+            artwork: "https://img.example/album.jpg",
+            description: "专辑简介",
+            trackCount: 11,
+            meta: { albumId: "album-1", secret: "album-meta-secret" },
+          }],
+          hasMore: false,
+        });
+      }
+      if (body.type === "artist") {
+        return resolverJson({
+          ok: true,
+          items: [{
+            protocol: "musicfree",
+            platform: "qishui",
+            entityType: "artist",
+            scriptId: "artist-script",
+            platformId: "artist-1",
+            title: "周杰伦",
+            artist: "周杰伦",
+            artwork: "https://img.example/artist.jpg",
+            description: "歌手简介",
+            trackCount: 42,
+            meta: { artistId: "artist-1", upstream: "https://upstream.example/secret-artist" },
+          }],
+          hasMore: false,
+        });
+      }
+      expect(body.type).toBe("sheet");
+      return resolverJson({
+        ok: true,
+        items: [{
+          protocol: "musicfree",
+          platform: "qishui",
+          entityType: "sheet",
+          scriptId: "sheet-script",
+          platformId: "sheet-1",
+          title: "华语经典",
+          artist: "",
+          artwork: "https://img.example/sheet.jpg",
+          description: "歌单简介",
+          songCount: 30,
+          meta: { sheetId: "sheet-1", secret: "sheet-meta-secret" },
+        }],
+        hasMore: false,
+      });
+    });
+
+    const music = await api("/api/music/search?q=%E6%99%B4%E5%A4%A9&type=music&platform=qishui");
+    expect(music.status).toBe(200);
+    const musicPayload = await music.json() as any;
+    expect(musicPayload.items).toEqual([{
+      id: await expectedTrackId("musicfree", "qishui", "song-1"),
+      protocol: "musicfree",
+      platform: "qishui",
+      trackId: "song-1",
+      title: "晴天",
+      artist: "周杰伦",
+      album: "叶惠美",
+      artwork: "https://img.example/song.jpg",
+      durationMs: 269000,
+      qualities: ["320k"],
+    }]);
+    expect(musicPayload.items[0]).not.toHaveProperty("entityType");
+    expect(musicPayload).not.toHaveProperty("total");
+
+    const album = await api("/api/music/search?q=%E5%8F%B6%E6%83%A0%E7%BE%8E&type=album&platform=qishui");
+    expect(album.status).toBe(200);
+    const albumPayload = await album.json() as any;
+    const albumEntityId = await expectedEntityId("album", "musicfree", "qishui", "album-1");
+    expect(albumPayload).toEqual({
+      items: [{
+        id: albumEntityId,
+        entityType: "album",
+        protocol: "musicfree",
+        platform: "qishui",
+        trackId: "album-1",
+        title: "叶惠美",
+        artist: "周杰伦",
+        artwork: "https://img.example/album.jpg",
+        description: "专辑简介",
+        trackCount: 11,
+      }],
+      hasMore: false,
+    });
+    expect(JSON.stringify(albumPayload)).not.toContain("album-meta-secret");
+    expect(JSON.stringify(albumPayload)).not.toContain("album-script");
+
+    const albumRow = db.prepare(
+      `SELECT entity_type, protocol, platform, platform_id, script_id, title, artist,
+              artwork, description, track_count, meta_json
+       FROM music_entities WHERE id = ?`,
+    ).get(albumEntityId) as Record<string, any>;
+    expect(albumRow).toMatchObject({
+      entity_type: "album",
+      protocol: "musicfree",
+      platform: "qishui",
+      platform_id: "album-1",
+      script_id: "album-script",
+      title: "叶惠美",
+      artist: "周杰伦",
+      artwork: "https://img.example/album.jpg",
+      description: "专辑简介",
+      track_count: 11,
+    });
+    expect(albumRow.meta_json).toBe(JSON.stringify({
+      albumId: "album-1",
+      secret: "album-meta-secret",
+    }));
+
+    const artist = await api("/api/music/search?q=%E5%91%A8%E6%9D%B0%E4%BC%A6&type=artist&platform=qishui");
+    expect(artist.status).toBe(200);
+    const artistPayload = await artist.json() as any;
+    expect(artistPayload.items[0]).toEqual({
+      id: await expectedEntityId("artist", "musicfree", "qishui", "artist-1"),
+      entityType: "artist",
+      protocol: "musicfree",
+      platform: "qishui",
+      trackId: "artist-1",
+      title: "周杰伦",
+      artist: "周杰伦",
+      artwork: "https://img.example/artist.jpg",
+      description: "歌手简介",
+      trackCount: 42,
+    });
+    expect(JSON.stringify(artistPayload)).not.toContain("scriptId");
+    expect(JSON.stringify(artistPayload)).not.toContain("upstream.example");
+
+    const playlist = await api("/api/music/search?q=%E5%8D%8E%E8%AF%AD&type=playlist&platform=qishui");
+    expect(playlist.status).toBe(200);
+    const playlistPayload = await playlist.json() as any;
+    expect(playlistPayload.items[0]).toEqual({
+      id: await expectedEntityId("playlist", "musicfree", "qishui", "sheet-1"),
+      entityType: "playlist",
+      protocol: "musicfree",
+      platform: "qishui",
+      trackId: "sheet-1",
+      title: "华语经典",
+      artist: "",
+      artwork: "https://img.example/sheet.jpg",
+      description: "歌单简介",
+      trackCount: 30,
+    });
+    expect(JSON.stringify(playlistPayload)).not.toContain("sheet-meta-secret");
+    expect(bodies.map((body) => body.type)).toEqual(["music", "album", "artist", "sheet"]);
+    expect(bodies[1]).toMatchObject({
+      protocol: "musicfree",
+      platform: "qishui",
+      keyword: "叶惠美",
+      page: 1,
+      type: "album",
+    });
+
+    const playlistRow = db.prepare(
+      "SELECT entity_type, platform_id, script_id FROM music_entities WHERE platform_id = 'sheet-1'",
+    ).get() as Record<string, any>;
+    expect(playlistRow).toEqual({
+      entity_type: "playlist",
+      platform_id: "sheet-1",
+      script_id: "sheet-script",
+    });
+  });
+
+  it("normalizes alternate entity fields, skips invalid entries and dedupes upserts", async () => {
+    mockResolver((_url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      expect(body).toMatchObject({
+        protocol: "musicfree",
+        platform: "qishui",
+        keyword: "norm",
+        page: 1,
+        type: "album",
+      });
+      return resolverJson({
+        ok: true,
+        hasMore: true,
+        total: 9,
+        items: [
+          {
+            protocol: "musicfree",
+            platform: "qishui",
+            platformId: "norm-1",
+            title: "范特西",
+            singer: "周杰伦",
+            cover: "https://img.example/fantasy.jpg",
+            desc: "第二张专辑",
+            songCount: "10",
+            scriptId: "norm-script",
+            meta: { albumId: "norm-1", internalToken: "norm-secret-1" },
+          },
+          {
+            protocol: "musicfree",
+            platform: "qishui",
+            platformId: "norm-1",
+            title: "范特西（重制）",
+            author: "周杰伦",
+            pic: "https://img.example/fantasy-remaster.jpg",
+            intro: "重制版",
+            count: 12,
+            scriptId: "norm-script",
+            meta: { albumId: "norm-1", internalToken: "norm-secret-2" },
+          },
+          {
+            protocol: "musicfree",
+            platform: "qishui",
+            id: "norm-2",
+            name: "八度空间",
+            creator: "周杰伦",
+            picture: "https://img.example/octave.jpg",
+            introduction: "第三张专辑",
+            trackCount: 10,
+            meta: { albumId: "norm-2" },
+          },
+          { protocol: "musicfree", platform: "qishui", title: "缺少平台标识" },
+          { protocol: "musicfree", platform: "qishui", platformId: "norm-3" },
+          "junk",
+        ],
+      });
+    });
+
+    const response = await api("/api/music/search?q=norm&type=album&platform=qishui");
+    expect(response.status).toBe(200);
+    const payload = await response.json() as any;
+    expect(payload.total).toBe(9);
+    expect(payload.hasMore).toBe(true);
+    expect(payload.items).toHaveLength(2);
+    expect(payload.items[0]).toEqual({
+      id: await expectedEntityId("album", "musicfree", "qishui", "norm-1"),
+      entityType: "album",
+      protocol: "musicfree",
+      platform: "qishui",
+      trackId: "norm-1",
+      title: "范特西（重制）",
+      artist: "周杰伦",
+      artwork: "https://img.example/fantasy-remaster.jpg",
+      description: "重制版",
+      trackCount: 12,
+    });
+    expect(payload.items[1]).toEqual({
+      id: await expectedEntityId("album", "musicfree", "qishui", "norm-2"),
+      entityType: "album",
+      protocol: "musicfree",
+      platform: "qishui",
+      trackId: "norm-2",
+      title: "八度空间",
+      artist: "周杰伦",
+      artwork: "https://img.example/octave.jpg",
+      description: "第三张专辑",
+      trackCount: 10,
+    });
+    expect(JSON.stringify(payload)).not.toContain("norm-secret");
+    expect(JSON.stringify(payload)).not.toContain("norm-script");
+
+    const rows = db.prepare(
+      `SELECT id, entity_type, platform_id, script_id, title, artist, artwork, description,
+              track_count, meta_json
+       FROM music_entities ORDER BY platform_id`,
+    ).all() as Array<Record<string, any>>;
+    expect(rows).toHaveLength(2);
+    const first = rows.find((row) => row.platform_id === "norm-1")!;
+    expect(first).toMatchObject({
+      entity_type: "album",
+      script_id: "norm-script",
+      title: "范特西（重制）",
+      artist: "周杰伦",
+      artwork: "https://img.example/fantasy-remaster.jpg",
+      description: "重制版",
+      track_count: 12,
+    });
+    expect(first.meta_json).toContain("norm-secret-2");
+    expect(first.meta_json).not.toContain("norm-secret-1");
+    const second = rows.find((row) => row.platform_id === "norm-2")!;
+    expect(second).toMatchObject({
+      script_id: "",
+      title: "八度空间",
+      track_count: 10,
+    });
+  });
+
+  it("caches entity searches for 10 minutes with the type in the cache key", async () => {
+    mockResolver((_url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      if (body.type === "music") {
+        return resolverJson({
+          ok: true,
+          hasMore: false,
+          items: [{
+            protocol: body.protocol,
+            platform: body.platform,
+            scriptId: "music-script",
+            platformId: "music-1",
+            title: "歌曲",
+            meta: { id: "music-1" },
+          }],
+        });
+      }
+      return resolverJson({
+        ok: true,
+        hasMore: false,
+        items: [{
+          protocol: "musicfree",
+          platform: "qishui",
+          entityType: body.type,
+          scriptId: `${body.type}-script`,
+          platformId: `${body.type}-1`,
+          title: `${body.type} 标题`,
+          meta: { id: `${body.type}-1` },
+        }],
+      });
+    });
+
+    const albumPath = "/api/music/search?q=cache&type=album&platform=qishui";
+    const first = await api(albumPath);
+    expect(first.status).toBe(200);
+    const albumPayload = await first.json() as any;
+    const second = await api(albumPath);
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual(albumPayload);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    const artistPath = "/api/music/search?q=cache&type=artist&platform=qishui";
+    expect((await api(artistPath)).status).toBe(200);
+    expect(resolverFetch).toHaveBeenCalledTimes(2);
+
+    const musicPath = "/api/music/search?q=cache&platform=qishui";
+    expect((await api(musicPath)).status).toBe(200);
+    expect(resolverFetch).toHaveBeenCalledTimes(3);
+
+    expect(cache.puts).toHaveLength(3);
+    expect(cache.puts[0]).toContain("type=album");
+    expect(cache.puts[1]).toContain("type=artist");
+    expect(cache.puts[2]).toContain("type=music");
+    expect(cache.puts[0]).not.toBe(cache.puts[1]);
+
+    const cached = cache.entries.get(cache.puts[0])!;
+    expect(cached.headers.get("cache-control")).toBe("public, max-age=600");
+    const envelope = await cached.clone().json() as { expiresAt: number; payload: any };
+    expect(envelope.expiresAt).toBeGreaterThan(Date.now() + 590_000);
+    expect(envelope.expiresAt).toBeLessThanOrEqual(Date.now() + 600_000);
+    expect(envelope.payload.items[0]).toMatchObject({
+      entityType: "album",
+      trackId: "album-1",
+      title: "album 标题",
+    });
+  });
+
+  it("maps entity search resolver failures", async () => {
+    const path = "/api/music/search?q=err&type=album&platform=qishui&protocol=musicfree";
+    const cases: Array<{ reply: Response; status: number; code: string }> = [
+      {
+        reply: resolverJson({ ok: false, code: "resolver_unavailable" }, 503),
+        status: 503,
+        code: "music_resolver_unavailable",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "timeout" }, 504),
+        status: 504,
+        code: "music_resolver_timeout",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "not_supported" }),
+        status: 404,
+        code: "music_entity_not_supported",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "no_source", message: "没有可用脚本" }, 404),
+        status: 404,
+        code: "music_entity_not_supported",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "upstream_error", message: "boom" }, 500),
+        status: 502,
+        code: "music_search_failed",
+      },
+    ];
+    for (const entry of cases) {
+      resolverFetch.mockReset();
+      mockResolver(() => entry.reply.clone());
+      const response = await api(path);
+      expect(response.status).toBe(entry.status);
+      expect((await response.json() as any).error.code).toBe(entry.code);
+      expect(resolverFetch).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe("music entity detail", () => {
+  it("returns entity detail, upserts playable tracks and forwards pagination", async () => {
+    const entityCalls: Array<Record<string, any>> = [];
+    const resolveCalls: Array<Record<string, any>> = [];
+    mockResolver((url, init) => {
+      const headers = init.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer resolver-token");
+      expect(headers["x-mytv-user"]).toBe("member");
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      if (url.pathname === "/v1/search") {
+        return resolverJson({
+          ok: true,
+          hasMore: false,
+          items: [{
+            protocol: "musicfree",
+            platform: "qishui",
+            entityType: "album",
+            scriptId: "album-script",
+            platformId: "album-1",
+            title: "叶惠美",
+            artist: "周杰伦",
+            artwork: "https://img.example/yehuimei.jpg",
+            description: "专辑简介",
+            trackCount: 11,
+            meta: {
+              albumId: "album-1",
+              name: "叶惠美",
+              singer: "周杰伦",
+              internalToken: "entity-meta-secret",
+            },
+          }],
+        });
+      }
+      if (url.pathname === "/v1/entity") {
+        entityCalls.push(body);
+        if (body.page === 3 || body.page === 10000) {
+          return resolverJson({
+            ok: true,
+            protocol: "musicfree",
+            platform: "qishui",
+            entityType: "album",
+            entityId: "album-1",
+            items: [],
+            hasMore: false,
+          });
+        }
+        return resolverJson({
+          ok: true,
+          protocol: "musicfree",
+          platform: "qishui",
+          entityType: "album",
+          entityId: "album-1",
+          hasMore: true,
+          items: [
+            {
+              protocol: "musicfree",
+              platform: "qishui",
+              scriptId: "album-script",
+              platformId: "track-1",
+              title: "以父之名",
+              artist: "周杰伦",
+              album: "叶惠美",
+              artwork: "https://img.example/t1.jpg",
+              durationMs: 342000,
+              qualities: ["320k", "128k"],
+              meta: {
+                songId: "track-1",
+                streamUrl: "https://upstream.example/secret-1.mp3",
+                internalToken: "track-meta-secret",
+              },
+            },
+            {
+              protocol: "musicfree",
+              platform: "qishui",
+              scriptId: "album-script",
+              platformId: "track-2",
+              title: "晴天",
+              artist: "周杰伦",
+              album: "叶惠美",
+              artwork: "https://img.example/t2.jpg",
+              durationMs: 269000,
+              qualities: ["320k"],
+              meta: { songId: "track-2", internalToken: "track-meta-secret-2" },
+            },
+            { protocol: "musicfree", platform: "qishui", title: "无 id 曲目" },
+            {
+              protocol: "musicfree",
+              platform: "qishui",
+              scriptId: "album-script",
+              platformId: "track-2",
+              title: "晴天",
+              artist: "周杰伦",
+              album: "叶惠美",
+              artwork: "https://img.example/t2.jpg",
+              durationMs: 269000,
+              qualities: ["320k"],
+              meta: { songId: "track-2", internalToken: "track-meta-secret-2" },
+            },
+          ],
+        });
+      }
+      if (url.pathname === "/v1/resolve") {
+        resolveCalls.push(body);
+        return resolverJson({
+          ok: true,
+          protocol: "musicfree",
+          platform: "qishui",
+          scriptId: "album-script",
+          quality: "320k",
+          url: "https://cdn.example.test/audio/yifuzhiming.mp3",
+          kind: "progressive",
+          headers: { "user-agent": "MusicAgent/1.0" },
+        });
+      }
+      throw new Error(`unexpected resolver path ${url.pathname}`);
+    });
+
+    const search = await api(
+      "/api/music/search?q=%E5%8F%B6%E6%83%A0%E7%BE%8E&type=album&platform=qishui",
+    );
+    expect(search.status).toBe(200);
+    const entityId = (await search.json() as any).items[0].id as string;
+    expect(entityId).toBe(await expectedEntityId("album", "musicfree", "qishui", "album-1"));
+
+    const detail = await api(`/api/music/entity/${entityId}?page=2`);
+    expect(detail.status).toBe(200);
+    const payload = await detail.json() as any;
+    expect(entityCalls).toEqual([{
+      protocol: "musicfree",
+      platform: "qishui",
+      entityType: "album",
+      entityId: "album-1",
+      scriptId: "album-script",
+      page: 2,
+      musicInfo: {
+        albumId: "album-1",
+        name: "叶惠美",
+        singer: "周杰伦",
+        internalToken: "entity-meta-secret",
+      },
+    }]);
+    expect(payload).toEqual({
+      entity: {
+        id: entityId,
+        entityType: "album",
+        protocol: "musicfree",
+        platform: "qishui",
+        trackId: "album-1",
+        title: "叶惠美",
+        artist: "周杰伦",
+        artwork: "https://img.example/yehuimei.jpg",
+        description: "专辑简介",
+        trackCount: 11,
+      },
+      tracks: [
+        {
+          id: await expectedTrackId("musicfree", "qishui", "track-1"),
+          protocol: "musicfree",
+          platform: "qishui",
+          trackId: "track-1",
+          title: "以父之名",
+          artist: "周杰伦",
+          album: "叶惠美",
+          artwork: "https://img.example/t1.jpg",
+          durationMs: 342000,
+          qualities: ["320k", "128k"],
+        },
+        {
+          id: await expectedTrackId("musicfree", "qishui", "track-2"),
+          protocol: "musicfree",
+          platform: "qishui",
+          trackId: "track-2",
+          title: "晴天",
+          artist: "周杰伦",
+          album: "叶惠美",
+          artwork: "https://img.example/t2.jpg",
+          durationMs: 269000,
+          qualities: ["320k"],
+        },
+      ],
+      hasMore: true,
+    });
+    const serialized = JSON.stringify(payload);
+    for (const secret of [
+      "entity-meta-secret",
+      "track-meta-secret",
+      "album-script",
+      "scriptId",
+      "upstream.example",
+      "streamUrl",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(serialized).not.toContain('"meta"');
+
+    // Detail tracks are persisted server-side and can be fetched + played.
+    const trackId = payload.tracks[0].id as string;
+    const stored = db.prepare(
+      `SELECT script_id, title, artist, album, artwork, duration_ms, qualities_json, meta_json
+       FROM music_tracks WHERE id = ?`,
+    ).get(trackId) as Record<string, any>;
+    expect(stored).toMatchObject({
+      script_id: "album-script",
+      title: "以父之名",
+      artist: "周杰伦",
+      album: "叶惠美",
+      artwork: "https://img.example/t1.jpg",
+      duration_ms: 342000,
+      qualities_json: '["320k","128k"]',
+    });
+    expect(stored.meta_json).toContain("track-meta-secret");
+    expect(stored.meta_json).toContain("upstream.example");
+
+    const track = await api(`/api/music/track/${trackId}`);
+    expect(track.status).toBe(200);
+    expect((await track.json() as any).track).toEqual(payload.tracks[0]);
+
+    const play = await api("/api/play", {
+      body: { audioType: "music", itemId: trackId, streamId: "auto" },
+    });
+    expect(play.status).toBe(200);
+    const issued = await play.json() as any;
+    expect(issued).toMatchObject({
+      streamId: "320k",
+      lineCount: 1,
+      kind: "progressive",
+      url: expect.stringMatching(/^\/p\//),
+    });
+    expect(resolveCalls).toHaveLength(1);
+    expect(resolveCalls[0]).toMatchObject({
+      protocol: "musicfree",
+      platform: "qishui",
+      scriptId: "album-script",
+      musicInfo: expect.objectContaining({
+        songId: "track-1",
+        internalToken: "track-meta-secret",
+      }),
+    });
+    expect(JSON.stringify(issued)).not.toContain("cdn.example.test");
+    expect(JSON.stringify(issued)).not.toContain("track-meta-secret");
+
+    // Pagination is forwarded to the resolver and bounded to 1..10000.
+    const pageThree = await api(`/api/music/entity/${entityId}?page=3`);
+    expect(pageThree.status).toBe(200);
+    expect(await pageThree.json()).toEqual({
+      entity: payload.entity,
+      tracks: [],
+      hasMore: false,
+    });
+    expect(entityCalls[1].page).toBe(3);
+
+    for (const badPage of ["0", "10001", "-1", "abc", "1.5"]) {
+      const bad = await api(`/api/music/entity/${entityId}?page=${badPage}`);
+      expect(bad.status).toBe(400);
+      expect((await bad.json() as any).error.code).toBe("invalid_music_entity_page");
+    }
+    expect(entityCalls).toHaveLength(2);
+
+    const maxPage = await api(`/api/music/entity/${entityId}?page=10000`);
+    expect(maxPage.status).toBe(200);
+    expect(entityCalls[2].page).toBe(10000);
+  });
+
+  it("maps playlist detail to sheet and omits empty scriptId", async () => {
+    const playlistId = await insertEntity({
+      entityType: "playlist",
+      platform: "qishui",
+      platformId: "sheet-1",
+      title: "华语经典",
+      artist: "",
+      description: "歌单简介",
+      trackCount: 30,
+      scriptId: "sheet-script",
+      meta: { sheetId: "sheet-1", source: "qishui" },
+    });
+    const artistId = await insertEntity({
+      entityType: "artist",
+      platform: "qishui",
+      platformId: "artist-1",
+      title: "周杰伦",
+      scriptId: "",
+      meta: { artistId: "artist-1" },
+    });
+
+    const calls: Array<Record<string, any>> = [];
+    mockResolver((url, init) => {
+      expect(url.pathname).toBe("/v1/entity");
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      calls.push(body);
+      if (body.entityId === "sheet-1") {
+        return resolverJson({
+          ok: true,
+          protocol: "musicfree",
+          platform: "qishui",
+          entityType: "sheet",
+          entityId: "sheet-1",
+          hasMore: false,
+          items: [{
+            protocol: "musicfree",
+            platform: "qishui",
+            scriptId: "sheet-script",
+            platformId: "sheet-track-1",
+            title: "吻别",
+            artist: "张学友",
+            album: "吻别",
+            artwork: "https://img.example/wenbie.jpg",
+            durationMs: 275000,
+            qualities: ["320k"],
+            meta: { songId: "sheet-track-1" },
+          }],
+        });
+      }
+      return resolverJson({
+        ok: true,
+        protocol: "musicfree",
+        platform: "qishui",
+        entityType: "artist",
+        entityId: "artist-1",
+        items: [],
+        hasMore: false,
+      });
+    });
+
+    const playlist = await api(`/api/music/entity/${playlistId}`);
+    expect(playlist.status).toBe(200);
+    expect(calls[0]).toEqual({
+      protocol: "musicfree",
+      platform: "qishui",
+      entityType: "sheet",
+      entityId: "sheet-1",
+      scriptId: "sheet-script",
+      page: 1,
+      musicInfo: { sheetId: "sheet-1", source: "qishui" },
+    });
+    const playlistPayload = await playlist.json() as any;
+    expect(playlistPayload.entity).toMatchObject({
+      id: playlistId,
+      entityType: "playlist",
+      trackId: "sheet-1",
+      trackCount: 30,
+    });
+    expect(playlistPayload.tracks).toHaveLength(1);
+    expect(playlistPayload.tracks[0]).toMatchObject({
+      trackId: "sheet-track-1",
+      title: "吻别",
+      artist: "张学友",
+    });
+    expect(playlistPayload.hasMore).toBe(false);
+
+    const artist = await api(`/api/music/entity/${artistId}?page=1`);
+    expect(artist.status).toBe(200);
+    expect(calls[1]).toEqual({
+      protocol: "musicfree",
+      platform: "qishui",
+      entityType: "artist",
+      entityId: "artist-1",
+      page: 1,
+      musicInfo: { artistId: "artist-1" },
+    });
+    expect(calls[1]).not.toHaveProperty("scriptId");
+  });
+
+  it("upserts existing entities in place across searches", async () => {
+    let version = 0;
+    mockResolver(() => {
+      version += 1;
+      return resolverJson({
+        ok: true,
+        hasMore: false,
+        items: [{
+          protocol: "musicfree",
+          platform: "qishui",
+          entityType: "album",
+          scriptId: version === 1 ? "old-script" : "new-script",
+          platformId: "upsert-1",
+          title: version === 1 ? "旧标题" : "新标题",
+          artist: version === 1 ? "旧歌手" : "新歌手",
+          artwork: version === 1 ? "" : "https://img.example/new.jpg",
+          description: version === 1 ? "旧简介" : "新简介",
+          trackCount: version === 1 ? 5 : 8,
+          meta: version === 1
+            ? { albumId: "upsert-1", token: "old-meta" }
+            : { albumId: "upsert-1", token: "new-meta" },
+        }],
+      });
+    });
+
+    const first = await api("/api/music/search?q=upsert&type=album&platform=qishui&limit=20");
+    expect(first.status).toBe(200);
+    const firstPayload = await first.json() as any;
+    const id = firstPayload.items[0].id as string;
+    expect(id).toBe(await expectedEntityId("album", "musicfree", "qishui", "upsert-1"));
+
+    const second = await api("/api/music/search?q=upsert&type=album&platform=qishui&limit=5");
+    expect(second.status).toBe(200);
+    const secondPayload = await second.json() as any;
+    expect(secondPayload.items[0]).toMatchObject({
+      id,
+      title: "新标题",
+      artist: "新歌手",
+      artwork: "https://img.example/new.jpg",
+      description: "新简介",
+      trackCount: 8,
+    });
+
+    const rows = db.prepare(
+      "SELECT id, script_id, title, artist, track_count, meta_json FROM music_entities",
+    ).all() as Array<Record<string, any>>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id,
+      script_id: "new-script",
+      title: "新标题",
+      artist: "新歌手",
+      track_count: 8,
+    });
+    expect(rows[0].meta_json).toContain("new-meta");
+    expect(rows[0].meta_json).not.toContain("old-meta");
+  });
+
+  it("falls back to LX_RESOLVER_URL for /entity without a service binding", async () => {
+    const entityId = await insertEntity({
+      entityType: "album",
+      platform: "kw",
+      platformId: "url-album",
+      title: "URL 专辑",
+      meta: { albumId: "url-album" },
+    });
+    const globalFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("https://resolver.example/api/entity");
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer url-token");
+      const body = JSON.parse(String(init?.body)) as Record<string, any>;
+      expect(body).toMatchObject({
+        protocol: "musicfree",
+        platform: "kw",
+        entityType: "album",
+        entityId: "url-album",
+        page: 1,
+      });
+      return resolverJson({ ok: true, items: [], hasMore: false });
+    });
+    vi.stubGlobal("fetch", globalFetch);
+    delete env.LX_RESOLVER;
+    env.LX_RESOLVER_URL = "https://resolver.example/api/";
+    env.LX_RESOLVER_TOKEN = "url-token";
+
+    const response = await api(`/api/music/entity/${entityId}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      entity: {
+        id: entityId,
+        entityType: "album",
+        protocol: "musicfree",
+        platform: "kw",
+        trackId: "url-album",
+        title: "URL 专辑",
+        artist: "周杰伦",
+        artwork: "https://img.example/entity.jpg",
+        description: "实体简介",
+        trackCount: 10,
+      },
+      tracks: [],
+      hasMore: false,
+    });
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("validates ids and maps missing, unsupported and resolver errors", async () => {
+    const entityId = await insertEntity({
+      entityType: "album",
+      platform: "qishui",
+      platformId: "album-err",
+      title: "错误专辑",
+      meta: { albumId: "album-err" },
+    });
+
+    const unauthorized = await api(`/api/music/entity/${entityId}`, { token: null });
+    expect(unauthorized.status).toBe(401);
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    const invalidIds = [
+      "not-an-id",
+      "me_not_a_valid_id",
+      `mu_${"0".repeat(32)}`,
+      `me_${"A".repeat(32)}`,
+      `me_${"0".repeat(31)}`,
+    ];
+    for (const invalidId of invalidIds) {
+      const response = await api(`/api/music/entity/${invalidId}`);
+      expect(response.status).toBe(404);
+      expect((await response.json() as any).error.code).toBe("music_entity_not_found");
+    }
+
+    const missingId = `me_${"0".repeat(32)}`;
+    const missing = await api(`/api/music/entity/${missingId}`);
+    expect(missing.status).toBe(404);
+    expect((await missing.json() as any).error.code).toBe("music_entity_not_found");
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    const wrongMethod = await api(`/api/music/entity/${entityId}`, {
+      method: "POST",
+      body: {},
+    });
+    expect(wrongMethod.status).toBe(405);
+
+    const cases: Array<{ reply: Response; status: number; code: string }> = [
+      {
+        reply: resolverJson({ ok: false, code: "not_supported" }),
+        status: 404,
+        code: "music_entity_not_supported",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "no_source", message: "没有可用脚本" }, 404),
+        status: 404,
+        code: "music_entity_not_found",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "resolver_unavailable", message: "繁忙" }, 503),
+        status: 503,
+        code: "music_resolver_unavailable",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "timeout", message: "超时" }, 504),
+        status: 504,
+        code: "music_resolver_timeout",
+      },
+      {
+        reply: new Response("gateway timeout", { status: 504 }),
+        status: 504,
+        code: "music_resolver_timeout",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "upstream_error", message: "爆炸" }, 502),
+        status: 502,
+        code: "music_entity_failed",
+      },
+      {
+        reply: resolverJson({ ok: false, code: "internal_error", message: "未知" }, 500),
+        status: 502,
+        code: "music_entity_failed",
+      },
+    ];
+    for (const entry of cases) {
+      resolverFetch.mockReset();
+      mockResolver(() => entry.reply.clone());
+      const response = await api(`/api/music/entity/${entityId}`);
+      expect(response.status).toBe(entry.status);
+      expect((await response.json() as any).error.code).toBe(entry.code);
+      expect(resolverFetch).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe("migrations/0016_music_entities.sql", () => {
+  it("is idempotent and enforces entity constraints", () => {
+    expect(() => db.exec(readFileSync("migrations/0016_music_entities.sql", "utf8")))
+      .not.toThrow();
+
+    const now = Date.now();
+    const insert = db.prepare(
+      `INSERT INTO music_entities
+         (id, entity_type, protocol, platform, platform_id, title, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insert.run(`me_${"a".repeat(32)}`, "album", "musicfree", "qishui", "dup-1", "专辑", now, now);
+    expect(() => insert.run(
+      `me_${"b".repeat(32)}`, "album", "musicfree", "qishui", "dup-1", "重复唯一键", now, now,
+    )).toThrow();
+    expect(() => insert.run(
+      `me_${"c".repeat(32)}`, "track", "musicfree", "qishui", "bad-type", "非法类型", now, now,
+    )).toThrow();
+    expect(() => insert.run(
+      `me_${"d".repeat(32)}`, "album", "musicfree", "qishui", "empty-title", "", now, now,
+    )).toThrow();
+    expect(() => insert.run(
+      `me_${"e".repeat(32)}`, "album", "unknown", "qishui", "bad-protocol", "非法协议", now, now,
+    )).toThrow();
+
+    const indexes = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'music_entities'",
+    ).all() as Array<{ name: string }>;
+    const names = indexes.map((row) => row.name);
+    expect(names).toContain("idx_music_entities_type_updated");
+    expect(names).toContain("idx_music_entities_platform");
+    expect(names).toContain("idx_music_entities_updated");
   });
 });
