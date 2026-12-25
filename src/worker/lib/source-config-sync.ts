@@ -86,6 +86,7 @@ export interface SourceConfigPreviewExisting {
   versionSha256: string;
   enabled: boolean;
   priority: number;
+  builtin: boolean;
 }
 
 export interface SourceConfigPreviewItem {
@@ -176,11 +177,13 @@ interface ExistingSourceInternal {
   versionSha256: string;
   enabled: boolean;
   priority: number;
+  builtin: boolean;
 }
 
 interface ExistingLiveRow {
   id: string;
   name: string;
+  input_kind: string;
   enabled: number;
   priority: number;
   version_id: string;
@@ -190,6 +193,7 @@ interface ExistingLiveRow {
 interface ExistingRadioRow {
   id: string;
   name: string;
+  input_kind: string;
   enabled: number;
   priority: number;
   version_id: string;
@@ -726,11 +730,14 @@ async function exportRadioItems(env: Env): Promise<SourceConfigItem[]> {
 }
 
 /** Build the portable, cross-environment export package. */
-export async function exportSourceConfig(env: Env): Promise<SourceConfigPackage> {
+export async function exportSourceConfig(
+  env: Env,
+  type?: SourceConfigType,
+): Promise<SourceConfigPackage> {
   try {
     const [liveItems, radioItems] = await Promise.all([
-      exportLiveItems(env),
-      exportRadioItems(env),
+      type === "radio" ? Promise.resolve([]) : exportLiveItems(env),
+      type === "live" ? Promise.resolve([]) : exportRadioItems(env),
     ]);
     return {
       format: SOURCE_CONFIG_FORMAT,
@@ -746,14 +753,14 @@ export async function exportSourceConfig(env: Env): Promise<SourceConfigPackage>
 async function loadActiveExistingSources(env: Env): Promise<ExistingSourceInternal[]> {
   const [liveResult, radioResult] = await Promise.all([
     env.DB.prepare(
-      `SELECT s.id, s.name, s.enabled, s.priority,
+      `SELECT s.id, s.name, s.input_kind, s.enabled, s.priority,
               v.id AS version_id, v.sha256 AS version_sha256
        FROM sources s
        JOIN source_versions v ON v.id = s.active_version_id AND v.source_id = s.id
        WHERE s.type = 'live'`,
     ).all<ExistingLiveRow>(),
     env.DB.prepare(
-      `SELECT s.id, s.name, s.enabled, s.priority,
+      `SELECT s.id, s.name, s.input_kind, s.enabled, s.priority,
               v.id AS version_id, v.sha256 AS version_sha256
        FROM radio_sources s
        JOIN radio_versions v ON v.id = s.active_version_id AND v.source_id = s.id`,
@@ -768,6 +775,8 @@ async function loadActiveExistingSources(env: Env): Promise<ExistingSourceIntern
       versionSha256: String(row.version_sha256).toLowerCase(),
       enabled: Number(row.enabled) === 1,
       priority: Number(row.priority) || 0,
+      builtin:
+        row.input_kind === "builtin" || row.id === "src_default" || row.id.startsWith("builtin:"),
     })),
     ...(radioResult.results ?? []).map((row) => ({
       id: row.id,
@@ -777,6 +786,7 @@ async function loadActiveExistingSources(env: Env): Promise<ExistingSourceIntern
       versionSha256: String(row.version_sha256).toLowerCase(),
       enabled: Number(row.enabled) === 1,
       priority: Number(row.priority) || 0,
+      builtin: row.input_kind === "builtin" || row.id.startsWith("builtin:"),
     })),
   ];
 }
@@ -788,6 +798,7 @@ function existingPreview(existing: ExistingSourceInternal): SourceConfigPreviewE
     versionSha256: existing.versionSha256,
     enabled: existing.enabled,
     priority: existing.priority,
+    builtin: existing.builtin,
   };
 }
 
@@ -843,6 +854,9 @@ async function buildPreviewPlan(
     } else if (differentType.length > 0) {
       action = "conflict";
       reason = "existing_type_mismatch";
+    } else if (sameType.some((source) => source.builtin)) {
+      action = "conflict";
+      reason = "existing_builtin_source";
     } else if (sameType.length > 1) {
       action = "conflict";
       reason = "existing_name_ambiguous";

@@ -113,6 +113,13 @@ function walk(root: FakeElement, visit: (node: FakeElement) => void) {
   }
 }
 
+function textOf(node: FakeElement): string {
+  if (node.children.length) {
+    return node.children.map(child => child instanceof FakeElement ? textOf(child) : String(child)).join("");
+  }
+  return node.textContent;
+}
+
 function find(root: FakeElement, predicate: (node: FakeElement) => boolean): FakeElement | null {
   const matches: FakeElement[] = [];
   walk(root, node => {
@@ -229,6 +236,72 @@ describe("A/B source config sync package", () => {
       expect(texts.join(" ")).not.toContain("secret.example");
     } finally {
       cleanup();
+    }
+  });
+
+  it("mounts a radio-only sync scope, rejects mixed packages, and uses the radio export filter", async () => {
+    const requests: Array<{ path: string; options: any }> = [];
+    const previewResponse = {
+      summary: { create: 1, update: 0, unchanged: 0, conflict: 0 },
+      items: [{ action: "create", type: "radio", name: "电台配置源", format: "m3u", stationCount: 2, streamCount: 3 }],
+    };
+    const apiRequest = vi.fn(async (path: string, options: any) => {
+      requests.push({ path, options });
+      if (path.includes("/export")) {
+        return {
+          format: "mytv-source-config",
+          version: 1,
+          exportedAt: "2026-12-25T00:00:00.000Z",
+          items: [{ type: "radio", name: "电台配置源" }],
+        };
+      }
+      if (path.endsWith("/preview")) return previewResponse;
+      return { summary: { create: 0, update: 0, unchanged: 0, conflict: 0 }, items: [] };
+    });
+    const root = new FakeElement("section");
+    let anchor: any = null;
+    vi.stubGlobal("document", {
+      createElement: () => {
+        anchor = { href: "", download: "", rel: "", click() {}, remove() {} };
+        return anchor;
+      },
+      body: { append() {} },
+    });
+    vi.stubGlobal("URL", {
+      createObjectURL: () => "blob:radio-config",
+      revokeObjectURL: () => {},
+    });
+    const cleanup = mountSourceConfigSync(root, { h, apiRequest, scope: "radio" });
+    try {
+      const card = find(root, node => node.dataset.sourceSyncScope === "radio")!;
+      expect(card).toBeTruthy();
+      expect(textOf(find(card, node => node.id === "source-config-sync-title")!))
+        .toBe("电台 A/B 配置同步");
+
+      const text = find(root, node => node.id === "source-config-sync-text")!;
+      text.value = JSON.stringify(pack);
+      await find(root, node => node.dataset.sourceSyncAction === "preview")!.click();
+      await flush();
+      expect(apiRequest).not.toHaveBeenCalled();
+      expect(find(root, node => (node.getAttribute("class") || "").includes("source-sync-feedback"))!.textContent)
+        .toContain("仅支持电台");
+
+      const radioItem = { ...pack.items[0], type: "radio", name: "电台配置源" };
+      text.value = JSON.stringify({ ...pack, items: [radioItem] });
+      await find(root, node => node.dataset.sourceSyncAction === "preview")!.click();
+      await flush();
+      expect(apiRequest).toHaveBeenCalledWith("/api/admin/source-config/preview", {
+        method: "POST",
+        body: { package: { ...pack, items: [radioItem] } },
+      });
+
+      await find(root, node => node.dataset.sourceSyncAction === "export")!.click();
+      await flush();
+      expect(requests.some(item => item.path === "/api/admin/source-config/export?type=radio")).toBe(true);
+      expect(anchor.download).toContain("mytv-radio-config-");
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
     }
   });
 

@@ -940,6 +940,9 @@ export async function saveRadioSourceContentVersion(
 ): Promise<RadioAdminSourceDTO> {
   const row = await getRadioSourceWriteRow(env, sourceId);
   if (!row) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
+  if (row.id.startsWith("builtin:") || row.input_kind === "builtin") {
+    throw new HttpError(409, "radio_builtin_readonly", "内置电台来源不可修改内容");
+  }
 
   const parsed = parseRadioContentWithMetadata(params.content, row.name);
   let version: InsertedRadioVersion | null = null;
@@ -1025,6 +1028,56 @@ export async function refreshRadioSource(
   return source;
 }
 
+/**
+ * Replace a URL source by fetching and fully validating the new address before
+ * switching the active snapshot. Old content/URL remains untouched on failure.
+ */
+export async function replaceRadioSourceUrl(
+  env: Env,
+  sourceId: string,
+  remoteUrl: string,
+  createdBy?: string | null,
+): Promise<RadioAdminSourceDTO> {
+  const row = await getRadioSourceWriteRow(env, sourceId);
+  if (!row) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
+  if (row.id.startsWith("builtin:") || row.input_kind === "builtin") {
+    throw new HttpError(409, "radio_builtin_readonly", "内置电台来源不可更换远程地址");
+  }
+  if (row.input_kind !== "url") {
+    throw new HttpError(409, "radio_url_update_not_supported", "仅 URL 类型电台来源支持更换远程地址");
+  }
+  const nextUrl = parseRemoteUrl(remoteUrl);
+  const fetched = await safeFetchText(nextUrl, { httpsOnly: true });
+  const parsed = parseRadioContentWithMetadata(fetched.text, row.name);
+  let version: InsertedRadioVersion | null = null;
+  try {
+    version = await insertRadioSnapshot(env, {
+      sourceId: row.id,
+      content: fetched.text,
+      parsed,
+      createdBy: createdBy ?? null,
+    });
+    const updated = await env.DB.prepare(
+      `UPDATE radio_sources
+          SET active_version_id = ?, adapter = ?, input_kind = 'url', remote_url = ?,
+              last_status = 'ok', last_error = NULL, updated_at = ?
+        WHERE id = ?`,
+    )
+      .bind(version.id, parsed.format, nextUrl, Date.now(), row.id)
+      .run();
+    if (Number(updated.meta?.changes ?? 0) === 0) {
+      throw new HttpError(404, "radio_source_not_found", "电台来源不存在或已被移除");
+    }
+  } catch (error) {
+    if (version) await cleanupRadioVersion(env, version.id);
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(500, "radio_url_update_failed", "更换远程地址失败，旧版本继续生效");
+  }
+  const source = await getRadioAdminSource(env, row.id);
+  if (!source) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
+  return source;
+}
+
 /** Enable or disable any radio source, including built-ins. */
 export async function toggleRadioSource(
   env: Env,
@@ -1102,4 +1155,50 @@ export async function updateRadioSource(
   const source = await getRadioAdminSource(env, sourceId);
   if (!source) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
   return source;
+}
+
+/**
+ * Permanently delete a non-builtin radio source and all of its snapshots.
+ * Built-in sources are code-provided and would be recreated by the seed path,
+ * so they are protected from deletion. User favorites/history are separate
+ * account sync records and are intentionally not touched here.
+ */
+export async function deleteRadioSource(
+  env: Env,
+  sourceId: string,
+): Promise<RadioAdminSourceDTO> {
+  const existing = await getRadioAdminSource(env, sourceId);
+  if (!existing) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
+  if (existing.builtin) {
+    throw new HttpError(409, "radio_builtin_readonly", "内置电台来源不可删除");
+  }
+
+  // Explicit ordered deletes keep cleanup correct even if a runtime does not
+  // enable SQLite foreign-key cascades. D1 batch executes them atomically.
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `DELETE FROM radio_health
+        WHERE stream_id IN (
+          SELECT rs.stream_id
+          FROM radio_streams rs
+          JOIN radio_versions rv ON rv.id = rs.version_id
+          WHERE rv.source_id = ?
+        )`,
+    ).bind(sourceId),
+    env.DB.prepare(
+      `DELETE FROM radio_streams
+        WHERE version_id IN (SELECT id FROM radio_versions WHERE source_id = ?)`,
+    ).bind(sourceId),
+    env.DB.prepare(
+      `DELETE FROM radio_stations
+        WHERE version_id IN (SELECT id FROM radio_versions WHERE source_id = ?)`,
+    ).bind(sourceId),
+    env.DB.prepare("DELETE FROM radio_versions WHERE source_id = ?").bind(sourceId),
+    env.DB.prepare("DELETE FROM radio_sources WHERE id = ?").bind(sourceId),
+  ]);
+  const deleted = results.length ? Number(results[results.length - 1]?.meta?.changes ?? 0) : 0;
+  if (deleted === 0) {
+    throw new HttpError(404, "radio_source_not_found", "电台来源不存在或已被删除");
+  }
+  return existing;
 }

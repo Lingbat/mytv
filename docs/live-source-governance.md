@@ -61,9 +61,11 @@ lineKey = opaqueHash(normalizedUrl, sortedRequiredHeaders, kind)
 
 保持 A/B D1 独立，不直接跨库写入。管理后台“视频源”页提供显式、可预览、需确认的便携配置包：
 
-- 接口：`GET /api/admin/source-config/export`、`POST /api/admin/source-config/preview`
-  （`{ package }`）、`POST /api/admin/source-config/import`（`{ package, confirm: true }`）。
-  全部要求管理员会话；POST 还要求同源与 CSRF 校验。
+- 接口：`GET /api/admin/source-config/export`（可带 `?type=live|radio`）、
+  `POST /api/admin/source-config/preview`（`{ package }`）、
+  `POST /api/admin/source-config/import`（`{ package, confirm: true }`）。
+  全部要求管理员会话；POST 还要求同源与 CSRF 校验。电台管理页直接挂载 `type=radio`
+  范围的同步入口；视频源页继续提供全量入口。
 - 包格式：`format: "mytv-source-config"`、`version: 1`、`exportedAt`、`items[]`。单包最多
   50 项，正文总内容约 4.5 MiB，JSON 请求体上限 12 MiB。仅导出非内置且存在 active
   version 的直播源和电台源；内置种子、用户、收藏、历史、缓存、凭据与错误日志均不进入。
@@ -74,8 +76,9 @@ lineKey = opaqueHash(normalizedUrl, sortedRequiredHeaders, kind)
 - 预览按目标环境返回 `create/update/unchanged/conflict`、增量频道/地址计数、重复率提示和
   脱敏错误原因；预览、导入响应、审计和页面 DOM 不返回或显示远程 URL、正文、请求头或
   令牌。导出是明确的管理员下载动作，导出文件内含上游地址/正文，必须由管理员保管。
-- 导入前必须勾选确认；冲突项会禁用导入。新建源固定 `isDefault=false`；同名同类型更新只
-  追加内容版本，保留目标名称、优先级、启停、默认源、输入类型/remoteUrl 和用户数据。
+- 导入前必须勾选确认；冲突项会禁用导入。内置种子来源不可被配置包覆盖（预览返回
+  `existing_builtin_source`）。新建源固定 `isDefault=false`；同名同类型更新只追加内容版本，
+  保留目标名称、优先级、启停、默认源、输入类型/remoteUrl 和用户数据。
   单个来源校验/写入失败时旧 active version 继续生效；跨来源逐项执行，若中途失败可重新
   预览并从剩余项继续。
 

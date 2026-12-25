@@ -740,6 +740,168 @@ describe("radio admin view", () => {
     expect(secondRoot.textContent).toBe("");
   });
 
+  it("exposes radio edit/content/delete actions, protects builtins, and mounts radio-scoped A/B sync", async () => {
+    const root = new FakeNode("div");
+    const calls: Array<{ path: string; options: any }> = [];
+    let list = [
+      {
+        id: "builtin:radio-browser:0.14.0",
+        name: "内置电台",
+        adapter: "builtin",
+        inputKind: "builtin",
+        enabled: true,
+        priority: 10,
+        versionCount: 1,
+        stationCount: 2,
+        streamCount: 2,
+        lastStatus: "ok",
+        lastError: null,
+        builtin: true,
+        canRefresh: false,
+      },
+      {
+        id: "src_text",
+        name: "文本电台",
+        adapter: "m3u",
+        inputKind: "text",
+        enabled: true,
+        priority: 20,
+        versionCount: 1,
+        stationCount: 2,
+        streamCount: 3,
+        lastStatus: "ok",
+        lastError: null,
+        builtin: false,
+        canRefresh: false,
+      },
+      {
+        id: "src_url",
+        name: "远程电台",
+        adapter: "m3u",
+        inputKind: "url",
+        enabled: true,
+        priority: 30,
+        versionCount: 1,
+        stationCount: 1,
+        streamCount: 1,
+        lastStatus: "ok",
+        lastError: null,
+        builtin: false,
+        canRefresh: true,
+      },
+    ];
+    const api = vi.fn(async (path: string, options: any = {}) => {
+      calls.push({ path, options });
+      if (path === "/api/admin/radio/sources" && (!options.method || options.method === "GET")) {
+        return { sources: list.map(item => ({ ...item })) };
+      }
+      if (path === "/api/admin/radio/sources/src_text" && options.method === "PATCH") {
+        list = list.map(item => item.id === "src_text" ? { ...item, ...options.body } : item);
+        return { source: list.find(item => item.id === "src_text") };
+      }
+      if (path === "/api/admin/radio/preview" && options.method === "POST") {
+        return {
+          format: "m3u",
+          stationCount: 1,
+          streamCount: 1,
+          duplicateCount: 0,
+          warnings: [],
+          sample: [{ title: "新版台", groupName: "新闻", streamCount: 1 }],
+        };
+      }
+      if (path === "/api/admin/radio/sources/src_text/content" && options.method === "POST") {
+        list = list.map(item => item.id === "src_text"
+          ? { ...item, versionCount: 2, stationCount: 1, streamCount: 1 }
+          : item);
+        return { source: list.find(item => item.id === "src_text") };
+      }
+      if (path === "/api/admin/radio/sources/src_text" && options.method === "DELETE") {
+        const source = list.find(item => item.id === "src_text");
+        list = list.filter(item => item.id !== "src_text");
+        return { deleted: true, source };
+      }
+      if (path === "/api/admin/radio/sources/src_url/url" && options.method === "POST") {
+        list = list.map(item => item.id === "src_url" ? { ...item, versionCount: 2 } : item);
+        return { source: list.find(item => item.id === "src_url") };
+      }
+      throw new Error("unexpected path " + path);
+    });
+
+    const cleanup = mountRadioAdmin(root, { h: fakeH, apiRequest: api });
+    try {
+      await settle();
+      expect(byAttr(root, "data-source-sync-scope", "radio")).toHaveLength(1);
+      const builtinCard = bySource(root, "builtin:radio-browser:0.14.0");
+      expect(byAction(builtinCard, "edit")).toHaveLength(1);
+      expect(byAction(builtinCard, "delete")).toHaveLength(0);
+      expect(byAction(builtinCard, "content")).toHaveLength(0);
+      const textCard = bySource(root, "src_text");
+      expect(byAction(textCard, "edit")).toHaveLength(1);
+      expect(byAction(textCard, "content")).toHaveLength(1);
+      expect(byAction(textCard, "delete")).toHaveLength(1);
+      const urlCard = bySource(root, "src_url");
+      expect(byAction(urlCard, "refresh")).toHaveLength(1);
+      expect(byAction(urlCard, "content")).toHaveLength(0);
+      expect(byAction(urlCard, "url")).toHaveLength(1);
+      expect(byAction(urlCard, "delete")).toHaveLength(1);
+
+      const panel = root.children[0] as FakeNode;
+      panel.fire("click", byAction(textCard, "edit")[0]);
+      const editDialog = findAll(root, node => node.getAttribute("id") === "radio-edit-dialog")[0];
+      expect(editDialog.getAttribute("open")).toBe("");
+      byAttr(editDialog, "data-radio-admin-edit-field", "name")[0].value = "改名电台";
+      byAttr(editDialog, "data-radio-admin-edit-field", "priority")[0].value = "77";
+      byAttr(editDialog, "data-radio-admin-edit-field", "enabled")[0].checked = false;
+      const editForm = byAttr(editDialog, "data-radio-admin-role", "edit-form")[0];
+      editForm.fire("submit");
+      await settle();
+      const patchCall = calls.find(call => call.path === "/api/admin/radio/sources/src_text" && call.options.method === "PATCH");
+      expect(patchCall?.options.body).toEqual({ name: "改名电台", priority: 77, enabled: false });
+      expect(root.textContent).toContain("已更新来源");
+
+      const updatedTextCard = bySource(root, "src_text");
+      panel.fire("click", byAction(updatedTextCard, "content")[0]);
+      const contentDialog = findAll(root, node => node.getAttribute("id") === "radio-content-dialog")[0];
+      const contentField = byAttr(contentDialog, "data-radio-admin-edit-field", "content")[0];
+      contentField.value = "#EXTM3U\n#EXTINF:-1,新版台\nhttps://stream.example/new.m3u8";
+      panel.fire("click", byAction(contentDialog, "content-preview")[0]);
+      await settle();
+      expect(calls.some(call => call.path === "/api/admin/radio/preview" && call.options.method === "POST")).toBe(true);
+      expect(contentDialog.textContent).toContain("新版台");
+      const contentForm = byAttr(contentDialog, "data-radio-admin-role", "content-form")[0];
+      contentForm.fire("submit");
+      await settle();
+      expect(calls.some(call => call.path.endsWith("/src_text/content") && call.options.method === "POST")).toBe(true);
+      expect(root.textContent).toContain("保存新版本");
+
+      const deletableCard = bySource(root, "src_text");
+      panel.fire("click", byAction(deletableCard, "delete")[0]);
+      const deleteDialog = findAll(root, node => node.getAttribute("id") === "radio-delete-dialog")[0];
+      expect(deleteDialog.textContent).toContain("改名电台");
+      panel.fire("click", byAction(deleteDialog, "delete-confirm")[0]);
+      await settle();
+      expect(calls.some(call => call.path === "/api/admin/radio/sources/src_text" && call.options.method === "DELETE")).toBe(true);
+      expect(root.textContent).toContain("已删除来源");
+      expect(bySource(root, "src_text")).toBeUndefined();
+
+      const urlCardAfterDelete = bySource(root, "src_url");
+      panel.fire("click", byAction(urlCardAfterDelete, "url")[0]);
+      const urlDialog = findAll(root, node => node.getAttribute("id") === "radio-url-dialog")[0];
+      expect(urlDialog.textContent).toContain("远程电台");
+      byAttr(urlDialog, "data-radio-admin-edit-field", "remoteUrl")[0].value = "https://93.184.216.34/new.m3u";
+      panel.fire("click", byAction(urlDialog, "url-confirm")[0]);
+      await settle();
+      const urlCall = calls.find(call => call.path === "/api/admin/radio/sources/src_url/url");
+      expect(urlCall?.options).toMatchObject({
+        method: "POST",
+        body: { remoteUrl: "https://93.184.216.34/new.m3u" },
+      });
+      expect(root.textContent).toContain("远程地址并生成新版本");
+    } finally {
+      cleanup();
+    }
+  });
+
   it("keeps styles scoped and responsive and avoids HTML-string rendering", () => {
     const source = readFileSync(resolve("public/assets/radio-admin.js"), "utf8");
     const css = readFileSync(resolve("public/assets/radio-admin.css"), "utf8");

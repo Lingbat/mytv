@@ -125,3 +125,45 @@ describe("0.14.3 账号收藏、最近收听与统一队列接线", () => {
     expect(dock).toContain("invokeSession(session, 'next')");
   });
 });
+
+
+describe("0.14.3.2 电台来源编辑、删除与电台 A/B 同步", () => {
+  it("管理页提供编辑、内容更新和删除，并保护内置来源", () => {
+    const admin = read("public/assets/radio-admin.js");
+    const store = read("src/worker/lib/radio-admin-store.ts");
+    const routes = read("src/worker/routes/radio-admin.ts");
+    expect(admin).toContain("'data-radio-admin-action': 'edit'");
+    expect(admin).toContain("'data-radio-admin-action': 'content'");
+    expect(admin).toContain("'data-radio-admin-action': 'delete'");
+    expect(admin).toContain("'data-radio-admin-action': 'url'");
+    expect(admin).toContain("/content");
+    expect(admin).toContain("/url");
+    expect(admin).toContain("method: 'DELETE'");
+    expect(admin).toContain("source.builtin");
+    expect(admin).toContain("不可删除或更新内容");
+    expect(store).toContain("export async function deleteRadioSource");
+    expect(store).toContain("radio_builtin_readonly");
+    expect(store).toContain("replaceRadioSourceUrl");
+    expect(store).toContain("radio_health");
+    expect(routes).toContain("handleDelete");
+    expect(routes).toContain("handleContentUpdate");
+    expect(routes).toContain("handleUrlUpdate");
+    expect(routes).toContain('allowed: ["PATCH", "DELETE"]');
+  });
+
+  it("电台管理页内挂载电台范围配置同步，导出只取 radio 类型", () => {
+    const admin = read("public/assets/radio-admin.js");
+    const sync = read("public/assets/source-config-sync.js");
+    const route = read("src/worker/routes/source-config-sync.ts");
+    const store = read("src/worker/lib/source-config-sync.ts");
+    expect(admin).toContain("import { mountSourceConfigSync } from './source-config-sync.js';");
+    expect(admin).toContain("scope: 'radio'");
+    expect(admin).toContain("radio-admin-sync");
+    expect(sync).toContain("scope === 'radio'");
+    expect(sync).toContain("/api/admin/source-config/export?type=radio");
+    expect(sync).toContain("当前入口仅支持电台来源配置包");
+    expect(route).toContain('searchParams.get("type")');
+    expect(store).toContain('export async function exportSourceConfig(');
+    expect(store).toContain('existing_builtin_source');
+  });
+});

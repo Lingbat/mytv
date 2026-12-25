@@ -83,8 +83,13 @@ export async function sourceConfigSyncRoutes(
 
   try {
     switch (route.kind) {
-      case "export":
-        return json(await exportSourceConfig(env));
+      case "export": {
+        const type = new URL(request.url).searchParams.get("type");
+        if (type !== null && type !== "live" && type !== "radio") {
+          throw new HttpError(400, "invalid_source_config_type", "导出类型必须是 live 或 radio");
+        }
+        return json(await exportSourceConfig(env, type ?? undefined));
+      }
       case "preview": {
         const body = requestBody(await readJson<unknown>(request, MAX_SOURCE_CONFIG_BODY_BYTES));
         return json(await previewSourceConfigImport(env, packageFromBody(body)));

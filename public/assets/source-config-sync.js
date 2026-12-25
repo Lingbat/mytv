@@ -19,6 +19,7 @@ const REASON_LABELS = Object.freeze({
   duplicate_package_name: '配置包内存在同名来源',
   existing_type_mismatch: '目标环境已有同名但类型不同的来源',
   existing_name_ambiguous: '目标环境存在多个同名来源',
+  existing_builtin_source: '内置来源受保护，不能覆盖',
   target_source_missing: '目标来源已变化，请重新预览',
 });
 const URL_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
@@ -219,7 +220,7 @@ export function extractSourceConfigPackage(raw) {
   return null;
 }
 
-function downloadPackage(pack) {
+function downloadPackage(pack, prefix = 'mytv-source-config') {
   const json = JSON.stringify(pack, null, 2) + '\n';
   const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -230,7 +231,7 @@ function downloadPackage(pack) {
     try { return date.toISOString().slice(0, 10).replace(/-/g, ''); } catch { return 'export'; }
   })();
   anchor.href = url;
-  anchor.download = 'mytv-source-config-' + stamp + '.json';
+  anchor.download = prefix + '-' + stamp + '.json';
   anchor.rel = 'noopener';
   document.body.append(anchor);
   anchor.click();
@@ -249,7 +250,7 @@ function makeStatePanel(h, text) {
   return h('p', { class: 'source-sync-empty' }, text);
 }
 
-export function mountSourceConfigSync(container, { h, apiRequest, onImported } = {}) {
+export function mountSourceConfigSync(container, { h, apiRequest, onImported, scope = 'all' } = {}) {
   if (!container || typeof h !== 'function' || typeof apiRequest !== 'function') {
     return () => {};
   }
@@ -260,6 +261,11 @@ export function mountSourceConfigSync(container, { h, apiRequest, onImported } =
   let previewSource = '';
   let lastExport = null;
   let readingFile = false;
+  const radioScope = scope === 'radio';
+  const exportPath = radioScope
+    ? '/api/admin/source-config/export?type=radio'
+    : '/api/admin/source-config/export';
+  const exportFilePrefix = radioScope ? 'mytv-radio-config' : 'mytv-source-config';
 
   const feedback = h('p', {
     class: 'feedback source-sync-feedback',
@@ -271,7 +277,7 @@ export function mountSourceConfigSync(container, { h, apiRequest, onImported } =
     type: 'button',
     class: 'btn btn-ghost',
     'data-source-sync-action': 'export',
-  }, '导出配置包');
+  }, radioScope ? '导出电台配置' : '导出配置包');
   const copyButton = h('button', {
     type: 'button',
     class: 'btn btn-ghost',
@@ -281,7 +287,7 @@ export function mountSourceConfigSync(container, { h, apiRequest, onImported } =
     id: 'source-config-sync-text',
     rows: '6',
     spellcheck: 'false',
-    placeholder: '粘贴从另一环境导出的配置包 JSON',
+    placeholder: radioScope ? '粘贴从另一环境导出的电台配置包 JSON' : '粘贴从另一环境导出的配置包 JSON',
     'aria-label': '配置包 JSON',
   });
   const fileInput = h('input', {
@@ -323,13 +329,17 @@ export function mountSourceConfigSync(container, { h, apiRequest, onImported } =
   const card = h('section', {
     class: 'card source-config-sync',
     'data-testid': 'source-config-sync',
+    'data-source-sync-scope': scope,
     'aria-labelledby': 'source-config-sync-title',
   },
   h('div', { class: 'card-head source-sync-head' },
     h('div', {},
-      h('h3', { class: 'card-title', id: 'source-config-sync-title' }, 'A/B 配置同步'),
+      h('h3', { class: 'card-title', id: 'source-config-sync-title' },
+        radioScope ? '电台 A/B 配置同步' : 'A/B 配置同步'),
       h('p', { class: 'section-sub' },
-        '通过可移植配置包在 A/B 环境之间同步非内置直播源与电台源。只同步来源配置与版本内容，不包含用户、收藏、历史、缓存、凭据或错误日志。')),
+        radioScope
+          ? '通过可移植配置包在 A/B 环境之间同步非内置电台源。不包含内置种子、直播源、用户、收藏、历史、缓存、凭据或错误日志。'
+          : '通过可移植配置包在 A/B 环境之间同步非内置直播源与电台源。只同步来源配置与版本内容，不包含用户、收藏、历史、缓存、凭据或错误日志。')),
     h('span', { class: 'badge badge-muted' }, '便携配置包')),
   h('div', { class: 'source-sync-export-row' },
     exportButton,
@@ -443,13 +453,20 @@ export function mountSourceConfigSync(container, { h, apiRequest, onImported } =
     }
   }
 
+  function assertScope(pack) {
+    if (radioScope && pack.items.some(item => !isObject(item) || item.type !== 'radio')) {
+      throw new Error('当前入口仅支持电台来源配置包。');
+    }
+    return pack;
+  }
+
   async function fetchExportPack() {
-    const response = await apiRequest('/api/admin/source-config/export');
+    const response = await apiRequest(exportPath);
     const pack = extractSourceConfigPackage(response);
     if (!pack || !Array.isArray(pack.items)) {
       throw new Error('服务端未返回有效的来源配置包。');
     }
-    return pack;
+    return assertScope(pack);
   }
 
   exportButton.addEventListener('click', async () => {
@@ -461,10 +478,14 @@ export function mountSourceConfigSync(container, { h, apiRequest, onImported } =
       const pack = await fetchExportPack();
       if (disposed) return;
       lastExport = pack;
-      downloadPackage(pack);
-      const liveCount = pack.items.filter(item => isObject(item) && item.type !== 'radio').length;
-      const radioCount = pack.items.filter(item => isObject(item) && item.type === 'radio').length;
-      setFeedback('已导出 ' + pack.items.length + ' 个来源（直播 ' + liveCount + '、电台 ' + radioCount + '）。', 'success');
+      downloadPackage(pack, exportFilePrefix);
+      if (radioScope) {
+        setFeedback('已导出 ' + pack.items.length + ' 个电台来源。', 'success');
+      } else {
+        const liveCount = pack.items.filter(item => isObject(item) && item.type !== 'radio').length;
+        const radioCount = pack.items.filter(item => isObject(item) && item.type === 'radio').length;
+        setFeedback('已导出 ' + pack.items.length + ' 个来源（直播 ' + liveCount + '、电台 ' + radioCount + '）。', 'success');
+      }
     } catch (error) {
       if (!disposed) setFeedback((error && error.message) || '导出配置包失败，请稍后重试。', 'error');
     } finally {
@@ -522,7 +543,7 @@ export function mountSourceConfigSync(container, { h, apiRequest, onImported } =
     if (busy) return;
     let pack;
     try {
-      pack = parseSourceConfigPackage(textInput.value);
+      pack = assertScope(parseSourceConfigPackage(textInput.value));
     } catch (error) {
       invalidatePreview();
       setFeedback((error && error.message) || '配置包格式错误。', 'error');

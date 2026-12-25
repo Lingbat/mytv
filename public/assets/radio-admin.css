@@ -460,3 +460,47 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* 0.14.3.2: editable/deletable radio sources and in-tab A/B sync. */
+.radio-admin-button-danger {
+  border-color: rgba(248, 113, 113, .38) !important;
+  color: #fca5a5 !important;
+}
+
+.radio-admin-button-danger:hover:not(:disabled) {
+  border-color: var(--danger, #f87171) !important;
+  background: rgba(248, 113, 113, .1) !important;
+}
+
+.radio-admin-sync .source-config-sync {
+  margin: 0;
+}
+
+.radio-admin-dialog {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.radio-admin-dialog .form-error {
+  margin: 0;
+}
+
+.radio-admin-dialog-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(120px, .55fr) auto;
+  align-items: end;
+}
+
+.radio-admin-dialog .radio-admin-muted {
+  line-height: 1.6;
+}
+
+.radio-admin-dialog .radio-admin-actions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+  .radio-admin-dialog-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

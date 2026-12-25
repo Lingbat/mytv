@@ -1,3 +1,5 @@
+import { mountSourceConfigSync } from './source-config-sync.js';
+
 // Radio source administration panel.
 //
 // All DOM is created through the injected `h` helper and text is always
@@ -161,6 +163,18 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
   let createBusy = false;
   let hasLoadedList = false;
   let sources = [];
+  let editTarget = null;
+  let deleteTarget = null;
+  let contentTarget = null;
+  let urlTarget = null;
+  let editBusy = false;
+  let deleteBusy = false;
+  let contentPreviewBusy = false;
+  let contentSaveBusy = false;
+  let urlBusy = false;
+  let contentPreview = null;
+  let contentPreviewSig = '';
+  let syncCleanup = null;
   const pendingSources = new Set();
   const sourceControls = new Map();
   const controllers = new Set();
@@ -176,7 +190,7 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
   const heading = h('div', { class: 'radio-admin-heading' },
     h('div', {},
       h('h2', {}, '电台来源'),
-      h('p', { class: 'radio-admin-muted' }, '管理电台来源、预览 M3U / TXT 内容并刷新版本快照。'),
+      h('p', { class: 'radio-admin-muted' }, '管理电台来源、预览导入、编辑、更新内容、删除，并通过配置包在 A/B 环境间同步。'),
     ),
   );
 
@@ -186,6 +200,7 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
       h('li', {}, '新来源和刷新内容会先完整验证，验证后才切换版本；验证失败时旧版本继续可用。'),
       h('li', {}, '电台独立存储与解析，不会混入直播列表或点播收藏。'),
       h('li', {}, '上游地址只在服务端保存与请求，页面不展示上游地址、请求头或临时令牌。'),
+      h('li', {}, '非内置来源可编辑名称/优先级、更新文本内容或删除；内置种子来源可启停与编辑显示信息，但不可删除或更新内容。'),
     ),
   );
 
@@ -348,13 +363,469 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
     list,
   );
 
-  panel.append(heading, guide, form, sourcesSection);
+  const syncRoot = h('div', {
+    class: 'radio-admin-sync',
+    'data-radio-admin-role': 'source-sync',
+  });
+
+  const editNameInput = h('input', {
+    type: 'text',
+    name: 'editName',
+    autocomplete: 'off',
+    'aria-label': '编辑来源名称',
+    'data-radio-admin-edit-field': 'name',
+  });
+  const editPriorityInput = h('input', {
+    type: 'number',
+    name: 'editPriority',
+    min: '0',
+    max: '10000',
+    step: '1',
+    inputmode: 'numeric',
+    'aria-label': '编辑优先级',
+    'data-radio-admin-edit-field': 'priority',
+  });
+  const editEnabledInput = h('input', {
+    type: 'checkbox',
+    name: 'editEnabled',
+    'aria-label': '编辑启用状态',
+    'data-radio-admin-edit-field': 'enabled',
+  });
+  const editSub = h('p', { class: 'section-sub', id: 'radio-edit-sub' }, '修改名称、优先级和启停状态。');
+  const editError = h('p', { class: 'form-error', role: 'alert', hidden: true });
+  const editCancel = h('button', {
+    type: 'button',
+    class: 'radio-admin-button radio-admin-button-secondary',
+    'data-radio-admin-action': 'edit-cancel',
+  }, '取消');
+  const editSave = h('button', {
+    type: 'submit',
+    class: 'radio-admin-button radio-admin-button-primary',
+  }, '保存修改');
+  const editForm = h('form', {
+    class: 'radio-admin-dialog',
+    'data-radio-admin-role': 'edit-form',
+    autocomplete: 'off',
+  },
+    h('div', { class: 'modal-head' },
+      h('div', {},
+        h('h3', { id: 'radio-edit-title' }, '编辑电台来源'),
+        editSub)),
+    h('div', { class: 'radio-admin-form-grid radio-admin-dialog-grid' },
+      h('label', { class: 'radio-admin-field' }, h('span', {}, '来源名称'), editNameInput),
+      h('label', { class: 'radio-admin-field' }, h('span', {}, '优先级'), editPriorityInput),
+      h('label', { class: 'radio-admin-check' }, editEnabledInput, h('span', {}, '启用来源'))),
+    editError,
+    h('div', { class: 'modal-actions' }, editCancel, editSave));
+  const editDialog = h('dialog', {
+    class: 'modal',
+    id: 'radio-edit-dialog',
+    'aria-labelledby': 'radio-edit-title',
+  }, editForm);
+
+  const contentTextarea = h('textarea', {
+    rows: '8',
+    placeholder: '粘贴新的 M3U / TXT 电台列表内容',
+    spellcheck: 'false',
+    'aria-label': '新的电台内容',
+    'data-radio-admin-edit-field': 'content',
+  });
+  const contentSub = h('p', { class: 'section-sub', id: 'radio-content-sub' }, '保存后生成新版本，校验失败时旧版本继续生效。');
+  const contentError = h('p', { class: 'form-error', role: 'alert', hidden: true });
+  const contentPreviewBox = h('section', {
+    class: 'radio-admin-preview',
+    'data-radio-admin-role': 'content-preview',
+    'aria-live': 'polite',
+  });
+  setHidden(contentPreviewBox, true);
+  const contentCancel = h('button', {
+    type: 'button',
+    class: 'radio-admin-button radio-admin-button-secondary',
+    'data-radio-admin-action': 'content-cancel',
+  }, '取消');
+  const contentPreviewButton = h('button', {
+    type: 'button',
+    class: 'radio-admin-button radio-admin-button-secondary',
+    'data-radio-admin-action': 'content-preview',
+  }, '预览');
+  const contentSaveButton = h('button', {
+    type: 'submit',
+    class: 'radio-admin-button radio-admin-button-primary',
+  }, '保存新版本');
+  const contentForm = h('form', {
+    class: 'radio-admin-dialog',
+    'data-radio-admin-role': 'content-form',
+    autocomplete: 'off',
+  },
+    h('div', { class: 'modal-head' },
+      h('div', {},
+        h('h3', { id: 'radio-content-title' }, '更新电台内容'),
+        contentSub)),
+    h('label', { class: 'radio-admin-field radio-admin-field-wide' },
+      h('span', {}, '新内容'),
+      contentTextarea),
+    h('p', { class: 'radio-admin-hint' }, '先预览再保存；页面只展示脱敏统计，不显示上游地址或请求头。'),
+    h('div', { class: 'radio-admin-card-actions' }, contentPreviewButton, contentSaveButton),
+    contentError,
+    contentPreviewBox,
+    h('div', { class: 'modal-actions' }, contentCancel));
+  const contentDialog = h('dialog', {
+    class: 'modal modal-wide',
+    id: 'radio-content-dialog',
+    'aria-labelledby': 'radio-content-title',
+  }, contentForm);
+
+  const urlInput = h('input', {
+    type: 'url',
+    name: 'newRemoteUrl',
+    autocomplete: 'off',
+    inputmode: 'url',
+    placeholder: '输入新的 HTTPS M3U / TXT 地址',
+    'aria-label': '新的远程 URL',
+    'data-radio-admin-edit-field': 'remoteUrl',
+  });
+  const urlMessage = h('p', { class: 'radio-admin-muted' }, '');
+  const urlError = h('p', { class: 'form-error', role: 'alert', hidden: true });
+  const urlCancel = h('button', {
+    type: 'button',
+    class: 'radio-admin-button radio-admin-button-secondary',
+    'data-radio-admin-action': 'url-cancel',
+  }, '取消');
+  const urlConfirm = h('button', {
+    type: 'button',
+    class: 'radio-admin-button radio-admin-button-primary',
+    'data-radio-admin-action': 'url-confirm',
+  }, '验证并更换');
+  const urlDialog = h('dialog', {
+    class: 'modal',
+    id: 'radio-url-dialog',
+    'aria-labelledby': 'radio-url-title',
+  },
+    h('div', { class: 'radio-admin-dialog' },
+      h('div', { class: 'modal-head' },
+        h('div', {},
+          h('h3', { id: 'radio-url-title' }, '更换远程地址'),
+          h('p', { class: 'section-sub' }, '服务端先获取并完整校验新地址，成功后切换版本和地址。'))),
+      urlMessage,
+      h('label', { class: 'radio-admin-field radio-admin-field-wide' },
+        h('span', {}, '新的远程 URL'),
+        urlInput),
+      h('p', { class: 'radio-admin-hint' }, '页面不会回显当前上游地址；失败时旧版本与旧地址保持不变。'),
+      urlError,
+      h('div', { class: 'modal-actions' }, urlCancel, urlConfirm)));
+
+  const deleteMessage = h('p', { class: 'radio-admin-muted' }, '');
+  const deleteError = h('p', { class: 'form-error', role: 'alert', hidden: true });
+  const deleteCancel = h('button', {
+    type: 'button',
+    class: 'radio-admin-button radio-admin-button-secondary',
+    'data-radio-admin-action': 'delete-cancel',
+  }, '取消');
+  const deleteConfirm = h('button', {
+    type: 'button',
+    class: 'radio-admin-button radio-admin-button-danger',
+    'data-radio-admin-action': 'delete-confirm',
+  }, '确认删除');
+  const deleteDialog = h('dialog', {
+    class: 'modal',
+    id: 'radio-delete-dialog',
+    'aria-labelledby': 'radio-delete-title',
+  },
+    h('div', { class: 'radio-admin-dialog' },
+      h('div', { class: 'modal-head' },
+        h('div', {},
+          h('h3', { id: 'radio-delete-title' }, '删除电台来源'),
+          h('p', { class: 'section-sub' }, '此操作不可撤销。'))),
+      deleteMessage,
+      deleteError,
+      h('div', { class: 'modal-actions' }, deleteCancel, deleteConfirm)));
+
+  panel.append(heading, guide, syncRoot, form, sourcesSection, editDialog, contentDialog, urlDialog, deleteDialog);
   root.replaceChildren(panel);
+  if (syncRoot) {
+    syncCleanup = mountSourceConfigSync(syncRoot, {
+      h,
+      apiRequest,
+      scope: 'radio',
+      onImported: async () => {
+        if (!alive()) return;
+        await loadSources({
+          successMessage: '电台配置包已导入。',
+          failurePrefix: '配置包已导入，但刷新列表失败：',
+        });
+      },
+    });
+  }
 
   function setFeedback(node, message, tone = 'neutral') {
     if (!node) return;
     node.textContent = String(message ?? '');
     node.setAttribute?.('data-radio-admin-tone', tone);
+  }
+
+  function setDialogError(node, message) {
+    if (!node) return;
+    node.textContent = message ? String(message) : '';
+    setHidden(node, !message);
+  }
+
+  function openDialog(dialog) {
+    if (!dialog) return;
+    if (typeof dialog.showModal === 'function') {
+      if (!dialog.open) {
+        try { dialog.showModal(); return; } catch { /* fall back to open attribute */ }
+      } else {
+        return;
+      }
+    }
+    dialog.setAttribute?.('open', '');
+  }
+
+  function closeDialog(dialog) {
+    if (!dialog) return;
+    if (typeof dialog.close === 'function' && dialog.open) {
+      try { dialog.close(); return; } catch { /* fall through */ }
+    }
+    dialog.removeAttribute?.('open');
+  }
+
+  function updateDialogButtons() {
+    setDisabled(editSave, editBusy || !editTarget);
+    setDisabled(contentPreviewButton, contentPreviewBusy || contentSaveBusy || !contentTarget);
+    const contentReady = Boolean(
+      contentTarget && contentPreview && contentPreviewSig === String(contentTextarea.value || ''),
+    );
+    setDisabled(contentSaveButton, contentPreviewBusy || contentSaveBusy || !contentReady);
+    setDisabled(deleteConfirm, deleteBusy || !deleteTarget);
+    setDisabled(urlConfirm, urlBusy || !urlTarget);
+    setDisabled(urlInput, urlBusy || !urlTarget);
+  }
+
+  function invalidateContentPreview() {
+    contentPreview = null;
+    contentPreviewSig = '';
+    setHidden(contentPreviewBox, true);
+    contentPreviewBox.replaceChildren();
+    setDialogError(contentError, '');
+    updateDialogButtons();
+  }
+
+  function sourceById(id) {
+    return sources.find(item => item.id === id) || null;
+  }
+
+  function openEditDialog(source) {
+    if (!source) return;
+    editTarget = source;
+    editNameInput.value = source.name;
+    editPriorityInput.value = String(source.priority ?? DEFAULT_PRIORITY);
+    editEnabledInput.checked = Boolean(source.enabled);
+    editSub.textContent = source.builtin
+      ? '内置种子来源可编辑名称、优先级和启停状态；不可删除、更新内容或更换地址。'
+      : source.inputKind === 'url'
+        ? '可修改名称、优先级和启停状态；远程地址请使用“更换地址”单独验证替换。'
+        : '修改只影响当前环境，不会改动历史版本或用户收藏。';
+    setDialogError(editError, '');
+    updateDialogButtons();
+    openDialog(editDialog);
+    editNameInput.focus?.();
+  }
+
+  async function saveEdit() {
+    if (!alive() || !editTarget || editBusy) return;
+    const source = editTarget;
+    const name = cleanLabel(editNameInput.value);
+    if (!name) {
+      setDialogError(editError, '请输入来源名称。');
+      editNameInput.focus?.();
+      return;
+    }
+    const priorityRaw = String(editPriorityInput.value ?? '').trim();
+    const priority = priorityRaw === '' ? DEFAULT_PRIORITY : Number(priorityRaw);
+    if (!Number.isInteger(priority) || priority < 0 || priority > 10000) {
+      setDialogError(editError, '优先级必须是 0–10000 的整数。');
+      editPriorityInput.focus?.();
+      return;
+    }
+    editBusy = true;
+    updateDialogButtons();
+    setDialogError(editError, '');
+    try {
+      await request('/api/admin/radio/sources/' + encodeURIComponent(source.id), {
+        method: 'PATCH',
+        body: {
+          name,
+          priority,
+          enabled: Boolean(editEnabledInput.checked),
+        },
+      });
+      if (!alive()) return;
+      closeDialog(editDialog);
+      editTarget = null;
+      const loaded = await loadSources({ failurePrefix: '来源已修改，但刷新列表失败：' });
+      if (!alive()) return;
+      if (loaded) setFeedback(listFeedback, '已更新来源“' + redactUrls(name, '来源') + '”。', 'success');
+    } catch (error) {
+      if (alive()) setDialogError(editError, '保存失败：' + errorText(error, '请稍后重试。'));
+    } finally {
+      editBusy = false;
+      if (alive()) updateDialogButtons();
+    }
+  }
+
+  function openContentDialog(source) {
+    if (!source || source.builtin || source.inputKind === 'url') return;
+    contentTarget = source;
+    contentTextarea.value = '';
+    contentSub.textContent = '来源：' + source.name + ' · 保存后生成新版本，校验失败时旧版本继续生效。';
+    invalidateContentPreview();
+    openDialog(contentDialog);
+    contentTextarea.focus?.();
+  }
+
+  async function previewContent() {
+    if (!alive() || !contentTarget || contentPreviewBusy || contentSaveBusy) return;
+    const text = String(contentTextarea.value || '');
+    if (!text.trim()) {
+      setDialogError(contentError, '请粘贴新的电台 M3U / TXT 内容。');
+      contentTextarea.focus?.();
+      return;
+    }
+    contentPreviewBusy = true;
+    updateDialogButtons();
+    setDialogError(contentError, '');
+    try {
+      const data = await request('/api/admin/radio/preview', {
+        method: 'POST',
+        body: { inputKind: 'text', text },
+      });
+      if (!alive() || !contentTarget) return;
+      contentPreview = normalizePreview(data);
+      contentPreviewSig = text;
+      renderPreview(contentPreview, contentPreviewBox);
+      setHidden(contentPreviewBox, false);
+    } catch (error) {
+      if (!alive()) return;
+      contentPreview = null;
+      contentPreviewSig = '';
+      setHidden(contentPreviewBox, true);
+      contentPreviewBox.replaceChildren();
+      setDialogError(contentError, '预览失败：' + errorText(error, '请检查内容后重试。'));
+    } finally {
+      contentPreviewBusy = false;
+      if (alive()) updateDialogButtons();
+    }
+  }
+
+  async function saveContent() {
+    if (!alive() || !contentTarget || contentSaveBusy || contentPreviewBusy) return;
+    const text = String(contentTextarea.value || '');
+    if (!contentPreview || contentPreviewSig !== text) {
+      setDialogError(contentError, '请先预览当前内容，再保存新版本。');
+      return;
+    }
+    const source = contentTarget;
+    contentSaveBusy = true;
+    updateDialogButtons();
+    setDialogError(contentError, '');
+    try {
+      await request('/api/admin/radio/sources/' + encodeURIComponent(source.id) + '/content', {
+        method: 'POST',
+        body: { text },
+      });
+      if (!alive()) return;
+      closeDialog(contentDialog);
+      contentTarget = null;
+      contentPreview = null;
+      contentPreviewSig = '';
+      const loaded = await loadSources({ failurePrefix: '内容已保存，但刷新列表失败：' });
+      if (!alive()) return;
+      if (loaded) setFeedback(listFeedback, '已为来源“' + redactUrls(source.name, '来源') + '”保存新版本。', 'success');
+    } catch (error) {
+      if (alive()) setDialogError(contentError, '保存失败：' + errorText(error, '请稍后重试。'));
+    } finally {
+      contentSaveBusy = false;
+      if (alive()) updateDialogButtons();
+    }
+  }
+
+  function openUrlDialog(source) {
+    if (!source || source.builtin || source.inputKind !== 'url') return;
+    urlTarget = source;
+    urlInput.value = '';
+    urlMessage.textContent = '来源：“' + source.name +
+      '”。输入新的 HTTPS 地址；服务端会先获取并完整校验，成功后才切换版本和地址，失败时旧版本与旧地址保持不变。';
+    setDialogError(urlError, '');
+    updateDialogButtons();
+    openDialog(urlDialog);
+    urlInput.focus?.();
+  }
+
+  async function replaceUrl() {
+    if (!alive() || !urlTarget || urlBusy) return;
+    const source = urlTarget;
+    const remoteUrl = String(urlInput.value || '').trim();
+    if (!remoteUrl) {
+      setDialogError(urlError, '请输入新的远程地址。');
+      urlInput.focus?.();
+      return;
+    }
+    urlBusy = true;
+    updateDialogButtons();
+    setDialogError(urlError, '');
+    try {
+      await request('/api/admin/radio/sources/' + encodeURIComponent(source.id) + '/url', {
+        method: 'POST',
+        body: { remoteUrl },
+      });
+      if (!alive()) return;
+      closeDialog(urlDialog);
+      urlInput.value = '';
+      urlTarget = null;
+      const loaded = await loadSources({ failurePrefix: '地址已更新，但刷新列表失败：' });
+      if (!alive()) return;
+      if (loaded) setFeedback(listFeedback, '已更新来源“' + redactUrls(source.name, '来源') + '”的远程地址并生成新版本。', 'success');
+    } catch (error) {
+      if (alive()) setDialogError(urlError, '更换地址失败：' + errorText(error, '请检查地址后重试。'));
+    } finally {
+      urlBusy = false;
+      if (alive()) updateDialogButtons();
+    }
+  }
+
+  function openDeleteDialog(source) {
+    if (!source || source.builtin) return;
+    deleteTarget = source;
+    deleteMessage.textContent = '将删除“' + source.name + '”及其全部版本快照（' +
+      formatCount(source.stationCount) + ' 个电台、' + formatCount(source.streamCount) +
+      ' 条线路）。删除后不可恢复；不影响另一环境、账号收藏或最近收听记录。';
+    setDialogError(deleteError, '');
+    updateDialogButtons();
+    openDialog(deleteDialog);
+  }
+
+  async function deleteSource() {
+    if (!alive() || !deleteTarget || deleteBusy) return;
+    const source = deleteTarget;
+    deleteBusy = true;
+    updateDialogButtons();
+    setDialogError(deleteError, '');
+    try {
+      await request('/api/admin/radio/sources/' + encodeURIComponent(source.id), {
+        method: 'DELETE',
+      });
+      if (!alive()) return;
+      closeDialog(deleteDialog);
+      deleteTarget = null;
+      const loaded = await loadSources({ failurePrefix: '来源已删除，但刷新列表失败：' });
+      if (!alive()) return;
+      if (loaded) setFeedback(listFeedback, '已删除来源“' + redactUrls(source.name, '来源') + '”。', 'success');
+    } catch (error) {
+      if (alive()) setDialogError(deleteError, '删除失败：' + errorText(error, '请稍后重试。'));
+    } finally {
+      deleteBusy = false;
+      if (alive()) updateDialogButtons();
+    }
   }
 
   function syncKindFields() {
@@ -370,6 +841,7 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
     setDisabled(createButton, formBusy);
     createButton.textContent = createBusy ? '导入中…' : '提交导入';
     setDisabled(reloadButton, listBusy);
+    updateDialogButtons();
   }
 
   function invalidatePreview() {
@@ -428,8 +900,9 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
     const controls = sourceControls.get(id);
     if (!controls) return;
     const busy = pendingSources.has(id);
-    setDisabled(controls.toggle, busy);
-    setDisabled(controls.refresh, busy);
+    for (const key of ['toggle', 'refresh', 'edit', 'content', 'url', 'delete']) {
+      setDisabled(controls[key], busy);
+    }
   }
 
   function sourceActionId(node) {
@@ -473,7 +946,59 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
       }, '刷新');
     }
 
-    sourceControls.set(source.id, { toggle, refresh: refreshButton });
+    const editButton = h('button', {
+      class: 'radio-admin-button radio-admin-button-secondary',
+      type: 'button',
+      'aria-label': '编辑来源：' + source.name,
+      'data-radio-admin-action': 'edit',
+      'data-radio-admin-source-id': source.id,
+      'data-source-id': source.id,
+    }, '编辑');
+
+    let contentButton = null;
+    if (!source.builtin && source.inputKind !== 'url') {
+      contentButton = h('button', {
+        class: 'radio-admin-button radio-admin-button-secondary',
+        type: 'button',
+        'aria-label': '更新内容：' + source.name,
+        'data-radio-admin-action': 'content',
+        'data-radio-admin-source-id': source.id,
+        'data-source-id': source.id,
+      }, '更新内容');
+    }
+
+    let urlButton = null;
+    if (!source.builtin && source.inputKind === 'url') {
+      urlButton = h('button', {
+        class: 'radio-admin-button radio-admin-button-secondary',
+        type: 'button',
+        'aria-label': '更换远程地址：' + source.name,
+        'data-radio-admin-action': 'url',
+        'data-radio-admin-source-id': source.id,
+        'data-source-id': source.id,
+      }, '更换地址');
+    }
+
+    let deleteButton = null;
+    if (!source.builtin) {
+      deleteButton = h('button', {
+        class: 'radio-admin-button radio-admin-button-danger',
+        type: 'button',
+        'aria-label': '删除来源：' + source.name,
+        'data-radio-admin-action': 'delete',
+        'data-radio-admin-source-id': source.id,
+        'data-source-id': source.id,
+      }, '删除');
+    }
+
+    sourceControls.set(source.id, {
+      toggle,
+      refresh: refreshButton,
+      edit: editButton,
+      content: contentButton,
+      url: urlButton,
+      delete: deleteButton,
+    });
     if (pendingSources.has(source.id)) setSourceBusy(source.id);
 
     const badges = h('div', { class: 'radio-admin-badges' },
@@ -510,8 +1035,13 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
     if (source.lastError) {
       children.push(h('p', { class: 'radio-admin-card-error', role: 'note' }, '最近错误：' + source.lastError));
     }
-    if (refreshButton) {
-      children.push(h('div', { class: 'radio-admin-card-actions' }, refreshButton));
+    if (source.builtin) {
+      children.push(h('p', { class: 'radio-admin-hint' },
+        '内置种子来源可启停和编辑显示信息，但不可删除或更新内容。'));
+    }
+    const actionButtons = [refreshButton, contentButton, urlButton, editButton, deleteButton].filter(Boolean);
+    if (actionButtons.length) {
+      children.push(h('div', { class: 'radio-admin-card-actions' }, ...actionButtons));
     }
 
     return h('article', {
@@ -535,7 +1065,7 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
     list.replaceChildren(...sources.map(buildSourceCard));
   }
 
-  function renderPreview(preview) {
+  function renderPreview(preview, target = previewBox) {
     const stats = [
       ['格式', preview.format],
       ['台数', formatCount(preview.stationCount)],
@@ -593,8 +1123,8 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
       }
     }
 
-    previewBox.replaceChildren(...content);
-    setHidden(previewBox, false);
+    target.replaceChildren(...content);
+    setHidden(target, false);
   }
 
   function collectPreviewInput() {
@@ -839,14 +1369,69 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
       reloadSources();
     } else if (hit.action === 'refresh') {
       event.preventDefault?.();
-      const id = sourceActionId(hit.node);
-      const source = sources.find(item => item.id === id);
+      const source = sourceById(sourceActionId(hit.node));
       if (source) void refreshSource(source);
+    } else if (hit.action === 'edit') {
+      event.preventDefault?.();
+      const source = sourceById(sourceActionId(hit.node));
+      if (source) openEditDialog(source);
+    } else if (hit.action === 'content') {
+      event.preventDefault?.();
+      const source = sourceById(sourceActionId(hit.node));
+      if (source) openContentDialog(source);
+    } else if (hit.action === 'url') {
+      event.preventDefault?.();
+      const source = sourceById(sourceActionId(hit.node));
+      if (source) openUrlDialog(source);
+    } else if (hit.action === 'delete') {
+      event.preventDefault?.();
+      const source = sourceById(sourceActionId(hit.node));
+      if (source) openDeleteDialog(source);
+    } else if (hit.action === 'edit-cancel') {
+      event.preventDefault?.();
+      closeDialog(editDialog);
+      editTarget = null;
+      updateDialogButtons();
+    } else if (hit.action === 'content-cancel') {
+      event.preventDefault?.();
+      closeDialog(contentDialog);
+      contentTarget = null;
+      invalidateContentPreview();
+    } else if (hit.action === 'content-preview') {
+      event.preventDefault?.();
+      void previewContent();
+    } else if (hit.action === 'url-cancel') {
+      event.preventDefault?.();
+      closeDialog(urlDialog);
+      urlInput.value = '';
+      urlTarget = null;
+      updateDialogButtons();
+    } else if (hit.action === 'url-confirm') {
+      event.preventDefault?.();
+      void replaceUrl();
+    } else if (hit.action === 'delete-cancel') {
+      event.preventDefault?.();
+      closeDialog(deleteDialog);
+      deleteTarget = null;
+      updateDialogButtons();
+    } else if (hit.action === 'delete-confirm') {
+      event.preventDefault?.();
+      void deleteSource();
     }
   }
 
   function onSubmit(event) {
     if (!alive()) return;
+    if (event?.target === editForm) {
+      event.preventDefault?.();
+      void saveEdit();
+      return;
+    }
+    if (event?.target === contentForm) {
+      event.preventDefault?.();
+      void saveContent();
+      return;
+    }
     if (event?.target !== form && event?.target !== panel) return;
     event.preventDefault?.();
     void createSource();
@@ -866,9 +1451,13 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
       setFeedback(formFeedback, '', 'neutral');
       return;
     }
+    if (target === editNameInput || target === editPriorityInput || target === editEnabledInput) {
+      setDialogError(editError, '');
+      return;
+    }
     if (target?.getAttribute?.('data-radio-admin-action') === 'toggle') {
       const id = sourceActionId(target);
-      const source = sources.find(item => item.id === id);
+      const source = sourceById(id);
       if (source) void toggleSource(source, target);
     }
   }
@@ -882,12 +1471,17 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
       invalidatePreview();
       setFeedback(formFeedback, '', 'neutral');
     }
+    if (target === contentTextarea) invalidateContentPreview();
+    if (target === urlInput) setDialogError(urlError, '');
+    if (target === editNameInput || target === editPriorityInput) setDialogError(editError, '');
   }
 
   panel.addEventListener('click', onClick);
   panel.addEventListener('change', onChange);
   panel.addEventListener('input', onInput);
   form.addEventListener('submit', onSubmit);
+  editForm.addEventListener('submit', onSubmit);
+  contentForm.addEventListener('submit', onSubmit);
   panel.addEventListener('submit', onSubmit);
 
   syncKindFields();
@@ -907,7 +1501,17 @@ export function mountRadioAdmin(root, { h, apiRequest } = {}) {
     panel.removeEventListener('change', onChange);
     panel.removeEventListener('input', onInput);
     form.removeEventListener('submit', onSubmit);
+    editForm.removeEventListener('submit', onSubmit);
+    contentForm.removeEventListener('submit', onSubmit);
     panel.removeEventListener('submit', onSubmit);
+    if (typeof syncCleanup === 'function') {
+      try { syncCleanup(); } catch { /* ignore cleanup failure */ }
+    }
+    syncCleanup = null;
+    closeDialog(editDialog);
+    closeDialog(contentDialog);
+    closeDialog(urlDialog);
+    closeDialog(deleteDialog);
     sources = [];
     sourceControls.clear();
     pendingSources.clear();

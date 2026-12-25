@@ -684,4 +684,164 @@ describe("radio admin routes", () => {
     expect(JSON.stringify(audits)).not.toContain("https://");
     expect(JSON.stringify(audits)).not.toContain("audit-secret");
   });
+
+  it("edits metadata, saves a new content version, deletes non-builtin sources, and protects builtins", async () => {
+    const { db, env } = openDatabase();
+    seedUser(db, "admin", "admin");
+    await seedSession(db, "admin", "admin-token", "csrf-admin");
+
+    const builtinId = "builtin:radio-browser:0.14.0";
+    db.prepare(
+      `INSERT INTO radio_sources
+         (id, name, adapter, input_kind, remote_url, enabled, priority,
+          active_version_id, created_by, created_at, updated_at, last_status, last_error)
+       VALUES (?, '内置电台', 'builtin', 'builtin', NULL, 1, 10, NULL, NULL, 1, 1, 'ok', NULL)`,
+    ).run(builtinId);
+    db.prepare(
+      `INSERT INTO radio_sources
+         (id, name, adapter, input_kind, remote_url, enabled, priority,
+          active_version_id, created_by, created_at, updated_at, last_status, last_error)
+       VALUES ('rsrc_url_only', '远程地址来源', 'm3u', 'url', 'https://93.184.216.34/source.m3u', 1, 100, NULL, NULL, 1, 1, 'untested', NULL)`,
+    ).run();
+
+    const source = await importRadioSource(env, {
+      name: "可管理来源",
+      inputKind: "text",
+      text: radioM3u("旧内容", "https://stream.example/old.m3u8", "manage-station"),
+      createdBy: "admin",
+    });
+    const oldVersionId = source.versionId;
+    const oldStation = db.prepare(
+      "SELECT station_id, stream_id FROM radio_stations s JOIN radio_streams r USING (version_id, station_id) WHERE s.version_id = ? LIMIT 1",
+    ).get(oldVersionId) as { station_id: string; stream_id: string };
+    db.prepare(
+      `INSERT INTO radio_health (stream_id, station_id, status, updated_at)
+       VALUES (?, ?, 'untested', 1)`,
+    ).run(oldStation.stream_id, oldStation.station_id);
+
+    const edited = await callRoute(env, `/api/admin/radio/sources/${source.id}`, {
+      method: "PATCH",
+      body: { name: "改名来源", priority: 42, enabled: false },
+    });
+    expect(edited.status).toBe(200);
+    const editedBody = await readJson<{ source: Record<string, unknown> }>(edited);
+    expect(editedBody.source).toMatchObject({
+      name: "改名来源",
+      priority: 42,
+      enabled: false,
+    });
+
+    const newContent = radioM3u(
+      "新内容",
+      "https://stream.example/new.m3u8?token=content-secret",
+      "manage-station",
+    );
+    const contentResponse = await callRoute(
+      env,
+      `/api/admin/radio/sources/${source.id}/content`,
+      { method: "POST", body: { text: newContent } },
+    );
+    expect(contentResponse.status).toBe(200);
+    const contentBody = await readJson<{ source: Record<string, unknown> }>(contentResponse);
+    expect(contentBody.source).toMatchObject({
+      id: source.id,
+      name: "改名来源",
+      versionCount: 2,
+      stationCount: 1,
+      streamCount: 1,
+      priority: 42,
+      enabled: false,
+    });
+    expect(contentBody.source.versionId).not.toBe(oldVersionId);
+    expect(JSON.stringify(contentBody)).not.toContain("content-secret");
+    expect(
+      (db.prepare("SELECT COUNT(*) AS count FROM radio_versions WHERE source_id = ?").get(source.id) as { count: number }).count,
+    ).toBe(2);
+
+    for (const [id, expectedCode] of [
+      [builtinId, "radio_builtin_readonly"],
+      ["rsrc_url_only", "radio_url_content_update_unsupported"],
+    ] as const) {
+      await expect(
+        callRoute(env, `/api/admin/radio/sources/${encodeURIComponent(id)}/content`, {
+          method: "POST",
+          body: { text: newContent },
+        }),
+      ).rejects.toMatchObject({ status: 409, code: expectedCode });
+    }
+
+    stubFetchSequence([radioM3u("新远程台", "https://stream.example/new-remote.m3u8", "remote-new")]);
+    const urlResponse = await callRoute(env, "/api/admin/radio/sources/rsrc_url_only/url", {
+      method: "POST",
+      body: { remoteUrl: "https://93.184.216.34/new-source.m3u" },
+    });
+    expect(urlResponse.status).toBe(200);
+    const urlBody = await readJson<{ source: Record<string, unknown> }>(urlResponse);
+    expect(urlBody.source).toMatchObject({
+      id: "rsrc_url_only",
+      versionCount: 1,
+      stationCount: 1,
+      streamCount: 1,
+      canRefresh: true,
+    });
+    expect(JSON.stringify(urlBody)).not.toContain("93.184.216.34");
+    expect(JSON.stringify(urlBody)).not.toContain("stream.example");
+    const urlRow = db.prepare(
+      "SELECT remote_url, active_version_id FROM radio_sources WHERE id = 'rsrc_url_only'",
+    ).get() as { remote_url: string; active_version_id: string };
+    expect(urlRow.remote_url).toBe("https://93.184.216.34/new-source.m3u");
+    expect(urlRow.active_version_id).toBe(urlBody.source.versionId);
+
+    for (const [id, expectedCode] of [
+      [builtinId, "radio_builtin_readonly"],
+      [source.id, "radio_url_update_not_supported"],
+    ] as const) {
+      await expect(
+        callRoute(env, `/api/admin/radio/sources/${encodeURIComponent(id)}/url`, {
+          method: "POST",
+          body: { remoteUrl: "https://93.184.216.34/another.m3u" },
+        }),
+      ).rejects.toMatchObject({ status: 409, code: expectedCode });
+    }
+
+    const deleteResponse = await callRoute(env, `/api/admin/radio/sources/${source.id}`, {
+      method: "DELETE",
+    });
+    expect(deleteResponse.status).toBe(200);
+    const deleted = await readJson<{ deleted: boolean; source: Record<string, unknown> }>(deleteResponse);
+    expect(deleted).toMatchObject({ deleted: true, source: { id: source.id, name: "改名来源" } });
+    expect(
+      (db.prepare("SELECT COUNT(*) AS count FROM radio_sources WHERE id = ?").get(source.id) as { count: number }).count,
+    ).toBe(0);
+    expect(
+      (db.prepare("SELECT COUNT(*) AS count FROM radio_versions WHERE source_id = ?").get(source.id) as { count: number }).count,
+    ).toBe(0);
+    expect(
+      (db.prepare("SELECT COUNT(*) AS count FROM radio_streams WHERE version_id IN (?, ?)").get(oldVersionId, String(contentBody.source.versionId)) as { count: number }).count,
+    ).toBe(0);
+    expect(
+      (db.prepare("SELECT COUNT(*) AS count FROM radio_health WHERE stream_id = ?").get(oldStation.stream_id) as { count: number }).count,
+    ).toBe(0);
+
+    await expect(
+      callRoute(env, `/api/admin/radio/sources/${source.id}`, { method: "DELETE" }),
+    ).rejects.toMatchObject({ status: 404, code: "radio_source_not_found" });
+    await expect(
+      callRoute(env, `/api/admin/radio/sources/${encodeURIComponent(builtinId)}`, { method: "DELETE" }),
+    ).rejects.toMatchObject({ status: 409, code: "radio_builtin_readonly" });
+
+    const audits = db.prepare(
+      "SELECT action, detail FROM audit_log ORDER BY created_at ASC, rowid ASC",
+    ).all() as Array<{ action: string; detail: string | null }>;
+    expect(audits.map((row) => row.action)).toEqual(
+      expect.arrayContaining([
+        "radio_source.update",
+        "radio_source.update_content",
+        "radio_source.update_url",
+        "radio_source.delete",
+      ]),
+    );
+    expect(JSON.stringify(audits)).not.toContain("content-secret");
+    expect(JSON.stringify(audits)).not.toContain("https://");
+  });
 });

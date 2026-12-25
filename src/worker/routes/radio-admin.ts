@@ -2,11 +2,15 @@ import type { Env } from "../env";
 import { writeAudit } from "../lib/audit";
 import { HttpError, json, readJson } from "../lib/http";
 import {
+  deleteRadioSource,
+  getRadioAdminSource,
   importRadioSource,
   listRadioAdminSources,
   previewRadioInput,
   refreshRadioSource,
+  replaceRadioSourceUrl,
   safeRadioAdminError,
+  saveRadioSourceContentVersion,
   toggleRadioSource,
   updateRadioSource,
   type RadioSourceUpdatePatch,
@@ -19,7 +23,7 @@ const PREFIX = "/api/admin/radio";
 /** JSON envelope can be ~2x the text size due to escaping; parser enforces 1 MiB. */
 const MAX_BODY_BYTES = 2_500_000;
 
-type RouteKind = "list_create" | "preview" | "item" | "refresh";
+type RouteKind = "list_create" | "preview" | "item" | "refresh" | "content" | "url";
 
 interface RouteMatch {
   kind: RouteKind;
@@ -34,12 +38,18 @@ function matchRoute(pathname: string): RouteMatch | null {
   if (pathname === `${PREFIX}/preview`) {
     return { kind: "preview", allowed: ["POST"] };
   }
-  const match = /^\/api\/admin\/radio\/sources\/([^/]+)(?:\/(refresh))?$/.exec(pathname);
+  const match = /^\/api\/admin\/radio\/sources\/([^/]+)(?:\/(refresh|content|url))?$/.exec(pathname);
   if (!match) return null;
   if (match[2] === "refresh") {
     return { kind: "refresh", id: match[1], allowed: ["POST"] };
   }
-  return { kind: "item", id: match[1], allowed: ["PATCH"] };
+  if (match[2] === "content") {
+    return { kind: "content", id: match[1], allowed: ["POST"] };
+  }
+  if (match[2] === "url") {
+    return { kind: "url", id: match[1], allowed: ["POST"] };
+  }
+  return { kind: "item", id: match[1], allowed: ["PATCH", "DELETE"] };
 }
 
 function decodeSourceId(raw: string): string {
@@ -220,6 +230,74 @@ async function handlePatch(
   return json({ source });
 }
 
+async function handleContentUpdate(
+  request: Request,
+  env: Env,
+  id: string,
+  authUserId: string,
+): Promise<Response> {
+  const existing = await getRadioAdminSource(env, id);
+  if (!existing) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
+  if (existing.builtin) {
+    throw new HttpError(409, "radio_builtin_readonly", "内置电台来源不可修改内容");
+  }
+  if (existing.inputKind === "url") {
+    throw new HttpError(409, "radio_url_content_update_unsupported", "远程 URL 来源请使用刷新更新内容");
+  }
+  const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
+  const text = bodyText(body);
+  if (typeof text !== "string" || !text.trim()) {
+    throw new HttpError(400, "invalid_field", "请提供新的电台 M3U / TXT 内容");
+  }
+  const source = await saveRadioSourceContentVersion(env, id, {
+    content: text,
+    createdBy: authUserId,
+  });
+  await writeAudit(env, authUserId, "radio_source.update_content", "radio_source", id, {
+    ...auditedSummary(source),
+    fields: ["content"],
+  });
+  return json({ source });
+}
+
+async function handleDelete(
+  env: Env,
+  id: string,
+  authUserId: string,
+): Promise<Response> {
+  const source = await deleteRadioSource(env, id);
+  await writeAudit(env, authUserId, "radio_source.delete", "radio_source", id, {
+    ...auditedSummary(source),
+    versionCount: source.versionCount,
+  });
+  return json({ deleted: true, source });
+}
+
+async function handleUrlUpdate(
+  request: Request,
+  env: Env,
+  id: string,
+  authUserId: string,
+): Promise<Response> {
+  const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
+  if (typeof body.remoteUrl !== "string" || !body.remoteUrl.trim()) {
+    throw new HttpError(400, "invalid_source_url", "请填写新的远程电台源地址");
+  }
+  let source;
+  try {
+    source = await replaceRadioSourceUrl(env, id, body.remoteUrl.trim(), authUserId);
+  } catch (error) {
+    const message = safeRadioAdminError(error, "更换远程地址失败，请稍后重试");
+    if (error instanceof HttpError) throw new HttpError(error.status, error.code, message);
+    throw new HttpError(502, "radio_url_update_failed", message);
+  }
+  await writeAudit(env, authUserId, "radio_source.update_url", "radio_source", id, {
+    ...auditedSummary(source),
+    fields: ["remoteUrl"],
+  });
+  return json({ source });
+}
+
 async function handleRefresh(
   env: Env,
   id: string,
@@ -258,6 +336,9 @@ async function handleRefresh(
  *   POST  /api/admin/radio/preview
  *   POST  /api/admin/radio/sources
  *   PATCH /api/admin/radio/sources/:id
+ *   DELETE /api/admin/radio/sources/:id
+ *   POST  /api/admin/radio/sources/:id/content
+ *   POST  /api/admin/radio/sources/:id/url
  *   POST  /api/admin/radio/sources/:id/refresh
  *
  * All endpoints require an admin session; mutations also require the
@@ -282,8 +363,26 @@ export async function radioAdminRoutes(
       return method === "GET" ? handleList(env) : handleCreate(request, env, auth.user.id);
     case "preview":
       return handlePreview(request, env);
-    case "item":
-      return handlePatch(request, env, decodeSourceId(route.id ?? ""), auth.user.id);
+    case "item": {
+      const id = decodeSourceId(route.id ?? "");
+      return method === "DELETE"
+        ? handleDelete(env, id, auth.user.id)
+        : handlePatch(request, env, id, auth.user.id);
+    }
+    case "content":
+      return handleContentUpdate(
+        request,
+        env,
+        decodeSourceId(route.id ?? ""),
+        auth.user.id,
+      );
+    case "url":
+      return handleUrlUpdate(
+        request,
+        env,
+        decodeSourceId(route.id ?? ""),
+        auth.user.id,
+      );
     case "refresh":
       return handleRefresh(env, decodeSourceId(route.id ?? ""), auth.user.id);
   }

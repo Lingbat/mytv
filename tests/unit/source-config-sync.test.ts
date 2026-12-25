@@ -12,6 +12,8 @@ import {
 } from "../../src/worker/lib/radio-store";
 import {
   exportSourceConfig,
+  importSourceConfig,
+  previewSourceConfigImport,
   type SourceConfigItem,
   type SourceConfigPackage,
   type SourceConfigPreviewResult,
@@ -1841,5 +1843,108 @@ describe("source config authorization, validation and leakage controls", () => {
       .prepare("SELECT detail FROM audit_log WHERE action = 'source_config.import'")
       .get() as { detail: string };
     expectNoConfigLeak(JSON.parse(audit.detail), ["hidden-name.example", "secret-source"]);
+  });
+});
+
+describe("source config sync type filter and builtin protection", () => {
+  it("filters export by type and refuses to overwrite builtin sources", async () => {
+    const { db, env } = openDatabase();
+    seedUser(db, "admin", "admin");
+    await seedSession(db, "admin", "admin-token", "csrf-admin");
+
+    await seedLiveSource(db, {
+      id: "src_live_filter",
+      name: "普通直播",
+      content: LIVE_SHARED,
+      inputKind: "text",
+    });
+    await seedLiveSource(db, {
+      id: "src_default",
+      name: "精选直播源",
+      content: LIVE_SHARED,
+      inputKind: "builtin",
+      isDefault: true,
+    });
+    await seedRadioSource(db, {
+      id: "rsrc_radio_filter",
+      name: "普通电台",
+      inputKind: "text",
+      stations: [{
+        sourceItemId: "radio-filter",
+        title: "过滤电台",
+        streams: [{ url: "https://radio-filter.example/live.m3u8" }],
+      }],
+    });
+    await seedRadioSource(db, {
+      id: "builtin:radio-browser:0.14.0",
+      name: "首轮抽样电台",
+      inputKind: "builtin",
+      stations: [{
+        sourceItemId: "builtin-filter",
+        title: "内置电台",
+        streams: [{ url: "https://builtin-filter.example/live.m3u8" }],
+      }],
+    });
+
+    const radioOnly = await exportSourceConfig(env, "radio");
+    expect(radioOnly.items.map((item) => item.type)).toEqual(["radio"]);
+    expect(radioOnly.items.map((item) => item.name)).toEqual(["普通电台"]);
+
+    const liveOnly = await exportSourceConfig(env, "live");
+    expect(liveOnly.items.map((item) => item.type)).toEqual(["live"]);
+    expect(liveOnly.items.map((item) => item.name)).toEqual(["普通直播"]);
+
+    const routeResponse = await callWorker(env, "/api/admin/source-config/export?type=radio");
+    expect(routeResponse.status).toBe(200);
+    const routePack = await jsonOf<SourceConfigPackage>(routeResponse);
+    expect(routePack.items).toHaveLength(1);
+    expect(routePack.items[0].type).toBe("radio");
+    expect(routePack.items[0].name).toBe("普通电台");
+
+    const builtinPackage = makePackage([
+      await makeRadioItem({
+        name: "首轮抽样电台",
+        content: RADIO_OLD,
+      }),
+      await makeLiveItem({
+        name: "精选直播源",
+        content: LIVE_PACKAGE_UPDATE,
+        inputKind: "text",
+      }),
+    ]);
+    const preview = await previewSourceConfigImport(env, builtinPackage);
+    expect(preview.summary).toMatchObject({ conflict: 2, create: 0, update: 0 });
+    expect(preview.items[0]).toMatchObject({
+      action: "conflict",
+      reason: "existing_builtin_source",
+      existing: {
+        id: "builtin:radio-browser:0.14.0",
+        builtin: true,
+      },
+    });
+    expect(preview.items[1]).toMatchObject({
+      action: "conflict",
+      reason: "existing_builtin_source",
+      existing: { id: "src_default", builtin: true },
+    });
+
+    const beforeRadioVersions = (
+      db.prepare("SELECT COUNT(*) AS count FROM radio_versions WHERE source_id = ?")
+        .get("builtin:radio-browser:0.14.0") as { count: number }
+    ).count;
+    const beforeLiveVersions = (
+      db.prepare("SELECT COUNT(*) AS count FROM source_versions WHERE source_id = ?")
+        .get("src_default") as { count: number }
+    ).count;
+    const imported = await importSourceConfig(env, builtinPackage, { actorId: "admin" });
+    expect(imported.summary).toMatchObject({ conflict: 2, create: 0, update: 0 });
+    expect(
+      (db.prepare("SELECT COUNT(*) AS count FROM radio_versions WHERE source_id = ?")
+        .get("builtin:radio-browser:0.14.0") as { count: number }).count,
+    ).toBe(beforeRadioVersions);
+    expect(
+      (db.prepare("SELECT COUNT(*) AS count FROM source_versions WHERE source_id = ?")
+        .get("src_default") as { count: number }).count,
+    ).toBe(beforeLiveVersions);
   });
 });
