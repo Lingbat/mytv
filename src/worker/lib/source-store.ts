@@ -1,4 +1,5 @@
 import { extraLiveLines } from "./extra-live";
+import { liveLineFingerprint } from "./live-source-analysis";
 import type { Env } from "../env";
 import type { ParsedPlaylist, SourceRow } from "../types";
 import { DEFAULT_SOURCE_M3U } from "../../data/default-source";
@@ -68,6 +69,7 @@ export interface CatalogChannelDTO {
   logo: string;
   lineCount: number;
   lineKinds: LineKind[];
+  lineKeys: string[];
 }
 
 export interface LiveCatalogDTO {
@@ -399,22 +401,22 @@ export async function getLiveSources(env: Env): Promise<LiveSourcesDTO> {
   };
 }
 
-function extractLineKinds(linesJson: string, lineCount: number): LineKind[] {
+function lineKindOf(line: unknown): LineKind {
+  if (!line || typeof line !== "object" || Array.isArray(line)) return "unknown";
+  const kind = (line as { kind?: unknown }).kind;
+  return kind === "hls" || kind === "progressive" ? kind : "unknown";
+}
+
+function decodeStoredLines(linesJson: string, lineCount: number): unknown[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(linesJson);
   } catch {
     parsed = null;
   }
-  if (Array.isArray(parsed)) {
-    return parsed.map((line) => {
-      if (!line || typeof line !== "object") return "unknown";
-      const kind = (line as { kind?: unknown }).kind;
-      return kind === "hls" || kind === "progressive" ? kind : "unknown";
-    });
-  }
-  if (lineCount > 0) return Array.from({ length: lineCount }, () => "unknown");
-  return [];
+  if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  if (lineCount > 0) return Array.from({ length: lineCount }, () => null);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 /**
@@ -464,21 +466,26 @@ export async function getLiveCatalog(
   )
     .bind(version.id)
     .all<CatalogChannelRow>();
-  const channels: CatalogChannelDTO[] = (channelRows.results ?? []).map((channel) => {
-    const extra = extraLiveLines(version.id, channel.name);
-    return {
-      id: channel.id,
-      group: channel.group_name,
-      name: channel.name,
-      title: channel.title,
-      logo: channel.logo,
-      lineCount: channel.line_count + extra.length,
-      lineKinds: [
-        ...extractLineKinds(channel.lines_json, channel.line_count),
-        ...extra.map((line) => line.kind),
-      ],
-    };
-  });
+  const channels: CatalogChannelDTO[] = await Promise.all(
+    (channelRows.results ?? []).map(async (channel) => {
+      const extra = extraLiveLines(version.id, channel.name);
+      // Playback resolves stored lines first and appends extra lines, so the
+      // public fingerprints must follow exactly that lineIndex order.
+      const lines = [...decodeStoredLines(channel.lines_json, channel.line_count), ...extra];
+      const lineKinds = lines.map(lineKindOf);
+      const lineKeys = await Promise.all(lines.map((line) => liveLineFingerprint(line)));
+      return {
+        id: channel.id,
+        group: channel.group_name,
+        name: channel.name,
+        title: channel.title,
+        logo: channel.logo,
+        lineCount: lines.length,
+        lineKinds,
+        lineKeys,
+      };
+    }),
+  );
   const groupCounts = new Map<string, number>();
   for (const channel of channels) {
     groupCounts.set(channel.group, (groupCounts.get(channel.group) ?? 0) + 1);

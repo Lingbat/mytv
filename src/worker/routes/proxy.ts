@@ -19,6 +19,7 @@ import { rewriteHlsPlaylist } from "../lib/hls";
 import { consumeDailyRequest, LEASE_IDLE_TTL_MS } from "../lib/playback-limits";
 import { hppMediaPolicy, type HppMediaPolicy } from "../lib/hpp-store";
 import { hppUrlMatchesHost } from "../lib/hpp-net";
+import { assertRadioPlaybackActive, RADIO_PLAYBACK_VERSION_PREFIX } from "../lib/radio-store";
 import {
   CHILD_TOKEN_TTL_MS,
   createPlaybackToken,
@@ -284,6 +285,10 @@ export async function proxyRoutes(
   // Resolve the source policy before consuming quota or renewing the lease.
   // A private flag/rating change or a general source being disabled therefore
   // invalidates already-issued tokens without touching upstream.
+  const claimsRadio = payload.sv.startsWith(RADIO_PLAYBACK_VERSION_PREFIX);
+  if (claimsRadio) {
+    await assertRadioPlaybackActive(env, payload.sv, payload.ci, payload.li);
+  }
   const claimsHpp = payload.sv.startsWith(HPP_PLAYBACK_VERSION_PREFIX);
   const parsedHppId = claimsHpp ? parseHppPlaybackVersionId(payload.sv) : null;
   if (claimsHpp && !parsedHppId) {
