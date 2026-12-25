@@ -495,6 +495,7 @@ function ensureAudioDock() {
   if (!root) return;
   ensureAudioLibrary();
   audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
+    getLibrary: () => ensureMusicLibrary(),
     onOpen: () => {
       let current = null;
       try { current = ensureAudioSession().getState?.().current || null; } catch { current = null; }

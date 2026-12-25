@@ -217,11 +217,21 @@ def check_browser(engine):
     assert nav_ids == ["nav-live", "nav-vod", "nav-radio", "nav-music", "nav-remote"], nav_ids
     assert "音乐" in page.title()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    page.locator('[data-music-home]').wait_for(state="visible")
+    page.locator('[data-music-home-section="playlists"]').wait_for(state="visible")
     assert not any(e["type"] == "search" for e in events)
-    assert page.locator('[data-music-tab="search"]').get_attribute("aria-selected") == "true"
-    assert page.locator(".music-empty").is_visible()
+    assert any(e["type"] == "playlists" for e in events)
+    assert page.locator('[data-music-tab="home"]').get_attribute("aria-selected") == "true"
+    assert page.locator('[data-music-tab="home"]').get_attribute("aria-current") == "page"
+    assert "深夜电台" in page.locator('[data-music-home-section="playlists"]').inner_text()
+    assert page.locator(".music-tabs").get_attribute("role") == "tablist"
     no_sensitive_storage(page)
-    print("PASS /music route, navigation position and idle state")
+    print("PASS /music route, home first screen, navigation position and playlist load")
+
+    page.locator('[data-music-tab="search"]').click()
+    assert page.locator('[data-music-tab="search"]').get_attribute("aria-selected") == "true"
+    assert page.locator('[data-music-tab="search"]').get_attribute("aria-current") == "page"
+    assert page.locator('[data-music-tab="home"]').get_attribute("aria-current") is None
 
     page.locator(".music-search-input").fill("周杰伦")
     page.locator(".music-search-submit").click()
@@ -283,6 +293,12 @@ def check_browser(engine):
     favorite.click()
     page.wait_for_function("document.querySelector('[data-music-favorite=mu_track_2]').getAttribute('aria-pressed') === 'true'")
     assert favorite.inner_text() == "★"
+    page.locator('[data-music-tab="home"]').click()
+    page.locator('[data-music-home-section="continue"]').wait_for(state="visible")
+    assert "夜曲" in page.locator('[data-music-home-section="continue"]').inner_text()
+    assert page.locator('[data-music-home-section="recent"]').is_visible()
+    assert page.locator('[data-music-home-section="favorites"]').is_visible()
+    assert page.locator('[data-music-home-section="playlists"]').is_visible()
     page.locator('[data-music-tab="favorites"]').click()
     page.wait_for_function("document.querySelectorAll('.music-track').length === 1")
     assert "夜曲" in page.locator(".music-track").first.inner_text()
@@ -333,7 +349,9 @@ def check_browser(engine):
     page.locator(".music-app").wait_for()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     assert page.locator(".music-search-input").is_visible()
+    assert page.locator('[data-music-tab="home"]').is_visible()
     assert page.locator('[data-music-tab="playlists"]').is_visible()
+    assert page.locator(".music-tabs").evaluate("el => getComputedStyle(el).overflowX") == "auto"
     page.locator(".music-search-input").fill("晴天")
     page.locator(".music-search-submit").click()
     page.locator(".music-track").first.wait_for()
@@ -342,10 +360,14 @@ def check_browser(engine):
     page.locator('[data-music-track="mu_track_1"]').click()
     page.locator('[data-audio-dock="true"]').wait_for(state="visible")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-    page.locator('[data-audio-action="stop"]').click()
-    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.surface === 'stopped'")
+    dock = page.locator('[data-audio-dock="true"]')
+    assert dock.get_attribute("data-audio-kind") == "music"
+    assert page.locator('[data-audio-action="stop"]').is_hidden()
+    assert page.locator('[data-audio-action="favorite"]').is_visible()
+    page.locator('[data-audio-action="pause"]').click()
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'paused'")
     no_sensitive_storage(page)
-    print("PASS mobile layout, search, playback and dock without overflow")
+    print("PASS mobile layout, search, playback and music dock without overflow")
 
     assert not errors, errors
     browser.close()

@@ -297,6 +297,48 @@ function createSession(initial = state(), mode: { immediate?: boolean; disableGe
   };
 }
 
+function createLibrary(initial: { favorites?: string[]; available?: boolean } = {}) {
+  const favorites = new Set(initial.favorites || []);
+  const listeners = new Set<(event: any) => void>();
+  const unsubscribeSpies: Array<ReturnType<typeof vi.fn>> = [];
+  const library: Record<string, any> = {
+    available: initial.available !== false,
+    isFavorite: vi.fn((value: any) => {
+      const id = typeof value === "string" ? value : value?.id;
+      return Boolean(id && favorites.has(id));
+    }),
+    toggleFavorite: vi.fn((value: any) => {
+      if (!library.available) return false;
+      const id = typeof value === "string" ? value : value?.id;
+      if (!id) return false;
+      if (favorites.has(id)) {
+        favorites.delete(id);
+        library.emit();
+        return false;
+      }
+      favorites.add(id);
+      library.emit();
+      return true;
+    }),
+    subscribe: vi.fn((listener: (event: any) => void) => {
+      listeners.add(listener);
+      const off = vi.fn(() => { listeners.delete(listener); });
+      unsubscribeSpies.push(off);
+      return off;
+    }),
+    setFavorite(id: string, favorite: boolean) {
+      if (favorite) favorites.add(id);
+      else favorites.delete(id);
+    },
+    emit() {
+      const event = { kinds: ["musicFav"], available: library.available };
+      for (const listener of [...listeners]) listener(event);
+    },
+    unsubscribeSpies,
+  };
+  return library;
+}
+
 function mount(initial = state(), options: Record<string, any> = {}, mode = {}) {
   const fake = createSession(initial, mode);
   const root = new FakeNode("div");
@@ -313,6 +355,8 @@ describe("mountAudioDock", () => {
     const empty = mount(state(null), {}, { immediate: true });
     expect(empty.dock.hidden).toBe(true);
     expect(empty.spacer.hidden).toBe(true);
+    expect(empty.dock.getAttribute("data-audio-kind")).toBe("idle");
+    expect(empty.dock.className).not.toContain("is-music");
 
     // A session that only supplies state through its immediate subscribe callback.
     const immediateFake = createSession(state(), { immediate: true, disableGetState: true });
@@ -322,6 +366,8 @@ describe("mountAudioDock", () => {
     expect(immediateDock.hidden).toBe(false);
     expect(one(immediateDock, node => node.getAttribute("class") === "audio-dock-title").textContent)
       .toBe("城市交通广播");
+    expect(immediateDock.getAttribute("data-audio-kind")).toBe("radio");
+    expect(immediateDock.className).not.toContain("is-music");
     expect(immediateFake.api.getState).toBeUndefined();
     immediate.destroy();
   });
@@ -397,6 +443,9 @@ describe("mountAudioDock", () => {
       expect(css).toContain(".audio-dock-progress");
       expect(css).toContain("--audio-progress");
       expect(css).toContain("audio-dock-progress-wrap[hidden]");
+      expect(css).toContain(".audio-dock.is-music");
+      expect(css).toContain('data-audio-kind="music"');
+      expect(css).toContain('data-audio-action="favorite"');
     } finally {
       mounted.destroy();
     }
@@ -436,9 +485,158 @@ describe("mountAudioDock", () => {
     }
   });
 
+  it("switches to music dock mode with favorite, track controls, quality label and music open copy", () => {
+    const first = music();
+    const second = music({ id: "mu_2", title: "第二首", artist: "另一位歌手" });
+    const library = createLibrary();
+    const getLibrary = vi.fn(() => library);
+    const onOpen = vi.fn();
+    const { dock, fake, mounted } = mount(
+      state(first, {
+        queue: [first, second],
+        index: 0,
+        duration: 225,
+        currentTime: 30,
+        streamId: "128k",
+      }),
+      { document: new FakeDocument(), getLibrary, onOpen },
+      { immediate: true },
+    );
+    try {
+      expect(dock.getAttribute("data-audio-kind")).toBe("music");
+      expect(dock.className).toContain("is-music");
+      expect(getLibrary).toHaveBeenCalledTimes(1);
+      expect(library.subscribe).toHaveBeenCalledTimes(1);
+
+      const favorite = byAction(dock, "favorite");
+      expect(favorite.hidden).toBe(false);
+      expect(favorite.getAttribute("aria-pressed")).toBe("false");
+      expect(favorite.getAttribute("aria-label")).toBe("收藏 夜曲");
+      expect(favorite.getAttribute("title")).toBe("收藏 夜曲");
+      expect(favorite.textContent).toBe("♡");
+
+      favorite.click();
+      expect(library.toggleFavorite).toHaveBeenCalledTimes(1);
+      expect(library.toggleFavorite.mock.calls[0][0]).toMatchObject({ id: "mu_1", type: "music" });
+      expect(favorite.getAttribute("aria-pressed")).toBe("true");
+      expect(favorite.getAttribute("aria-label")).toBe("取消收藏 夜曲");
+      expect(favorite.getAttribute("title")).toBe("取消收藏 夜曲");
+      expect(favorite.textContent).toBe("♥");
+
+      library.setFavorite("mu_1", false);
+      library.emit();
+      expect(favorite.getAttribute("aria-pressed")).toBe("false");
+      expect(favorite.getAttribute("aria-label")).toBe("收藏 夜曲");
+      expect(favorite.textContent).toBe("♡");
+
+      expect(byAction(dock, "stop").hidden).toBe(true);
+      expect(byAction(dock, "previous").hidden).toBe(false);
+      expect(byAction(dock, "previous").getAttribute("aria-label")).toBe("上一首");
+      expect(byAction(dock, "previous").getAttribute("title")).toBe("上一首");
+      expect(byAction(dock, "next").hidden).toBe(false);
+      expect(byAction(dock, "next").getAttribute("aria-label")).toBe("下一首");
+      expect(byAction(dock, "next").getAttribute("title")).toBe("下一首");
+
+      const streamWrap = one(dock, node => (node.getAttribute("class") || "").includes("audio-dock-stream"));
+      const streamSelect = byAction(dock, "stream");
+      expect(streamWrap.textContent).toContain("音质");
+      expect(streamSelect.getAttribute("aria-label")).toBe("切换音质");
+      const meta = one(dock, node => node.getAttribute("class") === "audio-dock-meta");
+      expect(meta.textContent).toContain("周杰伦");
+      expect(meta.textContent).toContain("十一月的萧邦");
+      const open = byAction(dock, "open");
+      expect(open.getAttribute("aria-label")).toBe("打开 夜曲");
+      expect(open.getAttribute("title")).toBe("打开 夜曲");
+      open.click();
+      expect(onOpen).toHaveBeenCalledTimes(1);
+
+      fake.emit({ current: first, queue: [first], index: 0 });
+      expect(byAction(dock, "previous").hidden).toBe(true);
+      expect(byAction(dock, "next").hidden).toBe(true);
+      expect(byAction(dock, "next").getAttribute("disabled")).toBe("");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("disables favorites with a login/sync hint when the music library is unavailable", () => {
+    const library = createLibrary({ available: false });
+    const { dock, mounted } = mount(
+      state(music()),
+      { getLibrary: () => library },
+      { immediate: true },
+    );
+    try {
+      const favorite = byAction(dock, "favorite");
+      expect(favorite.hidden).toBe(false);
+      expect(favorite.getAttribute("disabled")).toBe("");
+      expect(favorite.getAttribute("aria-label")).toContain("收藏 夜曲");
+      expect(favorite.getAttribute("aria-label")).toContain("登录并开启同步后可收藏");
+      expect(favorite.getAttribute("title")).toBe("登录并开启同步后可收藏");
+      favorite.click();
+      expect(library.toggleFavorite).not.toHaveBeenCalled();
+    } finally {
+      mounted.destroy();
+    }
+
+    const missing = mount(state(music()), { getLibrary: () => null }, { immediate: true });
+    try {
+      expect(byAction(missing.dock, "favorite").getAttribute("disabled")).toBe("");
+      expect(byAction(missing.dock, "favorite").getAttribute("title")).toBe("登录并开启同步后可收藏");
+    } finally {
+      missing.mounted.destroy();
+    }
+  });
+
+  it("keeps the music library lazy for idle/radio and restores radio controls when switching back", () => {
+    const library = createLibrary();
+    const getLibrary = vi.fn(() => library);
+    const idle = mount(state(null), { getLibrary }, { immediate: true });
+    expect(getLibrary).not.toHaveBeenCalled();
+    expect(idle.dock.getAttribute("data-audio-kind")).toBe("idle");
+    idle.mounted.destroy();
+
+    const { dock, fake, mounted } = mount(state(radio()), { getLibrary }, { immediate: true });
+    try {
+      expect(getLibrary).not.toHaveBeenCalled();
+      expect(dock.getAttribute("data-audio-kind")).toBe("radio");
+      expect(byAction(dock, "favorite").hidden).toBe(true);
+      expect(byAction(dock, "stop").hidden).toBe(false);
+      expect(byAction(dock, "previous").getAttribute("aria-label")).toBe("上一台");
+      expect(byAction(dock, "next").getAttribute("aria-label")).toBe("下一台");
+      const streamWrap = one(dock, node => (node.getAttribute("class") || "").includes("audio-dock-stream"));
+      expect(streamWrap.textContent).toContain("线路");
+      expect(byAction(dock, "stream").getAttribute("aria-label")).toBe("切换线路");
+
+      fake.emit(state(music()));
+      expect(getLibrary).toHaveBeenCalledTimes(1);
+      expect(dock.getAttribute("data-audio-kind")).toBe("music");
+      expect(dock.className).toContain("is-music");
+      expect(byAction(dock, "stop").hidden).toBe(true);
+      expect(byAction(dock, "previous").getAttribute("aria-label")).toBe("上一首");
+      expect(streamWrap.textContent).toContain("音质");
+
+      fake.emit(state(radio()));
+      expect(dock.getAttribute("data-audio-kind")).toBe("radio");
+      expect(dock.className).not.toContain("is-music");
+      expect(byAction(dock, "favorite").hidden).toBe(true);
+      expect(byAction(dock, "stop").hidden).toBe(false);
+      expect(byAction(dock, "previous").getAttribute("aria-label")).toBe("上一台");
+      expect(byAction(dock, "next").getAttribute("aria-label")).toBe("下一台");
+      expect(streamWrap.textContent).toContain("线路");
+      expect(byAction(dock, "stream").getAttribute("aria-label")).toBe("切换线路");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
   it("wires play, pause, stop and stream switching through session methods", () => {
     const { dock, fake, mounted } = mount(state(), {}, { immediate: true });
     try {
+      expect(dock.getAttribute("data-audio-kind")).toBe("radio");
+      expect(dock.className).not.toContain("is-music");
+      expect(byAction(dock, "favorite").hidden).toBe(true);
+      expect(byAction(dock, "stop").hidden).toBe(false);
       byAction(dock, "play").click();
       byAction(dock, "pause").click();
       byAction(dock, "stop").click();
@@ -459,6 +657,8 @@ describe("mountAudioDock", () => {
       fake.emit(single);
       const wrapper = one(dock, node => (node.getAttribute("class") || "").includes("audio-dock-stream"));
       expect(wrapper.hidden).toBe(true);
+      expect(wrapper.textContent).toContain("线路");
+      expect(byAction(dock, "stream").getAttribute("aria-label")).toBe("切换线路");
     } finally {
       mounted.destroy();
     }
@@ -571,6 +771,8 @@ describe("mountAudioDock", () => {
       expect(dock.hidden).toBe(true);
       expect(spacer.hidden).toBe(true);
       expect(byAction(dock, "restore").hidden).toBe(true);
+      expect(dock.getAttribute("data-audio-kind")).toBe("idle");
+      expect(dock.className).not.toContain("is-music");
     } finally {
       mounted.destroy();
     }
@@ -645,6 +847,33 @@ describe("mountAudioDock", () => {
       byAction(mini, "close").click();
       expect(fakeDoc.body.children).toHaveLength(0);
       expect(byAction(dock, "mini").getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("keeps the floating mini-player in music mode with track labels and no radio stop", () => {
+    const fakeDoc = new FakeDocument();
+    const first = music();
+    const second = music({ id: "mu_2", title: "第二首" });
+    const { dock, fake, mounted } = mount(
+      state(first, { queue: [first, second], index: 0 }),
+      { document: fakeDoc, getLibrary: () => createLibrary() },
+      { immediate: true },
+    );
+    try {
+      byAction(dock, "mini").click();
+      const mini = one(fakeDoc.body, node => node.getAttribute("data-audio-mini-player") === "inline");
+      expect(mini.getAttribute("data-audio-kind")).toBe("music");
+      expect(mini.className).toContain("is-music");
+      expect(mini.getAttribute("aria-label")).toBe("音乐浮动小窗");
+      expect(byAction(mini, "stop").hidden).toBe(true);
+      expect(byAction(mini, "previous").getAttribute("aria-label")).toBe("上一首");
+      expect(byAction(mini, "next").getAttribute("aria-label")).toBe("下一首");
+      byAction(mini, "next").click();
+      expect(fake.api.next).toHaveBeenCalledTimes(1);
+      byAction(mini, "close").click();
+      expect(fakeDoc.body.children).toHaveLength(0);
     } finally {
       mounted.destroy();
     }
@@ -828,6 +1057,28 @@ describe("mountAudioDock", () => {
 
     mounted.destroy();
     expect(fake.unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it("unsubscribes the music library and session on destroy and ignores late music updates", () => {
+    const library = createLibrary();
+    const { dock, fake, mounted } = mount(
+      state(music()),
+      { getLibrary: () => library },
+      { immediate: true },
+    );
+    const titleNode = one(dock, node => node.getAttribute("class") === "audio-dock-title");
+    expect(library.subscribe).toHaveBeenCalledTimes(1);
+
+    mounted.destroy();
+    expect(library.unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
+    expect(fake.unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
+    expect(dock.listenerTotal()).toBe(0);
+
+    library.setFavorite("mu_1", true);
+    library.emit();
+    fake.invokeCaptured(state(music({ title: "销毁后的歌曲" }), { status: "paused" }));
+    expect(titleNode.textContent).toBe("夜曲");
+    expect(byAction(dock, "favorite").getAttribute("aria-pressed")).toBe("false");
   });
 
   it("keeps DOM construction and runtime side effects inside the provided session boundary", async () => {

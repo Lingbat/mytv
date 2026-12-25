@@ -126,6 +126,11 @@ function isSeekableMusic(current) {
   );
 }
 
+function audioKindOf(current) {
+  if (!isObject(current)) return 'idle';
+  return current.type === 'music' ? 'music' : 'radio';
+}
+
 const MINI_STYLES = `
 :root { color-scheme: dark; }
 [hidden] { display: none !important; }
@@ -141,6 +146,8 @@ html, body { margin: 0; padding: 0; background: #070d15; color: #e8eef6; font-fa
 .audio-mini-btn:hover, .audio-mini-btn[aria-pressed="true"] { border-color: #5eead4; color: #5eead4; }
 .audio-mini-btn[disabled] { opacity: .42; cursor: not-allowed; }
 .audio-mini-btn[data-audio-action="close"] { margin-left: 6px; color: #9eb0c5; }
+.audio-mini-player.is-music { border-color: rgba(94, 234, 212, .36); background: linear-gradient(180deg, #112a31 0%, #09131a 100%); }
+.audio-mini-player.is-music .audio-mini-title { color: #f1fffc; }
 `;
 
 function miniElement(doc, tag, attrs, ...children) {
@@ -227,6 +234,29 @@ function setDisabled(node, disabled) {
 
 function setText(node, value) {
   if (node) node.textContent = value === null || value === undefined ? '' : String(value);
+}
+
+function setClassFlag(node, className, enabled) {
+  if (!node || !className) return;
+  if (node.classList && typeof node.classList.add === 'function' &&
+      typeof node.classList.remove === 'function') {
+    try {
+      if (enabled) node.classList.add(className);
+      else node.classList.remove(className);
+      return;
+    } catch { /* fall through to class metadata */ }
+  }
+  const raw = node.className !== undefined
+    ? node.className
+    : (typeof node.getAttribute === 'function' ? node.getAttribute('class') : '') || '';
+  const names = String(raw || '').split(/\s+/).filter(Boolean).filter(name => name !== className);
+  if (enabled) names.push(className);
+  const value = names.join(' ');
+  try {
+    node.className = value;
+  } catch {
+    if (typeof node.setAttribute === 'function') node.setAttribute('class', value);
+  }
 }
 
 function setControlValue(node, value) {
@@ -322,7 +352,7 @@ function setSessionVolume(session, value) {
  * @param {Element} root Host element that survives page route changes.
  * @param {Function} h Safe element factory: h(tag, attrs, ...children).
  * @param {object} session Audio session exposing subscribe/getState and controls.
- * @param {{expanded?: boolean}} [options]
+ * @param {{expanded?: boolean, getLibrary?: () => object|null, library?: object|null}} [options]
  * @returns {{destroy: () => void}}
  */
 export function mountAudioDock(root, h, session, options = {}) {
@@ -341,11 +371,18 @@ export function mountAudioDock(root, h, session, options = {}) {
     : ((win && win.documentPictureInPicture) ||
       (typeof globalThis !== 'undefined' ? globalThis.documentPictureInPicture : null));
   const onOpen = options && typeof options.onOpen === 'function' ? options.onOpen : null;
+  const getLibrary = options && typeof options.getLibrary === 'function'
+    ? options.getLibrary
+    : (options && isObject(options.library) ? () => options.library : null);
   let expanded = typeof (options && options.expanded) === 'boolean'
     ? options.expanded
     : !startCompact(options);
   let disposed = false;
   let unsubscribe = null;
+  let resolvedMusicLibrary = null;
+  let subscribedLibrary = null;
+  let unsubscribeLibrary = null;
+  let favoriteFallback = null;
   let receivedInitialState = false;
   let lastArtworkKey = '';
   let lastStreamSignature = '';
@@ -450,6 +487,16 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-label': '下一台',
     title: '下一台',
   }, '⏭');
+  const favoriteButton = h('button', {
+    type: 'button',
+    class: 'audio-dock-btn audio-dock-favorite-btn',
+    'data-audio-action': 'favorite',
+    'data-active': 'false',
+    'aria-label': '收藏',
+    'aria-pressed': 'false',
+    title: '收藏',
+    hidden: true,
+  }, '♡');
   const miniButton = h('button', {
     type: 'button',
     class: 'audio-dock-btn audio-dock-mini-btn',
@@ -474,6 +521,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     pauseButton,
     stopButton,
     nextButton,
+    favoriteButton,
     miniButton,
     expandButton,
   );
@@ -483,8 +531,9 @@ export function mountAudioDock(root, h, session, options = {}) {
     'data-audio-action': 'stream',
     'aria-label': '切换线路',
   });
+  const streamLabel = h('span', { class: 'audio-dock-field-label' }, '线路');
   const streamWrap = h('label', { class: 'audio-dock-field audio-dock-stream', hidden: true },
-    h('span', { class: 'audio-dock-field-label' }, '线路'),
+    streamLabel,
     streamSelect,
   );
   const volumeInput = h('input', {
@@ -533,6 +582,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     class: 'audio-dock',
     id: surfaceId,
     'data-audio-dock': 'true',
+    'data-audio-kind': 'idle',
     'data-status': 'idle',
     'data-surface': 'full',
     'data-stopped-open': 'false',
@@ -614,6 +664,99 @@ export function mountAudioDock(root, h, session, options = {}) {
     setAttr(launcher, 'aria-expanded', open ? 'true' : 'false');
   }
 
+  function setLibrarySubscription(library) {
+    if (library === subscribedLibrary) return;
+    if (typeof unsubscribeLibrary === 'function') {
+      try { unsubscribeLibrary(); } catch { /* ignore library teardown errors */ }
+    }
+    unsubscribeLibrary = null;
+    subscribedLibrary = library || null;
+    if (!library || typeof library.subscribe !== 'function') return;
+    try {
+      const result = library.subscribe(() => {
+        if (disposed) return;
+        updateFavoriteButton(latestState.current, resolvedMusicLibrary);
+      });
+      if (typeof result === 'function') unsubscribeLibrary = result;
+      else if (result && typeof result.unsubscribe === 'function') {
+        unsubscribeLibrary = () => result.unsubscribe();
+      }
+    } catch { /* library observation is optional */ }
+  }
+
+  function resolveMusicLibrary() {
+    if (resolvedMusicLibrary) return resolvedMusicLibrary;
+    if (!getLibrary) return null;
+    let library = null;
+    try { library = getLibrary(); } catch { library = null; }
+    if (!isObject(library)) return null;
+    resolvedMusicLibrary = library;
+    setLibrarySubscription(library);
+    return library;
+  }
+
+  function libraryCanFavorite(library) {
+    return Boolean(
+      library &&
+      library.available !== false &&
+      typeof library.toggleFavorite === 'function'
+    );
+  }
+
+  function currentFavoriteState(library, current) {
+    if (!current) return false;
+    if (library && typeof library.isFavorite === 'function') {
+      try { return Boolean(library.isFavorite(current)); } catch { /* fall back below */ }
+    }
+    const id = asText(current.id);
+    return Boolean(favoriteFallback && favoriteFallback.id === id && favoriteFallback.value);
+  }
+
+  function updateFavoriteButton(current = latestState.current, library = resolvedMusicLibrary) {
+    const musicMode = isObject(current) && current.type === 'music';
+    setHidden(favoriteButton, !musicMode);
+    if (!musicMode) {
+      setDisabled(favoriteButton, true);
+      setAttr(favoriteButton, 'aria-pressed', 'false');
+      setAttr(favoriteButton, 'data-active', 'false');
+      setAttr(favoriteButton, 'aria-label', '收藏');
+      setAttr(favoriteButton, 'title', '收藏');
+      setText(favoriteButton, '♡');
+      return;
+    }
+    const title = asText(current.title ?? current.name, '未命名歌曲');
+    const available = libraryCanFavorite(library);
+    const favorite = available ? currentFavoriteState(library, current) : false;
+    setDisabled(favoriteButton, !available);
+    setAttr(favoriteButton, 'aria-pressed', favorite ? 'true' : 'false');
+    setAttr(favoriteButton, 'data-active', favorite ? 'true' : 'false');
+    setText(favoriteButton, favorite ? '♥' : '♡');
+    if (available) {
+      const label = (favorite ? '取消收藏 ' : '收藏 ') + title;
+      setAttr(favoriteButton, 'aria-label', label);
+      setAttr(favoriteButton, 'title', label);
+    } else {
+      setAttr(favoriteButton, 'aria-label', '收藏 ' + title + '（登录并开启同步后可收藏）');
+      setAttr(favoriteButton, 'title', '登录并开启同步后可收藏');
+    }
+  }
+
+  function applyAudioMode(kind, current, library = null) {
+    const musicMode = kind === 'music';
+    setAttr(dock, 'data-audio-kind', kind);
+    setClassFlag(dock, 'is-music', musicMode);
+    setHidden(stopButton, musicMode);
+    const previousLabel = musicMode ? '上一首' : '上一台';
+    const nextLabel = musicMode ? '下一首' : '下一台';
+    setAttr(previousButton, 'aria-label', previousLabel);
+    setAttr(previousButton, 'title', previousLabel);
+    setAttr(nextButton, 'aria-label', nextLabel);
+    setAttr(nextButton, 'title', nextLabel);
+    setText(streamLabel, musicMode ? '音质' : '线路');
+    setAttr(streamSelect, 'aria-label', musicMode ? '切换音质' : '切换线路');
+    updateFavoriteButton(current, musicMode ? library : null);
+  }
+
   function updateVolumeUi(volume, muted) {
     const percent = Math.round(clampVolume(volume) * 100);
     const percentText = percent + '%';
@@ -693,6 +836,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     const root = miniElement(miniDoc, 'aside', {
       class: 'audio-mini-player ' + (kind === 'inline' ? 'audio-mini-inline' : 'audio-mini-pip'),
       'data-audio-mini-player': kind,
+      'data-audio-kind': 'idle',
       role: 'dialog',
       'aria-label': '电台浮动小窗',
       tabindex: '-1',
@@ -756,7 +900,19 @@ export function mountAudioDock(root, h, session, options = {}) {
       const current = isObject(currentState && currentState.current) ? currentState.current : null;
       if (!current) return;
       const status = normalizeStatus(currentState.status);
-      const title = asText(current.title ?? current.name, '未命名电台');
+      const audioKind = audioKindOf(current);
+      const musicMode = audioKind === 'music';
+      const title = asText(current.title ?? current.name, musicMode ? '未命名歌曲' : '未命名电台');
+      setAttr(root, 'data-audio-kind', audioKind);
+      setClassFlag(root, 'is-music', musicMode);
+      setAttr(root, 'aria-label', musicMode ? '音乐浮动小窗' : '电台浮动小窗');
+      const previousLabel = musicMode ? '上一首' : '上一台';
+      const nextLabel = musicMode ? '下一首' : '下一台';
+      setAttr(previous, 'aria-label', previousLabel);
+      setAttr(previous, 'title', previousLabel);
+      setAttr(next, 'aria-label', nextLabel);
+      setAttr(next, 'title', nextLabel);
+      setHidden(stop, musicMode);
       setAttr(root, 'data-status', status);
       setText(titleNode, title);
       setAttr(titleNode, 'title', title);
@@ -890,10 +1046,14 @@ export function mountAudioDock(root, h, session, options = {}) {
       setAttr(dock, 'data-status', 'idle');
       setAttr(dock, 'data-surface', 'full');
       setAttr(dock, 'data-stopped-open', 'false');
+      applyAudioMode('idle', null, null);
       if (miniPlayer) closeMiniPlayer();
       return;
     }
 
+    const audioKind = audioKindOf(current);
+    const library = audioKind === 'music' ? resolveMusicLibrary() : null;
+    applyAudioMode(audioKind, current, library);
     const status = normalizeStatus(latestState.status);
     if (status === 'idle') {
       if (lastRenderedStatus !== 'idle') resetStoppedSurface();
@@ -904,12 +1064,15 @@ export function mountAudioDock(root, h, session, options = {}) {
 
     setHidden(dock, false);
     setHidden(spacer, status === 'idle');
-    const title = asText(current.title ?? current.name, '未命名电台');
+    const rawTitle = asText(current.title ?? current.name);
+    const title = rawTitle || (audioKind === 'music' ? '未命名歌曲' : '未命名电台');
     setAttr(dock, 'data-status', status);
     setText(titleNode, title);
     setAttr(titleNode, 'title', title);
     if (onOpen) {
-      const openLabel = '打开 ' + title;
+      const openLabel = audioKind === 'music'
+        ? (rawTitle ? '打开 ' + rawTitle : '打开音乐')
+        : (rawTitle ? '打开 ' + rawTitle : '打开电台页面');
       setAttr(info, 'aria-label', openLabel);
       setAttr(info, 'title', openLabel);
     }
@@ -1016,12 +1179,18 @@ export function mountAudioDock(root, h, session, options = {}) {
     const selectedStream = streams.find(stream => stream.id === activeStreamId);
     const summaryParts = [];
     const streamMeta = formatStreamMeta(selectedStream);
-    if (streamMeta) summaryParts.push(streamMeta);
-    if (current.type === 'music' || current.isLive === false) {
-      const artist = asText(current.artist);
-      const album = asText(current.album);
+    const artist = asText(current.artist);
+    const album = asText(current.album);
+    if (audioKind === 'music') {
       if (artist) summaryParts.push(artist);
       if (album) summaryParts.push(album);
+      if (streamMeta) summaryParts.push(streamMeta);
+    } else {
+      if (streamMeta) summaryParts.push(streamMeta);
+      if (current.type === 'music' || current.isLive === false) {
+        if (artist) summaryParts.push(artist);
+        if (album) summaryParts.push(album);
+      }
     }
     const summary = summaryParts.join(' · ');
     setText(summaryMeta, summary);
@@ -1029,7 +1198,9 @@ export function mountAudioDock(root, h, session, options = {}) {
     const detailParts = [];
     if (summary) detailParts.push(summary);
     if (status === 'unsupported') detailParts.push('请切换到受支持的音频格式');
-    else if (status === 'error') detailParts.push('可重试播放或切换线路');
+    else if (status === 'error') {
+      detailParts.push(audioKind === 'music' ? '可重试播放或切换音质' : '可重试播放或切换线路');
+    }
     const detailText = detailParts.join(' · ');
     setText(detailMeta, detailText);
     setHidden(detailMeta, !detailText);
@@ -1040,7 +1211,7 @@ export function mountAudioDock(root, h, session, options = {}) {
 
     setText(launcherGlyph, firstGlyph(title));
     setText(launcherLabel, title);
-    const launcherLabelText = '展开已停止的音频播放器：' + title;
+    const launcherLabelText = (audioKind === 'music' ? '展开已停止的音乐播放器：' : '展开已停止的音频播放器：') + title;
     setAttr(launcher, 'aria-label', launcherLabelText);
     setAttr(launcher, 'title', launcherLabelText);
     applySurfaceState();
@@ -1087,6 +1258,32 @@ export function mountAudioDock(root, h, session, options = {}) {
   listen(stopButton, 'click', () => invokeSession(session, 'stop'));
   listen(previousButton, 'click', () => invokeSession(session, 'previous'));
   listen(nextButton, 'click', () => invokeSession(session, 'next'));
+  listen(favoriteButton, 'click', () => {
+    if (disposed) return;
+    const current = latestState.current;
+    if (!isObject(current) || current.type !== 'music') return;
+    const library = resolveMusicLibrary();
+    if (!libraryCanFavorite(library)) {
+      updateFavoriteButton(current, library);
+      return;
+    }
+    let result;
+    try { result = library.toggleFavorite(current); } catch { result = undefined; }
+    if (result && typeof result.then === 'function') {
+      Promise.resolve(result).then(value => {
+        if (disposed) return;
+        if (typeof library.isFavorite !== 'function' && typeof value === 'boolean') {
+          favoriteFallback = { id: asText(current.id), value };
+        }
+        updateFavoriteButton(latestState.current, library);
+      }).catch(() => {});
+      return;
+    }
+    if (typeof library.isFavorite !== 'function' && typeof result === 'boolean') {
+      favoriteFallback = { id: asText(current.id), value: result };
+    }
+    updateFavoriteButton(latestState.current, library);
+  });
   listen(miniButton, 'click', () => { void openMiniPlayer(); });
   if (doc && typeof doc.addEventListener === 'function') {
     doc.addEventListener('keydown', handleDockKeydown);
@@ -1255,8 +1452,14 @@ export function mountAudioDock(root, h, session, options = {}) {
 
   function destroy() {
     if (disposed) return;
-    if (miniPlayer) closeMiniPlayer();
     disposed = true;
+    if (miniPlayer) closeMiniPlayer();
+    if (typeof unsubscribeLibrary === 'function') {
+      try { unsubscribeLibrary(); } catch { /* ignore teardown errors */ }
+    }
+    unsubscribeLibrary = null;
+    subscribedLibrary = null;
+    resolvedMusicLibrary = null;
     if (typeof unsubscribe === 'function') {
       try { unsubscribe(); } catch { /* ignore teardown errors */ }
     }

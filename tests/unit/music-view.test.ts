@@ -457,6 +457,7 @@ describe("music page wiring", () => {
     expect(dispose).toContain("audioSession?.destroy?.()");
     expect(app).toContain("disposeAudio();");
     expect(app).toContain("function ensureAudioDock()");
+    expect(app).toContain("getLibrary: () => ensureMusicLibrary(),");
     expect(app).toContain("current.type === 'music' ? '/music' : '/radio'");
     const report = app.slice(app.indexOf("function reportPlaybackStart(kind)"), app.indexOf("async function apiRequest"));
     expect(report).toContain("kind !== 'radio' && kind !== 'music'");
@@ -498,6 +499,9 @@ describe("music page wiring", () => {
     expect(musicCss).toContain(":focus-visible");
     expect(musicCss).toContain("@media (max-width: 760px)");
     expect(musicCss).toContain("env(safe-area-inset-bottom");
+    expect(musicCss).toContain(".music-workspace");
+    expect(musicCss).toContain("grid-template-columns: minmax(148px, 184px) minmax(0, 1fr)");
+    expect(musicCss).toContain("overflow-x: auto");
     expect(musicCss).not.toMatch(/(^|\n)\s*body\s*\{/);
   });
 
@@ -564,24 +568,131 @@ describe("music item helpers", () => {
 /* ================================ 页面行为 ================================ */
 
 describe("music view", () => {
-  it("初始渲染搜索区与四个栏目，跳转前不发起搜索请求", () => {
+  it("默认进入音乐首页、显示五个栏目并加载共享歌单，不发起搜索请求", async () => {
     const { root, api, session, library, view } = mountWith();
+    await settle();
     expect(root.textContent).toContain("音乐");
     expect(searchForm(root)).toBeTruthy();
     expect(searchInput(root).getAttribute("type")).toBe("search");
     expect(byAttr(root, "data-music-tab").map(node => node.getAttribute("data-music-tab"))).toEqual([
+      "home",
       "search",
       "playlists",
       "favorites",
       "recent",
     ]);
-    expect(tabButton(root, "search").getAttribute("aria-selected")).toBe("true");
-    expect(tabButton(root, "search").getAttribute("role")).toBe("tab");
+    expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(root, "home").getAttribute("aria-current")).toBe("page");
+    expect(tabButton(root, "search").getAttribute("aria-current")).toBeNull();
+    expect(tabButton(root, "home").getAttribute("role")).toBe("tab");
     expect(byAttr(root, "role", "tabpanel")[0].getAttribute("id")).toBe("music-panel");
-    expect(root.textContent).toContain("搜索全站曲库");
-    expect(api).not.toHaveBeenCalled();
+    expect(byAttr(root, "data-music-home")).toHaveLength(1);
+    expect(root.textContent).toContain("音乐首页");
+    expect(requestCalls(api, "/api/music/search")).toHaveLength(0);
+    expect(requestCalls(api, "/api/music/playlists")).toHaveLength(1);
     expect(session.subscribe).toHaveBeenCalledTimes(1);
     expect(library.subscribe).toHaveBeenCalledTimes(1);
+    view.destroy();
+  });
+
+  it("首页全空时显示欢迎与搜索引导，点击后进入搜索并聚焦输入框", async () => {
+    const { root, api, view } = mountWith();
+    await settle();
+    expect(byAttr(root, "data-music-home-welcome")).toHaveLength(1);
+    expect(root.textContent).toContain("欢迎来到 MyTV 音乐");
+    expect(root.textContent).toContain("搜索音乐");
+    const cta = byAction(root, "home-search");
+    expect(cta).toBeTruthy();
+    fire(cta, "click");
+    await settle();
+    expect(tabButton(root, "search").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(root, "search").getAttribute("aria-current")).toBe("page");
+    expect(tabButton(root, "home").getAttribute("aria-current")).toBeNull();
+    expect(searchInput(root).focused).toBe(true);
+    expect(root.textContent).toContain("搜索全站曲库");
+    expect(requestCalls(api, "/api/music/search")).toHaveLength(0);
+    view.destroy();
+  });
+
+  it("首页按现有数据展示继续播放、最近收听、我的收藏与共享歌单", async () => {
+    const playing = buildMusicItem(TRACKS[0]);
+    const recentTracks = [
+      playing,
+      ...Array.from({ length: 7 }, (_, index) => ({
+        ...playing,
+        id: "mu_recent_" + (index + 1),
+        title: "最近歌曲 " + (index + 1),
+      })),
+    ];
+    const library = createLibrary({
+      favorites: [buildMusicItem(TRACKS[1])],
+      recents: recentTracks,
+    });
+    const session = createSession(playing);
+    const playlistApi = makeApi({
+      playlists: {
+        playlists: [{
+          id: "pl_1",
+          title: "深夜电台",
+          description: "适合睡前的安静歌单",
+          cover: "",
+          trackCount: 2,
+          updatedAt: "2026-12-25T00:00:00.000Z",
+        }],
+      },
+    });
+    const { root, view } = mountWith({ session, library, api: playlistApi });
+    await settle(20);
+
+    for (const kind of ["continue", "recent", "favorites", "playlists"]) {
+      expect(byAttr(root, "data-music-home-section", kind)).toHaveLength(1);
+    }
+    expect(byAttr(root, "data-music-home-welcome")).toHaveLength(0);
+    expect(byAttr(root, "data-music-home-section", "continue")[0].textContent).toContain("起风了");
+    expect(byAttr(root, "data-music-home-section", "recent")[0].textContent).toContain("起风了");
+    expect(byAttr(byAttr(root, "data-music-home-section", "recent")[0], "data-music-id")).toHaveLength(6);
+    expect(byAttr(root, "data-music-home-section", "recent")[0].textContent).toContain("最近 6 首");
+    expect(byAttr(root, "data-music-home-section", "favorites")[0].textContent).toContain("夜曲");
+    expect(byAttr(root, "data-music-home-section", "playlists")[0].textContent).toContain("深夜电台");
+
+    const playingRows = byAttr(root, "data-music-id", "mu_track_1");
+    expect(playingRows).toHaveLength(2);
+    for (const row of playingRows) expect(row.className).toContain("is-current");
+
+    const continueSection = byAttr(root, "data-music-home-section", "continue")[0];
+    const continueButton = findAll(continueSection, node => node.getAttribute("data-music-track") === "mu_track_1")[0];
+    fire(continueButton, "click");
+    await settle();
+    expect(session.play).toHaveBeenCalledTimes(1);
+    expect(session.setQueue).not.toHaveBeenCalled();
+    for (const row of byAttr(root, "data-music-id", "mu_track_1")) {
+      expect(row.className).toContain("is-playing");
+    }
+
+    fire(byAttr(root, "data-music-playlist", "pl_1")[0], "click");
+    await settle(20);
+    expect(tabButton(root, "playlists").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(root, "playlists").getAttribute("aria-current")).toBe("page");
+    expect(requestCalls(playlistApi, "/api/music/playlists/pl_1")).toHaveLength(1);
+    expect(root.textContent).toContain("适合睡前的安静歌单");
+    expect(byAction(root, "playlist-back")).toBeTruthy();
+    view.destroy();
+  });
+
+  it("首页继续播放仅在当前播放项为音乐时显示", async () => {
+    const radio = {
+      id: "radio_1",
+      type: "radio",
+      title: "交通广播",
+      sourceId: "radio:test",
+      streams: [{ id: "auto" }],
+    };
+    const radioSession = createSession(radio);
+    const { root, view } = mountWith({ session: radioSession });
+    await settle();
+    expect(byAttr(root, "data-music-home-section", "continue")).toHaveLength(0);
+    expect(findAll(root, node => node.tagName === "H3" && node.textContent === "继续播放")).toHaveLength(0);
+    expect(root.textContent).not.toContain("交通广播");
     view.destroy();
   });
 
@@ -869,11 +980,17 @@ describe("music view", () => {
 
   it("键盘可操作：方向键切换栏目、Escape 清空搜索、清空按钮复位", async () => {
     const { root, view } = mountWith();
-    const searchTab = tabButton(root, "search");
-    fire(searchTab, "keydown", { key: "ArrowRight" });
+    await settle();
+    expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
+    fire(tabButton(root, "home"), "keydown", { key: "ArrowDown" });
+    await settle();
+    expect(tabButton(root, "search").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(root, "search").getAttribute("aria-current")).toBe("page");
+    expect(tabButton(root, "search").focused).toBe(true);
+    fire(tabButton(root, "search"), "keydown", { key: "ArrowRight" });
     await settle();
     expect(tabButton(root, "playlists").getAttribute("aria-selected")).toBe("true");
-    expect(tabButton(root, "playlists").focused).toBe(true);
+    expect(tabButton(root, "playlists").getAttribute("aria-current")).toBe("page");
     fire(tabButton(root, "playlists"), "keydown", { key: "ArrowLeft" });
     await settle();
     expect(tabButton(root, "search").getAttribute("aria-selected")).toBe("true");
@@ -897,6 +1014,8 @@ describe("music view", () => {
 
   it("快照捕获与恢复保留栏目、关键词和歌单详情", async () => {
     const first = mountWith();
+    await settle();
+    expect(first.view.capture()).toMatchObject({ v: 1, tab: "home", query: "", platform: "" });
     await submitSearch(first.root, "起风了");
     const snapshot = first.view.capture();
     expect(snapshot).toMatchObject({ v: 1, tab: "search", query: "起风了", platform: "" });
@@ -927,6 +1046,15 @@ describe("music view", () => {
     await restoredDetail.view.restore({ v: 1, tab: "favorites", query: "", platform: "", playlistId: "" });
     expect(restoredDetail.root.textContent).toContain("还没有收藏歌曲");
     restoredDetail.view.destroy();
+
+    const oldRecent = mountWith({
+      initial: { v: 1, tab: "recent", query: "", platform: "", playlistId: "" },
+    });
+    await settle();
+    expect(tabButton(oldRecent.root, "recent").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(oldRecent.root, "recent").getAttribute("aria-current")).toBe("page");
+    expect(oldRecent.root.textContent).toContain("还没有最近播放");
+    oldRecent.view.destroy();
   });
 
   it("销毁时退订音频会话/音频库并清空视图，忽略迟到的请求结果", async () => {
