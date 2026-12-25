@@ -21,6 +21,10 @@ import { hppMediaPolicy, type HppMediaPolicy } from "../lib/hpp-store";
 import { hppUrlMatchesHost } from "../lib/hpp-net";
 import { assertRadioPlaybackActive, RADIO_PLAYBACK_VERSION_PREFIX } from "../lib/radio-store";
 import {
+  MUSIC_PLAYBACK_VERSION_PREFIX,
+  parseMusicPlaybackVersionId,
+} from "../lib/music-store";
+import {
   CHILD_TOKEN_TTL_MS,
   createPlaybackToken,
   HPP_PLAYBACK_VERSION_PREFIX,
@@ -289,6 +293,17 @@ export async function proxyRoutes(
   if (claimsRadio) {
     await assertRadioPlaybackActive(env, payload.sv, payload.ci, payload.li);
   }
+  const claimsMusic = payload.sv.startsWith(MUSIC_PLAYBACK_VERSION_PREFIX);
+  if (claimsMusic) {
+    if (
+      !parseMusicPlaybackVersionId(payload.sv)
+      || payload.ci !== 0
+      || payload.li !== 0
+      || (payload.k === "top" && payload.rk === "unknown")
+    ) {
+      throw new HttpError(403, "invalid_music_token", "音乐播放凭据无效");
+    }
+  }
   const claimsHpp = payload.sv.startsWith(HPP_PLAYBACK_VERSION_PREFIX);
   const parsedHppId = claimsHpp ? parseHppPlaybackVersionId(payload.sv) : null;
   if (claimsHpp && !parsedHppId) {
@@ -415,7 +430,7 @@ export async function proxyRoutes(
   }
   const contentType = upstream.headers.get("content-type") || "";
   // A media grant cannot serve active web documents from the application origin.
-  if (hppId && /(?:html|javascript|ecmascript|svg|xml)/i.test(contentType)) {
+  if ((hppId || claimsMusic) && /(?:html|javascript|ecmascript|svg|xml)/i.test(contentType)) {
     await discardResponseBody(upstream);
     throw upstreamUnavailable();
   }
@@ -542,7 +557,7 @@ export async function proxyRoutes(
   //    allowlist of response headers is exposed; no upstream URL ever is.
   const out = new Headers();
   out.set("content-type", contentType || guessMediaContentType(finalUrl.pathname));
-  if (hppId) out.set("content-security-policy", "default-src 'none'; sandbox");
+  if (hppId || claimsMusic) out.set("content-security-policy", "default-src 'none'; sandbox");
   out.set("cache-control", "no-store");
   out.set("x-content-type-options", "nosniff");
   const contentRange = upstream.headers.get("content-range");

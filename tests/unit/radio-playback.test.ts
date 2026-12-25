@@ -135,7 +135,7 @@ describe("0.14 radio catalog and playback lease integration", () => {
     await expect(assertRadioPlaybackActive(env, String(lease.version_id), 0, 0)).rejects.toMatchObject({ status: 403 });
   });
 
-  it("keeps music closed in 0.14", async () => {
+  it("does not treat a radio station id as a 0.15.1 music track", async () => {
     const catalog = await getRadioCatalog(env);
     const station = catalog.stations[0];
     const response = await api("/api/play", {
@@ -143,8 +143,8 @@ describe("0.14 radio catalog and playback lease integration", () => {
       itemId: station.id,
       streamId: station.streams[0].id,
     });
-    expect(response.status).toBe(400);
-    expect((await response.json() as any).error.code).toBe("unsupported_audio_type");
+    expect(response.status).toBe(404);
+    expect((await response.json() as any).error.code).toBe("music_track_not_found");
   });
 
   it("renews an owned radio lease without issuing a new URL or touching other leases", async () => {

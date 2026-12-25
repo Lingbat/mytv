@@ -1,0 +1,290 @@
+import type { Env } from "../env";
+import { HttpError, json, readJson, requireMethod } from "../lib/http";
+import {
+  createMusicPlaylist,
+  getMusicPlaylist,
+  getMusicTrack,
+  listMusicPlaylists,
+  MUSIC_SEARCH_CACHE_TTL_MS,
+  parseMusicPlaylistInput,
+  searchMusicCatalog,
+  updateMusicPlaylist,
+  type MusicProtocol,
+  type MusicSearchResult,
+} from "../lib/music-store";
+import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
+
+/**
+ * Authenticated music library endpoints.
+ *   GET  /api/music/search
+ *   GET  /api/music/track/:id
+ *   GET  /api/music/playlists
+ *   GET  /api/music/playlists/:id
+ *   POST /api/music/playlists       (admin + CSRF, full item replacement)
+ *   PUT  /api/music/playlists/:id   (admin + CSRF, full item replacement)
+ *
+ * Search responses and playlist routes are never browser-cached; only the
+ * resolver-backed search result is cached server-side for 10 minutes with a
+ * Cache API key that contains no user/session data.
+ */
+
+const SEARCH_PATH = "/api/music/search";
+const TRACK_PREFIX = "/api/music/track/";
+const PLAYLISTS_PATH = "/api/music/playlists";
+const PLAYLIST_PREFIX = "/api/music/playlists/";
+const SEARCH_CACHE_PATH = "/__mytv_internal/music/search";
+const MAX_SEARCH_QUERY_LENGTH = 200;
+const MAX_PLATFORM_LENGTH = 64;
+const SEARCH_PAGE_MAX = 1000;
+const SEARCH_LIMIT_MAX = 50;
+const PLAYLIST_BODY_LIMIT = 128 * 1024;
+
+interface SearchQuery {
+  keyword: string;
+  page: number;
+  limit: number;
+  platform?: string;
+  protocol?: MusicProtocol;
+}
+
+interface CachedSearchPayload {
+  expiresAt: number;
+  payload: MusicSearchResult;
+}
+
+function normalizedPath(pathname: string): string {
+  if (pathname.length > 1) {
+    const trimmed = pathname.replace(/\/+$/, "");
+    return trimmed || "/";
+  }
+  return pathname;
+}
+
+function boundedInt(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number,
+): number | null {
+  if (raw === null || raw === "") return fallback;
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+  return value;
+}
+
+function defaultCache(): Cache | undefined {
+  try {
+    return (globalThis as unknown as { caches?: { default?: Cache } }).caches?.default;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseSearchQuery(params: URLSearchParams): SearchQuery {
+  const keyword = (params.get("q") || "").trim();
+  if (
+    !keyword
+    || keyword.length > MAX_SEARCH_QUERY_LENGTH
+    || /[\u0000-\u001f\u007f]/.test(keyword)
+  ) {
+    throw new HttpError(400, "invalid_music_search", "音乐搜索参数无效");
+  }
+  const page = boundedInt(params.get("page"), 1, 1, SEARCH_PAGE_MAX);
+  const limit = boundedInt(params.get("limit"), 20, 1, SEARCH_LIMIT_MAX);
+  if (page === null || limit === null) {
+    throw new HttpError(400, "invalid_music_search", "音乐搜索参数无效");
+  }
+
+  let platform: string | undefined;
+  if (params.has("platform")) {
+    const rawPlatform = (params.get("platform") || "").trim();
+    if (
+      !rawPlatform
+      || rawPlatform.length > MAX_PLATFORM_LENGTH
+      || /[\u0000-\u001f\u007f]/.test(rawPlatform)
+    ) {
+      throw new HttpError(400, "invalid_music_search", "音乐搜索平台参数无效");
+    }
+    platform = rawPlatform;
+  }
+
+  let explicitProtocol: MusicProtocol | undefined;
+  if (params.has("protocol")) {
+    const rawProtocol = (params.get("protocol") || "").trim().toLowerCase();
+    if (rawProtocol !== "lx" && rawProtocol !== "musicfree") {
+      throw new HttpError(400, "invalid_music_search", "音乐搜索协议参数无效");
+    }
+    explicitProtocol = rawProtocol;
+  }
+
+  return {
+    keyword,
+    page,
+    limit,
+    ...(platform ? { platform } : {}),
+    ...(explicitProtocol ? { protocol: explicitProtocol } : {}),
+  };
+}
+
+function searchCacheKey(request: Request, query: SearchQuery): Request {
+  const base = new URL(request.url);
+  const url = new URL(SEARCH_CACHE_PATH, base.origin);
+  url.searchParams.set("q", query.keyword);
+  url.searchParams.set("page", String(query.page));
+  url.searchParams.set("limit", String(query.limit));
+  url.searchParams.set("protocol", query.protocol ?? "auto");
+  if (query.platform) url.searchParams.set("platform", query.platform);
+  return new Request(url.toString(), { method: "GET" });
+}
+
+async function readCachedSearch(
+  cache: Cache | undefined,
+  key: Request,
+): Promise<MusicSearchResult | null> {
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(key);
+    if (!hit) return null;
+    const data = await hit.json() as Partial<CachedSearchPayload>;
+    if (
+      typeof data.expiresAt !== "number"
+      || !Number.isFinite(data.expiresAt)
+      || data.expiresAt <= Date.now()
+      || !data.payload
+      || !Array.isArray(data.payload.items)
+    ) {
+      if (typeof cache.delete === "function") await cache.delete(key).catch(() => false);
+      return null;
+    }
+    return data.payload;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedSearch(
+  cache: Cache | undefined,
+  key: Request,
+  payload: MusicSearchResult,
+): Promise<void> {
+  if (!cache) return;
+  try {
+    const envelope: CachedSearchPayload = {
+      expiresAt: Date.now() + MUSIC_SEARCH_CACHE_TTL_MS,
+      payload,
+    };
+    const response = new Response(JSON.stringify(envelope), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": `public, max-age=${Math.floor(MUSIC_SEARCH_CACHE_TTL_MS / 1000)}`,
+      },
+    });
+    await cache.put(key, response);
+  } catch {
+    // Cache API failures must never fail an otherwise successful search.
+  }
+}
+
+async function handleSearch(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  const query = parseSearchQuery(new URL(request.url).searchParams);
+  const cache = defaultCache();
+  const key = searchCacheKey(request, query);
+  const cached = await readCachedSearch(cache, key);
+  if (cached) return json(cached);
+  const result = await searchMusicCatalog(env, {
+    keyword: query.keyword,
+    page: query.page,
+    limit: query.limit,
+    ...(query.platform ? { platform: query.platform } : {}),
+    ...(query.protocol ? { protocol: query.protocol } : {}),
+    userId: auth.user.id,
+  });
+  await writeCachedSearch(cache, key, result);
+  return json(result);
+}
+
+function decodePathId(raw: string, notFound: () => HttpError): string {
+  if (!raw || raw.includes("/")) throw notFound();
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw notFound();
+  }
+  if (!decoded || decoded.length > 128 || decoded.includes("/") || /[\u0000-\u001f\u007f]/.test(decoded)) {
+    throw notFound();
+  }
+  return decoded;
+}
+
+export async function musicRoutes(
+  request: Request,
+  env: Env,
+  pathname: string,
+): Promise<Response | null> {
+  const path = normalizedPath(pathname);
+  const isSearch = path === SEARCH_PATH;
+  const isTrack = path.startsWith(TRACK_PREFIX);
+  const isPlaylists = path === PLAYLISTS_PATH;
+  const isPlaylist = path.startsWith(PLAYLIST_PREFIX);
+  if (!isSearch && !isTrack && !isPlaylists && !isPlaylist) return null;
+
+  if (isSearch) {
+    requireMethod(request, ["GET"]);
+    return handleSearch(request, env);
+  }
+
+  if (isTrack) {
+    requireMethod(request, ["GET"]);
+    await requireAuth(request, env);
+    const id = decodePathId(
+      path.slice(TRACK_PREFIX.length),
+      () => new HttpError(404, "music_track_not_found", "音乐曲目不存在"),
+    );
+    const track = await getMusicTrack(env, id);
+    if (!track) throw new HttpError(404, "music_track_not_found", "音乐曲目不存在");
+    return json({ track });
+  }
+
+  if (isPlaylists) {
+    const method = request.method.toUpperCase();
+    if (method === "GET") {
+      await requireAuth(request, env);
+      return json({ playlists: await listMusicPlaylists(env) });
+    }
+    if (method === "POST") {
+      const auth = await requireAdmin(request, env);
+      await requireCsrf(request, auth);
+      const body = await readJson<unknown>(request, PLAYLIST_BODY_LIMIT);
+      const input = parseMusicPlaylistInput(body);
+      const playlist = await createMusicPlaylist(env, input, auth.user.id);
+      return json({ playlist }, 201);
+    }
+    throw new HttpError(405, "method_not_allowed", "请求方法不支持");
+  }
+
+  const playlistId = decodePathId(
+    path.slice(PLAYLIST_PREFIX.length),
+    () => new HttpError(404, "music_playlist_not_found", "歌单不存在"),
+  );
+  const method = request.method.toUpperCase();
+  if (method === "GET") {
+    await requireAuth(request, env);
+    const playlist = await getMusicPlaylist(env, playlistId);
+    if (!playlist) throw new HttpError(404, "music_playlist_not_found", "歌单不存在");
+    return json({ playlist });
+  }
+  if (method === "PUT") {
+    const auth = await requireAdmin(request, env);
+    await requireCsrf(request, auth);
+    const body = await readJson<unknown>(request, PLAYLIST_BODY_LIMIT);
+    const input = parseMusicPlaylistInput(body);
+    const playlist = await updateMusicPlaylist(env, playlistId, input);
+    if (!playlist) throw new HttpError(404, "music_playlist_not_found", "歌单不存在");
+    return json({ playlist });
+  }
+  throw new HttpError(405, "method_not_allowed", "请求方法不支持");
+}

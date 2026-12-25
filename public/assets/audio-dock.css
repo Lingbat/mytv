@@ -25,6 +25,7 @@
 .audio-dock-launcher[hidden],
 .audio-dock-details[hidden],
 .audio-dock-stream[hidden],
+.audio-dock-progress-wrap[hidden],
 .audio-dock-meta[hidden],
 .audio-dock-detail-meta[hidden] {
   display: none !important;
@@ -218,7 +219,8 @@
 
 .audio-dock-btn:focus-visible,
 .audio-dock-select:focus-visible,
-.audio-dock .audio-dock-volume[type="range"]:focus-visible {
+.audio-dock .audio-dock-volume[type="range"]:focus-visible,
+.audio-dock .audio-dock-progress[type="range"]:focus-visible {
   outline: 2px solid var(--focus, #7dd3fc);
   outline-offset: 2px;
 }
@@ -334,6 +336,77 @@
 .audio-dock-volume-value {
   flex: none;
   min-width: 38px;
+  color: var(--text-muted, #9eb0c5);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.audio-dock-progress-wrap {
+  flex: 1 1 100%;
+}
+
+.audio-dock .audio-dock-progress[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 120px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: var(--accent, #5eead4);
+  cursor: pointer;
+}
+
+.audio-dock .audio-dock-progress[type="range"]::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--accent, #5eead4) 0,
+    var(--accent, #5eead4) var(--audio-progress, 0%),
+    rgba(255, 255, 255, 0.14) var(--audio-progress, 0%),
+    rgba(255, 255, 255, 0.14) 100%
+  );
+}
+
+.audio-dock .audio-dock-progress[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -4.5px;
+  border: 2px solid var(--accent, #5eead4);
+  border-radius: 50%;
+  background: #eafffa;
+  box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.12);
+}
+
+.audio-dock .audio-dock-progress[type="range"]::-moz-range-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.audio-dock .audio-dock-progress[type="range"]::-moz-range-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent, #5eead4);
+}
+
+.audio-dock .audio-dock-progress[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--accent, #5eead4);
+  border-radius: 50%;
+  background: #eafffa;
+}
+
+.audio-dock-progress-time {
+  flex: none;
+  min-width: 84px;
   color: var(--text-muted, #9eb0c5);
   font-size: 0.72rem;
   font-variant-numeric: tabular-nums;

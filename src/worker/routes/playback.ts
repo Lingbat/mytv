@@ -2,6 +2,7 @@ import { auditStatement } from "../lib/audit";
 import { extraLiveLines } from "../lib/extra-live";
 import {vodRow} from "./vod";
 import { resolveRadioPlayback } from "../lib/radio-store";
+import { resolveMusicPlayback } from "../lib/music-store";
 import type { Env } from "../env";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
@@ -221,7 +222,7 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     if (channelId !== undefined) {
       throw new HttpError(400, "invalid_play_request", "频道与音频标识不能同时提交");
     }
-    if (audioType !== "radio") {
+    if (audioType !== "radio" && audioType !== "music") {
       throw new HttpError(400, "unsupported_audio_type", "暂不支持该音频类型");
     }
     if (
@@ -232,6 +233,52 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     }
 
     const now = Date.now();
+    if (audioType === "music") {
+      const [settings, usage] = await Promise.all([
+        getSettings(env),
+        getDailyUsage(env, auth.user.id, now),
+      ]);
+      if (!settings.proxyEnabled) {
+        throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
+      }
+      assertDailyBudget(usage, settings);
+      const lookup = await resolveMusicPlayback(env, itemId, streamId, auth.user.id);
+
+      const leaseId = await claimPlaybackLease(env, {
+        userId: auth.user.id,
+        sessionHash: auth.sessionHash,
+        versionId: lookup.versionId,
+        channelIndex: lookup.channelIndex,
+        lineIndex: lookup.lineIndex,
+        suppliedLeaseId,
+        sessionExpiresAt: auth.session.expires_at,
+        maxConcurrent: settings.maxConcurrent,
+        now,
+      });
+      const signed = await createPlaybackToken(env, {
+        userId: auth.user.id,
+        sessionHash: auth.sessionHash,
+        leaseId,
+        versionId: lookup.versionId,
+        channelIndex: lookup.channelIndex,
+        lineIndex: lookup.lineIndex,
+        sessionExpiresAt: auth.session.expires_at,
+        ttlMs: TOP_TOKEN_TTL_MS,
+        kind: "top",
+        resource: lookup.resource,
+        now,
+      });
+      return json({
+        leaseId,
+        streamId: lookup.streamId,
+        lineCount: lookup.lineCount,
+        kind: lookup.resource.kind,
+        url: `/p/${signed.token}`,
+        expiresAt: signed.expiresAt,
+        leaseExpiresAt: Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at),
+      });
+    }
+
     const [settings, usage, lookup] = await Promise.all([
       getSettings(env),
       getDailyUsage(env, auth.user.id, now),
@@ -446,7 +493,7 @@ export async function playbackRoutes(
     await requireCsrf(request, auth);
     const body = await readJson<{ kind?: unknown }>(request, 128);
     const kind = body?.kind;
-    if (typeof kind !== "string" || !["live", "vod", "hpp", "hghub", "radio"].includes(kind) || Object.keys(body).length !== 1) {
+    if (typeof kind !== "string" || (kind !== "music" && !["live", "vod", "hpp", "hghub", "radio"].includes(kind)) || Object.keys(body).length !== 1) {
       throw new HttpError(400, "invalid_playback_event", "播放类型无效");
     }
     const action = "playback." + kind;

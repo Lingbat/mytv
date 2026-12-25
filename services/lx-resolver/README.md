@@ -1,59 +1,142 @@
-# MyTV LX 音源解析服务（0.15.0 技术验证原型）
+# MyTV 音乐解析服务（0.15.1）
 
-本目录是 0.15 音乐模块的第一步：验证「服务端在沙箱中运行洛雪音乐（LX Music）JS 音源，并按 `musicUrl` 协议解析播放地址」。
-
-> 仅技术验证原型，**不进入** Pages/Worker 构建产物；第三方 `.js` 音源脚本不入库，只在运行时由管理员导入并做 sha256 固定。
-> 生产形态是 ECS 上独立进程（与 `mytv-hghub-service` 同机、不同端口/用户），由 MyTV Worker 通过内部认证接口调用。
+独立 Node 进程，在 QuickJS 沙箱中运行 **洛雪 LX** 与 **MusicFree** 双协议音源，供 MyTV Worker 通过内部 Bearer Token 调用。服务只监听回环地址、只返回临时解析结果，不保存音频文件，也不把第三方脚本放进仓库或 Pages 构建产物。
 
 ## 1. 文件
 
 | 文件 | 说明 |
 |---|---|
-| `lx-host.mjs` | QuickJS 沙箱宿主：实现洛雪官方 `window.lx` 协议（`EVENT_NAMES / request / on / send / utils / env / version / currentScriptInfo`） |
-| `probe.mjs` | 探针 CLI：静态审查 + 沙箱初始化 + 可选 `--live` 真实搜索/取链与首字节探测 |
-| `samples.example.json` | 取链矩阵用的四平台样曲元数据（酷我/网易/QQ/酷狗） |
+| `lx-host.mjs` | LX 协议 QuickJS 宿主（`window.lx` / `lx.request` / crypto / buffer / zlib） |
+| `musicfree-host.mjs` | MusicFree CommonJS QuickJS 宿主（`module.exports`、最小 `axios` / `Buffer` / `process` 兼容层） |
+| `server.mjs` | Node 原生 http 服务：鉴权、注册表校验、解析/搜索/歌词、缓存、健康统计、脱敏日志 |
+| `probe.mjs` | LX 脚本探针 CLI（静态审查 + 离线初始化 + 可选 `--live` 首字节探测） |
+| `samples.example.json` | 取链矩阵用样曲元数据（仅示例，不含第三方脚本） |
+| `deploy/`（仓库根目录） | `registry.example.json`、systemd 模板和 ECS 部署说明 |
 
-## 2. 宿主沙箱
+## 2. 运行方式
 
-- 脚本只在 QuickJS（`@jitl/quickjs-singlefile-browser-release-sync` + `quickjs-emscripten-core`，与 HPP 运行时同一套依赖）中求值，无 `require`/`process`/`fs`/`fetch`/`Buffer` 全局。
-- 宿主桥（仅以下能力）：
-  - `lx.request(url, options, callback)`：回调式 HTTP，支持 `method/headers/body/form/json/timeout`；经宿主 `fetch`，强制 http/https、公网地址校验、域名白名单（`allowHosts`，支持 `*.suffix`）、单次调用请求次数上限、请求超时、响应大小上限、流式截断；
-  - `lx.send('inited' | 'updateAlert' | 'showConfigView', data)` 与 `lx.on('request' | 'showConfigView', handler)`；
-  - `lx.utils.crypto`（md5 / AES-128-ECB / RSA / randomBytes）、`lx.utils.buffer`（from / bufToString：utf-8、base64、hex、latin1）、`lx.utils.zlib`（inflate / deflate）；
-  - `lx.version = '2.0.0'`、`lx.env = 'desktop'`、`lx.currentScriptInfo.rawScript`（`jiexiang`、`xinglan` 从脚本头读取 `@tx_cookie`/`@wy_cookie`）。
-- 返回校验：`musicUrl` 必须是 ≤2048 字符的 `http(s)` 字符串（与官方桌面宿主一致）；`search`/`lyric`/`pic` 属脚本扩展动作，原样返回（官方桌面只把 `musicUrl` 列为在线平台标准动作）。
-- 资源限制：脚本 ≤2 MiB、QuickJS 内存 64 MiB、栈 1 MiB、单次调用 30 s、初始化 5 s、请求默认 15 s、单次调用最多 16 个上游请求。
-- 释放：`dispose()` 会清理未完成 HTTP Promise、guest 定时器、桥函数句柄并释放 QuickJS runtime（已修复对象结果 Promise 的句柄泄漏）。
-
-> 安全的边界说明：QuickJS 提供的是独立 JS 运行时，不与宿主堆共享对象；生产服务仍需以独立进程/非特权用户运行，并把 `allowHosts` 固定为人工审核的运行时域名清单（很多脚本动态拼接域名，不能只靠静态正则）。
-
-## 3. 探针用法
-
-```sh
-# 离线：静态审查 + QuickJS 初始化（不联网）
-node services/lx-resolver/probe.mjs --dir /private/tmp/lx-scripts
-
-# 实时：真实搜索/取链 + 直链首字节探测（需联网；脚本内配置的上游接口与 CDN）
-node services/lx-resolver/probe.mjs \
-  --dir /private/tmp/lx-scripts \
-  --live \
-  --samples services/lx-resolver/samples.example.json \
-  --out /private/tmp/lx-probe-live.json
+```bash
+LX_STATE_DIR=/var/lib/mytv-lx-resolver \
+LX_TOKEN='<至少 32 字节高熵随机串>' \
+PORT=17895 \
+node services/lx-resolver/server.mjs
 ```
 
-`probe.mjs` 不记录完整播放直链与查询参数，只记录域名、路径、状态、字节数、耗时与脱敏错误。
+- 默认监听 `127.0.0.1:${PORT:-17895}`；B 用 `17895`，A 用 `17894`。
+- `LX_TOKEN` 不入库；`/health` 免鉴权，其余接口要求 `Authorization: Bearer <LX_TOKEN>`。
+- 启动和 `SIGHUP` 重载都会重新读取并校验 `LX_STATE_DIR/registry.json` + `scripts/`：
+  - 拒绝路径穿越、绝对路径、反斜杠、符号链接（含中间目录）和越界真实路径；
+  - 校验 `id` 唯一、`protocol`、`platform`、`enabled`、`priority`、`allowHosts`、脚本大小与 `sha256`；
+  - 重载校验失败时保留上一版有效注册表。
 
-## 4. 已验证结论（0.15.0）
+`registry.json` 的脚本项字段：`id`、`name`、`protocol`（`lx`/`musicfree`）、`platform`（单平台或 `kw,kg,...`）、`file`（`scripts/` 内相对路径）、`version`、`enabled`、`priority`（越大越优先）、`allowHosts`、`sha256`，可选 `config`（只传给脚本，不出现在 `/scripts` 和日志）。示例见 `deploy/registry.example.json`。
 
-- 10 个候选脚本在 QuickJS 宿主中 **全部成功初始化**并干净释放；`changqing`、`fish` 为混淆代码。
-- 7/10 脚本至少有一个平台可真实取链并读到首字节（HTTP 206），各平台可用脚本与延迟、失败原因见 `docs/music-0.15.0-validation.md`。
-- **搜索不是标准能力**：仅 `suyin`（kw/mg）与 `huanyin`（mg）声明 `search`，且只有 `suyin` 酷我搜索可用 → MyTV 必须自建共享曲库/元数据层，洛雪脚本只负责 `musicUrl` 取链。
-- **低音质不一定更可靠**：`suyin` 酷我 128k/flac 返回 410，而 320k 返回 206 → 需要「直链首字节校验 + 音质级健康 + 自动回退」。
-- **脚本耗时差异大**：同一平台从 ~0.1 s 到 16 s+，需要健康排序、单脚本超时与快速失败。
+## 3. HTTP 契约
 
-## 5. 下一步（0.15.1 方向）
+### `GET /health`（免鉴权）
 
-1. 把 `lx-host.mjs` 提升为 ECS 独立服务（`POST /resolve`、`POST /search`、`GET /health`），Worker 经内部认证调用；
-2. 脚本登记表（id/name/version/sha256/来源 URL/enabled/priority/审核域名/所需配置 Key），管理员后台上传/启用/回滚；
-3. 解析缓存：URL TTL 10–20 分钟（含负缓存 30–60 s）与健康统计，直链不下发浏览器（Worker 转 `/p/<token>`）；
-4. 全站共享曲库 D1 表（`music_sources`/`music_tracks`/`music_playlists`）+ 元数据提供方（先补齐搜索/专辑/歌手/歌词）。
+```json
+{ "ok": true, "service": "mytv-lx-resolver", "version": "0.15.1", "uptimeMs": 1234, "scripts": 2 }
+```
+
+### `GET /scripts`
+
+```json
+{
+  "ok": true,
+  "scripts": [{
+    "id": "lx-main", "name": "LX 六源合一", "protocol": "lx",
+    "platform": "kw,kg,tx,wy,mg,qs", "version": "1.7.3",
+    "enabled": true, "priority": 200, "allowHosts": ["*.example.com"],
+    "sha256": "...", "health": { "success": 3, "failure": 1, "lastStatus": 206 }
+  }]
+}
+```
+
+`health` 为本进程内存统计（成功/失败/连续失败/延迟/最近 HTTP 状态），重启清空；`config` 不返回。
+
+### `POST /resolve`
+
+请求：
+
+```json
+{
+  "protocol": "lx",
+  "platform": "kw",
+  "scriptId": "lx-main",
+  "quality": "320k",
+  "musicInfo": { "id": "..." },
+  "verify": true
+}
+```
+
+- `scriptId` 可选，作为首选脚本；首选脚本禁用、不匹配或失败时，继续按健康度回退到其它匹配的已启用脚本。
+- 候选脚本按健康状态排序：连续失败脚本降级，再按 `priority`、成功率、平均延迟排序。
+- 音质优先用户选择；脚本/直链失败后按协议音质阶梯回退（LX 例：`320k → 192k → 128k`）。
+- `verify` 默认 `true`：对返回直链发 `Range: bytes=0-4095` 探测，接受 HTTP 200/206；手动校验重定向每一跳的协议、私网与 `allowHosts`。返回 `kind` 为 `hls`（`.m3u8` 或 mpegurl content-type）或 `progressive`。
+- 成功：`200 { ok:true, protocol, platform, scriptId, quality, url, kind, headers, ms }`（缓存命中额外 `cached:true`、`ms:0`）。
+- 失败：`4xx/5xx { ok:false, code, message }`，`code` 为 `invalid_request` / `no_source` / `resolve_failed` / `timeout` / `upstream_unreachable` 等；错误信息与日志会脱敏，不包含完整直链或查询串。
+- 正缓存 TTL 10 分钟，负缓存 TTL 30 秒；注册表重载会清空缓存与健康统计。
+
+### `POST /search`
+
+请求：`{ protocol, platform?, scriptId?, keyword, page?, type? }`，`type` 支持 `music` / `album` / `artist`。
+
+成功返回：
+
+```json
+{
+  "ok": true,
+  "items": [{
+    "protocol": "musicfree", "platform": "qishui", "scriptId": "mf-qishui",
+    "platformId": "123", "title": "...", "artist": "...", "album": "...",
+    "artwork": "https://...", "durationMs": 269000, "meta": { }
+  }],
+  "hasMore": true
+}
+```
+
+`meta` 保留原插件/脚本条目，供 Worker 存库后下次取链传入。MusicFree 的 `{isEnd,data}` 与 LX 的数组/`{list}` 都会规范化；LX 未指定 `platform` 时只尝试声明了 `search` 动作的源。
+
+### `POST /lyric`
+
+请求：`{ protocol, platform, scriptId?, musicInfo }`。
+
+- 有歌词能力时：`200 { ok:true, lyric?, tlyric? }`。
+- 没有脚本声明歌词能力时：`200 { ok:false, code:"not_supported" }`。
+- 脚本声明了能力但执行失败时返回错误状态与脱敏错误码。
+
+## 4. 沙箱与限制
+
+### LX 宿主
+
+- 只暴露 `window.lx` 协议：`request/on/send/utils/version/env/currentScriptInfo`；无 `require`/`process`/`fs`/`fetch`。
+- 脚本 ≤2 MiB、QuickJS 内存 64 MiB、栈 1 MiB；初始化 5 s、单次调用 30 s、单请求 15 s、单次调用最多 16 个上游请求、响应 ≤4 MiB（可经构造参数覆盖）。
+- 私网/回环/链路本地地址始终拒绝；`allowHosts` 支持精确域名和 `*.suffix`。域名白名单同时约束脚本上游请求、返回媒体直链和直链重定向跳转。脚本上游请求与直链探测均使用手动重定向并逐跳校验；生产服务还会校验 DNS 解析结果，拒绝解析到非公网地址的主机名。
+- `dispose()` 清理定时器、待决 Promise、桥函数句柄并释放 runtime。
+
+### MusicFree 宿主
+
+- 支持 CommonJS 的 `module.exports` / `exports`，以及 `require("axios")`、`require("buffer")`、`require("process")` 的最小兼容层。
+- `axios` 支持 `get/post/put/patch/delete/head/options/request/create`、`params`、`headers`、`data`（JSON/表单/字符串/Buffer）、`timeout`、`responseType: "arraybuffer"` 与 `validateStatus`；响应提供 `data/status/statusText/headers`，非 2xx 抛出带 `response` 的 Axios 风格错误。
+- 全局提供 `Buffer.from/alloc/concat/isBuffer/byteLength`、`process`（`platform/arch/env/nextTick` 等）、`URL`/`URLSearchParams`、`setTimeout/clearTimeout/setInterval/clearInterval`、`console` 与 `getUserVariables()`（读取注册表 `config`）。
+- 支持动作：`search`、`getMediaSource`、`getLyric`、`getCover`。`getMediaSource` 接受字符串或 `{url, headers, kind?}`，返回规范化 `{url, headers, kind}`。
+- 与 LX 同样的脚本大小/内存/栈/超时/请求次数/响应大小/域名白名单限制，并在 `dispose()` 时清理所有挂起请求和定时器。
+- **已知限制**：未实现 `cheerio`、`crypto-js`、`dayjs`、`he` 等第三方 npm 模块；加载使用这些依赖的插件（例如部分 B 站插件）会报 `module_not_supported`。优先使用已验证的汽水、猫耳FM 等不依赖这些模块的插件，或后续单独补齐经审计的兼容层。
+
+## 5. 探针与单测
+
+```sh
+# 离线探针（不联网）
+node services/lx-resolver/probe.mjs --dir /private/tmp/lx-scripts
+
+# 服务单测（合成脚本 + 注入 fetch，不联网）
+npx vitest run tests/unit/music-resolver.test.ts
+
+# 语法检查
+node --check services/lx-resolver/lx-host.mjs
+node --check services/lx-resolver/musicfree-host.mjs
+node --check services/lx-resolver/server.mjs
+```
+
+部署、端口隔离与 systemd 操作见仓库根目录 `deploy/README.md`。第三方脚本和 `LX_TOKEN` **不得入库**。

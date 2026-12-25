@@ -1,0 +1,33 @@
+[Unit]
+Description=MyTV music resolver (LX + MusicFree sandbox)
+Documentation=file:/opt/mytv-lx-resolver/services/lx-resolver/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mytv-resolver
+Group=mytv-resolver
+WorkingDirectory=/opt/mytv-lx-resolver
+# /etc/mytv-lx-resolver/env must be chmod 600 and contain LX_TOKEN + LX_STATE_DIR + PORT.
+EnvironmentFile=/etc/mytv-lx-resolver/env
+# B defaults to 17895; A must set PORT=17894 in its own env file.
+ExecStart=/usr/bin/node /opt/mytv-lx-resolver/services/lx-resolver/server.mjs
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/mytv-lx-resolver
+
+[Install]
+WantedBy=multi-user.target

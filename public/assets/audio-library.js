@@ -14,8 +14,14 @@ export const AUDIO_LIBRARY_KINDS = Object.freeze({
   queue: 'radioQueue',
 });
 
+export const MUSIC_AUDIO_LIBRARY_KINDS = Object.freeze({
+  favorite: 'musicFav',
+  recent: 'musicRecent',
+  queue: 'musicQueue',
+});
+
 const KINDS = AUDIO_LIBRARY_KINDS;
-const KNOWN_KINDS = new Set(Object.values(KINDS));
+const KNOWN_TYPES = new Set(['radio', 'music']);
 const MAX_RECORD_BYTES = 8192;
 // Leave room for per-kind envelope fields (addedAt/playedAt/position/active).
 const SAFE_ITEM_BYTES = 8000;
@@ -28,6 +34,31 @@ const MAX_ID_LENGTH = 512;
 const encoder = new TextEncoder();
 
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+function normalizeKinds(value) {
+  const source = Array.isArray(value)
+    ? { favorite: value[0], recent: value[1], queue: value[2] }
+    : (isObject(value) ? value : {});
+  const result = {};
+  for (const key of ['favorite', 'recent', 'queue']) {
+    const raw = cleanText(source[key], 64);
+    result[key] = raw || KINDS[key];
+  }
+  return Object.freeze(result);
+}
+
+function normalizeTypes(value) {
+  const source = typeof value === 'string'
+    ? [value]
+    : (Array.isArray(value) ? value : []);
+  const result = [];
+  for (const raw of source) {
+    const type = cleanText(raw, 16).toLowerCase();
+    if (!KNOWN_TYPES.has(type) || result.includes(type)) continue;
+    result.push(type);
+  }
+  return Object.freeze(result.length ? result : ['radio']);
+}
 
 function byteLength(value) {
   try {
@@ -67,6 +98,12 @@ function safeIdentifier(value, max) {
 
 function safeDisplayText(value) {
   const text = cleanText(value, MAX_META_TEXT);
+  if (!text || looksLikeUrl(text)) return '';
+  return text;
+}
+
+function safeMetadataText(value) {
+  const text = cleanText(value);
   if (!text || looksLikeUrl(text)) return '';
   return text;
 }
@@ -186,8 +223,8 @@ export function safeItem(input, byteBudget = SAFE_ITEM_BYTES) {
     // Artwork is a URL. The catalog can rehydrate it by stable id when loaded,
     // but it must never be written into account sync storage.
     artwork: '',
-    artist: cleanText(normalized.artist),
-    album: cleanText(normalized.album),
+    artist: safeMetadataText(normalized.artist),
+    album: safeMetadataText(normalized.album),
     duration: Number.isFinite(normalized.duration) && normalized.duration >= 0 ? normalized.duration : null,
     streams,
     countryCode: safeDisplayText(metadataInput(input, 'countryCode')),
@@ -301,12 +338,19 @@ function normalizeQueueInput(items, index) {
  * @param {object} options
  * @param {object|null} [options.sync] openSync client: list/put/remove/subscribe
  * @param {object|null} [options.session] AudioSession: getState/subscribe/setQueue
+ * @param {{favorite?: string, recent?: string, queue?: string}|string[]} [options.kinds]
+ *   Optional sync kind namespace; defaults to radioFav/radioRecent/radioQueue.
+ * @param {string|string[]} [options.types]
+ *   Optional allowed item types; defaults to ['radio'].
  * @param {() => number} [options.clock]
  * @param {number} [options.maxRecent]
  * @param {number} [options.maxQueue]
  */
 export function createAudioLibrary(options = {}) {
   const opts = isObject(options) ? options : {};
+  const kindMap = normalizeKinds(opts.kinds);
+  const allowedTypes = new Set(normalizeTypes(opts.types));
+  const knownKinds = new Set(Object.values(kindMap));
   const rawSync = opts.sync;
   const session = opts.session;
   const syncAvailable = Boolean(
@@ -330,7 +374,12 @@ export function createAudioLibrary(options = {}) {
   let queueIndex = -1;
   let lastSessionStatus = 'idle';
   let lastSessionQueueSignature = queueSignature([], -1);
+  let lastSessionQueueOwned = false;
   const listeners = new Set();
+
+  function isAllowedItem(item) {
+    return isObject(item) && allowedTypes.has(item.type);
+  }
 
   function readSyncList(kind) {
     if (!sync || destroyed) return [];
@@ -344,6 +393,7 @@ export function createAudioLibrary(options = {}) {
 
   function putRecord(kind, value) {
     if (!sync || destroyed || !isObject(value)) return false;
+    if (!isAllowedItem(value)) return false;
     if (typeof value.id !== 'string' || !value.id || value.id.length > MAX_ID_LENGTH) return false;
     if (byteLength(value) > MAX_RECORD_BYTES) return false;
     writing += 1;
@@ -371,7 +421,7 @@ export function createAudioLibrary(options = {}) {
   function notify(kinds) {
     if (destroyed || !listeners.size) return;
     const event = {
-      kinds: [...new Set((Array.isArray(kinds) ? kinds : [kinds]).filter(kind => KNOWN_KINDS.has(kind)))],
+      kinds: [...new Set((Array.isArray(kinds) ? kinds : [kinds]).filter(kind => knownKinds.has(kind)))],
       available: syncAvailable,
     };
     for (const listener of [...listeners]) {
@@ -386,9 +436,9 @@ export function createAudioLibrary(options = {}) {
 
   function loadFavorites() {
     const next = new Map();
-    for (const raw of readSyncList(KINDS.favorite)) {
+    for (const raw of readSyncList(kindMap.favorite)) {
       const record = normalizeFavorite(raw);
-      if (!record) continue;
+      if (!record || !isAllowedItem(record)) continue;
       clock.observe(record.addedAt);
       const previous = next.get(record.id);
       if (!previous || record.addedAt > previous.addedAt) next.set(record.id, record);
@@ -398,9 +448,9 @@ export function createAudioLibrary(options = {}) {
 
   function loadRecent() {
     const next = new Map();
-    for (const raw of readSyncList(KINDS.recent)) {
+    for (const raw of readSyncList(kindMap.recent)) {
       const record = normalizeRecent(raw);
-      if (!record) continue;
+      if (!record || !isAllowedItem(record)) continue;
       clock.observe(record.playedAt);
       const previous = next.get(record.id);
       if (!previous || record.playedAt > previous.playedAt) next.set(record.id, record);
@@ -409,12 +459,12 @@ export function createAudioLibrary(options = {}) {
   }
 
   function loadQueue() {
-    const rows = readSyncList(KINDS.queue);
+    const rows = readSyncList(kindMap.queue);
     const parsed = [];
     for (let order = 0; order < rows.length; order += 1) {
       const raw = rows[order];
       const item = safeItem(raw);
-      if (!item) continue;
+      if (!item || !isAllowedItem(item)) continue;
       const requestedPosition = Number(raw?.position);
       const position = Number.isInteger(requestedPosition) && requestedPosition >= 0
         ? requestedPosition
@@ -437,9 +487,9 @@ export function createAudioLibrary(options = {}) {
   }
 
   function reloadKind(kind) {
-    if (kind === KINDS.favorite) loadFavorites();
-    else if (kind === KINDS.recent) loadRecent();
-    else if (kind === KINDS.queue) loadQueue();
+    if (kind === kindMap.favorite) loadFavorites();
+    else if (kind === kindMap.recent) loadRecent();
+    else if (kind === kindMap.queue) loadQueue();
   }
 
   function onSyncChange(changed) {
@@ -448,8 +498,8 @@ export function createAudioLibrary(options = {}) {
     if (changed instanceof Set) kinds = [...changed];
     else if (Array.isArray(changed)) kinds = changed;
     else if (typeof changed === 'string') kinds = [changed];
-    else kinds = [...KNOWN_KINDS];
-    const relevant = kinds.filter(kind => KNOWN_KINDS.has(kind));
+    else kinds = [...knownKinds];
+    const relevant = kinds.filter(kind => knownKinds.has(kind));
     if (!relevant.length) return;
     for (const kind of relevant) reloadKind(kind);
     notify(relevant);
@@ -470,10 +520,22 @@ export function createAudioLibrary(options = {}) {
     return queueSignature(queueRecords, queueIndex);
   }
 
-  function saveQueueFromSession(items, index) {
-    if (!sync || destroyed) return false;
+  function prepareQueueForTypes(items, index) {
     const normalized = normalizeQueueInput(items, index);
-    const windowed = selectQueueWindow(normalized.items, normalized.index, maxQueue);
+    if (!normalized.items.length) return { items: [], index: -1 };
+    const activeId = normalized.index >= 0 && normalized.index < normalized.items.length
+      ? normalized.items[normalized.index].id
+      : '';
+    const itemsForType = normalized.items.filter(isAllowedItem);
+    if (!itemsForType.length) return { items: [], index: -1 };
+    let activeIndex = activeId ? itemsForType.findIndex(item => item.id === activeId) : -1;
+    if (activeIndex < 0) activeIndex = 0;
+    return { items: itemsForType, index: activeIndex };
+  }
+
+  function savePreparedQueue(prepared) {
+    if (!sync || destroyed || !prepared.items.length) return false;
+    const windowed = selectQueueWindow(prepared.items, prepared.index, maxQueue);
     const nextRecords = windowed.items.map((item, position) => ({
       ...cloneSafeItem(item),
       position,
@@ -486,18 +548,29 @@ export function createAudioLibrary(options = {}) {
       if (byteLength(record) > MAX_RECORD_BYTES) return false;
     }
     for (const record of nextRecords) {
-      if (!putRecord(KINDS.queue, record)) return false;
+      if (!putRecord(kindMap.queue, record)) return false;
     }
 
     const nextIds = new Set(nextRecords.map(record => record.id));
     const previousIds = queueRecords.map(record => record.id);
     for (const id of previousIds) {
-      if (!nextIds.has(id)) removeRecord(KINDS.queue, id);
+      if (!nextIds.has(id)) removeRecord(kindMap.queue, id);
     }
 
     queueRecords = nextRecords;
     queueIndex = windowed.index;
-    notify([KINDS.queue]);
+    notify([kindMap.queue]);
+    return true;
+  }
+
+  function clearSavedQueue() {
+    if (!sync || destroyed) return false;
+    const changed = queueRecords.length > 0;
+    const previousIds = queueRecords.map(record => record.id);
+    for (const id of previousIds) removeRecord(kindMap.queue, id);
+    queueRecords = [];
+    queueIndex = -1;
+    if (changed) notify([kindMap.queue]);
     return true;
   }
 
@@ -513,7 +586,8 @@ export function createAudioLibrary(options = {}) {
       const current = isObject(state.current)
         ? state.current
         : (index >= 0 && index < queue.length ? queue[index] : null);
-      if (current) recordRecent(current);
+      const item = current ? safeItem(current) : null;
+      if (item && isAllowedItem(item)) recordRecent(item);
     }
     lastSessionStatus = status;
 
@@ -522,7 +596,23 @@ export function createAudioLibrary(options = {}) {
     const signature = queueSignature(queue, index);
     if (signature === lastSessionQueueSignature) return;
     lastSessionQueueSignature = signature;
-    if (sync && signature !== currentQueueSignature()) saveQueueFromSession(queue, index);
+    if (!sync) return;
+
+    if (!queue.length) {
+      if (lastSessionQueueOwned) {
+        lastSessionQueueOwned = false;
+        clearSavedQueue();
+      }
+      return;
+    }
+
+    const prepared = prepareQueueForTypes(queue, index);
+    if (!prepared.items.length) {
+      lastSessionQueueOwned = false;
+      return;
+    }
+    lastSessionQueueOwned = true;
+    savePreparedQueue(prepared);
   }
 
   function getFavorites() {
@@ -530,31 +620,36 @@ export function createAudioLibrary(options = {}) {
     return [...favoriteRecords.values()]
       .sort((a, b) => (b.addedAt ?? -1) - (a.addedAt ?? -1))
       .map(record => safeItem(record))
-      .filter(Boolean);
+      .filter(item => item && isAllowedItem(item));
   }
 
   function isFavorite(value) {
     if (destroyed) return false;
-    const id = typeof value === 'string'
-      ? cleanText(value)
-      : (isObject(value) ? cleanText(value.id) : '');
+    let id = '';
+    if (typeof value === 'string') {
+      id = cleanText(value);
+    } else if (isObject(value)) {
+      const type = value.type === 'music' ? 'music' : 'radio';
+      if (!allowedTypes.has(type)) return false;
+      id = cleanText(value.id);
+    }
     return Boolean(id && favoriteRecords.has(id));
   }
 
   function toggleFavorite(value) {
     if (destroyed || !sync) return false;
     const item = safeItem(value);
-    if (!item) return false;
+    if (!item || !isAllowedItem(item)) return false;
     if (favoriteRecords.has(item.id)) {
-      if (!removeRecord(KINDS.favorite, item.id)) return true;
+      if (!removeRecord(kindMap.favorite, item.id)) return true;
       favoriteRecords.delete(item.id);
-      notify([KINDS.favorite]);
+      notify([kindMap.favorite]);
       return false;
     }
     const record = { ...cloneSafeItem(item), addedAt: clock.next() };
-    if (!putRecord(KINDS.favorite, record)) return false;
+    if (!putRecord(kindMap.favorite, record)) return false;
     favoriteRecords.set(item.id, record);
-    notify([KINDS.favorite]);
+    notify([kindMap.favorite]);
     return true;
   }
 
@@ -564,25 +659,25 @@ export function createAudioLibrary(options = {}) {
       .sort((a, b) => (b.playedAt ?? -1) - (a.playedAt ?? -1))
       .slice(0, maxRecent)
       .map(record => safeItem(record))
-      .filter(Boolean);
+      .filter(item => item && isAllowedItem(item));
   }
 
   function recordRecent(value) {
     if (destroyed || !sync || maxRecent <= 0) return false;
     const item = safeItem(value);
-    if (!item) return false;
+    if (!item || !isAllowedItem(item)) return false;
     const record = { ...cloneSafeItem(item), playedAt: clock.next() };
-    if (!putRecord(KINDS.recent, record)) return false;
+    if (!putRecord(kindMap.recent, record)) return false;
     recentRecords.set(item.id, record);
 
     const ordered = [...recentRecords.values()]
       .sort((a, b) => (b.playedAt ?? -1) - (a.playedAt ?? -1));
     for (const stale of ordered.slice(maxRecent)) {
       if (stale.id === record.id) continue;
-      removeRecord(KINDS.recent, stale.id);
+      removeRecord(kindMap.recent, stale.id);
       recentRecords.delete(stale.id);
     }
-    notify([KINDS.recent]);
+    notify([kindMap.recent]);
     return true;
   }
 
@@ -590,7 +685,7 @@ export function createAudioLibrary(options = {}) {
     if (destroyed) return [];
     return queueRecords
       .map(record => safeItem(record))
-      .filter(Boolean);
+      .filter(item => item && isAllowedItem(item));
   }
 
   function getQueueIndex() {
@@ -610,6 +705,7 @@ export function createAudioLibrary(options = {}) {
     try {
       const result = session.setQueue(items, index, { autoplay: false });
       lastSessionQueueSignature = queueSignature(items, index);
+      lastSessionQueueOwned = true;
       if (result && typeof result.then === 'function') await result;
       return true;
     } catch {
@@ -662,10 +758,11 @@ export function createAudioLibrary(options = {}) {
     const initial = readSessionState();
     if (initial) {
       if (typeof initial.status === 'string') lastSessionStatus = initial.status;
-      lastSessionQueueSignature = queueSignature(
-        Array.isArray(initial.queue) ? initial.queue : [],
-        Number.isInteger(initial.index) ? initial.index : -1,
-      );
+      const initialQueue = Array.isArray(initial.queue) ? initial.queue : [];
+      const initialIndex = Number.isInteger(initial.index) ? initial.index : -1;
+      lastSessionQueueSignature = queueSignature(initialQueue, initialIndex);
+      lastSessionQueueOwned = initialQueue.length > 0
+        && prepareQueueForTypes(initialQueue, initialIndex).items.length > 0;
     }
     if (typeof session.subscribe === 'function') {
       try {

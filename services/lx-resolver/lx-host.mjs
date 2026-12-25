@@ -93,35 +93,183 @@ export function parseLxScriptMeta(script, filename = "") {
   };
 }
 
-export function isPrivateHostname(rawHostname) {
-  const hostname = String(rawHostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!hostname) return true;
-  if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
-  if (hostname === "::1" || hostname === "::") return true;
-  if (/^f[cd][0-9a-f]{2}:/i.test(hostname) || /^fe[89ab][0-9a-f]:/i.test(hostname)) return true;
+function normalizeHostname(rawHostname) {
+  return String(rawHostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+}
+
+function isPrivateIpv4(hostname) {
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
   if (!ipv4) return false;
   const parts = ipv4.slice(1).map(Number);
   if (parts.some((part) => part > 255)) return true;
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 0 && c === 2) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
   return false;
 }
 
+function ipv4FromMappedIpv6(hostname) {
+  const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(hostname);
+  if (dotted) return dotted[1];
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(hostname);
+  if (!hex) return "";
+  const high = Number.parseInt(hex[1], 16);
+  const low = Number.parseInt(hex[2], 16);
+  return [
+    (high >> 8) & 0xff,
+    high & 0xff,
+    (low >> 8) & 0xff,
+    low & 0xff,
+  ].join(".");
+}
+
+export function isPrivateHostname(rawHostname) {
+  const hostname = normalizeHostname(rawHostname);
+  if (!hostname) return true;
+  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "localhost.localdomain") return true;
+  if (
+    hostname === "metadata.google.internal"
+    || hostname === "metadata"
+    || hostname.endsWith(".internal")
+    || hostname.endsWith(".local")
+    || hostname.endsWith(".localdomain")
+  ) return true;
+  if (hostname.includes(":")) {
+    const mapped = ipv4FromMappedIpv6(hostname);
+    if (mapped) return isPrivateIpv4(mapped);
+    if (hostname === "::" || hostname === "::1") return true;
+    if (/^f[cd][0-9a-f]{2}:/i.test(hostname) || /^fe[89ab][0-9a-f]:/i.test(hostname)) return true;
+    if (/^ff[0-9a-f]{2}:/i.test(hostname)) return true;
+    // Only globally routable IPv6 (2000::/3) is accepted; this also rejects
+    // alternate spellings of ::, ::1, and non-routable prefixes.
+    return !/^[23][0-9a-f]{3}:/i.test(hostname);
+  }
+  return isPrivateIpv4(hostname);
+}
+
 export function isHostAllowed(hostname, allowHosts) {
-  const host = String(hostname || "").trim().toLowerCase();
+  const host = normalizeHostname(hostname);
   if (isPrivateHostname(host)) return false;
   if (!Array.isArray(allowHosts) || allowHosts.length === 0) return true;
   return allowHosts.some((entry) => {
-    const rule = String(entry || "").trim().toLowerCase();
+    const rule = normalizeHostname(entry);
     if (!rule) return false;
     if (rule.startsWith("*.")) return host === rule.slice(2) || host.endsWith(rule.slice(1));
     return host === rule;
   });
+}
+
+function isIpLiteralHostname(hostname) {
+  return hostname.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
+export async function assertPublicHostname(rawHostname, dnsLookup) {
+  if (typeof dnsLookup !== "function") return;
+  const host = normalizeHostname(rawHostname);
+  if (!host || isIpLiteralHostname(host)) return;
+  let result;
+  try {
+    result = await dnsLookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new LxHostError("host_not_allowed", "请求域名解析失败");
+  }
+  const entries = Array.isArray(result) ? result : [result];
+  if (!entries.length || entries.some((entry) => isPrivateHostname(entry?.address))) {
+    throw new LxHostError("host_not_allowed", "请求域名解析到非公网地址");
+  }
+}
+
+async function assertPublicDns(target, dnsLookup) {
+  await assertPublicHostname(target.hostname, dnsLookup);
+}
+
+export function validateHostUrl(rawUrl, allowHosts) {
+  let target;
+  try {
+    target = new URL(String(rawUrl));
+  } catch {
+    throw new LxHostError("invalid_url", "无效的请求地址");
+  }
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    throw new LxHostError("unsupported_protocol", "仅允许 http/https 请求");
+  }
+  if (target.username || target.password) {
+    throw new LxHostError("invalid_url", "请求地址不能包含用户凭据");
+  }
+  if (!isHostAllowed(target.hostname, allowHosts)) {
+    throw new LxHostError("host_not_allowed", "请求域名不在白名单：" + target.hostname);
+  }
+  return target;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export async function fetchWithValidatedRedirects({
+  fetchImpl,
+  url,
+  method = "GET",
+  headers = {},
+  body,
+  allowHosts,
+  dnsLookup,
+  maxRedirects = 3,
+  signal,
+}) {
+  let current = validateHostUrl(url, allowHosts);
+  let currentMethod = String(method || "GET").toUpperCase();
+  let currentHeaders = { ...(headers || {}) };
+  let currentBody = body;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    await assertPublicDns(current, dnsLookup);
+    const response = await fetchImpl(current.href, {
+      method: currentMethod,
+      headers: currentHeaders,
+      body: currentBody,
+      redirect: "manual",
+      signal,
+    });
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return { response, url: current };
+    }
+    const location = response.headers.get("location") || "";
+    if (!location) return { response, url: current };
+    try { await response.body?.cancel?.(); } catch { /* ignore cancellation */ }
+    if (hop >= maxRedirects) {
+      throw new LxHostError("too_many_redirects", "上游请求重定向次数过多");
+    }
+    let next;
+    try {
+      next = new URL(location, current);
+    } catch {
+      throw new LxHostError("invalid_redirect", "上游重定向地址无效");
+    }
+    validateHostUrl(next.href, allowHosts);
+    if (
+      response.status === 303
+      || ((response.status === 301 || response.status === 302) && currentMethod !== "GET" && currentMethod !== "HEAD")
+    ) {
+      currentMethod = "GET";
+      currentBody = undefined;
+      currentHeaders = Object.fromEntries(
+        Object.entries(currentHeaders).filter(([key]) => !/^content-(?:length|type)$/i.test(key)),
+      );
+    }
+    current = next;
+  }
+  throw new LxHostError("too_many_redirects", "上游请求重定向次数过多");
 }
 
 function toBuffer(data) {
@@ -251,6 +399,7 @@ export async function createLxHost(options = {}) {
   const meta = options.meta || parseLxScriptMeta(script, filename);
   const allowHosts = Array.isArray(options.allowHosts) ? options.allowHosts : null;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const dnsLookup = typeof options.dnsLookup === "function" ? options.dnsLookup : null;
   if (typeof fetchImpl !== "function") {
     throw new LxHostError("fetch_unavailable", "宿主缺少 fetch 实现");
   }
@@ -261,6 +410,8 @@ export async function createLxHost(options = {}) {
   runtime.setMaxStackSize(limits.stackBytes);
 
   let disposed = false;
+  let finalized = false;
+  let activeCalls = 0;
   let deadline = Date.now() + limits.initTimeoutMs;
   runtime.setInterruptHandler(() => disposed || Date.now() > deadline);
 
@@ -342,7 +493,10 @@ export async function createLxHost(options = {}) {
         throw new LxHostError("guest_error", message);
       }
       if (activity !== seen || runtime.hasPendingJob()) continue;
-      await waitForActivity(seen);
+      await Promise.race([
+        waitForActivity(seen),
+        new Promise((resolve) => setTimeout(resolve, 25)),
+      ]);
     }
   };
 
@@ -351,18 +505,7 @@ export async function createLxHost(options = {}) {
       throw new LxHostError("request_budget_exceeded", "音源单次调用请求次数超限");
     }
     requestCount += 1;
-    let target;
-    try {
-      target = new URL(String(rawUrl));
-    } catch {
-      throw new LxHostError("invalid_url", "无效的请求地址");
-    }
-    if (target.protocol !== "https:" && target.protocol !== "http:") {
-      throw new LxHostError("unsupported_protocol", "仅允许 http/https 请求");
-    }
-    if (!isHostAllowed(target.hostname, allowHosts)) {
-      throw new LxHostError("host_not_allowed", "请求域名不在白名单：" + target.hostname);
-    }
+    let target = validateHostUrl(rawUrl, allowHosts);
     const requestOptions = normalizeRequestOptions(rawOptions);
     const timeoutMs = Math.min(
       limits.requestTimeoutMs,
@@ -372,13 +515,19 @@ export async function createLxHost(options = {}) {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const startedAt = Date.now();
     try {
-      const response = await fetchImpl(target.href, {
+      const fetched = await fetchWithValidatedRedirects({
+        fetchImpl,
+        url: target.href,
         method: requestOptions.method,
         headers: requestOptions.headers,
         body: requestOptions.body,
-        redirect: "follow",
+        allowHosts,
+        dnsLookup,
+        maxRedirects: limits.maxRedirects || 3,
         signal: controller.signal,
       });
+      const response = fetched.response;
+      target = fetched.url;
       const bytes = await readResponseBytes(response, limits.maxResponseBytes);
       const raw = Buffer.from(bytes).toString("utf8");
       let body = raw;
@@ -654,6 +803,8 @@ export async function createLxHost(options = {}) {
 
     const call = async (action, params = {}) => {
       if (disposed) throw new LxHostError("disposed", "音源宿主已销毁");
+      activeCalls += 1;
+      try {
       const source = String(params.source || "");
       if (!source) throw new LxHostError("invalid_params", "缺少 source");
       const info = params.info && typeof params.info === "object" ? params.info : {};
@@ -703,6 +854,27 @@ export async function createLxHost(options = {}) {
         }
       }
       return dumped;
+      } finally {
+        activeCalls -= 1;
+        if (disposed && activeCalls === 0) finalizeDispose();
+      }
+    };
+
+    const finalizeDispose = () => {
+      if (finalized) return;
+      finalized = true;
+      try {
+        for (let index = 0; index < 8 && runtime.hasPendingJob(); index += 1) {
+          const result = runtime.executePendingJobs(64);
+          result?.dispose?.();
+        }
+      } catch { /* ignore pending job failures during teardown */ }
+      for (const handle of bridgeHandles.reverse()) {
+        try { handle.dispose(); } catch { /* ignore */ }
+      }
+      try { context.dispose(); } catch { /* ignore */ }
+      try { runtime.dispose(); } catch { /* ignore */ }
+      wake();
     };
 
     const dispose = () => {
@@ -717,18 +889,8 @@ export async function createLxHost(options = {}) {
         try { deferred.dispose(); } catch { /* ignore */ }
       }
       pendingDeferreds.clear();
-      try {
-        for (let index = 0; index < 8 && runtime.hasPendingJob(); index += 1) {
-          const result = runtime.executePendingJobs(64);
-          result?.dispose?.();
-        }
-      } catch { /* ignore pending job failures during teardown */ }
-      for (const handle of bridgeHandles.reverse()) {
-        try { handle.dispose(); } catch { /* ignore */ }
-      }
-      try { context.dispose(); } catch { /* ignore */ }
-      try { runtime.dispose(); } catch { /* ignore */ }
       wake();
+      if (activeCalls === 0) finalizeDispose();
     };
 
     return {

@@ -2,7 +2,12 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
-const { createAudioLibrary, safeItem, AUDIO_LIBRARY_KINDS }: any = await import(
+const {
+  createAudioLibrary,
+  safeItem,
+  AUDIO_LIBRARY_KINDS,
+  MUSIC_AUDIO_LIBRARY_KINDS,
+}: any = await import(
   pathToFileURL(resolve("public/assets/audio-library.js")).href
 );
 
@@ -47,6 +52,32 @@ function radio(id: string, overrides: Record<string, any> = {}) {
   };
 }
 
+function music(id: string, overrides: Record<string, any> = {}) {
+  return {
+    id,
+    type: "music",
+    title: `歌曲 ${id}`,
+    sourceId: "music:qishui",
+    sourceItemId: `track-${id}`,
+    isLive: false,
+    capabilities: {
+      seekable: true,
+      hasLyrics: false,
+      hasQualityOptions: true,
+      hasAlternativeStreams: false,
+    },
+    artwork: "",
+    artist: "周杰伦",
+    album: "十一月的萧邦",
+    duration: 225,
+    streams: [
+      { id: "auto", codec: "", bitrateKbps: null, protocol: "progressive", hls: false },
+      { id: "128k", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false },
+    ],
+    ...overrides,
+  };
+}
+
 function createFakeSync() {
   const data = new Map<string, Map<string, any>>();
   const listeners = new Set<(kinds: Set<string>) => void>();
@@ -82,6 +113,10 @@ function createFakeSync() {
     },
   };
   return api;
+}
+
+function seedSync(sync: any, kind: string, records: any[]) {
+  sync.data.set(kind, new Map(records.map(record => [record.id, clone(record)])));
 }
 
 function createFakeSession(initial: Record<string, any> = {}) {
@@ -477,5 +512,265 @@ describe("audio-library", () => {
     expect(sync.put.mock.calls.length).toBe(putsBeforeDestroy);
     expect(library.toggleFavorite(radio("rst_d"))).toBe(false);
     expect(library.subscribe(() => {})).toEqual(expect.any(Function));
+  });
+
+  it("safeItem 保留音乐的 artist/album/duration/streams，且不持久化 URL 或凭据", () => {
+    const input = music("mu_safe", {
+      artwork: "https://img.example/secret-cover.png",
+      url: "https://cdn.example/secret.m3u8?token=SECRET_TOKEN",
+      streams: [
+        {
+          id: "auto",
+          codec: "",
+          bitrateKbps: null,
+          protocol: "progressive",
+          hls: false,
+          url: "https://cdn.example/secret-stream?token=SECRET_TOKEN",
+          headers: { Authorization: "Bearer HEADER_SECRET" },
+          token: "SECRET_TOKEN",
+        },
+        {
+          id: "128k",
+          codec: "mp3",
+          bitrateKbps: 128,
+          protocol: "progressive",
+          hls: false,
+          url: "https://cdn.example/secret-stream-2",
+        },
+      ],
+    });
+
+    const item = safeItem(input);
+    expect(item).toMatchObject({
+      id: "mu_safe",
+      type: "music",
+      title: "歌曲 mu_safe",
+      artist: "周杰伦",
+      album: "十一月的萧邦",
+      duration: 225,
+      artwork: "",
+      isLive: false,
+      capabilities: { seekable: true },
+    });
+    expect(item.streams.map((stream: any) => stream.id)).toEqual(["auto", "128k"]);
+    expect(item.streams[1]).toMatchObject({ codec: "mp3", bitrateKbps: 128 });
+
+    const serialized = JSON.stringify(item);
+    expect(serialized).not.toContain("https://");
+    expect(serialized).not.toContain("SECRET_TOKEN");
+    expect(serialized).not.toContain("HEADER_SECRET");
+    expect(serialized).not.toContain("Authorization");
+    expect(serialized).not.toContain("headers");
+    expect(serialized).not.toContain("token");
+  });
+
+  it("types 过滤 sync 记录，兼容无 type 的旧电台记录并保留音乐 kinds 数据加载", async () => {
+    const sync = createFakeSync();
+    const oldRadio = radio("rst_legacy");
+    delete (oldRadio as any).type;
+    const wrongMusic = music("mu_in_radio_kind");
+    const oldMusic = music("mu_legacy");
+    const wrongRadio = radio("rst_in_music_kind");
+
+    seedSync(sync, AUDIO_LIBRARY_KINDS.favorite, [
+      { ...oldRadio, addedAt: 100 },
+      { ...wrongMusic, addedAt: 200 },
+    ]);
+    seedSync(sync, AUDIO_LIBRARY_KINDS.recent, [
+      { ...oldRadio, playedAt: 100 },
+      { ...wrongMusic, playedAt: 200 },
+    ]);
+    seedSync(sync, AUDIO_LIBRARY_KINDS.queue, [
+      { ...oldRadio, position: 0, active: true },
+      { ...wrongMusic, position: 1, active: false },
+    ]);
+    seedSync(sync, MUSIC_AUDIO_LIBRARY_KINDS.favorite, [
+      { ...oldMusic, addedAt: 100 },
+      { ...wrongRadio, addedAt: 200 },
+    ]);
+    seedSync(sync, MUSIC_AUDIO_LIBRARY_KINDS.recent, [
+      { ...oldMusic, playedAt: 100 },
+      { ...wrongRadio, playedAt: 200 },
+    ]);
+    seedSync(sync, MUSIC_AUDIO_LIBRARY_KINDS.queue, [
+      { ...oldMusic, position: 0, active: true },
+      { ...wrongRadio, position: 1, active: false },
+    ]);
+
+    const radioLibrary = createAudioLibrary({ sync, session: createFakeSession() });
+    expect(radioLibrary.getFavorites().map((item: any) => item.id)).toEqual(["rst_legacy"]);
+    expect(radioLibrary.getFavorites()[0].type).toBe("radio");
+    expect(radioLibrary.getRecent().map((item: any) => item.id)).toEqual(["rst_legacy"]);
+    expect(radioLibrary.getQueue().map((item: any) => item.id)).toEqual(["rst_legacy"]);
+    expect(radioLibrary.getQueueIndex()).toBe(0);
+    expect(radioLibrary.isFavorite(wrongMusic)).toBe(false);
+
+    const musicLibrary = createAudioLibrary({
+      sync,
+      session: createFakeSession(),
+      kinds: MUSIC_AUDIO_LIBRARY_KINDS,
+      types: "music",
+    });
+    expect(musicLibrary.getFavorites().map((item: any) => item.id)).toEqual(["mu_legacy"]);
+    expect(musicLibrary.getFavorites()[0].type).toBe("music");
+    expect(musicLibrary.getRecent().map((item: any) => item.id)).toEqual(["mu_legacy"]);
+    expect(musicLibrary.getQueue().map((item: any) => item.id)).toEqual(["mu_legacy"]);
+    expect(musicLibrary.getQueueIndex()).toBe(0);
+
+    const emptySync = createFakeSync();
+    seedSync(emptySync, AUDIO_LIBRARY_KINDS.queue, [
+      { ...wrongMusic, position: 0, active: true },
+    ]);
+    const emptyRadioSession = createFakeSession();
+    const emptyRadioLibrary = createAudioLibrary({ sync: emptySync, session: emptyRadioSession });
+    expect(emptyRadioLibrary.getQueue()).toEqual([]);
+    expect(await emptyRadioLibrary.restoreQueue()).toBe(false);
+    expect(emptyRadioSession.setQueue).not.toHaveBeenCalled();
+
+    const emptyMusicSync = createFakeSync();
+    seedSync(emptyMusicSync, MUSIC_AUDIO_LIBRARY_KINDS.queue, [
+      { ...wrongRadio, position: 0, active: true },
+    ]);
+    const emptyMusicSession = createFakeSession();
+    const emptyMusicLibrary = createAudioLibrary({
+      sync: emptyMusicSync,
+      session: emptyMusicSession,
+      kinds: MUSIC_AUDIO_LIBRARY_KINDS,
+      types: ["music"],
+    });
+    expect(emptyMusicLibrary.getQueue()).toEqual([]);
+    expect(await emptyMusicLibrary.restoreQueue()).toBe(false);
+    expect(emptyMusicSession.setQueue).not.toHaveBeenCalled();
+  });
+
+  it("电台与音乐共享 AudioSession 时不串写最近与队列，切换队列不误删另一方", () => {
+    const sync = createFakeSync();
+    const session = createFakeSession();
+    const radioLibrary = createAudioLibrary({ sync, session });
+    const musicLibrary = createAudioLibrary({
+      sync,
+      session,
+      kinds: MUSIC_AUDIO_LIBRARY_KINDS,
+      types: ["music"],
+    });
+    const r1 = radio("rst_shared_a");
+    const r2 = radio("rst_shared_b");
+    const m1 = music("mu_shared_a");
+    const m2 = music("mu_shared_b");
+
+    session.emit({ status: "buffering", current: r1, queue: [r1, r2], index: 0 });
+    session.emit({ status: "playing" });
+    expect(radioLibrary.getRecent().map((item: any) => item.id)).toEqual(["rst_shared_a"]);
+    expect(radioLibrary.getQueue().map((item: any) => item.id)).toEqual(["rst_shared_a", "rst_shared_b"]);
+    expect(musicLibrary.getRecent()).toEqual([]);
+    expect(musicLibrary.getQueue()).toEqual([]);
+    expect(sync.data.has(MUSIC_AUDIO_LIBRARY_KINDS.recent)).toBe(false);
+    expect(sync.data.has(MUSIC_AUDIO_LIBRARY_KINDS.queue)).toBe(false);
+
+    session.emit({ status: "buffering", current: m1, queue: [m1, m2], index: 0 });
+    session.emit({ status: "playing" });
+    expect(musicLibrary.getRecent().map((item: any) => item.id)).toEqual(["mu_shared_a"]);
+    expect(musicLibrary.getQueue().map((item: any) => item.id)).toEqual(["mu_shared_a", "mu_shared_b"]);
+    expect(radioLibrary.getRecent().map((item: any) => item.id)).toEqual(["rst_shared_a"]);
+    expect(radioLibrary.getQueue().map((item: any) => item.id)).toEqual(["rst_shared_a", "rst_shared_b"]);
+    for (const record of sync.data.get(AUDIO_LIBRARY_KINDS.recent)!.values()) expect(record.type).toBe("radio");
+    for (const record of sync.data.get(AUDIO_LIBRARY_KINDS.queue)!.values()) expect(record.type).toBe("radio");
+    for (const record of sync.data.get(MUSIC_AUDIO_LIBRARY_KINDS.recent)!.values()) expect(record.type).toBe("music");
+    for (const record of sync.data.get(MUSIC_AUDIO_LIBRARY_KINDS.queue)!.values()) expect(record.type).toBe("music");
+
+    session.emit({ status: "buffering", current: r2, queue: [r2, r1], index: 0 });
+    session.emit({ status: "playing" });
+    expect(radioLibrary.getQueue().map((item: any) => item.id)).toEqual(["rst_shared_b", "rst_shared_a"]);
+    expect(musicLibrary.getQueue().map((item: any) => item.id)).toEqual(["mu_shared_a", "mu_shared_b"]);
+    expect(musicLibrary.getRecent().map((item: any) => item.id)).toEqual(["mu_shared_a"]);
+
+    session.emit({ status: "idle", queue: [], index: -1, current: null });
+    expect(radioLibrary.getQueue()).toEqual([]);
+    expect(musicLibrary.getQueue().map((item: any) => item.id)).toEqual(["mu_shared_a", "mu_shared_b"]);
+  });
+
+  it("手动写入拒绝错误 type，types 支持 string/数组且未知值回退 radio", () => {
+    const radioSync = createFakeSync();
+    const radioLibrary = createAudioLibrary({ sync: radioSync });
+    expect(radioLibrary.toggleFavorite(music("mu_rejected"))).toBe(false);
+    expect(radioLibrary.recordRecent(music("mu_rejected"))).toBe(false);
+    expect(radioSync.data.has(AUDIO_LIBRARY_KINDS.favorite)).toBe(false);
+    expect(radioSync.data.has(AUDIO_LIBRARY_KINDS.recent)).toBe(false);
+
+    const musicSync = createFakeSync();
+    const musicLibrary = createAudioLibrary({
+      sync: musicSync,
+      kinds: MUSIC_AUDIO_LIBRARY_KINDS,
+      types: "music",
+    });
+    expect(musicLibrary.toggleFavorite(radio("rst_rejected"))).toBe(false);
+    expect(musicLibrary.recordRecent(radio("rst_rejected"))).toBe(false);
+    expect(musicSync.data.has(MUSIC_AUDIO_LIBRARY_KINDS.favorite)).toBe(false);
+    expect(musicSync.data.has(MUSIC_AUDIO_LIBRARY_KINDS.recent)).toBe(false);
+    expect(musicLibrary.toggleFavorite(music("mu_allowed"))).toBe(true);
+    expect(musicLibrary.recordRecent(music("mu_allowed"))).toBe(true);
+
+    const fallbackSync = createFakeSync();
+    const fallbackLibrary = createAudioLibrary({ sync: fallbackSync, types: ["unknown", "podcast"] });
+    expect(fallbackLibrary.toggleFavorite(music("mu_fallback_rejected"))).toBe(false);
+    expect(fallbackLibrary.toggleFavorite(radio("rst_fallback_allowed"))).toBe(true);
+
+    const mixedSync = createFakeSync();
+    const mixedLibrary = createAudioLibrary({ sync: mixedSync, types: ["unknown", "music"] });
+    expect(mixedLibrary.toggleFavorite(radio("rst_mixed_rejected"))).toBe(false);
+    expect(mixedLibrary.toggleFavorite(music("mu_mixed_allowed"))).toBe(true);
+  });
+
+  it("createAudioLibrary 支持音乐 kinds 与 types，默认仍保持 radioFav/radioRecent/radioQueue", () => {
+    expect(AUDIO_LIBRARY_KINDS).toEqual({
+      favorite: "radioFav",
+      recent: "radioRecent",
+      queue: "radioQueue",
+    });
+    expect(MUSIC_AUDIO_LIBRARY_KINDS).toEqual({
+      favorite: "musicFav",
+      recent: "musicRecent",
+      queue: "musicQueue",
+    });
+
+    const sync = createFakeSync();
+    const session = createFakeSession();
+    const library = createAudioLibrary({
+      sync,
+      session,
+      kinds: MUSIC_AUDIO_LIBRARY_KINDS,
+      types: ["music"],
+    });
+    const a = music("mu_a");
+    const b = music("mu_b", { title: "歌曲 B", duration: 180 });
+
+    expect(library.toggleFavorite(a)).toBe(true);
+    expect(library.recordRecent(a)).toBe(true);
+    session.emit({ status: "playing", current: a, queue: [a], index: 0 });
+    session.emit({ status: "idle", queue: [a, b], index: 0, current: a });
+
+    expect(sync.data.has("radioFav")).toBe(false);
+    expect(sync.data.has("radioRecent")).toBe(false);
+    expect(sync.data.has("radioQueue")).toBe(false);
+    expect(sync.data.get("musicFav")?.size).toBe(1);
+    expect(sync.data.get("musicRecent")?.size).toBe(1);
+    expect(sync.data.get("musicQueue")?.size).toBe(2);
+
+    const reloaded = createAudioLibrary({
+      sync,
+      kinds: MUSIC_AUDIO_LIBRARY_KINDS,
+      types: ["music"],
+    });
+    expect(reloaded.getFavorites()[0]).toMatchObject({
+      id: "mu_a",
+      type: "music",
+      artist: "周杰伦",
+      album: "十一月的萧邦",
+      duration: 225,
+    });
+    expect(reloaded.getFavorites()[0].streams.map((stream: any) => stream.id)).toEqual(["auto", "128k"]);
+    expect(reloaded.getRecent().map((item: any) => item.id)).toEqual(["mu_a"]);
+    expect(reloaded.getQueue().map((item: any) => item.id)).toEqual(["mu_a", "mu_b"]);
+    expect(reloaded.getQueueIndex()).toBe(0);
   });
 });

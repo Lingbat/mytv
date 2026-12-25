@@ -23,6 +23,7 @@ import {createAudioSession} from './audio-session.js';
 import {createAudioLibrary} from './audio-library.js';
 import {mountAudioDock} from './audio-dock.js';
 import {mountRadio} from './radio.js';
+import {mountMusic} from './music.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -124,6 +125,11 @@ function captureAppStep() {
     try { radio = radioNavigation.capture(); } catch { radio = null; }
     return {v:1, route, href, radio};
   }
+  if (route === '/music' && renderedRoute === route && musicNavigation) {
+    let music = null;
+    try { music = musicNavigation.capture(); } catch { music = null; }
+    return {v:1, route, href, music};
+  }
   if (route === '/live' && renderedRoute === '/live' && liveNavigation) {
     let live = null;
     try { live = liveNavigation.capture(); } catch { live = null; }
@@ -183,6 +189,19 @@ async function restoreAppStep(snapshot) {
     }
     if (seq !== navigationRestoreSeq) return;
     renderRoute({fromHistory: true, radioSnapshot: snapshot.radio || null});
+    return;
+  }
+  if (route === '/music') {
+    if (!authState.user || !authState.csrfToken) {
+      renderRoute({fromHistory: true});
+      return;
+    }
+    if (renderedRoute === '/music' && musicNavigation) {
+      try { await musicNavigation.restore(snapshot.music || null); } catch { /* keep page usable */ }
+      return;
+    }
+    if (seq !== navigationRestoreSeq) return;
+    renderRoute({fromHistory: true, musicSnapshot: snapshot.music || null});
     return;
   }
   if (route === '/live') {
@@ -365,8 +384,10 @@ let liveNavigation = null;
 let renderedRoute = null, vodNavigation = null;
 let navigationRestoreSeq = 0;
 let radioNavigation = null;
+let musicNavigation = null;
 let audioSession = null;
 let audioLibrary = null;
+let musicLibrary = null;
 let audioDockCleanup = null;
 let activeVideoStop = null;
 
@@ -383,6 +404,8 @@ function loadHppCenterModule() {
 function disposeAudioLibrary() {
   try { audioLibrary?.destroy?.(); } catch { /* ignore library cleanup */ }
   audioLibrary = null;
+  try { musicLibrary?.destroy?.(); } catch { /* ignore music library cleanup */ }
+  musicLibrary = null;
 }
 
 function disposeAudio() {
@@ -446,6 +469,26 @@ function ensureAudioLibrary() {
   return audioLibrary;
 }
 
+function ensureMusicLibrary() {
+  if (musicLibrary) return musicLibrary;
+  if (!accountSync || !authState.user) return null;
+  const session = ensureAudioSession();
+  musicLibrary = createAudioLibrary({
+    sync: accountSync,
+    session,
+    kinds: { favorite: 'musicFav', recent: 'musicRecent', queue: 'musicQueue' },
+    types: ['music'],
+  });
+  try {
+    const state = session.getState?.();
+    if (!state || !Array.isArray(state.queue) || state.queue.length === 0) {
+      const result = musicLibrary.restoreQueue?.();
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    }
+  } catch { /* queue restoration is optional */ }
+  return musicLibrary;
+}
+
 function ensureAudioDock() {
   if (audioDockCleanup) return;
   const root = document.getElementById('audio-dock-root');
@@ -453,7 +496,10 @@ function ensureAudioDock() {
   ensureAudioLibrary();
   audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
     onOpen: () => {
-      if (normalizePath(location.pathname) !== '/radio') navigate('/radio');
+      let current = null;
+      try { current = ensureAudioSession().getState?.().current || null; } catch { current = null; }
+      const target = current && current.type === 'music' ? '/music' : '/radio';
+      if (normalizePath(location.pathname) !== target) navigate(target);
     },
   });
 }
@@ -567,7 +613,9 @@ function abortedRequestError(signal) {
 }
 
 function reportPlaybackStart(kind) {
-  if (kind !== 'radio' && audioSession) {
+  // radio / music are the unified audio session's own kinds; only video kinds
+  // (live/vod/hpp/hghub) may suspend audio.
+  if (kind !== 'radio' && kind !== 'music' && audioSession) {
     void Promise.resolve(audioSession.suspendForVideo?.()).catch(() => {});
   }
   void apiRequest('/api/play/started', {method:'POST', body:{kind}, redirectOn401:false}).catch(() => {});
@@ -801,6 +849,23 @@ function renderRoute(options = {}) {
     else renderForbiddenPage();
     return;
   }
+  if (path === '/music') {
+    document.title = '音乐 · MyTV';
+    const main = h('main', {class:'music-page',id:'main-content'});
+    appRoot.replaceChildren(renderTopbar('music'), main);
+    const session = ensureAudioSession();
+    const mount = mountMusic(main, h, apiRequest, session, {
+      steps: ensureStepHistory(),
+      initial: options.musicSnapshot || null,
+      library: ensureMusicLibrary(),
+    });
+    musicNavigation = mount;
+    viewCleanup = () => {
+      if (musicNavigation === mount) musicNavigation = null;
+      try { mount.destroy?.(); } catch { /* keep navigation usable */ }
+    };
+    return;
+  }
   if (path === '/radio') {
     document.title = '电台 · MyTV';
     const main = h('main', {class:'radio-page',id:'main-content'});
@@ -969,6 +1034,13 @@ function renderTopbar(active) {
     if (radioLink) {
       radioLink.classList.add('is-active');
       radioLink.setAttribute('aria-current','page');
+    }
+  }
+  if (active === 'music') {
+    const musicLink = byId('nav-music',bar);
+    if (musicLink) {
+      musicLink.classList.add('is-active');
+      musicLink.setAttribute('aria-current','page');
     }
   }
   const liveLink = byId('nav-live', bar);

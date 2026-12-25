@@ -11,6 +11,7 @@ const DEFAULT_PAUSE_RELEASE_MS = 30000;
 const RETRY_DELAY_MS = 1000;
 const MAX_RETRIES = 2;
 const LEASE_RENEW_TIMEOUT_MS = 10000;
+const REPEAT_MODES = new Set(['off', 'all', 'one']);
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -27,6 +28,10 @@ function finiteNumber(value) {
   return value !== null && value !== undefined && value !== '' && Number.isFinite(number)
     ? number
     : null;
+}
+
+function normalizeRepeat(value) {
+  return REPEAT_MODES.has(value) ? value : 'off';
 }
 
 function normalizeArtwork(value) {
@@ -189,7 +194,16 @@ export function createAudioSession(options = {}) {
   let destroyPromise = null;
   const renewLease = typeof opts.renewLease === 'function' ? opts.renewLease : null;
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const randomFn = typeof opts.random === 'function' ? opts.random : Math.random;
   const failedStreams = new Set();
+
+  let repeat = normalizeRepeat(opts.repeat);
+  let shuffle = opts.shuffle === true;
+  let currentTime = 0;
+  let pendingSeek = null;
+  let positionItemId = '';
+  let shuffleVisited = new Set();
+  let positionStateActive = false;
 
   const listeners = new Set();
   const releasedLeaseIds = new Set();
@@ -199,6 +213,10 @@ export function createAudioSession(options = {}) {
   }
 
   function makeSnapshot() {
+    const snapshotDuration = effectiveDuration();
+    const snapshotTime = isSeekableMusic()
+      ? clampTime(readTimeFromAudio(), snapshotDuration)
+      : 0;
     return {
       status: STATUSES.has(status) ? status : 'idle',
       current: current ? cloneItem(current) : null,
@@ -211,6 +229,10 @@ export function createAudioSession(options = {}) {
       lineCount,
       expiresAt,
       retryCount,
+      duration: snapshotDuration,
+      currentTime: snapshotTime,
+      repeat,
+      shuffle,
     };
   }
 
@@ -230,11 +252,144 @@ export function createAudioSession(options = {}) {
     status = STATUSES.has(next) ? next : 'idle';
   }
 
+  function isSeekableMusic(item = current) {
+    return Boolean(
+      item &&
+      item.type === 'music' &&
+      item.capabilities &&
+      item.capabilities.seekable === true
+    );
+  }
+
+  function effectiveDuration(item = current) {
+    if (!item || item.type !== 'music') return null;
+    if (audio && mediaReady) {
+      const mediaDuration = finiteNumber(audio.duration);
+      if (mediaDuration !== null && mediaDuration > 0) return mediaDuration;
+    }
+    const itemDuration = finiteNumber(item.duration);
+    return itemDuration !== null && itemDuration >= 0 ? itemDuration : null;
+  }
+
+  function clampTime(value, durationValue = effectiveDuration()) {
+    const number = finiteNumber(value);
+    if (number === null) return 0;
+    const clamped = Math.max(0, number);
+    if (durationValue !== null && durationValue >= 0) return Math.min(durationValue, clamped);
+    return clamped;
+  }
+
+  function readTimeFromAudio() {
+    if (!isSeekableMusic()) {
+      currentTime = 0;
+      return 0;
+    }
+    if (audio && mediaReady) {
+      const mediaTime = finiteNumber(audio.currentTime);
+      if (mediaTime !== null && mediaTime >= 0) {
+        if (pendingSeek !== null) {
+          const target = clampTime(pendingSeek);
+          if (Math.abs(mediaTime - target) <= 1.5) {
+            pendingSeek = null;
+          } else {
+            currentTime = target;
+            return currentTime;
+          }
+        }
+        currentTime = clampTime(mediaTime);
+        return currentTime;
+      }
+    }
+    if (pendingSeek !== null) currentTime = clampTime(pendingSeek);
+    return currentTime;
+  }
+
+  function hasPositionState() {
+    if (!mediaSession) return false;
+    try {
+      return typeof mediaSession.setPositionState === 'function';
+    } catch {
+      return false;
+    }
+  }
+
+  function clearPositionState() {
+    if (!hasPositionState()) {
+      positionStateActive = false;
+      return;
+    }
+    if (!positionStateActive) return;
+    try {
+      mediaSession.setPositionState();
+    } catch {
+      /* media session position state is best effort */
+    } finally {
+      positionStateActive = false;
+    }
+  }
+
+  function updatePositionState() {
+    if (!hasPositionState()) return;
+    const activeStatus = status === 'playing' || status === 'buffering' || status === 'reconnecting';
+    if (destroyed || !isSeekableMusic() || !activeStatus) {
+      clearPositionState();
+      return;
+    }
+    const durationValue = effectiveDuration();
+    if (durationValue === null || durationValue <= 0) {
+      clearPositionState();
+      return;
+    }
+    const position = clampTime(readTimeFromAudio(), durationValue);
+    try {
+      mediaSession.setPositionState({
+        duration: durationValue,
+        playbackRate: 1,
+        position,
+      });
+      positionStateActive = true;
+    } catch {
+      clearPositionState();
+    }
+  }
+
+  function resetPositionForItem(item, options = {}) {
+    const restart = options.restart === true;
+    const nextId = item ? item.id : '';
+    if (!restart && nextId === positionItemId) return;
+    positionItemId = nextId;
+    currentTime = 0;
+    pendingSeek = isSeekableMusic(item) ? 0 : null;
+  }
+
+  function applyPendingSeek(target) {
+    if (!target || pendingSeek === null || !isSeekableMusic()) return;
+    const durationValue = effectiveDuration();
+    if (durationValue === null || durationValue <= 0) return;
+    const next = clampTime(pendingSeek, durationValue);
+    try {
+      target.currentTime = next;
+      currentTime = next;
+      pendingSeek = null;
+      updatePositionState();
+    } catch {
+      /* metadata may not be ready yet; retry on loadedmetadata/durationchange */
+    }
+  }
+
+  function resetShuffleCycle(indexValue = index) {
+    shuffleVisited = new Set();
+    if (Number.isInteger(indexValue) && indexValue >= 0 && indexValue < queue.length) {
+      shuffleVisited.add(indexValue);
+    }
+  }
+
   function updateMediaMetadata() {
     if (!mediaSession) return;
     try {
       if (destroyed || !current) {
         mediaSession.metadata = null;
+        clearPositionState();
         return;
       }
       const data = {
@@ -374,6 +529,26 @@ export function createAudioSession(options = {}) {
       playing: () => {
         if (isCurrent(gen)) reportPlaying(gen);
       },
+      timeupdate: () => {
+        if (!isCurrent(gen) || !isSeekableMusic()) return;
+        readTimeFromAudio();
+        updatePositionState();
+        emit();
+      },
+      durationchange: () => {
+        if (!isCurrent(gen) || !isSeekableMusic()) return;
+        readTimeFromAudio();
+        applyPendingSeek(target);
+        updatePositionState();
+        emit();
+      },
+      loadedmetadata: () => {
+        if (!isCurrent(gen) || !isSeekableMusic()) return;
+        readTimeFromAudio();
+        applyPendingSeek(target);
+        updatePositionState();
+        emit();
+      },
       error: event => {
         if (!isCurrent(gen)) return;
         const error = target.error || (event && event.error) || event || new Error('audio_error');
@@ -382,9 +557,7 @@ export function createAudioSession(options = {}) {
       },
       ended: () => {
         if (!isCurrent(gen)) return;
-        setStatus('paused');
-        emit();
-        schedulePauseRelease();
+        handleEnded(gen);
       },
     };
 
@@ -461,12 +634,109 @@ export function createAudioSession(options = {}) {
     mediaReady = false;
   }
 
+  function nextSequentialIndex(base, allowWrap) {
+    if (!queue.length) return -1;
+    const normalizedBase = base >= 0 ? Math.min(base, queue.length - 1) : -1;
+    if (normalizedBase + 1 < queue.length) return normalizedBase + 1;
+    return allowWrap ? 0 : -1;
+  }
+
+  function chooseShuffleIndex(base, allowReset) {
+    if (!queue.length) return -1;
+    const normalizedBase = base >= 0 && base < queue.length ? base : 0;
+    if (queue.length === 1) return allowReset ? 0 : -1;
+    if (!shuffleVisited.has(normalizedBase)) shuffleVisited.add(normalizedBase);
+    let candidates = [];
+    for (let candidate = 0; candidate < queue.length; candidate += 1) {
+      if (candidate !== normalizedBase && !shuffleVisited.has(candidate)) candidates.push(candidate);
+    }
+    if (!candidates.length) {
+      if (!allowReset) return -1;
+      shuffleVisited = new Set([normalizedBase]);
+      for (let candidate = 0; candidate < queue.length; candidate += 1) {
+        if (candidate !== normalizedBase) candidates.push(candidate);
+      }
+    }
+    if (!candidates.length) return -1;
+    let raw = 0;
+    try {
+      raw = Number(randomFn());
+    } catch {
+      raw = 0;
+    }
+    const factor = Number.isFinite(raw) ? Math.min(0.999999, Math.max(0, raw)) : 0;
+    const target = candidates[Math.floor(factor * candidates.length)];
+    shuffleVisited.add(target);
+    return Number.isInteger(target) ? target : -1;
+  }
+
+  async function replayCurrent() {
+    if (destroyed || !current) return;
+    resetPositionForItem(current, { restart: true });
+    clearPositionState();
+    await beginAttempt({
+      item: current,
+      streamId: currentStreamId || chooseStreamId(current),
+      leaseId: heldLeaseId,
+      preserveRetry: false,
+    });
+  }
+
+  async function playQueueIndex(targetIndex, options = {}) {
+    if (destroyed) return;
+    const requested = Number(targetIndex);
+    if (!Number.isInteger(requested) || requested < 0 || requested >= queue.length) return;
+    const item = queue[requested];
+    index = requested;
+    current = item;
+    currentStreamId = chooseStreamId(item, options.streamId);
+    retryCount = 0;
+    resetPositionForItem(item, { restart: true });
+    clearPositionState();
+    if (!options.preserveShuffle) resetShuffleCycle(requested);
+    updateMediaMetadata();
+    await beginAttempt({
+      item,
+      streamId: currentStreamId,
+      leaseId: heldLeaseId,
+      preserveRetry: false,
+    });
+  }
+
+  function handleEnded(gen) {
+    if (!isCurrent(gen) || !current) return;
+    readTimeFromAudio();
+    if (current.type === 'music') {
+      if (repeat === 'one') {
+        void replayCurrent();
+        return;
+      }
+      let base = index;
+      if (!Number.isInteger(base) || base < 0 || base >= queue.length) {
+        base = queue.findIndex(item => item.id === current.id);
+      }
+      const target = shuffle
+        ? chooseShuffleIndex(base, repeat === 'all')
+        : nextSequentialIndex(base, repeat === 'all');
+      if (target >= 0) {
+        void playQueueIndex(target, { preserveShuffle: true, streamId: currentStreamId });
+        return;
+      }
+    }
+    setStatus('paused');
+    clearPositionState();
+    emit();
+    schedulePauseRelease();
+  }
+
   function reportPlaying(gen) {
     if (!isCurrent(gen) || !current) return;
     if (reportedGeneration === gen) return;
     reportedGeneration = gen;
     retryCount = 0;
     failedStreams.clear();
+    readTimeFromAudio();
+    updatePositionState();
     const kind = current.type;
     if (status !== 'playing') {
       setStatus('playing');
@@ -493,6 +763,7 @@ export function createAudioSession(options = {}) {
         if (error && error.name === 'NotAllowedError') {
           clearLeaseRenew();
           setStatus('paused');
+          clearPositionState();
           emit();
           schedulePauseRelease();
         } else {
@@ -509,6 +780,7 @@ export function createAudioSession(options = {}) {
           if (error && error.name === 'NotAllowedError') {
             clearLeaseRenew();
             setStatus('paused');
+            clearPositionState();
             emit();
             schedulePauseRelease();
           } else if (isUnsupportedError(error)) markUnsupported(gen);
@@ -604,6 +876,7 @@ export function createAudioSession(options = {}) {
     const lease = heldLeaseId;
     heldLeaseId = null;
     setStatus('unsupported');
+    clearPositionState();
     emit();
     void releaseLeaseSafe(lease, false);
   }
@@ -616,6 +889,8 @@ export function createAudioSession(options = {}) {
     }
     failureHandledGeneration = gen;
     clearLeaseRenew();
+    readTimeFromAudio();
+    if (isSeekableMusic() && currentTime > 0 && pendingSeek === null) pendingSeek = currentTime;
     teardownMedia();
     if (retryCount < MAX_RETRIES) {
       retryCount += 1;
@@ -739,6 +1014,8 @@ export function createAudioSession(options = {}) {
     if (!heldLeaseId || pauseTimer) return;
     pauseTimer = trackTimer(() => {
       if (destroyed || status !== 'paused') return;
+      readTimeFromAudio();
+      if (isSeekableMusic() && currentTime > 0) pendingSeek = currentTime;
       teardownMedia(false);
       const lease = heldLeaseId;
       heldLeaseId = null;
@@ -753,6 +1030,7 @@ export function createAudioSession(options = {}) {
   function chooseStreamId(item, requested) {
     const requestedId = cleanText(requested);
     if (requestedId && item.streams.some(stream => stream.id === requestedId)) return requestedId;
+    if (item.type === 'music') return 'auto';
     return item.streams[0]?.id || '';
   }
 
@@ -769,6 +1047,12 @@ export function createAudioSession(options = {}) {
     clearPauseTimer();
     clearLeaseRenew();
     abortActive();
+    resetPositionForItem(item);
+    if (isSeekableMusic(item)) {
+      if (currentTime > 0 && pendingSeek === null) pendingSeek = currentTime;
+    } else {
+      pendingSeek = null;
+    }
     teardownMedia();
     if (!preserveRetry) {
       retryCount = 0;
@@ -793,6 +1077,9 @@ export function createAudioSession(options = {}) {
       }
       if (typeof opts.resolveStream !== 'function') throw new Error('resolve_unavailable');
       const resolved = await opts.resolveStream(cloneItem(item), {
+        audioType: item.type === 'music' ? 'music' : 'radio',
+        itemId: item.id,
+        quality: currentStreamId,
         streamId: currentStreamId,
         leaseId: requestLeaseId,
         signal: controller ? controller.signal : undefined,
@@ -843,6 +1130,8 @@ export function createAudioSession(options = {}) {
         mediaReady = true;
       }
       if (!isCurrent(gen)) return;
+      applyPendingSeek(audio);
+      updatePositionState();
       await playAudio(gen);
     } catch (error) {
       if (!isCurrent(gen)) return;
@@ -876,12 +1165,20 @@ export function createAudioSession(options = {}) {
       }
     }
     const queueOpts = isObject(queueOptions) ? queueOptions : {};
+    if (Object.prototype.hasOwnProperty.call(queueOpts, 'repeat')) {
+      repeat = normalizeRepeat(queueOpts.repeat);
+    }
+    if (typeof queueOpts.shuffle === 'boolean') shuffle = queueOpts.shuffle;
     if (normalizedQueue.length === 0) {
       await stop();
       queue = [];
       index = -1;
       current = null;
       currentStreamId = '';
+      positionItemId = '';
+      currentTime = 0;
+      pendingSeek = null;
+      resetShuffleCycle(-1);
       lineIndex = null;
       lineCount = null;
       expiresAt = null;
@@ -914,6 +1211,9 @@ export function createAudioSession(options = {}) {
       current = queue[targetIndex];
       currentStreamId = chooseStreamId(current, queueOpts.streamId);
       retryCount = 0;
+      resetPositionForItem(current, { restart: true });
+      clearPositionState();
+      resetShuffleCycle(index);
       updateMediaMetadata();
       await beginAttempt({
         item: current,
@@ -926,6 +1226,7 @@ export function createAudioSession(options = {}) {
 
     if (hadActive && previousCurrent) {
       index = foundPrevious;
+      resetShuffleCycle(index);
       emit();
       return;
     }
@@ -934,6 +1235,9 @@ export function createAudioSession(options = {}) {
     current = queue[targetIndex];
     currentStreamId = chooseStreamId(current, queueOpts.streamId);
     retryCount = 0;
+    resetPositionForItem(current);
+    clearPositionState();
+    resetShuffleCycle(index);
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
@@ -959,6 +1263,9 @@ export function createAudioSession(options = {}) {
     current = item;
     currentStreamId = chooseStreamId(item, itemOpts.streamId);
     retryCount = 0;
+    resetPositionForItem(item, { restart: true });
+    clearPositionState();
+    resetShuffleCycle(index);
     updateMediaMetadata();
 
     if (itemOpts.autoplay === false) {
@@ -974,6 +1281,7 @@ export function createAudioSession(options = {}) {
       lineCount = null;
       expiresAt = null;
       setStatus('idle');
+      clearPositionState();
       emit();
       await releaseLeaseSafe(lease, false);
       return;
@@ -995,11 +1303,27 @@ export function createAudioSession(options = {}) {
       current = queue[targetIndex];
       index = targetIndex;
       currentStreamId = chooseStreamId(current);
+      resetPositionForItem(current);
       updateMediaMetadata();
       emit();
     }
     if (status === 'playing' || status === 'buffering' || status === 'reconnecting') return;
     if (status === 'unsupported') return;
+
+    if (isSeekableMusic()) {
+      const durationValue = effectiveDuration();
+      if (durationValue !== null && durationValue > 0 && currentTime >= durationValue - 0.25) {
+        currentTime = 0;
+        pendingSeek = 0;
+        if (audio && mediaReady) {
+          try {
+            audio.currentTime = 0;
+          } catch {
+            /* loadedmetadata will apply the pending seek */
+          }
+        }
+      }
+    }
 
     if (status === 'paused' && mediaReady && audio) {
       clearPauseTimer();
@@ -1008,7 +1332,11 @@ export function createAudioSession(options = {}) {
       retryCount = 0;
       failureHandledGeneration = -1;
       reportedGeneration = -1;
+      if (isSeekableMusic()) {
+        applyPendingSeek(audio);
+      }
       setStatus('buffering');
+      if (isSeekableMusic()) updatePositionState();
       emit();
       bindAudio(gen);
       await playAudio(gen);
@@ -1026,6 +1354,7 @@ export function createAudioSession(options = {}) {
   async function pause() {
     if (destroyed || !current) return;
     if (status === 'idle' || status === 'paused' || status === 'unsupported') return;
+    readTimeFromAudio();
     const wasPlaying = status === 'playing';
     generation += 1;
     abortActive();
@@ -1038,9 +1367,11 @@ export function createAudioSession(options = {}) {
         /* ignore */
       }
     } else {
+      if (isSeekableMusic() && currentTime > 0) pendingSeek = currentTime;
       teardownMedia();
     }
     setStatus('paused');
+    clearPositionState();
     emit();
     schedulePauseRelease();
   }
@@ -1054,6 +1385,10 @@ export function createAudioSession(options = {}) {
     clearLeaseRenew();
     abortActive();
     teardownMedia();
+    positionItemId = current ? current.id : '';
+    currentTime = 0;
+    pendingSeek = isSeekableMusic() ? 0 : null;
+    clearPositionState();
     const lease = heldLeaseId;
     heldLeaseId = null;
     lineIndex = null;
@@ -1074,8 +1409,12 @@ export function createAudioSession(options = {}) {
     }
     let target;
     if (base < 0) target = delta > 0 ? 0 : queue.length - 1;
+    else if (shuffle && delta > 0 && queue.length > 1) {
+      target = chooseShuffleIndex(base, true);
+      if (target < 0) return;
+    }
     else target = (base + delta + queue.length) % queue.length;
-    await playItem(queue[target]);
+    await playQueueIndex(target, { preserveShuffle: shuffle, streamId: currentStreamId });
   }
 
   async function next() {
@@ -1115,12 +1454,15 @@ export function createAudioSession(options = {}) {
 
   async function suspendForVideo() {
     if (destroyed) return;
+    readTimeFromAudio();
+    if (isSeekableMusic() && currentTime > 0) pendingSeek = currentTime;
     generation += 1;
     clearRetryTimer();
     clearPauseTimer();
     clearLeaseRenew();
     abortActive();
     teardownMedia();
+    clearPositionState();
     const lease = heldLeaseId;
     heldLeaseId = null;
     lineIndex = null;
@@ -1148,11 +1490,16 @@ export function createAudioSession(options = {}) {
     index = -1;
     current = null;
     currentStreamId = '';
+    positionItemId = '';
+    currentTime = 0;
+    pendingSeek = null;
+    resetShuffleCycle(-1);
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
     retryCount = 0;
     setStatus('idle');
+    clearPositionState();
     updateMediaMetadata();
     listeners.clear();
     try {
@@ -1190,6 +1537,46 @@ export function createAudioSession(options = {}) {
     emit();
   }
 
+  function seek(seconds) {
+    if (destroyed || !current || !isSeekableMusic()) return false;
+    const durationValue = effectiveDuration();
+    if (durationValue === null || durationValue <= 0) return false;
+    const number = Number(seconds);
+    if (!Number.isFinite(number)) return false;
+    const next = clampTime(number, durationValue);
+    currentTime = next;
+    if (audio && mediaReady) {
+      try {
+        audio.currentTime = next;
+        pendingSeek = null;
+      } catch {
+        pendingSeek = next;
+      }
+    } else {
+      pendingSeek = next;
+    }
+    updatePositionState();
+    emit();
+    return true;
+  }
+
+  function setRepeat(value) {
+    const next = normalizeRepeat(value);
+    if (next === repeat) return repeat;
+    repeat = next;
+    emit();
+    return repeat;
+  }
+
+  function setShuffle(value) {
+    const next = value === true;
+    if (next === shuffle) return shuffle;
+    shuffle = next;
+    resetShuffleCycle(index);
+    emit();
+    return shuffle;
+  }
+
   return {
     subscribe,
     getState,
@@ -1206,5 +1593,8 @@ export function createAudioSession(options = {}) {
     destroy,
     setVolume,
     setMuted,
+    seek,
+    setRepeat,
+    setShuffle,
   };
 }

@@ -211,6 +211,32 @@ function radio(overrides: Record<string, any> = {}) {
   };
 }
 
+function music(overrides: Record<string, any> = {}) {
+  return {
+    id: "mu_1",
+    type: "music",
+    title: "夜曲",
+    sourceId: "music:qishui",
+    sourceItemId: "track-1",
+    isLive: false,
+    capabilities: {
+      seekable: true,
+      hasLyrics: false,
+      hasQualityOptions: true,
+      hasAlternativeStreams: false,
+    },
+    artwork: "",
+    artist: "周杰伦",
+    album: "十一月的萧邦",
+    duration: 225,
+    streams: [
+      { id: "auto", codec: "", bitrateKbps: null, protocol: "progressive", hls: false },
+      { id: "128k", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false },
+    ],
+    ...overrides,
+  };
+}
+
 function state(current: any = radio(), overrides: Record<string, any> = {}) {
   return {
     status: "playing",
@@ -246,6 +272,7 @@ function createSession(initial = state(), mode: { immediate?: boolean; disableGe
     previous: vi.fn(),
     next: vi.fn(),
     setVolume: vi.fn(),
+    seek: vi.fn(),
   };
   if (!mode.disableGetState) api.getState = vi.fn(() => current);
 
@@ -326,6 +353,87 @@ describe("mountAudioDock", () => {
     expect(img.getAttribute("src")).toBe("/api/radio/art/1");
     expect(root.children.length).toBeGreaterThanOrEqual(2);
     api.destroy();
+  });
+
+  it("shows a keyboard-accessible seek bar with aria-valuetext only for seekable music", async () => {
+    const { dock, fake, mounted } = mount(
+      state(music(), { duration: 225, currentTime: 65, streamId: "auto" }),
+      {},
+      { immediate: true },
+    );
+    try {
+      const seek = byAction(dock, "seek");
+      expect(seek.tagName).toBe("INPUT");
+      expect(seek.getAttribute("type")).toBe("range");
+      expect(seek.getAttribute("aria-label")).toBe("播放进度");
+      expect(seek.getAttribute("min")).toBe("0");
+      expect(seek.getAttribute("max")).toBe("225");
+      expect(seek.getAttribute("aria-valuetext")).toBe("1:05 / 3:45");
+      expect(seek.value).toBe("65");
+      const wrapper = one(dock, node => (node.getAttribute("class") || "").includes("audio-dock-progress-wrap"));
+      expect(wrapper.hidden).toBe(false);
+
+      let focused = 0;
+      seek.addEventListener("focus", () => { focused += 1; });
+      seek.focus();
+      expect(focused).toBe(1);
+
+      fake.emit({ currentTime: 90, duration: 225 });
+      expect(seek.value).toBe("90");
+      expect(seek.getAttribute("aria-valuetext")).toBe("1:30 / 3:45");
+
+      seek.value = "100";
+      seek.fire("input");
+      seek.fire("change");
+      expect(fake.api.seek).toHaveBeenCalledTimes(1);
+      expect(fake.api.seek).toHaveBeenCalledWith(100);
+
+      seek.value = "999";
+      seek.fire("change");
+      expect(fake.api.seek).toHaveBeenLastCalledWith(225);
+      expect(seek.getAttribute("aria-valuetext")).toBe("3:45 / 3:45");
+
+      const css = await readFile(resolve("public/assets/audio-dock.css"), "utf8");
+      expect(css).toContain(".audio-dock-progress");
+      expect(css).toContain("--audio-progress");
+      expect(css).toContain("audio-dock-progress-wrap[hidden]");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("omits music progress for radio, non-seekable music, zero duration, and clears it on item switch", () => {
+    const seekableRadio = radio({
+      duration: 225,
+      capabilities: { ...radio().capabilities, seekable: true },
+    });
+    const { dock, fake, mounted } = mount(
+      state(seekableRadio, { duration: 225, currentTime: 50 }),
+      {},
+      { immediate: true },
+    );
+    try {
+      expect(all(dock, node => node.getAttribute("data-audio-action") === "seek")).toHaveLength(0);
+      expect(all(dock, node => node.getAttribute("type") === "range" && node.getAttribute("aria-label") !== "音量"))
+        .toHaveLength(0);
+
+      const nonSeekableMusic = music({
+        capabilities: { ...music().capabilities, seekable: false },
+      });
+      fake.emit(state(nonSeekableMusic, { duration: 225, currentTime: 40 }));
+      expect(all(dock, node => node.getAttribute("data-audio-action") === "seek")).toHaveLength(0);
+
+      fake.emit(state(music(), { duration: 0, currentTime: 0 }));
+      expect(all(dock, node => node.getAttribute("data-audio-action") === "seek")).toHaveLength(0);
+
+      fake.emit(state(music(), { duration: 225, currentTime: 20 }));
+      expect(all(dock, node => node.getAttribute("data-audio-action") === "seek")).toHaveLength(1);
+      fake.emit(state(radio(), { duration: null, currentTime: 0 }));
+      expect(all(dock, node => node.getAttribute("data-audio-action") === "seek")).toHaveLength(0);
+      expect(dock.textContent).not.toMatch(/\b\d{1,2}:\d{2}\b/);
+    } finally {
+      mounted.destroy();
+    }
   });
 
   it("wires play, pause, stop and stream switching through session methods", () => {

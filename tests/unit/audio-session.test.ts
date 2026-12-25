@@ -11,6 +11,8 @@ class FakeAudio extends EventTarget {
   volume = 1;
   muted = false;
   paused = true;
+  currentTime = 0;
+  duration = Number.NaN;
   error: any = null;
   play = vi.fn(async () => {
     this.paused = false;
@@ -88,6 +90,32 @@ function radio(overrides: Record<string, any> = {}) {
     streams: [
       { id: "str_1", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false },
       { id: "str_2", codec: "aac", bitrateKbps: 64, protocol: "hls", hls: true },
+    ],
+    ...overrides,
+  };
+}
+
+function music(overrides: Record<string, any> = {}) {
+  return {
+    id: "mu_1",
+    type: "music",
+    title: "夜曲",
+    sourceId: "music:qishui",
+    sourceItemId: "track-1",
+    isLive: false,
+    capabilities: {
+      seekable: true,
+      hasLyrics: false,
+      hasQualityOptions: true,
+      hasAlternativeStreams: false,
+    },
+    artwork: "",
+    artist: "周杰伦",
+    album: "十一月的萧邦",
+    duration: 225,
+    streams: [
+      { id: "auto", codec: "", bitrateKbps: null, protocol: "progressive", hls: false },
+      { id: "128k", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false },
     ],
     ...overrides,
   };
@@ -800,5 +828,201 @@ describe("0.14.4 lease renewal and multi-line fallback", () => {
       "str_2", "str_2", "str_2", "str_1", "str_1", "str_1",
     ]);
     expect(session.getState().status).toBe("error");
+  });
+});
+
+describe("0.15.1 music playback capabilities", () => {
+  async function settle() {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+  }
+
+  it("uses music /api/play semantics, exposes duration/currentTime, and seeks within bounds", async () => {
+    const harness = createHarness();
+    const { session, audio, resolveStream } = harness;
+    const seen: any[] = [];
+    session.subscribe((state: any) => seen.push(state));
+
+    await session.playItem(music());
+
+    expect(resolveStream).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "mu_1",
+        type: "music",
+        artist: "周杰伦",
+        album: "十一月的萧邦",
+        duration: 225,
+      }),
+      expect.objectContaining({
+        audioType: "music",
+        itemId: "mu_1",
+        quality: "auto",
+        streamId: "auto",
+        leaseId: null,
+      }),
+    );
+    expect(session.getState()).toMatchObject({
+      status: "playing",
+      streamId: "auto",
+      duration: 225,
+      currentTime: 0,
+      repeat: "off",
+      shuffle: false,
+    });
+
+    audio.currentTime = 42;
+    audio.fire("timeupdate");
+    expect(session.getState().currentTime).toBe(42);
+    expect(seen.at(-1).currentTime).toBe(42);
+
+    expect(session.seek(90)).toBe(true);
+    expect(audio.currentTime).toBe(90);
+    expect(session.getState().currentTime).toBe(90);
+
+    expect(session.seek(999)).toBe(true);
+    expect(audio.currentTime).toBe(225);
+    expect(session.getState().currentTime).toBe(225);
+
+    expect(session.seek(-4)).toBe(true);
+    expect(audio.currentTime).toBe(0);
+    expect(session.getState().currentTime).toBe(0);
+
+    const qualityHarness = createHarness();
+    await qualityHarness.session.playItem(music(), { streamId: "128k" });
+    expect(qualityHarness.resolveStream.mock.calls[0][1]).toMatchObject({
+      audioType: "music",
+      itemId: "mu_1",
+      quality: "128k",
+      streamId: "128k",
+    });
+  });
+
+  it("keeps radio playback on the radio request contract without fake seek state", async () => {
+    const harness = createHarness();
+    const { session, resolveStream } = harness;
+    await session.playItem(radio());
+
+    expect(resolveStream.mock.calls[0][1]).toMatchObject({
+      audioType: "radio",
+      itemId: "rst_1",
+      streamId: "str_1",
+    });
+    expect(session.getState()).toMatchObject({
+      duration: null,
+      currentTime: 0,
+      repeat: "off",
+      shuffle: false,
+    });
+    expect(session.seek(30)).toBe(false);
+  });
+
+  it("reports Media Session position state only when the browser supports it", async () => {
+    const setPositionState = vi.fn();
+    const harness = createHarness({
+      mediaSession: { metadata: null, setPositionState },
+    });
+    const { session, audio } = harness;
+
+    await session.playItem(music());
+    expect(setPositionState).toHaveBeenLastCalledWith({
+      duration: 225,
+      playbackRate: 1,
+      position: 0,
+    });
+
+    audio.currentTime = 63;
+    audio.fire("timeupdate");
+    expect(setPositionState).toHaveBeenLastCalledWith({
+      duration: 225,
+      playbackRate: 1,
+      position: 63,
+    });
+
+    setPositionState.mockClear();
+    await session.pause();
+    expect(setPositionState).toHaveBeenCalledWith();
+
+    setPositionState.mockClear();
+    await session.play();
+    expect(setPositionState).toHaveBeenLastCalledWith({
+      duration: 225,
+      playbackRate: 1,
+      position: 63,
+    });
+
+    setPositionState.mockClear();
+    await session.stop();
+    expect(setPositionState).toHaveBeenLastCalledWith();
+
+    const noSupport = createHarness();
+    await expect(noSupport.session.playItem(music())).resolves.toBeUndefined();
+  });
+
+  it("auto-advances music on ended, stops at the queue end for repeat off, and repeats one/all", async () => {
+    const a = music({ id: "mu_a", title: "A" });
+    const b = music({ id: "mu_b", title: "B" });
+    const c = music({ id: "mu_c", title: "C" });
+
+    const offHarness = createHarness();
+    await offHarness.session.setQueue([a, b, c], 0, { repeat: "off" });
+    await offHarness.session.play();
+    offHarness.audio.fire("ended");
+    await settle();
+    expect(offHarness.session.getState()).toMatchObject({ index: 1, status: "playing" });
+    expect(offHarness.session.getState().current.id).toBe("mu_b");
+    offHarness.audio.fire("ended");
+    await settle();
+    expect(offHarness.session.getState().current.id).toBe("mu_c");
+    const resolvesBeforeEnd = offHarness.resolveStream.mock.calls.length;
+    offHarness.audio.fire("ended");
+    await settle();
+    expect(offHarness.session.getState()).toMatchObject({ status: "paused", index: 2 });
+    expect(offHarness.session.getState().current.id).toBe("mu_c");
+    expect(offHarness.resolveStream).toHaveBeenCalledTimes(resolvesBeforeEnd);
+
+    const allHarness = createHarness();
+    await allHarness.session.setQueue([a, b, c], 2, { repeat: "all" });
+    await allHarness.session.play();
+    allHarness.audio.fire("ended");
+    await settle();
+    expect(allHarness.session.getState()).toMatchObject({ index: 0, status: "playing" });
+    expect(allHarness.session.getState().current.id).toBe("mu_a");
+
+    const oneHarness = createHarness();
+    await oneHarness.session.setQueue([a, b], 0, { repeat: "one" });
+    await oneHarness.session.play();
+    const resolvesBeforeRepeat = oneHarness.resolveStream.mock.calls.length;
+    oneHarness.audio.fire("ended");
+    await settle();
+    expect(oneHarness.session.getState()).toMatchObject({ index: 0, status: "playing" });
+    expect(oneHarness.session.getState().current.id).toBe("mu_a");
+    expect(oneHarness.resolveStream).toHaveBeenCalledTimes(resolvesBeforeRepeat + 1);
+    expect(oneHarness.resolveStream.mock.calls[resolvesBeforeRepeat][1]).toMatchObject({
+      audioType: "music",
+      streamId: "auto",
+    });
+  });
+
+  it("supports shuffle mode without immediately repeating the current track", async () => {
+    const harness = createHarness({ random: () => 0 });
+    const a = music({ id: "mu_a", title: "A" });
+    const b = music({ id: "mu_b", title: "B" });
+    const c = music({ id: "mu_c", title: "C" });
+    await harness.session.setQueue([a, b, c], 0, { shuffle: true });
+    await harness.session.play();
+
+    harness.audio.fire("ended");
+    await settle();
+    expect(harness.session.getState().current.id).toBe("mu_b");
+    harness.audio.fire("ended");
+    await settle();
+    expect(harness.session.getState().current.id).toBe("mu_c");
+    harness.audio.fire("ended");
+    await settle();
+    expect(harness.session.getState().status).toBe("paused");
+    expect(harness.session.getState().current.id).toBe("mu_c");
+
+    expect(harness.session.setRepeat("all")).toBe("all");
+    expect(harness.session.setShuffle(false)).toBe(false);
+    expect(harness.session.getState()).toMatchObject({ repeat: "all", shuffle: false });
   });
 });

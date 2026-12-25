@@ -100,6 +100,32 @@ function formatStreamMeta(stream) {
   return parts.join(' · ');
 }
 
+function finiteNumber(value) {
+  const number = Number(value);
+  return value !== null && value !== undefined && value !== '' && Number.isFinite(number)
+    ? number
+    : null;
+}
+
+function formatClock(value) {
+  const total = Math.max(0, Math.floor(Number(value) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const paddedSeconds = String(seconds).padStart(2, '0');
+  if (hours > 0) return hours + ':' + String(minutes).padStart(2, '0') + ':' + paddedSeconds;
+  return minutes + ':' + paddedSeconds;
+}
+
+function isSeekableMusic(current) {
+  return Boolean(
+    isObject(current) &&
+    current.type === 'music' &&
+    isObject(current.capabilities) &&
+    current.capabilities.seekable === true
+  );
+}
+
 const MINI_STYLES = `
 :root { color-scheme: dark; }
 [hidden] { display: none !important; }
@@ -325,6 +351,8 @@ export function mountAudioDock(root, h, session, options = {}) {
   let lastStreamSignature = '';
   let streamOptionNodes = new Map();
   let volumeDraft = null;
+  let seekDraft = null;
+  let lastProgressKey = '';
   let latestState = {};
   let miniPlayer = null;
   let miniOpening = false;
@@ -475,11 +503,30 @@ export function mountAudioDock(root, h, session, options = {}) {
     volumeInput,
     volumeValue,
   );
+  const seekLabel = h('span', { class: 'audio-dock-field-label' }, '进度');
+  const seekInput = h('input', {
+    type: 'range',
+    class: 'audio-dock-progress',
+    'data-audio-action': 'seek',
+    'aria-label': '播放进度',
+    min: '0',
+    max: '0',
+    step: '1',
+    value: '0',
+  });
+  const seekTime = h('span', {
+    class: 'audio-dock-progress-time',
+    'aria-hidden': 'true',
+  }, '0:00 / 0:00');
+  const progressWrap = h('div', {
+    class: 'audio-dock-field audio-dock-progress-wrap',
+    hidden: true,
+  });
   const detailRow = h('div', { class: 'audio-dock-detail-row' }, streamWrap, volumeWrap);
   const detailMeta = h('p', { class: 'audio-dock-detail-meta', hidden: true });
   const detailsAttrs = { class: 'audio-dock-details', id: detailsId };
   if (!expanded) detailsAttrs.hidden = true;
-  const details = h('div', detailsAttrs, detailRow, detailMeta);
+  const details = h('div', detailsAttrs, detailRow, progressWrap, detailMeta);
 
   const bar = h('div', { class: 'audio-dock-bar', id: barId }, artwork, info, actions);
   const dock = h('aside', {
@@ -576,6 +623,26 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (volumeInput.style && typeof volumeInput.style.setProperty === 'function') {
       volumeInput.style.setProperty('--audio-volume', percentText);
       volumeInput.style.setProperty('--vol', percentText);
+    }
+  }
+
+  function updateSeekUi(position, duration) {
+    const totalValue = finiteNumber(duration);
+    const total = totalValue !== null && totalValue > 0 ? totalValue : 0;
+    const rawPosition = finiteNumber(position);
+    const safePosition = total > 0
+      ? Math.min(total, Math.max(0, rawPosition === null ? 0 : rawPosition))
+      : 0;
+    setAttr(seekInput, 'min', '0');
+    setAttr(seekInput, 'max', String(total));
+    setAttr(seekInput, 'step', '1');
+    setControlValue(seekInput, safePosition);
+    const text = formatClock(safePosition) + ' / ' + formatClock(total);
+    setAttr(seekInput, 'aria-valuetext', text);
+    setText(seekTime, text);
+    if (seekInput.style && typeof seekInput.style.setProperty === 'function') {
+      const percent = total > 0 ? Math.round((safePosition / total) * 1000) / 10 : 0;
+      seekInput.style.setProperty('--audio-progress', percent + '%');
     }
   }
 
@@ -811,6 +878,12 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (!isObject(current)) {
       resetStoppedSurface();
       lastRenderedStatus = '';
+      seekDraft = null;
+      lastProgressKey = '';
+      if (progressWrap.children && progressWrap.children.length) {
+        replaceChildrenSafe(progressWrap, []);
+      }
+      setHidden(progressWrap, true);
       setHidden(dock, true);
       setHidden(spacer, true);
       setHidden(launcher, true);
@@ -876,6 +949,36 @@ export function mountAudioDock(root, h, session, options = {}) {
     setHidden(nextButton, !canNavigateQueue);
     setDisabled(previousButton, !canNavigateQueue);
     setDisabled(nextButton, !canNavigateQueue);
+
+    const durationValue = finiteNumber(latestState.duration ?? current.duration);
+    const duration = durationValue !== null && durationValue > 0 ? durationValue : 0;
+    const currentTimeValue = finiteNumber(latestState.currentTime ?? current.currentTime ?? 0);
+    const currentTime = duration > 0
+      ? Math.min(duration, Math.max(0, currentTimeValue === null ? 0 : currentTimeValue))
+      : 0;
+    const showProgress = isSeekableMusic(current) && duration > 0;
+    const progressKey = showProgress ? asText(current.id, 'music') : '';
+    if (progressKey !== lastProgressKey) {
+      lastProgressKey = progressKey;
+      seekDraft = null;
+    }
+    if (showProgress) {
+      if (!progressWrap.children || progressWrap.children.length === 0) {
+        replaceChildrenSafe(progressWrap, [seekLabel, seekInput, seekTime]);
+      }
+      setHidden(progressWrap, false);
+      const shownTime = seekDraft === null
+        ? currentTime
+        : Math.min(duration, Math.max(0, seekDraft));
+      updateSeekUi(shownTime, duration);
+    } else {
+      if (progressWrap.children && progressWrap.children.length) {
+        replaceChildrenSafe(progressWrap, []);
+      }
+      setHidden(progressWrap, true);
+      seekDraft = null;
+      lastProgressKey = '';
+    }
 
     const streams = normalizeStreams(current.streams);
     const canSwitch = streams.length > 1;
@@ -959,6 +1062,26 @@ export function mountAudioDock(root, h, session, options = {}) {
     setSessionVolume(session, volume);
   }
 
+  function sendSeek(value, source) {
+    const durationValue = finiteNumber(latestState.duration ?? latestState.current?.duration);
+    if (durationValue === null || durationValue <= 0) return;
+    const number = Number(value);
+    if (!Number.isFinite(number)) return;
+    const next = Math.min(durationValue, Math.max(0, number));
+    updateSeekUi(next, durationValue);
+    if (source === 'input') {
+      seekDraft = next;
+      invokeSession(session, 'seek', next);
+      return;
+    }
+    if (seekDraft === next) {
+      seekDraft = null;
+      return;
+    }
+    seekDraft = null;
+    invokeSession(session, 'seek', next);
+  }
+
   listen(playButton, 'click', () => invokeSession(session, 'play'));
   listen(pauseButton, 'click', () => invokeSession(session, 'pause'));
   listen(stopButton, 'click', () => invokeSession(session, 'stop'));
@@ -1010,6 +1133,18 @@ export function mountAudioDock(root, h, session, options = {}) {
       ? event.target.value
       : volumeInput.value;
     sendVolume(raw, 'change');
+  });
+  listen(seekInput, 'input', event => {
+    const raw = event && event.target && event.target.value !== undefined
+      ? event.target.value
+      : seekInput.value;
+    sendSeek(raw, 'input');
+  });
+  listen(seekInput, 'change', event => {
+    const raw = event && event.target && event.target.value !== undefined
+      ? event.target.value
+      : seekInput.value;
+    sendSeek(raw, 'change');
   });
   function handleDockKeydown(event) {
     if (event && event.key === 'Escape' && isStoppedSurface() && (stoppedPinned || hoveringDock)) {

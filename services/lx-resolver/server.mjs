@@ -1,0 +1,1699 @@
+#!/usr/bin/env node
+/**
+ * MyTV 0.15.1 独立音乐解析服务（Node 原生 http，零新增依赖）。
+ *
+ * 只监听回环地址，供 Worker/内部 Bridge 通过 Bearer Token 调用。
+ * 第三方 LX / MusicFree 脚本只从 LX_STATE_DIR/scripts/ 加载，不入库。
+ */
+
+import http from "node:http";
+import path from "node:path";
+import { promises as fs } from "node:fs";
+import { lookup as dnsLookupDefault } from "node:dns/promises";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import {
+  LX_LIMITS,
+  assertPublicHostname,
+  createLxHost,
+  isHostAllowed,
+  isPrivateHostname,
+  parseLxScriptMeta,
+} from "./lx-host.mjs";
+import {
+  MUSICFREE_LIMITS,
+  createMusicFreeHost,
+  parseMusicFreeScriptMeta,
+} from "./musicfree-host.mjs";
+
+export const RESOLVER_SERVICE_NAME = "mytv-lx-resolver";
+export const RESOLVER_VERSION = "0.15.1";
+export const DEFAULT_PORT = 17895;
+export const URL_CACHE_TTL_MS = 10 * 60 * 1000;
+export const NEGATIVE_CACHE_TTL_MS = 30 * 1000;
+export const DEFAULT_BODY_LIMIT_BYTES = 256 * 1024;
+export const DEFAULT_VERIFY_TIMEOUT_MS = 8_000;
+export const DEFAULT_VERIFY_BYTES = 4_096;
+export const DEFAULT_MAX_REDIRECTS = 3;
+export const DEFAULT_MAX_CACHE_ENTRIES = 1_000;
+export const MAX_SCRIPT_BYTES = Math.max(LX_LIMITS.scriptBytes, MUSICFREE_LIMITS.scriptBytes);
+
+const SUPPORTED_PROTOCOLS = new Set(["lx", "musicfree"]);
+const SUPPORTED_SEARCH_TYPES = new Set(["music", "album", "artist"]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const PLATFORM_REFERERS = {
+  kw: "https://www.kuwo.cn/",
+  kg: "https://www.kugou.com/",
+  tx: "https://y.qq.com/",
+  wy: "https://music.163.com/",
+  mg: "https://music.migu.cn/",
+};
+const DEFAULT_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const SENSITIVE_LOG_KEY = /(url|uri|href|token|authorization|secret|password|cookie|query|body|headers|config)/i;
+
+export class ResolverError extends Error {
+  constructor(code, message, status = 502) {
+    super(message);
+    this.name = "ResolverError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function sha256(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function redactUrl(rawUrl) {
+  try {
+    const target = new URL(String(rawUrl));
+    return `${target.protocol}//${target.host}${target.pathname}`;
+  } catch {
+    return "(invalid-url)";
+  }
+}
+
+export function sanitizeText(raw, maxChars = 400) {
+  let text = String(raw ?? "");
+  text = text.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => redactUrl(match));
+  text = text.replace(/([?&](?:token|key|secret|sign|signature|auth|expires?)=)[^&\s]+/gi, "$1[redacted]");
+  text = text.replace(/[\r\n\t]+/g, " ").trim();
+  if (text.length > maxChars) text = text.slice(0, maxChars) + "…";
+  return text;
+}
+
+function stableStringify(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return "[" + value.map((item) => stableStringify(item)).join(",") + "]";
+  }
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((key) => JSON.stringify(key) + ":" + stableStringify(value[key])).join(",") + "}";
+}
+
+function serializeLogValue(value, depth = 0) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") return sanitizeText(value, 500);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (depth >= 2) return "[omitted]";
+  if (Array.isArray(value)) return value.slice(0, 20).map((item) => serializeLogValue(item, depth + 1));
+  if (typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (SENSITIVE_LOG_KEY.test(key)) {
+        out[key] = "[redacted]";
+        continue;
+      }
+      out[key] = serializeLogValue(item, depth + 1);
+    }
+    return out;
+  }
+  return sanitizeText(String(value), 200);
+}
+
+function emitLog(logger, now, level, event, fields = {}) {
+  if (!logger) return;
+  const target = typeof logger[level] === "function" ? logger[level] : logger.log;
+  if (typeof target !== "function") return;
+  const record = {
+    ts: new Date(now()).toISOString(),
+    level,
+    service: RESOLVER_SERVICE_NAME,
+    event,
+    ...serializeLogValue(fields),
+  };
+  try { target.call(logger, JSON.stringify(record)); } catch { /* logging must never break requests */ }
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function requireNonEmptyString(value, field, maxLength = 512) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new ResolverError("invalid_request", `${field} 必须是非空字符串`, 400);
+  }
+  const text = value.trim();
+  if (text.length > maxLength) {
+    throw new ResolverError("invalid_request", `${field} 过长`, 400);
+  }
+  return text;
+}
+
+function optionalString(value, field, maxLength = 512) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ResolverError("invalid_request", `${field} 必须是字符串`, 400);
+  }
+  const text = value.trim();
+  if (!text) return undefined;
+  if (text.length > maxLength) {
+    throw new ResolverError("invalid_request", `${field} 过长`, 400);
+  }
+  return text;
+}
+
+function validateProtocol(value) {
+  const protocol = String(value || "").trim().toLowerCase();
+  if (!SUPPORTED_PROTOCOLS.has(protocol)) {
+    throw new ResolverError("invalid_request", "protocol 必须是 lx 或 musicfree", 400);
+  }
+  return protocol;
+}
+
+function parsePlatformValue(raw) {
+  let parts;
+  if (Array.isArray(raw)) {
+    parts = raw.map((item) => String(item || "").trim().toLowerCase());
+  } else if (typeof raw === "string") {
+    parts = raw.split(",").map((item) => item.trim().toLowerCase());
+  } else {
+    throw new ResolverError("registry_invalid", "脚本 platform 必须是字符串或字符串数组");
+  }
+  parts = parts.filter(Boolean);
+  if (parts.length === 0) {
+    throw new ResolverError("registry_invalid", "脚本 platform 不能为空");
+  }
+  if (parts.includes("*")) return { platform: "*", platforms: ["*"] };
+  for (const part of parts) {
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(part)) {
+      throw new ResolverError("registry_invalid", "脚本 platform 含非法字符");
+    }
+  }
+  const unique = Array.from(new Set(parts));
+  return { platform: unique.join(","), platforms: unique };
+}
+
+function validateAllowHosts(raw) {
+  if (!Array.isArray(raw)) {
+    throw new ResolverError("registry_invalid", "allowHosts 必须是数组");
+  }
+  const result = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      throw new ResolverError("registry_invalid", "allowHosts 每项必须是字符串");
+    }
+    const rule = item.trim().toLowerCase();
+    if (!rule) continue;
+    const wildcard = rule.startsWith("*.");
+    const base = wildcard ? rule.slice(2) : rule;
+    if (
+      !/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(base) ||
+      base.includes("..") ||
+      base.includes("/") ||
+      base.includes(":") ||
+      isPrivateHostname(base)
+    ) {
+      throw new ResolverError("registry_invalid", "allowHosts 包含非法或私网域名规则");
+    }
+    if (!result.includes(rule)) result.push(rule);
+  }
+  return result;
+}
+
+function scriptMatchesPlatform(script, platform) {
+  if (!platform) return true;
+  return script.platforms.includes("*") || script.platforms.includes(String(platform).toLowerCase());
+}
+
+function buildQualityCandidates(requestedRaw, protocol, supportedRaw) {
+  const requested = String(requestedRaw || "auto").trim().toLowerCase() || "auto";
+  let order;
+  if (protocol === "lx") {
+    const ladder = ["master", "atmos_plus", "atmos", "hires", "flac24bit", "flac", "320k", "192k", "128k"];
+    if (requested === "auto") {
+      order = ["320k", "192k", "128k", "flac", "flac24bit", "hires", "atmos", "atmos_plus", "master"];
+    } else {
+      const index = ladder.indexOf(requested);
+      if (index >= 0) {
+        order = [requested, ...ladder.slice(index + 1)];
+        if (index === ladder.length - 1) order = [requested];
+      } else {
+        order = [requested, "320k", "192k", "128k", "flac"];
+      }
+    }
+  } else {
+    const aliases = {
+      auto: ["high", "standard", "320k", "128k", "low"],
+      "320k": ["320k", "high", "standard", "128k", "low"],
+      "128k": ["128k", "standard", "low", "high"],
+      flac: ["flac", "super", "high", "320k", "standard", "128k", "low"],
+      high: ["high", "super", "320k", "standard", "128k", "low"],
+      standard: ["standard", "high", "128k", "low"],
+      low: ["low", "standard", "high"],
+    };
+    order = aliases[requested] || [requested, "high", "standard", "320k", "128k", "low"];
+    order = Array.from(new Set(order));
+  }
+  if (protocol === "lx" && Array.isArray(supportedRaw) && supportedRaw.length > 0) {
+    const supported = new Set(supportedRaw.map((q) => String(q).toLowerCase()));
+    const filtered = order.filter((q) => supported.has(q));
+    if (filtered.length > 0) return filtered;
+    return Array.from(supported).slice(0, 6);
+  }
+  return order;
+}
+
+function isSafeRelativeScriptPath(file) {
+  if (typeof file !== "string" || !file.trim()) return false;
+  if (file.length > 255 || file.includes("\0") || file.includes("\\")) return false;
+  if (path.isAbsolute(file) || /^[a-zA-Z]:/.test(file)) return false;
+  const segments = file.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return false;
+  return /\.js$/i.test(file);
+}
+
+async function assertRegularNonSymlink(targetPath, kind, displayName) {
+  let stat;
+  try {
+    stat = await fs.lstat(targetPath);
+  } catch {
+    throw new ResolverError("registry_invalid", `${displayName} 不存在`, 500);
+  }
+  if (stat.isSymbolicLink()) {
+    throw new ResolverError("registry_invalid", `${displayName} 不允许是符号链接`, 500);
+  }
+  if (kind === "file" && !stat.isFile()) {
+    throw new ResolverError("registry_invalid", `${displayName} 必须是普通文件`, 500);
+  }
+  if (kind === "dir" && !stat.isDirectory()) {
+    throw new ResolverError("registry_invalid", `${displayName} 必须是目录`, 500);
+  }
+  return stat;
+}
+
+async function resolveSafeScriptFile(scriptsDir, scriptsRealDir, relativeFile) {
+  if (!isSafeRelativeScriptPath(relativeFile)) {
+    throw new ResolverError("registry_invalid", "脚本文件名非法或包含路径穿越", 500);
+  }
+  const segments = relativeFile.split("/");
+  let cursor = scriptsDir;
+  let stat = null;
+  for (let index = 0; index < segments.length; index += 1) {
+    cursor = path.join(cursor, segments[index]);
+    stat = await assertRegularNonSymlink(cursor, index === segments.length - 1 ? "file" : "dir", "脚本文件");
+  }
+  const resolved = path.resolve(cursor);
+  const rel = path.relative(path.resolve(scriptsDir), resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new ResolverError("registry_invalid", "脚本路径越过 scripts 目录", 500);
+  }
+  const real = await fs.realpath(resolved);
+  const realRel = path.relative(scriptsRealDir, real);
+  if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new ResolverError("registry_invalid", "脚本真实路径越过 scripts 目录", 500);
+  }
+  if (!stat?.isFile()) {
+    throw new ResolverError("registry_invalid", "脚本不是普通文件", 500);
+  }
+  return resolved;
+}
+
+export async function loadResolverRegistry(stateDir, options = {}) {
+  const root = path.resolve(String(stateDir || ""));
+  if (!stateDir || !root) {
+    throw new ResolverError("registry_invalid", "LX_STATE_DIR 未配置", 500);
+  }
+  await assertRegularNonSymlink(root, "dir", "LX_STATE_DIR");
+  const stateReal = await fs.realpath(root);
+  const registryPath = path.join(root, "registry.json");
+  await assertRegularNonSymlink(registryPath, "file", "registry.json");
+  const scriptsDir = path.join(root, "scripts");
+  await assertRegularNonSymlink(scriptsDir, "dir", "scripts 目录");
+  const scriptsRealDir = await fs.realpath(scriptsDir);
+  const registryStat = await fs.stat(registryPath);
+  if (registryStat.size > 1024 * 1024) {
+    throw new ResolverError("registry_invalid", "registry.json 过大", 500);
+  }
+  let rawRegistry;
+  try {
+    rawRegistry = JSON.parse(await fs.readFile(registryPath, "utf8"));
+  } catch {
+    throw new ResolverError("registry_invalid", "registry.json 不是合法 JSON", 500);
+  }
+  const entries = Array.isArray(rawRegistry) ? rawRegistry : rawRegistry?.scripts;
+  if (!Array.isArray(entries)) {
+    throw new ResolverError("registry_invalid", "registry.json 缺少 scripts 数组", 500);
+  }
+  const idSet = new Set();
+  const scripts = [];
+  const maxBytes = Number(options.maxScriptBytes) || MAX_SCRIPT_BYTES;
+
+  for (const entry of entries) {
+    if (!isPlainObject(entry)) {
+      throw new ResolverError("registry_invalid", "registry 脚本项必须是对象", 500);
+    }
+    const id = requireNonEmptyString(entry.id, "id", 64);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) {
+      throw new ResolverError("registry_invalid", `脚本 id 非法：${sanitizeText(id, 64)}`, 500);
+    }
+    if (idSet.has(id)) {
+      throw new ResolverError("registry_invalid", `脚本 id 重复：${id}`, 500);
+    }
+    idSet.add(id);
+
+    const protocol = validateProtocol(entry.protocol);
+    const { platform, platforms } = parsePlatformValue(entry.platform);
+    const allowHosts = validateAllowHosts(entry.allowHosts);
+    if (entry.enabled !== undefined && typeof entry.enabled !== "boolean") {
+      throw new ResolverError("registry_invalid", `脚本 ${id} 的 enabled 必须是布尔值`, 500);
+    }
+    const enabled = entry.enabled === undefined ? true : entry.enabled;
+    if (entry.priority !== undefined && typeof entry.priority !== "number") {
+      throw new ResolverError("registry_invalid", `脚本 ${id} 的 priority 必须是数字`, 500);
+    }
+    const priorityRaw = entry.priority === undefined ? 100 : entry.priority;
+    if (!Number.isFinite(priorityRaw) || priorityRaw < -1_000_000 || priorityRaw > 1_000_000) {
+      throw new ResolverError("registry_invalid", `脚本 ${id} 的 priority 非法`, 500);
+    }
+    const priority = priorityRaw;
+    const declaredSha = String(entry.sha256 || "").trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(declaredSha)) {
+      throw new ResolverError("registry_invalid", `脚本 ${id} 缺少合法 sha256`, 500);
+    }
+    const fileRaw = entry.file ?? entry.filename ?? `${id}.js`;
+    if (typeof fileRaw !== "string") {
+      throw new ResolverError("registry_invalid", `脚本 ${id} 的 file 非法`, 500);
+    }
+    const file = fileRaw.trim();
+    const filePath = await resolveSafeScriptFile(scriptsDir, scriptsRealDir, file);
+    let bytes;
+    try {
+      bytes = await fs.readFile(filePath);
+    } catch {
+      throw new ResolverError("registry_invalid", `脚本 ${id} 读取失败`, 500);
+    }
+    if (bytes.byteLength > maxBytes) {
+      throw new ResolverError("registry_invalid", `脚本 ${id} 超过大小上限`, 500);
+    }
+    const actualSha = sha256(bytes);
+    if (actualSha !== declaredSha) {
+      throw new ResolverError("registry_invalid", `脚本 ${id} sha256 不匹配`, 500);
+    }
+    const source = bytes.toString("utf8");
+    const parsedMeta = protocol === "lx"
+      ? parseLxScriptMeta(source, file)
+      : parseMusicFreeScriptMeta(source, file);
+    const name = typeof entry.name === "string" && entry.name.trim()
+      ? entry.name.trim().slice(0, 200)
+      : (parsedMeta.name || id);
+    const version = typeof entry.version === "string" && entry.version.trim()
+      ? entry.version.trim().slice(0, 100)
+      : (parsedMeta.version || "");
+    const config = isPlainObject(entry.config) ? entry.config : {};
+    scripts.push({
+      id,
+      name,
+      protocol,
+      platform,
+      platforms,
+      file,
+      filePath,
+      version,
+      enabled,
+      priority,
+      allowHosts,
+      sha256: actualSha,
+      config,
+      source,
+      meta: {
+        name,
+        version,
+        author: parsedMeta.author || "",
+        homepage: parsedMeta.homepage || "",
+        filename: file,
+        bytes: bytes.byteLength,
+        sha256: actualSha,
+        platform: parsedMeta.platform || "",
+      },
+    });
+  }
+
+  return { stateDir: root, stateReal, registryPath, scriptsDir, scriptsRealDir, scripts };
+}
+
+function defaultStreamHeaders(platform) {
+  const headers = { "User-Agent": DEFAULT_USER_AGENT };
+  const referer = PLATFORM_REFERERS[String(platform || "").toLowerCase()];
+  if (referer) headers.Referer = referer;
+  return headers;
+}
+
+function mergeHeaders(base, extra) {
+  const entries = new Map();
+  for (const [key, value] of Object.entries(base || {})) {
+    if (value !== undefined && value !== null) entries.set(key.toLowerCase(), [key, String(value)]);
+  }
+  for (const [key, value] of Object.entries(extra || {})) {
+    if (value === undefined || value === null) continue;
+    entries.set(key.toLowerCase(), [String(key), String(value)]);
+  }
+  const result = {};
+  for (const [key, value] of entries.values()) result[key] = value;
+  return result;
+}
+
+function withRangeHeader(headers) {
+  const result = {};
+  for (const [key, value] of Object.entries(headers || {})) {
+    if (key.toLowerCase() === "range") continue;
+    result[key] = value;
+  }
+  result.Range = "bytes=0-4095";
+  return result;
+}
+
+function detectKind(url, contentType = "") {
+  if (/mpegurl/i.test(String(contentType))) return "hls";
+  try {
+    if (/\.m3u8$/i.test(new URL(String(url)).pathname)) return "hls";
+  } catch {
+    /* ignore */
+  }
+  return "progressive";
+}
+
+function validateStreamUrl(rawUrl, allowHosts) {
+  const url = String(rawUrl || "");
+  if (!url || url.length > MUSICFREE_LIMITS.maxMediaUrlChars) {
+    throw new ResolverError("resolve_failed", "音源返回了无效的播放地址", 502);
+  }
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    throw new ResolverError("resolve_failed", "音源返回了无效的播放地址", 502);
+  }
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    throw new ResolverError("resolve_failed", "播放地址仅允许 http/https", 502);
+  }
+  if (target.username || target.password) {
+    throw new ResolverError("resolve_failed", "播放地址不能包含用户凭据", 502);
+  }
+  if (!isHostAllowed(target.hostname, allowHosts)) {
+    throw new ResolverError("resolve_failed", `播放域名不在白名单：${target.hostname}`, 502);
+  }
+  return target;
+}
+
+async function readLimitedResponse(response, maxBytes) {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    if (typeof response.arrayBuffer === "function") {
+      const buffer = await response.arrayBuffer();
+      return Math.min(buffer.byteLength, maxBytes);
+    }
+    return 0;
+  }
+  let bytes = 0;
+  try {
+    while (bytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += Math.min(value.byteLength, maxBytes - bytes);
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* ignore */ }
+  }
+  return bytes;
+}
+
+async function probeStream(options) {
+  const {
+    url,
+    headers,
+    allowHosts,
+    fetchImpl,
+    timeoutMs,
+    maxBytes,
+    maxRedirects,
+    dnsLookup,
+  } = options;
+  let current = validateStreamUrl(url, allowHosts);
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    validateStreamUrl(current.href, allowHosts);
+    try {
+      await assertPublicHostname(current.hostname, dnsLookup);
+    } catch {
+      throw new ResolverError("resolve_failed", "直链域名解析到非公网地址", 502);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
+    let response;
+    let bytes = 0;
+    let contentType = "";
+    try {
+      response = await fetchImpl(current.href, {
+        method: "GET",
+        headers: withRangeHeader(headers),
+        redirect: "manual",
+        signal: controller.signal,
+      });
+
+      if (REDIRECT_STATUSES.has(response.status)) {
+        const location = response.headers?.get?.("location");
+        try { await response.body?.cancel?.(); } catch { /* ignore */ }
+        if (!location) {
+          throw new ResolverError("resolve_failed", "直链重定向缺少 Location", 502);
+        }
+        if (hop === maxRedirects) {
+          throw new ResolverError("resolve_failed", "直链重定向次数过多", 502);
+        }
+        try {
+          current = new URL(location, current);
+        } catch {
+          throw new ResolverError("resolve_failed", "直链重定向地址无效", 502);
+        }
+        continue;
+      }
+
+      bytes = await readLimitedResponse(response, maxBytes);
+      contentType = response.headers?.get?.("content-type") || "";
+    } catch (error) {
+      if (error instanceof ResolverError) throw error;
+      if (error?.name === "AbortError") {
+        throw new ResolverError("timeout", "直链校验超时", 504);
+      }
+      throw new ResolverError("upstream_unreachable", "直链校验失败", 502);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const activeContent = /(?:html|javascript|ecmascript|svg|xml)/i.test(contentType);
+    return {
+      ok: (response.status === 200 || response.status === 206) && !activeContent,
+      status: response.status,
+      contentType,
+      bytes,
+      url: current.href,
+    };
+  }
+  throw new ResolverError("resolve_failed", "直链重定向次数过多", 502);
+}
+
+function normalizeArtist(value) {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") return String(item.name || item.title || "");
+        return "";
+      })
+      .filter(Boolean)
+      .join(" / ");
+  }
+  if (value && typeof value === "object") return String(value.name || value.title || "");
+  return typeof value === "string" ? value : "";
+}
+
+function normalizeArtwork(value) {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    return String(value.url || value.src || value.picUrl || value.pic || "");
+  }
+  return "";
+}
+
+function parseDurationMs(raw) {
+  if (!raw || typeof raw !== "object") return 0;
+  const directMs = Number(raw.durationMs ?? raw.duration_ms ?? raw.dt);
+  if (Number.isFinite(directMs) && directMs > 0) return Math.round(directMs);
+  if (Number.isFinite(Number(raw.duration)) && Number(raw.duration) > 0) {
+    const duration = Number(raw.duration);
+    return Math.round(duration >= 10_000 ? duration : duration * 1000);
+  }
+  const interval = raw.interval ?? raw.durationText ?? raw.length ?? (typeof raw.duration === "string" ? raw.duration : undefined);
+  if (typeof interval === "string" && interval.trim()) {
+    const parts = interval.trim().split(":").map((part) => Number(part));
+    if (parts.every((part) => Number.isFinite(part))) {
+      if (parts.length === 2) return Math.round((parts[0] * 60 + parts[1]) * 1000);
+      if (parts.length === 3) return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
+    }
+  }
+  return 0;
+}
+
+function normalizeQualities(raw, fallback = []) {
+  const source = Array.isArray(raw)
+    ? raw
+    : (typeof raw === "string" ? [raw] : (Array.isArray(fallback) ? fallback : []));
+  const out = [];
+  const seen = new Set();
+  for (const item of source) {
+    if (typeof item !== "string") continue;
+    const value = item.trim();
+    if (!value || !/^[A-Za-z0-9._-]{1,24}$/.test(value)) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function pickFirstString(raw, keys) {
+  for (const key of keys) {
+    const value = raw?.[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
+}
+
+function normalizeSearchItem(raw, context) {
+  if (!isPlainObject(raw)) return null;
+  const platformIdRaw = pickFirstString(raw, [
+    "platformId", "id", "songmid", "songMid", "songId", "mid", "hash", "rid", "musicId", "trackId",
+  ]);
+  const title = pickFirstString(raw, ["title", "name", "songName", "songname", "musicName"]);
+  if (!title) return null;
+  const platformId = platformIdRaw || sha256(stableStringify(raw)).slice(0, 24);
+  const artist = normalizeArtist(raw.artist ?? raw.singer ?? raw.ar ?? raw.artists);
+  const albumValue = raw.album ?? raw.albumName ?? raw.album_name ?? raw.al;
+  const album = typeof albumValue === "string"
+    ? albumValue
+    : (albumValue && typeof albumValue === "object" ? String(albumValue.name || albumValue.title || "") : "");
+  const artwork = normalizeArtwork(
+    raw.artwork ?? raw.cover ?? raw.pic ?? raw.img ?? raw.picture ?? raw.al?.picUrl ?? raw.albumPic ?? raw.meta?.picture
+  );
+  const qualities = normalizeQualities(
+    raw.qualities ?? raw.qualitys ?? raw.quality,
+    context.qualities,
+  );
+  const meta = isPlainObject(raw.meta) ? { ...raw, ...raw.meta } : { ...raw };
+  return {
+    protocol: context.protocol,
+    platform: context.platform,
+    scriptId: context.scriptId,
+    platformId: String(platformId).slice(0, 256),
+    title,
+    artist,
+    album,
+    artwork,
+    durationMs: parseDurationMs(raw),
+    qualities,
+    meta,
+  };
+}
+
+function normalizeSearchResponse(raw, context, page) {
+  let value = raw;
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { value = {}; }
+  }
+  let rawItems = [];
+  if (Array.isArray(value)) {
+    rawItems = value;
+  } else if (isPlainObject(value)) {
+    if (Array.isArray(value.data)) rawItems = value.data;
+    else if (Array.isArray(value.list)) rawItems = value.list;
+    else if (Array.isArray(value.songs)) rawItems = value.songs;
+    else if (Array.isArray(value.items)) rawItems = value.items;
+    else if (isPlainObject(value.data)) {
+      rawItems = value.data.list || value.data.songs || value.data.items || [];
+      if (!Array.isArray(rawItems)) rawItems = [];
+    }
+  }
+  let hasMore;
+  if (isPlainObject(value)) {
+    if (typeof value.hasMore === "boolean") hasMore = value.hasMore;
+    else if (typeof value.isEnd === "boolean") hasMore = !value.isEnd;
+    else if (typeof value.more === "boolean") hasMore = value.more;
+    else if (Number.isFinite(Number(value.total))) hasMore = page * rawItems.length < Number(value.total);
+  }
+  if (hasMore === undefined) hasMore = rawItems.length >= 20;
+  const items = [];
+  for (const item of rawItems) {
+    const normalized = normalizeSearchItem(item, context);
+    if (normalized) items.push(normalized);
+  }
+  return { items, hasMore };
+}
+
+function normalizeLyric(raw) {
+  if (typeof raw === "string") return { ok: true, lyric: raw };
+  if (!isPlainObject(raw)) return null;
+  const lyricValue = raw.lyric ?? raw.lrc ?? raw.rawLrc ?? raw.rawLyric ?? raw.lyricText;
+  const tlyricValue = raw.tlyric ?? raw.translation ?? raw.transLyric ?? raw.tlyricText;
+  const lyric = typeof lyricValue === "string" ? lyricValue : (typeof raw.data === "string" ? raw.data : undefined);
+  const tlyric = typeof tlyricValue === "string" ? tlyricValue : undefined;
+  if (lyric === undefined && tlyric === undefined) return null;
+  return {
+    ok: true,
+    ...(lyric !== undefined ? { lyric } : {}),
+    ...(tlyric !== undefined ? { tlyric } : {}),
+  };
+}
+
+function mapHostError(error) {
+  if (error instanceof ResolverError) return error;
+  const rawCode = String(error?.code || "");
+  const message = sanitizeText(error?.message || "解析失败", 400);
+  if (rawCode === "timeout" || rawCode === "init_timeout" || rawCode === "request_timeout") {
+    return new ResolverError("timeout", message, 504);
+  }
+  if (rawCode === "request_failed" || rawCode === "fetch_unavailable" || rawCode === "upstream_unreachable") {
+    return new ResolverError("upstream_unreachable", message, 502);
+  }
+  if (rawCode === "no_source" || rawCode === "invalid_params") {
+    return new ResolverError("no_source", message, 404);
+  }
+  return new ResolverError("resolve_failed", message, 502);
+}
+
+function errorHttpStatus(error) {
+  if (error?.status && Number.isInteger(error.status)) return error.status;
+  if (error?.code === "invalid_request") return 400;
+  if (error?.code === "no_source") return 404;
+  if (error?.code === "timeout") return 504;
+  if (error?.code === "upstream_unreachable") return 502;
+  return 500;
+}
+
+async function readJsonBody(req, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.byteLength;
+    if (total > maxBytes) {
+      throw new ResolverError("invalid_request", "请求体超过大小上限", 413);
+    }
+    chunks.push(chunk);
+  }
+  if (total === 0) return {};
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (!text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (!isPlainObject(parsed)) {
+      throw new ResolverError("invalid_request", "请求体必须是 JSON 对象", 400);
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof ResolverError) throw error;
+    throw new ResolverError("invalid_request", "请求体不是合法 JSON", 400);
+  }
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(body);
+}
+
+function isAuthorized(header, expectedToken) {
+  if (typeof header !== "string") return false;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  if (!match) return false;
+  const provided = match[1].trim();
+  if (!provided) return false;
+  const expectedDigest = createHash("sha256").update(expectedToken).digest();
+  const providedDigest = createHash("sha256").update(provided).digest();
+  return timingSafeEqual(expectedDigest, providedDigest);
+}
+
+export async function createResolverService(options = {}) {
+  if (!options.stateDir) {
+    throw new ResolverError("registry_invalid", "creation 需要 LX_STATE_DIR", 500);
+  }
+  const now = typeof options.now === "function" ? options.now : () => Date.now();
+  const dnsLookup = typeof options.dnsLookup === "function" ? options.dnsLookup : null;
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    throw new ResolverError("fetch_unavailable", "服务缺少 fetch 实现", 500);
+  }
+  const logger = options.logger === undefined ? console : options.logger;
+  const successTtlMs = Number.isFinite(Number(options.urlCacheTtlMs))
+    ? Math.max(0, Number(options.urlCacheTtlMs))
+    : URL_CACHE_TTL_MS;
+  const negativeTtlMs = Number.isFinite(Number(options.negativeCacheTtlMs))
+    ? Math.max(0, Number(options.negativeCacheTtlMs))
+    : NEGATIVE_CACHE_TTL_MS;
+  const verifyTimeoutMs = Number.isFinite(Number(options.verifyTimeoutMs))
+    ? Math.max(100, Number(options.verifyTimeoutMs))
+    : DEFAULT_VERIFY_TIMEOUT_MS;
+  const verifyBytes = Number.isFinite(Number(options.verifyBytes))
+    ? Math.max(1, Math.min(65_536, Number(options.verifyBytes)))
+    : DEFAULT_VERIFY_BYTES;
+  const maxRedirects = Number.isFinite(Number(options.maxRedirects))
+    ? Math.max(0, Math.min(10, Math.trunc(Number(options.maxRedirects))))
+    : DEFAULT_MAX_REDIRECTS;
+  const maxCacheEntries = Number.isFinite(Number(options.maxCacheEntries))
+    ? Math.max(10, Math.trunc(Number(options.maxCacheEntries)))
+    : DEFAULT_MAX_CACHE_ENTRIES;
+  const hostLimits = {
+    ...(options.hostLimits && typeof options.hostLimits === "object" ? options.hostLimits : {}),
+  };
+
+  let catalog = await loadResolverRegistry(options.stateDir, options);
+  const startedAt = now();
+  const stats = new Map();
+  const cache = new Map();
+  const inflight = new Map();
+
+  const log = (level, event, fields) => emitLog(logger, now, level, event, fields);
+
+  const ensureStats = (scriptId) => {
+    let entry = stats.get(scriptId);
+    if (!entry) {
+      entry = {
+        success: 0,
+        failure: 0,
+        consecutiveFailures: 0,
+        totalMs: 0,
+        lastMs: 0,
+        lastStatus: 0,
+        lastError: "",
+        lastAt: null,
+        byQuality: {},
+      };
+      stats.set(scriptId, entry);
+    }
+    return entry;
+  };
+
+  const ensureQualityStats = (entry, key) => {
+    let q = entry.byQuality[key];
+    if (!q) {
+      q = {
+        success: 0,
+        failure: 0,
+        consecutiveFailures: 0,
+        totalMs: 0,
+        lastMs: 0,
+        lastStatus: 0,
+        lastAt: null,
+      };
+      entry.byQuality[key] = q;
+    }
+    return q;
+  };
+
+  const recordHealth = (scriptId, outcome) => {
+    const entry = ensureStats(scriptId);
+    const key = `${outcome.platform || "*"}:${outcome.quality || "auto"}`;
+    const qualityEntry = ensureQualityStats(entry, key);
+    const ms = Math.max(0, Math.round(Number(outcome.ms) || 0));
+    const status = Number.isFinite(Number(outcome.status)) ? Number(outcome.status) : 0;
+    if (outcome.ok) {
+      entry.success += 1;
+      entry.consecutiveFailures = 0;
+      entry.totalMs += ms;
+      entry.lastMs = ms;
+      entry.lastStatus = status;
+      entry.lastError = "";
+      entry.lastAt = now();
+      qualityEntry.success += 1;
+      qualityEntry.consecutiveFailures = 0;
+      qualityEntry.totalMs += ms;
+      qualityEntry.lastMs = ms;
+      qualityEntry.lastStatus = status;
+      qualityEntry.lastAt = entry.lastAt;
+    } else {
+      entry.failure += 1;
+      entry.consecutiveFailures += 1;
+      entry.totalMs += ms;
+      entry.lastMs = ms;
+      entry.lastStatus = status;
+      entry.lastError = sanitizeText(outcome.error || "resolve_failed", 240);
+      entry.lastAt = now();
+      qualityEntry.failure += 1;
+      qualityEntry.consecutiveFailures += 1;
+      qualityEntry.totalMs += ms;
+      qualityEntry.lastMs = ms;
+      qualityEntry.lastStatus = status;
+      qualityEntry.lastAt = entry.lastAt;
+    }
+  };
+
+  const healthSnapshot = (scriptId) => {
+    const entry = stats.get(scriptId);
+    if (!entry) {
+      return { success: 0, failure: 0, consecutiveFailures: 0, totalMs: 0, lastMs: 0, lastStatus: 0, lastError: "", lastAt: null };
+    }
+    const total = entry.success + entry.failure;
+    return {
+      success: entry.success,
+      failure: entry.failure,
+      consecutiveFailures: entry.consecutiveFailures,
+      totalMs: entry.totalMs,
+      avgMs: total > 0 ? Math.round(entry.totalMs / total) : 0,
+      lastMs: entry.lastMs,
+      lastStatus: entry.lastStatus,
+      lastError: entry.lastError,
+      lastAt: entry.lastAt,
+    };
+  };
+
+  const scriptHealthRank = (script, platform, requestedQuality) => {
+    const entry = stats.get(script.id);
+    const qualityKey = `${platform || "*"}:${requestedQuality || "auto"}`;
+    const q = entry?.byQuality?.[qualityKey];
+    const consecutive = Math.max(entry?.consecutiveFailures || 0, q?.consecutiveFailures || 0);
+    const success = entry?.success || 0;
+    const failure = entry?.failure || 0;
+    const total = success + failure;
+    const successRate = total > 0 ? success / total : 1;
+    const avgMs = total > 0 ? entry.totalMs / total : 0;
+    return { consecutive, priority: script.priority, successRate, avgMs, id: script.id };
+  };
+
+  const compareCandidates = (platform, requestedQuality) => (a, b) => {
+    const rankA = scriptHealthRank(a, platform, requestedQuality);
+    const rankB = scriptHealthRank(b, platform, requestedQuality);
+    if (rankA.consecutive !== rankB.consecutive) return rankA.consecutive - rankB.consecutive;
+    if (rankA.priority !== rankB.priority) return rankB.priority - rankA.priority;
+    if (rankA.successRate !== rankB.successRate) return rankB.successRate - rankA.successRate;
+    if (rankA.avgMs !== rankB.avgMs) return rankA.avgMs - rankB.avgMs;
+    return rankA.id.localeCompare(rankB.id);
+  };
+
+  const selectCandidates = (protocol, platform, scriptId, requestedQuality) => {
+    const candidates = catalog.scripts.filter((script) => (
+      script.enabled &&
+      script.protocol === protocol &&
+      scriptMatchesPlatform(script, platform)
+    ));
+    if (candidates.length === 0) {
+      throw new ResolverError("no_source", "没有可用的匹配脚本", 404);
+    }
+    candidates.sort(compareCandidates(platform, requestedQuality));
+    if (scriptId) {
+      const preferred = candidates.find((script) => script.id === scriptId);
+      // A stored script id is a preference, not a hard lock: a disabled or
+      // failing script must not prevent health-ranked backups from resolving.
+      if (preferred) return [preferred, ...candidates.filter((script) => script.id !== scriptId)];
+    }
+    return candidates;
+  };
+
+  const createHost = async (script) => {
+    const limits = {
+      ...(script.protocol === "lx" ? LX_LIMITS : MUSICFREE_LIMITS),
+      ...hostLimits,
+    };
+    const hostOptions = {
+      script: script.source,
+      filename: script.file,
+      allowHosts: script.allowHosts,
+      fetchImpl,
+      limits,
+      config: script.config,
+      meta: { ...script.meta },
+      ...(dnsLookup ? { dnsLookup } : {}),
+    };
+    return script.protocol === "lx" ? createLxHost(hostOptions) : createMusicFreeHost(hostOptions);
+  };
+
+  const pruneCache = () => {
+    if (cache.size <= maxCacheEntries) return;
+    for (const key of cache.keys()) {
+      cache.delete(key);
+      if (cache.size <= maxCacheEntries) break;
+    }
+  };
+
+  const cacheKeyFor = (protocol, platform, scriptId, requestedQuality, verify, musicInfo) => sha256(stableStringify({
+    protocol,
+    platform,
+    scriptId: scriptId || "",
+    quality: requestedQuality,
+    verify,
+    musicInfo,
+  }));
+
+  const resolveDo = async ({ protocol, platform, scriptId, requestedQuality, musicInfo, verify }) => {
+    const candidates = selectCandidates(protocol, platform, scriptId, requestedQuality);
+    const startedAtResolve = now();
+    let lastError = null;
+
+    for (const candidate of candidates) {
+      const scriptStarted = now();
+      let host = null;
+      try {
+        host = await createHost(candidate);
+        let qualities;
+        if (protocol === "lx") {
+          const sourceInfo = host.sources?.[platform];
+          if (!sourceInfo || !Array.isArray(sourceInfo.actions) || !sourceInfo.actions.includes("musicUrl")) {
+            lastError = new ResolverError("no_source", `脚本未声明平台 ${platform} 的取链能力`, 404);
+            continue;
+          }
+          qualities = buildQualityCandidates(requestedQuality, "lx", sourceInfo.qualitys || []);
+        } else {
+          if (!host.has("getMediaSource")) {
+            lastError = new ResolverError("no_source", "MusicFree 插件未实现 getMediaSource", 404);
+            continue;
+          }
+          qualities = buildQualityCandidates(requestedQuality, "musicfree", null);
+        }
+
+        for (const quality of qualities) {
+          const attemptStarted = now();
+          try {
+            let source;
+            if (protocol === "lx") {
+              const rawUrl = await host.call("musicUrl", {
+                source: platform,
+                info: { type: quality, musicInfo },
+              });
+              source = typeof rawUrl === "string"
+                ? { url: rawUrl, headers: {}, kind: detectKind(rawUrl) }
+                : rawUrl;
+            } else {
+              source = await host.call("getMediaSource", [musicInfo, quality]);
+            }
+            if (!source || typeof source.url !== "string" || !source.url) {
+              throw new ResolverError("resolve_failed", "音源未返回有效播放地址", 502);
+            }
+            const urlObject = validateStreamUrl(source.url, candidate.allowHosts);
+            const headers = mergeHeaders(defaultStreamHeaders(platform), source.headers || {});
+            let kind = source.kind === "hls" ? "hls" : detectKind(urlObject.href);
+            let playUrl = urlObject.href;
+            const lastRequestStatus = host.requestLog?.length
+              ? Number(host.requestLog[host.requestLog.length - 1].status) || 0
+              : 0;
+            let status = lastRequestStatus;
+            if (verify) {
+              const probe = await probeStream({
+                url: urlObject.href,
+                headers,
+                allowHosts: candidate.allowHosts,
+                fetchImpl,
+                timeoutMs: verifyTimeoutMs,
+                maxBytes: verifyBytes,
+                maxRedirects,
+                dnsLookup,
+              });
+              status = probe.status;
+              if (!probe.ok) {
+                recordHealth(candidate.id, {
+                  platform,
+                  quality,
+                  ok: false,
+                  ms: now() - attemptStarted,
+                  status,
+                  error: `verify_http_${status}`,
+                });
+                lastError = new ResolverError("resolve_failed", `直链校验失败（HTTP ${status}）`, 502);
+                continue;
+              }
+              playUrl = probe.url || playUrl;
+              if (/mpegurl/i.test(probe.contentType)) kind = "hls";
+            }
+            recordHealth(candidate.id, {
+              platform,
+              quality,
+              ok: true,
+              ms: now() - attemptStarted,
+              status,
+            });
+            const result = {
+              ok: true,
+              protocol,
+              platform,
+              scriptId: candidate.id,
+              quality,
+              url: playUrl,
+              kind,
+              headers,
+              ms: Math.max(0, now() - startedAtResolve),
+            };
+            log("info", "resolve_success", {
+              protocol,
+              platform,
+              scriptId: candidate.id,
+              quality,
+              kind,
+              status,
+              ms: result.ms,
+            });
+            return result;
+          } catch (error) {
+            const mapped = mapHostError(error);
+            const numericStatus = Number(error?.status)
+              || Number(host?.requestLog?.[host.requestLog.length - 1]?.status)
+              || 0;
+            recordHealth(candidate.id, {
+              platform,
+              quality,
+              ok: false,
+              ms: now() - attemptStarted,
+              status: numericStatus,
+              error: mapped.code,
+            });
+            lastError = mapped;
+            log("warn", "resolve_attempt_failed", {
+              protocol,
+              platform,
+              scriptId: candidate.id,
+              quality,
+              code: mapped.code,
+              status: numericStatus,
+              ms: Math.max(0, now() - attemptStarted),
+            });
+            if (mapped.code === "timeout") break;
+          }
+        }
+      } catch (error) {
+        const mapped = mapHostError(error);
+        recordHealth(candidate.id, {
+          platform,
+          quality: requestedQuality,
+          ok: false,
+          ms: now() - scriptStarted,
+          status: Number(error?.status) || 0,
+          error: mapped.code,
+        });
+        lastError = mapped;
+        log("warn", "resolve_script_failed", {
+          protocol,
+          platform,
+          scriptId: candidate.id,
+          code: mapped.code,
+          ms: Math.max(0, now() - scriptStarted),
+        });
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+
+    throw lastError || new ResolverError("resolve_failed", "所有音源解析失败", 502);
+  };
+
+  const resolve = async (body = {}) => {
+    const protocol = validateProtocol(body.protocol);
+    const platform = requireNonEmptyString(body.platform, "platform", 64).toLowerCase();
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    const requestedQuality = (optionalString(body.quality, "quality", 64) || "auto").toLowerCase();
+    const musicInfo = body.musicInfo;
+    if (!isPlainObject(musicInfo)) {
+      throw new ResolverError("invalid_request", "musicInfo 必须是对象", 400);
+    }
+    let verify = true;
+    if (body.verify !== undefined) {
+      if (typeof body.verify !== "boolean") {
+        throw new ResolverError("invalid_request", "verify 必须是布尔值", 400);
+      }
+      verify = body.verify;
+    }
+    const key = cacheKeyFor(protocol, platform, scriptId, requestedQuality, verify, musicInfo);
+    const cached = cache.get(key);
+    if (cached) {
+      if (cached.expiresAt > now()) {
+        if (cached.ok) {
+          log("info", "resolve_cache_hit", { protocol, platform, scriptId: cached.value.scriptId, quality: cached.value.quality });
+          return { ...cached.value, ms: 0, cached: true };
+        }
+        throw new ResolverError(cached.error.code, cached.error.message, cached.error.status);
+      }
+      cache.delete(key);
+    }
+    if (inflight.has(key)) return inflight.get(key);
+    const task = (async () => {
+      try {
+        const result = await resolveDo({ protocol, platform, scriptId, requestedQuality, musicInfo, verify });
+        const { ms, ...cacheValue } = result;
+        void ms;
+        cache.set(key, { ok: true, expiresAt: now() + successTtlMs, value: cacheValue });
+        pruneCache();
+        return result;
+      } catch (error) {
+        const mapped = mapHostError(error);
+        cache.set(key, {
+          ok: false,
+          expiresAt: now() + negativeTtlMs,
+          error: { code: mapped.code, message: sanitizeText(mapped.message), status: mapped.status },
+        });
+        pruneCache();
+        throw mapped;
+      }
+    })();
+    inflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      inflight.delete(key);
+    }
+  };
+
+  const search = async (body = {}) => {
+    const protocol = validateProtocol(body.protocol);
+    const platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    const keyword = requireNonEmptyString(body.keyword, "keyword", 200);
+    const pageRaw = body.page === undefined ? 1 : Number(body.page);
+    if (!Number.isInteger(pageRaw) || pageRaw < 1 || pageRaw > 10_000) {
+      throw new ResolverError("invalid_request", "page 必须是正整数", 400);
+    }
+    const type = body.type === undefined ? "music" : String(body.type);
+    if (!SUPPORTED_SEARCH_TYPES.has(type)) {
+      throw new ResolverError("invalid_request", "type 必须是 music/album/artist", 400);
+    }
+    const candidates = selectCandidates(protocol, platform, scriptId, "auto");
+    let lastError = null;
+    let emptySuccess = null;
+
+    const searchLxSource = async (host, candidate, source, page, qualities) => {
+      const raw = await host.call("search", { source, info: { keyword, page, type } });
+      return normalizeSearchResponse(raw, {
+        protocol,
+        platform: source,
+        scriptId: candidate.id,
+        qualities,
+      }, page);
+    };
+
+    const searchMusicFree = async (host, candidate, page) => {
+      const raw = await host.call("search", [keyword, page, type]);
+      return normalizeSearchResponse(raw, {
+        protocol,
+        platform: platform || candidate.platforms[0],
+        scriptId: candidate.id,
+      }, page);
+    };
+
+    // MusicFree plugins are per-platform. An aggregate query (no platform)
+    // merges the selected enabled plugins instead of returning only the first
+    // non-empty plugin, while keeping the response bounded.
+    if (protocol === "musicfree" && !platform && !scriptId) {
+      const merged = [];
+      const seen = new Set();
+      let hasMore = false;
+      let anyOk = false;
+      let lastCandidateError = null;
+      for (const candidate of candidates.slice(0, 8)) {
+        let host = null;
+        try {
+          host = await createHost(candidate);
+          if (!host.has("search")) {
+            lastCandidateError = new ResolverError("no_source", "MusicFree 插件未实现 search", 404);
+            continue;
+          }
+          const normalized = await searchMusicFree(host, candidate, pageRaw);
+          anyOk = true;
+          hasMore = hasMore || normalized.hasMore;
+          for (const item of normalized.items) {
+            const key = `${item.platform}\u0000${item.platformId}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push(item);
+            if (merged.length >= 50) break;
+          }
+        } catch (error) {
+          lastCandidateError = mapHostError(error);
+          log("warn", "search_script_failed", {
+            protocol,
+            platform: "",
+            scriptId: candidate.id,
+            code: lastCandidateError.code,
+          });
+        } finally {
+          try { host?.dispose?.(); } catch { /* ignore */ }
+        }
+        if (merged.length >= 50) break;
+      }
+      if (anyOk) {
+        const result = { items: merged, hasMore: hasMore || merged.length >= 50 };
+        log("info", "search_success", {
+          protocol,
+          platform: "",
+          scriptId: "aggregate",
+          items: result.items.length,
+          hasMore: result.hasMore,
+        });
+        return { ok: true, ...result };
+      }
+      lastError = lastCandidateError;
+    }
+
+    for (const candidate of candidates) {
+      let host = null;
+      try {
+        host = await createHost(candidate);
+        let normalized;
+        if (protocol === "lx") {
+          if (platform) {
+            const sourceInfo = host.sources?.[platform];
+            if (!sourceInfo || !Array.isArray(sourceInfo.actions) || !sourceInfo.actions.includes("search")) {
+              lastError = new ResolverError("no_source", "LX 脚本未声明该平台的 search 能力", 404);
+              continue;
+            }
+            normalized = await searchLxSource(host, candidate, platform, pageRaw, sourceInfo.qualitys);
+          } else {
+            const searchable = (host.sourceList || [])
+              .filter(([, source]) => source.actions?.includes("search"))
+              .slice(0, 8);
+            if (searchable.length === 0) {
+              lastError = new ResolverError("no_source", "LX 脚本没有可搜索的平台", 404);
+              continue;
+            }
+            const merged = [];
+            let hasMore = false;
+            let anyOk = false;
+            let lastSourceError = null;
+            for (const [source, sourceInfo] of searchable) {
+              try {
+                const result = await searchLxSource(host, candidate, source, pageRaw, sourceInfo?.qualitys);
+                anyOk = true;
+                merged.push(...result.items);
+                hasMore = hasMore || result.hasMore;
+                if (merged.length >= 50) break;
+              } catch (error) {
+                lastSourceError = error;
+              }
+            }
+            if (!anyOk) throw lastSourceError || new Error("search_failed");
+            normalized = { items: merged, hasMore };
+          }
+        } else {
+          if (!host.has("search")) {
+            lastError = new ResolverError("no_source", "MusicFree 插件未实现 search", 404);
+            continue;
+          }
+          normalized = await searchMusicFree(host, candidate, pageRaw);
+        }
+        if (normalized.items.length > 0) {
+          log("info", "search_success", {
+            protocol,
+            platform: platform || "",
+            scriptId: candidate.id,
+            items: normalized.items.length,
+            hasMore: normalized.hasMore,
+          });
+          return { ok: true, items: normalized.items, hasMore: normalized.hasMore };
+        }
+        emptySuccess = { ok: true, items: [], hasMore: normalized.hasMore };
+      } catch (error) {
+        lastError = mapHostError(error);
+        log("warn", "search_script_failed", {
+          protocol,
+          platform: platform || "",
+          scriptId: candidate.id,
+          code: lastError.code,
+        });
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+    if (emptySuccess) return emptySuccess;
+    throw lastError || new ResolverError("resolve_failed", "搜索失败", 502);
+  };
+
+  const lyric = async (body = {}) => {
+    const protocol = validateProtocol(body.protocol);
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    let platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    if (!platform && scriptId) {
+      const script = catalog.scripts.find((item) => item.id === scriptId);
+      if (script && script.platforms.length === 1 && !script.platforms.includes("*")) platform = script.platforms[0];
+    }
+    platform = requireNonEmptyString(platform, "platform", 64).toLowerCase();
+    const musicInfo = body.musicInfo;
+    if (!isPlainObject(musicInfo)) {
+      throw new ResolverError("invalid_request", "musicInfo 必须是对象", 400);
+    }
+    const candidates = selectCandidates(protocol, platform, scriptId, "auto");
+    let lastError = null;
+    let capabilitySeen = false;
+
+    for (const candidate of candidates) {
+      let host = null;
+      try {
+        host = await createHost(candidate);
+        let raw;
+        if (protocol === "lx") {
+          const sourceInfo = host.sources?.[platform];
+          if (!sourceInfo || !Array.isArray(sourceInfo.actions) || !sourceInfo.actions.includes("lyric")) {
+            continue;
+          }
+          capabilitySeen = true;
+          raw = await host.call("lyric", {
+            source: platform,
+            info: { type: "128k", musicInfo },
+          });
+        } else {
+          if (!host.has("getLyric")) continue;
+          capabilitySeen = true;
+          raw = await host.call("getLyric", [musicInfo]);
+        }
+        const normalized = normalizeLyric(raw);
+        if (normalized) return normalized;
+      } catch (error) {
+        lastError = mapHostError(error);
+        log("warn", "lyric_script_failed", {
+          protocol,
+          platform,
+          scriptId: candidate.id,
+          code: lastError.code,
+        });
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+    if (lastError && !capabilitySeen) throw lastError;
+    if (lastError && capabilitySeen) {
+      // 有脚本声明能力但执行失败时保留可诊断错误，而不是伪装成不支持。
+      throw lastError;
+    }
+    return { ok: false, code: "not_supported" };
+  };
+
+  const listScripts = () => catalog.scripts
+    .slice()
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+    .map((script) => ({
+      id: script.id,
+      name: script.name,
+      protocol: script.protocol,
+      platform: script.platform,
+      version: script.version,
+      enabled: script.enabled,
+      priority: script.priority,
+      allowHosts: script.allowHosts.slice(),
+      sha256: script.sha256,
+      health: healthSnapshot(script.id),
+    }));
+
+  const health = () => ({
+    ok: true,
+    service: RESOLVER_SERVICE_NAME,
+    version: RESOLVER_VERSION,
+    uptimeMs: Math.max(0, now() - startedAt),
+    scripts: catalog.scripts.filter((script) => script.enabled).length,
+  });
+
+  const reload = async () => {
+    const next = await loadResolverRegistry(options.stateDir, options);
+    catalog = next;
+    cache.clear();
+    inflight.clear();
+    stats.clear();
+    log("info", "registry_reloaded", { scripts: catalog.scripts.length, enabled: catalog.scripts.filter((s) => s.enabled).length });
+    return listScripts();
+  };
+
+  const close = () => {
+    cache.clear();
+    inflight.clear();
+  };
+
+  return {
+    resolve,
+    search,
+    lyric,
+    health,
+    listScripts,
+    reload,
+    close,
+    getStats: () => Object.fromEntries(Array.from(stats.entries()).map(([id, entry]) => [id, {
+      ...healthSnapshot(id),
+      byQuality: { ...entry.byQuality },
+    }])),
+    get logger() { return logger; },
+    get now() { return now; },
+    get catalog() { return catalog; },
+  };
+}
+
+export function createRequestHandler(service, options = {}) {
+  const token = typeof options.token === "string" ? options.token.trim() : "";
+  if (!token) throw new ResolverError("config_invalid", "LX_TOKEN 不能为空", 500);
+  const logger = options.logger === undefined ? service.logger : options.logger;
+  const maxBodyBytes = Number.isFinite(Number(options.maxBodyBytes))
+    ? Math.max(1, Number(options.maxBodyBytes))
+    : DEFAULT_BODY_LIMIT_BYTES;
+
+  return async function handleRequest(req, res) {
+    const startedAt = Date.now();
+    const requestUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const route = requestUrl.pathname;
+    const method = String(req.method || "GET").toUpperCase();
+    const requestHeaders = req.headers || {};
+    let status = 500;
+    let payload;
+    try {
+      if (route === "/health") {
+        if (method !== "GET") {
+          status = 405;
+          payload = { ok: false, code: "method_not_allowed", message: "仅支持 GET" };
+        } else {
+          payload = service.health();
+          status = 200;
+        }
+      } else {
+        if (!isAuthorized(requestHeaders.authorization, token)) {
+          status = 401;
+          payload = { ok: false, code: "unauthorized", message: "未授权" };
+        } else if (route === "/scripts") {
+          if (method !== "GET") {
+            status = 405;
+            payload = { ok: false, code: "method_not_allowed", message: "仅支持 GET" };
+          } else {
+            payload = { ok: true, scripts: service.listScripts() };
+            status = 200;
+          }
+        } else if (route === "/resolve") {
+          if (method !== "POST") {
+            status = 405;
+            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
+          } else {
+            const body = await readJsonBody(req, maxBodyBytes);
+            payload = await service.resolve(body);
+            status = 200;
+          }
+        } else if (route === "/search") {
+          if (method !== "POST") {
+            status = 405;
+            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
+          } else {
+            const body = await readJsonBody(req, maxBodyBytes);
+            payload = await service.search(body);
+            status = 200;
+          }
+        } else if (route === "/lyric") {
+          if (method !== "POST") {
+            status = 405;
+            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
+          } else {
+            const body = await readJsonBody(req, maxBodyBytes);
+            payload = await service.lyric(body);
+            status = 200;
+          }
+        } else {
+          status = 404;
+          payload = { ok: false, code: "not_found", message: "接口不存在" };
+        }
+      }
+    } catch (error) {
+      const mapped = error instanceof ResolverError ? error : mapHostError(error);
+      status = errorHttpStatus(mapped);
+      payload = {
+        ok: false,
+        code: mapped.code || "internal_error",
+        message: sanitizeText(mapped.message),
+      };
+      emitLog(logger, Date.now, status >= 500 ? "error" : "warn", "http_error", {
+        method,
+        route,
+        code: payload.code,
+      });
+    }
+    if (!res.headersSent) sendJson(res, status, payload);
+    emitLog(logger, Date.now, "info", "http_request", {
+      method,
+      route,
+      status,
+      code: payload?.ok === false ? payload.code : "",
+      ms: Date.now() - startedAt,
+    });
+  };
+}
+
+export function createResolverHttpServer(service, options = {}) {
+  const handler = createRequestHandler(service, options);
+  const server = http.createServer(handler);
+  server.requestTimeout = 45_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
+  return server;
+}
+
+
+export async function startResolverServer(options = {}) {
+  const env = options.env || process.env;
+  const stateDir = options.stateDir || env.LX_STATE_DIR;
+  const token = options.token || env.LX_TOKEN;
+  const port = Number(options.port ?? env.PORT ?? DEFAULT_PORT);
+  if (!stateDir) throw new ResolverError("config_invalid", "缺少 LX_STATE_DIR", 500);
+  if (!token) throw new ResolverError("config_invalid", "缺少 LX_TOKEN", 500);
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
+    throw new ResolverError("config_invalid", "PORT 非法", 500);
+  }
+  const logger = options.logger === undefined ? console : options.logger;
+  const service = await createResolverService({
+    ...options,
+    dnsLookup: options.dnsLookup === undefined ? dnsLookupDefault : options.dnsLookup,
+    stateDir,
+    logger,
+  });
+  const server = createResolverHttpServer(service, { ...options, token, logger });
+  await new Promise((resolve, reject) => {
+    const onError = (error) => reject(error);
+    server.once("error", onError);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", onError);
+      resolve();
+    });
+  });
+  emitLog(logger, Date.now, "info", "server_started", { port, scripts: service.health().scripts });
+  return { service, server, port };
+}
+
+async function main() {
+  let running;
+  try {
+    running = await startResolverServer({ env: process.env });
+  } catch (error) {
+    console.error(JSON.stringify({
+      ts: new Date().toISOString(),
+      level: "error",
+      service: RESOLVER_SERVICE_NAME,
+      event: "startup_failed",
+      code: String(error?.code || "startup_failed"),
+      message: sanitizeText(error?.message || error),
+    }));
+    process.exitCode = 1;
+    return;
+  }
+  const { service, server } = running;
+  const shutdown = () => {
+    service.close();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 3_000).unref();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGHUP", () => {
+    void service.reload().catch((error) => {
+      emitLog(console, Date.now, "warn", "reload_failed", {
+        code: String(error?.code || "reload_failed"),
+        message: sanitizeText(error?.message || error),
+      });
+    });
+  });
+}
+
+const isMain = process.argv[1]
+  && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMain) {
+  void main();
+}

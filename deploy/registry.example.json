@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "scripts": [
+    {
+      "id": "lx-main",
+      "name": "LX 六源合一（示例）",
+      "protocol": "lx",
+      "platform": "kw,kg,tx,wy,mg,qs",
+      "file": "lx-main.js",
+      "version": "1.7.3",
+      "enabled": true,
+      "priority": 200,
+      "allowHosts": [
+        "*.example.com"
+      ],
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "id": "mf-qishui",
+      "name": "MusicFree 汽水（示例）",
+      "protocol": "musicfree",
+      "platform": "qishui",
+      "file": "mf-qishui.js",
+      "version": "1.9.64",
+      "enabled": true,
+      "priority": 100,
+      "allowHosts": [
+        "*.example.com"
+      ],
+      "config": {},
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}
