@@ -125,6 +125,40 @@ QuickJS 宿主加载全部 10 个脚本：**10/10 成功发出 `inited`**，各�
 - **安全**：QuickJS 无 `require`/`process`/`fs` 全局，但宿主仍需独立进程/非特权用户 + 域名白名单 + 请求/响应限额；`musicUrl` 仅允许 `http(s)` 且 Worker 代理需复用现有 SSRF 防护（公网地址、逐跳校验、响应大小上限）。
 - **未验证**：咪咕（无样曲）、长播/跨租约 TTL、真实浏览器解码与 `audio/ogg`/`audio/x-flac` 兼容性、脚本定时更新与后台导入流程、ECS 上真实网络（本机 macOS 网络，部分域名 `fetch failed`）。
 
+## 8.1 补充评估：`starry-music-plugins`（MusicFree 插件，2026-12-25）
+
+用户提供的 `https://cdn.jsdelivr.net/gh/yongfanlee-lang/starry-music-plugins@main/plugins.json` 列出 7 个 **MusicFree 插件**（不是 LX 音源）：酷狗、咪咕、汽水音乐、哔哩哔哩、快手、猫耳FM、音悦台。仓库 `license: null`，根据脚本内 `srcUrl`，其来源为 `maotoumao/MusicFreePlugins`（GPL-3.0）、`hongmengv5/musicfree`（汽水）、`hebijunge/musicfree-plugins`（酷狗/咪咕）。
+
+**协议差异**：MusicFree 插件是 CommonJS（`module.exports = { platform, version, search(query, page, type), getMediaSource(musicItem, quality), getLyric?, getCover?, getAlbumInfo?, getArtistWorks?, getTopLists?, ... }`），部分 `require("axios")` / `cheerio` / `crypto-js` / `dayjs` / `he`；返回 `{ isEnd, data: [...] }`，`getMediaSource` 返回 `{ url }`。与我们的 LX 宿主（`globalThis.lx`）不兼容，不能直接加载，但可以在同一 QuickJS 运行时上增加一个 **MusicFree 适配器**（CommonJS + 最小 `axios`/`Buffer`/`process` 兼容层）。
+
+**7 个插件静态审查**：
+
+| 插件 | 大小 | 依赖（require） | 导出能力 | 备注 |
+|---|---|---|---|---|
+| `kuaishou.js` | 3.8 KB | axios | search, getMediaSource | 可读 |
+| `yinyuetai.js` | 2.9 KB | axios | search, getMediaSource | 可读 |
+| `maoerfm.js` | 6.6 KB | axios | search, getMediaSource, getAlbumInfo, 推荐歌单 | 可读 |
+| `qishui.js` | 34 KB | —（已打包） | search, getMediaSource, getLyric, getCover, 专辑/歌手/榜单/评论/歌单 | 混淆（jsjiami.com.v7） |
+| `bilibili.js` | 20 KB | axios, cheerio, crypto-js, dayjs, he | search, getMediaSource, 专辑/歌手/榜单/评论/导入歌单 | 需额外 npm 兼容层 |
+| `kugou.js` | 997 KB | —（已打包） | 完整（搜索/取链/歌词/逐字歌词/登录/歌单/榜单/专辑/歌手/评论/MV） | 混淆单行，`process`/`Buffer` |
+| `migu.js` | 704 KB | —（已打包） | 完整（同酷狗，另含评论实现） | 混淆单行，`process`/`Buffer` |
+
+**QuickJS 实测（最小 CommonJS + axios/Buffer/process 兼容层，2026-12-25 本机网络）**：
+
+- **猫耳FM：端到端通过** — 搜索「晴天」30 条 → `getMediaSource` 返回 HLS（`www.missevan.com/x/sound/hls.m3u8?...`）→ 探测 HTTP 200 `application/vnd.apple.mpegurl` 15,960 B。
+- **汽水音乐（开心汽水）：端到端通过** — 搜索「晴天」20 条 → `getMediaSource('standard')` 返回直链 → 探测 HTTP 206 `audio/mp3` 4,096 B。
+- **快手**：插件加载成功（`search`、`getMediaSource`），但匿名 GraphQL 搜索「晴天」返回 `data: []`（`isEnd:true`），疑似需要 Cookie/风控或接口变更。
+- **音悦台**：插件加载成功，搜索请求 `search-api.yinyuetai.com` 在本机 `fetch failed`（网络/接口不可达）。
+- **B站**：因缺少 `dayjs`（及 `cheerio`/`crypto-js`/`he`）在加载阶段失败；补依赖兼容层后可再评。
+- **酷狗 / 咪咕**：QuickJS 中成功加载（996 KB / 704 KB）并导出完整方法列表；但简易测试夹具在 30 s 内未完成搜索（大体积混淆脚本的异步/定时器流程需要正式适配器的 job pump 与更长超时），本轮未得出可用性结论。
+
+**结论**：这批 MusicFree 插件**很有价值**——它们把「搜索 + 取链 + 歌词/封面/专辑/歌手/榜单」合在一个插件里，恰好补上 LX 音源缺少元数据/搜索的短板，并带来汽水、猫耳FM、B站、快手、音悦台等新平台。建议 0.15.1 ECS 解析服务做**双协议适配器**：
+
+1. **LX 适配器**（已有 `lx-host.mjs`）：作为酷我/网易/QQ/酷狗的取链与多脚本回退；
+2. **MusicFree 适配器**（新增）：CommonJS + `axios`/`Buffer`/`process` 兼容层，标准 `search` / `getMediaSource` / `getLyric` / `getCover`；优先接入本轮已验证的猫耳FM、汽水，再评估酷狗/咪咕与补齐 B站依赖；
+3. 两个协议的搜索结果统一写入全站共享 `music_tracks`（主键 `protocol + platform + id`），URL 解析结果另外按 `script/plugin × quality` 记录健康度与短 TTL 缓存；
+4. 插件与 LX 脚本同样**不入库、不进构建产物**，由管理员运行时导入并记录 sha256；注意 MusicFree 上游为 GPL-3.0、该订阅仓库无 license，仅作运行时资源引用。
+
 ## 9. 验收结果
 
 | 项目 | 结果 |
