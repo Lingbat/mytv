@@ -11,7 +11,7 @@ const routes = read("src/worker/routes/sources.ts");
 const merge = read("public/assets/live-merge.js");
 
 describe("直播源增量分析与跨来源去重接线", () => {
-  it("直播页提供刷新目录入口并展示已加载/未加载来源与独立线路摘要", () => {
+  it("直播页提供刷新目录入口并只展示来源/频道摘要，频道卡不显示技术线路统计", () => {
     expect(index).toContain('id="live-refresh-btn"');
     expect(app).toContain("sourceRefresh: byId('live-refresh-btn', root)");
     expect(app).toContain("els.sourceRefresh.addEventListener('click'");
@@ -23,10 +23,12 @@ describe("直播源增量分析与跨来源去重接线", () => {
     expect(app).toContain('reconcileSecondaryViews()');
     expect(app).toContain('mappingVersion');
     expect(app).toContain('function isCanonicalLine');
-    expect(app).toContain("' 条原始线路'");
-    expect(app).toContain("data.loadedSources");
-    expect(app).toContain("data.failedSources");
-    expect(app).toContain("' 条独立线路'");
+    expect(app).toContain('data.loadedSources');
+    expect(app).toContain('data.failedSources');
+    expect(app).not.toContain("' 条原始线路'");
+    expect(app).not.toContain("' 条独立线路'");
+    expect(app).not.toContain("class: 'channel-lines'");
+    expect(app).toContain('function rebuildPicker()');
     expect(app).toContain('未加载：');
   });
 

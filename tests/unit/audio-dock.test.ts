@@ -123,6 +123,28 @@ class FakeNode extends EventTarget {
   }
 }
 
+class FakeDocument extends FakeNode {
+  body = new FakeNode("body");
+  head = new FakeNode("head");
+  defaultView = null;
+
+  constructor() {
+    super("#document");
+  }
+
+  createElement(tag: string) {
+    return new FakeNode(tag);
+  }
+
+  createTextNode(text: string) {
+    return text;
+  }
+
+  querySelector() {
+    return null;
+  }
+}
+
 function h(tag: string, attrs?: Record<string, any> | null, ...children: unknown[]) {
   const node = new FakeNode(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
@@ -315,8 +337,8 @@ describe("mountAudioDock", () => {
       expect(fake.api.play).toHaveBeenCalledTimes(1);
       expect(fake.api.pause).toHaveBeenCalledTimes(1);
       expect(fake.api.stop).toHaveBeenCalledTimes(1);
-      expect(byAction(dock, "previous").getAttribute("disabled")).toBe("");
-      expect(byAction(dock, "next").getAttribute("disabled")).toBe("");
+      expect(byAction(dock, "previous").getAttribute("aria-label")).toBe("上一台");
+      expect(byAction(dock, "next").getAttribute("aria-label")).toBe("下一台");
 
       const select = byAction(dock, "stream");
       expect(all(select, node => node.tagName === "OPTION").map(node => node.getAttribute("value")))
@@ -334,25 +356,144 @@ describe("mountAudioDock", () => {
     }
   });
 
-  it("shows previous and next controls only when the unified queue has multiple items", () => {
+  it("shows previous and next controls in the collapsed bar only when the unified queue has multiple items", () => {
     const first = radio();
     const second = radio({ id: "rst_2", title: "第二台" });
     const initial = state(first, { queue: [first, second], index: 0 });
     const { dock, fake, mounted } = mount(initial, {}, { immediate: true });
     try {
-      const controls = one(dock, node => node.getAttribute("data-audio-queue-controls") === "true");
-      expect(controls.hidden).toBe(false);
+      expect(byAction(dock, "previous").hidden).toBe(false);
+      expect(byAction(dock, "next").hidden).toBe(false);
       byAction(dock, "next").click();
       byAction(dock, "previous").click();
       expect(fake.api.next).toHaveBeenCalledTimes(1);
       expect(fake.api.previous).toHaveBeenCalledTimes(1);
 
       fake.emit({ queue: [first], index: 0 });
-      expect(controls.hidden).toBe(true);
+      expect(byAction(dock, "previous").hidden).toBe(true);
+      expect(byAction(dock, "next").hidden).toBe(true);
       expect(byAction(dock, "next").getAttribute("disabled")).toBe("");
     } finally {
       mounted.destroy();
     }
+  });
+
+  it("toggles play/pause with Space when audio is active and ignores editable targets", () => {
+    const fakeDoc = new FakeDocument();
+    const { fake, mounted } = mount(state(), { document: fakeDoc }, { immediate: true });
+    try {
+      const press = (target?: any) => {
+        const event = new Event("keydown", { cancelable: true });
+        Object.defineProperty(event, "code", { value: "Space" });
+        Object.defineProperty(event, "key", { value: " " });
+        if (target) Object.defineProperty(event, "target", { value: target });
+        fakeDoc.dispatchEvent(event);
+      };
+      press();
+      expect(fake.api.pause).toHaveBeenCalledTimes(1);
+      fake.emit({ status: "paused" });
+      press();
+      expect(fake.api.play).toHaveBeenCalledTimes(1);
+      const input = new FakeNode("input");
+      press(input);
+      expect(fake.api.pause).toHaveBeenCalledTimes(1);
+      const button = new FakeNode("button");
+      press(button);
+      expect(fake.api.pause).toHaveBeenCalledTimes(1);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("opens a floating mini-player fallback and controls the same AudioSession", () => {
+    const fakeDoc = new FakeDocument();
+    const first = radio();
+    const second = radio({ id: "rst_2", title: "第二台" });
+    const { dock, fake, mounted } = mount(
+      state(first, { queue: [first, second], index: 0 }),
+      { document: fakeDoc },
+      { immediate: true },
+    );
+    try {
+      byAction(dock, "mini").click();
+      const mini = one(fakeDoc.body, node => node.getAttribute("data-audio-mini-player") === "inline");
+      expect(one(mini, node => node.getAttribute("class") === "audio-mini-title").textContent).toBe("城市交通广播");
+      byAction(mini, "next").click();
+      byAction(mini, "pause").click();
+      expect(fake.api.next).toHaveBeenCalledTimes(1);
+      expect(fake.api.pause).toHaveBeenCalledTimes(1);
+      byAction(mini, "close").click();
+      expect(fakeDoc.body.children).toHaveLength(0);
+      expect(byAction(dock, "mini").getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("uses Document Picture-in-Picture for the floating player when available", async () => {
+    const fakeDoc = new FakeDocument();
+    const pipDoc = new FakeDocument();
+    const pipWindow = {
+      document: pipDoc,
+      close: vi.fn(),
+      focus: vi.fn(),
+      addEventListener: vi.fn(),
+    };
+    const dpip = { requestWindow: vi.fn(async () => pipWindow) };
+    const { dock, fake, mounted } = mount(state(), { document: fakeDoc, documentPictureInPicture: dpip }, { immediate: true });
+    try {
+      byAction(dock, "mini").click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dpip.requestWindow).toHaveBeenCalledWith({ width: 360, height: 132 });
+      const mini = one(pipDoc.body, node => node.getAttribute("data-audio-mini-player") === "pip");
+      expect(one(mini, node => node.getAttribute("class") === "audio-mini-title").textContent).toBe("城市交通广播");
+
+      const space = new Event("keydown", { cancelable: true });
+      Object.defineProperty(space, "code", { value: "Space" });
+      Object.defineProperty(space, "key", { value: " " });
+      pipDoc.dispatchEvent(space);
+      expect(fake.api.pause).toHaveBeenCalledTimes(1);
+      fake.emit({ status: "paused" });
+      const spaceAgain = new Event("keydown", { cancelable: true });
+      Object.defineProperty(spaceAgain, "code", { value: "Space" });
+      Object.defineProperty(spaceAgain, "key", { value: " " });
+      pipDoc.dispatchEvent(spaceAgain);
+      expect(fake.api.play).toHaveBeenCalledTimes(1);
+
+      byAction(mini, "close").click();
+      expect(pipWindow.close).toHaveBeenCalledTimes(1);
+      expect(byAction(dock, "mini").getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("closes a late Document Picture-in-Picture window when the dock is destroyed mid-open", async () => {
+    const fakeDoc = new FakeDocument();
+    const pipDoc = new FakeDocument();
+    let resolveWindow!: (value: any) => void;
+    const pipWindow = {
+      document: pipDoc,
+      close: vi.fn(),
+      focus: vi.fn(),
+      addEventListener: vi.fn(),
+    };
+    const dpip = {
+      requestWindow: vi.fn(() => new Promise(resolve => { resolveWindow = resolve as (value: any) => void; })),
+    };
+    const { dock, mounted } = mount(
+      state(),
+      { document: fakeDoc, documentPictureInPicture: dpip },
+      { immediate: true },
+    );
+    byAction(dock, "mini").click();
+    mounted.destroy();
+    resolveWindow(pipWindow);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pipWindow.close).toHaveBeenCalledTimes(1);
+    expect(pipDoc.body.children).toHaveLength(0);
   });
 
   it("updates volume through the session and reflects state changes", () => {

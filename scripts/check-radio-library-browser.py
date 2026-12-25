@@ -175,6 +175,10 @@ def check_browser(engine):
     page.route("**/*", intercept)
     page.on("pageerror", lambda error: errors.append(error.stack))
     page.set_default_timeout(15000)
+    # Exercise the deterministic inline fallback here; Document PiP creation is
+    # covered by audio-dock unit tests because headless Chromium does not expose
+    # a portable desktop PiP window across platforms.
+    page.add_init_script("try { Object.defineProperty(window, 'documentPictureInPicture', { value: undefined, configurable: true }); } catch {}")
 
     page.goto("http://localhost/radio")
     page.locator(".radio-station-card").first.wait_for()
@@ -206,6 +210,38 @@ def check_browser(engine):
     wait_for(lambda: any(v.get("id") == "rst_local_2" for v in sync_values("local", "radioRecent")), page)
     wait_for(lambda: any(v.get("id") == "rst_local_2" and v.get("active") is True for v in sync_values("local", "radioQueue")), page)
     print("PASS expanded dock next control advances the unified queue and updates synced recent/queue")
+
+    expand_button = page.locator('[data-audio-action="expand"]')
+    expand_button.click()
+    assert expand_button.get_attribute("aria-expanded") == "false"
+    previous_button = page.locator('[data-audio-action="previous"]')
+    next_button = page.locator('[data-audio-action="next"]')
+    assert previous_button.is_visible() and next_button.is_visible()
+    previous_button.click()
+    page.wait_for_function("document.querySelector('.audio-dock-title')?.textContent === '本地 HLS 对照台'")
+    next_button.click()
+    page.wait_for_function("document.querySelector('.audio-dock-title')?.textContent === '本地对照二台'")
+    print("PASS collapsed dock keeps previous/next controls visible and switches the unified queue")
+
+    page.evaluate("document.activeElement && document.activeElement.blur && document.activeElement.blur()")
+    page.keyboard.press("Space")
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'paused'")
+    page.keyboard.press("Space")
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'playing' && !document.querySelector('audio[data-mytv-audio]').paused")
+    print("PASS Space toggles pause/play without replacing the unified session")
+
+    page.locator('[data-audio-action="mini"]').click()
+    mini = page.locator('[data-audio-mini-player="inline"]')
+    mini.wait_for(state="visible")
+    assert mini.locator('.audio-mini-title').inner_text() == "本地对照二台"
+    mini.locator('[data-audio-action="pause"]').click()
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'paused'")
+    mini.locator('[data-audio-action="play"]').click()
+    page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'playing'")
+    mini.locator('[data-audio-action="close"]').click()
+    mini.wait_for(state="detached")
+    assert page.locator('[data-audio-action="mini"]').get_attribute("aria-pressed") == "false"
+    print("PASS floating mini player controls the same session and closes cleanly")
 
     before_route = page.locator("audio[data-mytv-audio]").evaluate("a => a.currentTime")
     page.locator("#nav-live").click()

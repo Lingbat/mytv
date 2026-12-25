@@ -11,6 +11,7 @@ import {recordHealth,initHealth,renderHealth} from './health.js';
 let accountSync=null;
 import {mountHgHubAdmin} from './hghub-admin.js';
 import {mountRadioAdmin} from './radio-admin.js';
+import {mountSourceConfigSync} from './source-config-sync.js';
 import {renderIncrementalAnalysis, mountSourceContributions} from './live-source-insights.js';
 import {mountHgHubPanel} from './hghub-panel.js';
 import {mountVod} from "./vod.js";
@@ -3599,16 +3600,6 @@ function renderLivePage(initialSnapshot = null) {
     if (ch.group) {
       side.append(h('span', { class: 'channel-group-tag', title: '分组：' + String(ch.group) }, String(ch.group)));
     }
-    const uniqueCount = Number.isFinite(Number(ch.uniqueLineCount))
-      ? Number(ch.uniqueLineCount) : Math.max(0, Number(ch.lineCount) || 0);
-    const rawCount = Number.isFinite(Number(ch.rawLineCount)) ? Number(ch.rawLineCount) : uniqueCount;
-    const duplicateCount = Number.isFinite(Number(ch.duplicateLineCount))
-      ? Number(ch.duplicateLineCount) : Math.max(0, rawCount - uniqueCount);
-    const linesLabel = duplicateCount > 0
-      ? '原始 ' + formatNumber(rawCount) + ' / 独立 ' + formatNumber(uniqueCount) + ' / 去重 ' + formatNumber(duplicateCount)
-      : formatNumber(uniqueCount) + ' 线路';
-    side.append(h('span', { class: 'channel-lines' }, linesLabel));
-
     const mainButton = h('button', {
       type: 'button',
       class: 'channel-main',
@@ -4181,23 +4172,11 @@ function renderLivePage(initialSnapshot = null) {
     const loadedSources = Array.isArray(data.loadedSources) ? data.loadedSources : [];
     const failedSources = Array.isArray(data.failedSources) ? data.failedSources : [];
     const totalSources = loadedSources.length + failedSources.length;
-    const uniqueLines = Number.isFinite(Number(data.uniqueLineCount))
-      ? Number(data.uniqueLineCount)
-      : channels.reduce((sum, ch) => sum + Math.max(0, Number(ch.lineCount) || 0), 0);
-    const rawLines = Number.isFinite(Number(data.rawLineCount))
-      ? Number(data.rawLineCount)
-      : uniqueLines;
-    const duplicateLines = Number.isFinite(Number(data.duplicateLineCount))
-      ? Number(data.duplicateLineCount)
-      : Math.max(0, rawLines - uniqueLines);
     const summaryParts = [];
     summaryParts.push(totalSources > 0
       ? loadedSources.length + '/' + totalSources + ' 个直播源'
       : (sourceName || '当前直播源'));
     summaryParts.push(formatNumber(channels.length) + ' 个频道');
-    summaryParts.push(formatNumber(rawLines) + ' 条原始线路');
-    summaryParts.push(formatNumber(uniqueLines) + ' 条独立线路');
-    if (duplicateLines > 0) summaryParts.push('去重 ' + formatNumber(duplicateLines) + ' 条');
     let summary = summaryParts.join(' · ');
     if (failedSources.length) {
       const names = failedSources.slice(0, 3).map((src) => src.name || src.id || '未知来源');
@@ -4748,6 +4727,7 @@ function renderSourcesTab(panel) {
 
   const feedback = byId('sources-feedback', root);
   const listEl = byId('sources-list', root);
+  const syncRoot = byId('source-config-sync', root);
   const refreshBtn = byId('sources-refresh-btn', root);
   const form = byId('source-add-form', root);
   const nameInput = byId('source-name', root);
@@ -5578,6 +5558,19 @@ function renderSourcesTab(panel) {
     });
   }
 
+  let configSyncCleanup = null;
+  if (syncRoot) {
+    configSyncCleanup = mountSourceConfigSync(syncRoot, {
+      h,
+      apiRequest,
+      onImported: async () => {
+        if (!root.isConnected) return;
+        await loadSources();
+        refreshContributions();
+      },
+    });
+  }
+
   const hppAdminRoot = byId('hpp-admin-panel', root);
   let hppAdminCleanup = null;
   let hppAdminDisposed = false;
@@ -5603,6 +5596,9 @@ function renderSourcesTab(panel) {
   void loadSources();
   return () => {
     hppAdminDisposed = true;
+    if (typeof configSyncCleanup === 'function') {
+      try { configSyncCleanup(); } catch { /* ignore */ }
+    }
     inspectorCleanup?.();
     if (contributionsCleanup) {
       try { contributionsCleanup(); } catch { /* ignore cleanup failure */ }

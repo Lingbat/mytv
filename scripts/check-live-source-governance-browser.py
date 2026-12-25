@@ -261,9 +261,11 @@ def check_live(engine):
     page.locator('[data-action="play-channel"]').first.wait_for()
     meta = page.locator("#source-meta")
     assert "2/2 个直播源" in meta.inner_text(), meta.inner_text()
-    assert "4 条独立线路" in meta.inner_text(), meta.inner_text()
-    assert "5 条原始线路" in meta.inner_text(), meta.inner_text()
-    assert "去重 1 条" in meta.inner_text(), meta.inner_text()
+    assert "2 个频道" in meta.inner_text(), meta.inner_text()
+    assert "原始" not in page.locator("#channel-list").inner_text()
+    assert "独立" not in page.locator("#channel-list").inner_text()
+    assert "去重" not in page.locator("#channel-list").inner_text()
+    assert page.locator(".channel-lines").count() == 0
     assert page.locator(".live-route option").count() == 0
     print("PASS live page renders merged line statistics before playback")
 
@@ -298,7 +300,9 @@ def check_live(engine):
     assert not any(event["type"] == "stop" for event in tail), tail
     meta_after = meta.inner_text()
     assert "2/3 个直播源" in meta_after and "未加载：丙源" in meta_after, meta_after
-    assert "4 条独立线路" in meta_after and "去重 1 条" in meta_after, meta_after
+    assert "2 个频道" in meta_after, meta_after
+    assert "原始" not in page.locator("#channel-list").inner_text()
+    assert "独立" not in page.locator("#channel-list").inner_text()
     print("PASS refreshing catalog preserves playback across channel-id replacement and reports the failed source")
 
     page.locator('[data-action="play-channel"]', has_text="甲独有").click()

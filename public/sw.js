@@ -11,9 +11,9 @@
  * 页面通过 postMessage({type:'SKIP_WAITING'}) 触发激活，避免自动刷新打断播放。
  * ========================================================================== */
 
-const PWA_VERSION = '0.14.3';
+const PWA_VERSION = '0.14.3.1';
 const CACHE_PREFIX = 'mytv-shell-';
-const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r16';
+const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r17';
 
 /** 版本更新时同步修改 PWA_VERSION；这里的每个文件都必须真实存在于 public/。 */
 const SHELL_ASSETS = [
@@ -28,6 +28,7 @@ const SHELL_ASSETS = [
   '/assets/radio.css',
   '/assets/audio-dock.css',
   '/assets/radio-admin.css',
+  '/assets/source-config-sync.css',
   '/assets/live-source-insights.css',
   '/assets/epg.css',
   '/assets/player.css',
@@ -49,6 +50,7 @@ const SHELL_ASSETS = [
   '/assets/audio-dock.js',
   '/assets/radio.js',
   '/assets/radio-admin.js',
+  '/assets/source-config-sync.js',
   '/assets/live-source-insights.js',
   '/assets/ai.js',
   '/assets/player.js',

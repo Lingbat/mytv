@@ -89,6 +89,35 @@ export interface RadioSourceUpdatePatch {
   priority?: number;
 }
 
+/** Create a radio source entirely from package text (no network fetch). */
+export interface RadioContentSourceParams {
+  name: string;
+  inputKind: RadioWritableInputKind;
+  remoteUrl?: string | null;
+  content: string;
+  enabled?: boolean;
+  priority?: number;
+  createdBy?: string | null;
+}
+
+/** Add and activate a new immutable version from package text. */
+export interface RadioContentVersionParams {
+  content: string;
+  createdBy?: string | null;
+}
+
+interface RadioStationMetadata {
+  region?: string;
+  languages?: string[];
+  countryName?: string;
+  city?: string;
+  frequency?: string;
+  homepage?: string;
+  description?: string;
+}
+
+type RadioStationWithMetadata = RadioPlaylistStation & RadioStationMetadata;
+
 interface RadioSourceJoinedRow {
   id: string;
   name: string;
@@ -137,7 +166,7 @@ interface LoadedRadioInput {
 }
 
 interface PreparedStation {
-  station: RadioPlaylistStation;
+  station: RadioStationWithMetadata;
   stationId: string;
   channelIndex: number;
   streams: Array<{
@@ -348,6 +377,123 @@ function parseRemoteUrl(value: unknown): string {
   return remoteUrl;
 }
 
+function cleanMetadataText(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function cleanMetadataList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const item = cleanMetadataText(raw, 120);
+    if (!item) continue;
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= 64) break;
+  }
+  return out;
+}
+
+function splitMetadataList(raw: string): string[] {
+  return cleanMetadataList(raw.split(/[;,|]/));
+}
+
+function parseExtinfAttrs(line: string): Record<string, string> {
+  let separator = -1;
+  let quote: string | null = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === ",") {
+      separator = index;
+      break;
+    }
+  }
+  const before = separator >= 0 ? line.slice(0, separator) : line;
+  const attrSource = before.replace(/^#EXTINF\s*:?/i, "");
+  const attrs: Record<string, string> = {};
+  const attrRe = /([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(attrSource)) !== null) {
+    attrs[match[1].toLowerCase()] = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+  }
+  return attrs;
+}
+
+function stationMetadataFromAttrs(attrs: Record<string, string>): RadioStationMetadata {
+  const region = cleanMetadataText(attrs["tvg-region"] || attrs.region, 120);
+  const languages = splitMetadataList(
+    attrs["tvg-language"] || attrs.language || attrs.languages || "",
+  );
+  const countryName = cleanMetadataText(
+    attrs["tvg-country-name"] || attrs["country-name"],
+    120,
+  );
+  const city = cleanMetadataText(attrs["tvg-city"] || attrs.city, 120);
+  const frequency = cleanMetadataText(attrs["tvg-frequency"] || attrs.frequency, 64);
+  const homepage = cleanMetadataText(attrs.homepage || attrs["tvg-homepage"], 2048);
+  const description = cleanMetadataText(attrs.description || attrs["tvg-description"], 2000);
+  return {
+    ...(region ? { region } : {}),
+    ...(languages.length > 0 ? { languages } : {}),
+    ...(countryName ? { countryName } : {}),
+    ...(city ? { city } : {}),
+    ...(frequency ? { frequency } : {}),
+    ...(homepage ? { homepage } : {}),
+    ...(description ? { description } : {}),
+  };
+}
+
+function extractStationMetadata(content: string): Map<string, RadioStationMetadata> {
+  const metadata = new Map<string, RadioStationMetadata>();
+  const rows = content.replace(/\r\n?/g, "\n").split("\n");
+  for (const raw of rows) {
+    const line = raw.trim();
+    if (!/^#EXTINF(?::|\s|$)/i.test(line)) continue;
+    const attrs = parseExtinfAttrs(line);
+    const stationId = cleanMetadataText(attrs["tvg-id"], 512);
+    if (!stationId) continue;
+    const next = stationMetadataFromAttrs(attrs);
+    const existing = metadata.get(stationId);
+    if (!existing) {
+      metadata.set(stationId, next);
+      continue;
+    }
+    const languages = cleanMetadataList([...(existing.languages ?? []), ...(next.languages ?? [])]);
+    metadata.set(stationId, {
+      ...existing,
+      ...next,
+      ...(languages.length > 0 ? { languages } : {}),
+    });
+  }
+  return metadata;
+}
+
+function applyStationMetadata(content: string, parsed: ParsedRadioPlaylist): ParsedRadioPlaylist {
+  const metadata = extractStationMetadata(content);
+  if (metadata.size === 0) return parsed;
+  parsed.stations = parsed.stations.map((station) => {
+    const extra = metadata.get(station.sourceItemId);
+    return extra ? { ...station, ...extra } : station;
+  });
+  return parsed;
+}
+
+function parseRadioContentWithMetadata(content: string, nameHint: string): ParsedRadioPlaylist {
+  return applyStationMetadata(content, parseRadioPlaylist(content, { nameHint }));
+}
+
 function fileNameHintFromUrl(remoteUrl: string): string | undefined {
   try {
     const path = new URL(remoteUrl).pathname;
@@ -507,7 +653,8 @@ async function insertRadioSnapshot(
     createdBy?: string | null;
   },
 ): Promise<InsertedRadioVersion> {
-  const prepared = prepareStations(params.sourceId, params.parsed.stations);
+  const parsed = applyStationMetadata(params.content, params.parsed);
+  const prepared = prepareStations(params.sourceId, parsed.stations);
   const versionId = `rv_${crypto.randomUUID()}`;
   const sha256 = await sha256Hex(params.content);
   const now = Date.now();
@@ -528,10 +675,10 @@ async function insertRadioSnapshot(
       ).bind(
         versionId,
         params.sourceId,
-        params.parsed.format,
+        parsed.format,
         sha256,
         prepared.length,
-        params.parsed.streamCount,
+        parsed.streamCount,
         createdAt,
         params.createdBy ?? null,
       ),
@@ -539,13 +686,21 @@ async function insertRadioSnapshot(
 
     for (const item of prepared) {
       const station = item.station;
+      const metadata = station as RadioStationWithMetadata;
+      const languages = cleanMetadataList(metadata.languages);
+      const countryName = cleanMetadataText(metadata.countryName, 120);
+      const region = cleanMetadataText(metadata.region, 120);
+      const city = cleanMetadataText(metadata.city, 120);
+      const frequency = cleanMetadataText(metadata.frequency, 64);
+      const homepage = cleanMetadataText(metadata.homepage, 2048);
+      const description = cleanMetadataText(metadata.description, 2000);
       batch.push(
         env.DB.prepare(
           `INSERT INTO radio_stations
              (version_id, station_id, source_item_id, channel_index, title,
               country_code, country_name, region, city, languages_json, genres_json,
               frequency, homepage, artwork, description, is_live)
-           VALUES (?, ?, ?, ?, ?, ?, '', '', '', '[]', ?, '', '', ?, '', 1)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         ).bind(
           versionId,
           item.stationId,
@@ -553,8 +708,15 @@ async function insertRadioSnapshot(
           item.channelIndex,
           station.title,
           station.countryCode ?? "",
+          countryName,
+          region,
+          city,
+          JSON.stringify(languages),
           JSON.stringify(genresForStation(station)),
+          frequency,
+          homepage,
           station.artwork,
+          description,
         ),
       );
       if (batch.length >= WRITE_BATCH_SIZE) await flush();
@@ -688,6 +850,115 @@ export async function importRadioSource(
   if (!source) {
     throw new HttpError(500, "radio_import_failed", "电台来源创建后无法读取，请刷新后重试");
   }
+  return source;
+}
+
+/**
+ * Create a radio source from an imported configuration package without making
+ * any outbound request. The source, version, stations and streams are written
+ * before active_version_id is switched; failures clean up the unpublished
+ * snapshot and never touch an existing source.
+ */
+export async function createRadioSourceFromContent(
+  env: Env,
+  params: RadioContentSourceParams,
+): Promise<RadioAdminSourceDTO> {
+  const name = parseSourceName(params.name);
+  const inputKind = parseWritableInputKind(params.inputKind);
+  const enabled = params.enabled === undefined ? true : parseEnabled(params.enabled);
+  const priority = params.priority === undefined ? 100 : parsePriority(params.priority);
+  let remoteUrl: string | null = null;
+  if (inputKind === "url") {
+    remoteUrl = parseRemoteUrl(params.remoteUrl);
+  } else if (params.remoteUrl !== undefined && params.remoteUrl !== null) {
+    throw new HttpError(400, "invalid_field", "非 URL 电台源不能携带远程地址");
+  }
+
+  const parsed = parseRadioContentWithMetadata(params.content, name);
+  const sourceId = `rsrc_${crypto.randomUUID()}`;
+  const now = Date.now();
+  let sourceInserted = false;
+  let version: InsertedRadioVersion | null = null;
+  try {
+    await env.DB.prepare(
+      `INSERT INTO radio_sources
+         (id, name, adapter, input_kind, remote_url, enabled, priority,
+          active_version_id, created_by, created_at, updated_at, last_status, last_error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'untested', NULL)`,
+    )
+      .bind(
+        sourceId,
+        name,
+        parsed.format,
+        inputKind,
+        remoteUrl,
+        enabled ? 1 : 0,
+        priority,
+        params.createdBy ?? null,
+        now,
+        now,
+      )
+      .run();
+    sourceInserted = true;
+
+    version = await insertRadioSnapshot(env, {
+      sourceId,
+      content: params.content,
+      parsed,
+      createdBy: params.createdBy,
+    });
+    await activateRadioVersion(env, sourceId, version, parsed.format);
+  } catch (error) {
+    if (version) await cleanupRadioVersion(env, version.id);
+    if (sourceInserted) {
+      try {
+        await env.DB.prepare("DELETE FROM radio_sources WHERE id = ?").bind(sourceId).run();
+      } catch {
+        /* keep the original import error */
+      }
+    }
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(500, "radio_import_failed", "电台来源导入失败，请稍后重试");
+  }
+
+  const source = await getRadioAdminSource(env, sourceId);
+  if (!source) {
+    throw new HttpError(500, "radio_import_failed", "电台来源创建后无法读取，请刷新后重试");
+  }
+  return source;
+}
+
+/**
+ * Insert a complete immutable radio version and activate it only after every
+ * station/stream row is persisted. A failure removes the unpublished row set
+ * and leaves the previously active version untouched.
+ */
+export async function saveRadioSourceContentVersion(
+  env: Env,
+  sourceId: string,
+  params: RadioContentVersionParams,
+): Promise<RadioAdminSourceDTO> {
+  const row = await getRadioSourceWriteRow(env, sourceId);
+  if (!row) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
+
+  const parsed = parseRadioContentWithMetadata(params.content, row.name);
+  let version: InsertedRadioVersion | null = null;
+  try {
+    version = await insertRadioSnapshot(env, {
+      sourceId: row.id,
+      content: params.content,
+      parsed,
+      createdBy: params.createdBy,
+    });
+    await activateRadioVersion(env, row.id, version, parsed.format);
+  } catch (error) {
+    if (version) await cleanupRadioVersion(env, version.id);
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(500, "radio_version_save_failed", "电台来源内容更新失败，旧版本仍保持生效");
+  }
+
+  const source = await getRadioAdminSource(env, row.id);
+  if (!source) throw new HttpError(404, "radio_source_not_found", "电台来源不存在");
   return source;
 }
 

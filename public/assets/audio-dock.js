@@ -100,6 +100,48 @@ function formatStreamMeta(stream) {
   return parts.join(' · ');
 }
 
+const MINI_STYLES = `
+:root { color-scheme: dark; }
+[hidden] { display: none !important; }
+html, body { margin: 0; padding: 0; background: #070d15; color: #e8eef6; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; }
+.audio-mini-player { box-sizing: border-box; display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 10px; align-items: center; min-height: 118px; padding: 10px 12px; border: 1px solid rgba(148, 176, 204, .28); border-radius: 14px; background: linear-gradient(180deg, #122033 0%, #09111c 100%); }
+.audio-mini-artwork { display: grid; place-items: center; width: 44px; height: 44px; overflow: hidden; border: 1px solid rgba(148, 176, 204, .2); border-radius: 11px; background: #152233; color: #5eead4; font-weight: 800; }
+.audio-mini-artwork img { width: 100%; height: 100%; object-fit: cover; }
+.audio-mini-copy { min-width: 0; display: grid; gap: 3px; }
+.audio-mini-title { overflow: hidden; font-size: 14px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.audio-mini-status { color: #9eb0c5; font-size: 11px; }
+.audio-mini-controls { grid-column: 1 / -1; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.audio-mini-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 1px solid rgba(148, 176, 204, .2); border-radius: 8px; background: rgba(255,255,255,.03); color: #e8eef6; font: inherit; cursor: pointer; }
+.audio-mini-btn:hover, .audio-mini-btn[aria-pressed="true"] { border-color: #5eead4; color: #5eead4; }
+.audio-mini-btn[disabled] { opacity: .42; cursor: not-allowed; }
+.audio-mini-btn[data-audio-action="close"] { margin-left: 6px; color: #9eb0c5; }
+`;
+
+function miniElement(doc, tag, attrs, ...children) {
+  const node = doc.createElement(tag);
+  if (attrs) {
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = String(value);
+      else if (key === 'on') {
+        for (const [eventName, handler] of Object.entries(value)) {
+          if (typeof node.addEventListener === 'function') node.addEventListener(eventName, handler);
+        }
+      } else if (value === true) node.setAttribute(key, '');
+      else node.setAttribute(key, String(value));
+    }
+  }
+  const append = child => {
+    if (child === null || child === undefined || child === false) return;
+    if (child && typeof child === 'object' && ('nodeType' in child || typeof child.append === 'function')) node.append(child);
+    else if (typeof doc.createTextNode === 'function') node.append(doc.createTextNode(String(child)));
+    else node.append(String(child));
+  };
+  for (const child of children.flat(Infinity)) append(child);
+  return node;
+}
+
 function selectedStreamId(state, current, streams) {
   const candidates = [
     state.streamId,
@@ -248,6 +290,14 @@ export function mountAudioDock(root, h, session, options = {}) {
   if (!root || typeof h !== 'function') return { destroy() {} };
 
   const detailsId = 'audio-dock-details-' + (++dockSequence);
+  const doc = options && options.document ? options.document : (typeof document !== 'undefined' ? document : null);
+  const win = options && options.window
+    ? options.window
+    : (doc && doc.defaultView ? doc.defaultView : (typeof window !== 'undefined' ? window : null));
+  const documentPictureInPicture = options && options.documentPictureInPicture
+    ? options.documentPictureInPicture
+    : ((win && win.documentPictureInPicture) ||
+      (typeof globalThis !== 'undefined' ? globalThis.documentPictureInPicture : null));
   const onOpen = options && typeof options.onOpen === 'function' ? options.onOpen : null;
   let expanded = typeof (options && options.expanded) === 'boolean'
     ? options.expanded
@@ -260,6 +310,8 @@ export function mountAudioDock(root, h, session, options = {}) {
   let streamOptionNodes = new Map();
   let volumeDraft = null;
   let latestState = {};
+  let miniPlayer = null;
+  let miniOpening = false;
   const disposers = [];
   const ownedTimers = new Set();
 
@@ -298,7 +350,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     'data-active': 'false',
     'aria-label': '播放',
     'aria-pressed': 'false',
-    title: '播放',
+    'aria-keyshortcuts': 'Space',
+    title: '播放（空格）',
   }, '▶');
   const pauseButton = h('button', {
     type: 'button',
@@ -307,7 +360,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     'data-active': 'false',
     'aria-label': '暂停',
     'aria-pressed': 'false',
-    title: '暂停',
+    'aria-keyshortcuts': 'Space',
+    title: '暂停（空格）',
   }, 'Ⅱ');
   const stopButton = h('button', {
     type: 'button',
@@ -330,12 +384,14 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-label': '下一台',
     title: '下一台',
   }, '⏭');
-  const queueControls = h('div', {
-    class: 'audio-dock-queue-controls',
-    'data-audio-queue-controls': 'true',
-    'aria-label': '播放队列',
-    hidden: true,
-  }, previousButton, h('span', { class: 'audio-dock-queue-label' }, '队列'), nextButton);
+  const miniButton = h('button', {
+    type: 'button',
+    class: 'audio-dock-btn audio-dock-mini-btn',
+    'data-audio-action': 'mini',
+    'aria-label': '浮动小窗',
+    'aria-pressed': 'false',
+    title: '浮动小窗',
+  }, '⧉');
   const expandButton = h('button', {
     type: 'button',
     class: 'audio-dock-btn audio-dock-expand',
@@ -347,9 +403,12 @@ export function mountAudioDock(root, h, session, options = {}) {
     title: expanded ? '收起完整控制' : '展开完整控制',
   }, expanded ? '⌄' : '⌃');
   const actions = h('div', { class: 'audio-dock-actions' },
+    previousButton,
     playButton,
     pauseButton,
     stopButton,
+    nextButton,
+    miniButton,
     expandButton,
   );
 
@@ -382,7 +441,7 @@ export function mountAudioDock(root, h, session, options = {}) {
   const detailMeta = h('p', { class: 'audio-dock-detail-meta', hidden: true });
   const detailsAttrs = { class: 'audio-dock-details', id: detailsId };
   if (!expanded) detailsAttrs.hidden = true;
-  const details = h('div', detailsAttrs, detailRow, queueControls, detailMeta);
+  const details = h('div', detailsAttrs, detailRow, detailMeta);
 
   const bar = h('div', { class: 'audio-dock-bar' }, artwork, info, actions);
   const dock = h('aside', {
@@ -449,6 +508,231 @@ export function mountAudioDock(root, h, session, options = {}) {
     }
   }
 
+  function isEditableTarget(target) {
+    const tag = String(target && target.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (target && target.isContentEditable === true) return true;
+    const editable = target && typeof target.getAttribute === 'function'
+      ? target.getAttribute('contenteditable')
+      : null;
+    return editable === '' || editable === 'true' || editable === 'plaintext-only';
+  }
+
+  function isInteractiveTarget(target) {
+    const tag = String(target && target.tagName || '').toUpperCase();
+    if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || tag === 'OPTION') return true;
+    const role = target && typeof target.getAttribute === 'function'
+      ? String(target.getAttribute('role') || '').toLowerCase()
+      : '';
+    return role === 'button' || role === 'link' || role === 'checkbox' || role === 'switch'
+      || role === 'menuitem' || role === 'option' || role === 'textbox' || role === 'combobox';
+  }
+
+  function handleSpaceShortcut(event, targetDoc = doc) {
+    if (disposed || !event || event.defaultPrevented || event.repeat ||
+        event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.code !== 'Space' && event.key !== ' ') return;
+    if (isEditableTarget(event.target) || isInteractiveTarget(event.target)) return;
+    if (targetDoc && typeof targetDoc.querySelector === 'function' && targetDoc.querySelector('dialog[open]')) return;
+    const state = readSessionState(session);
+    if (!isObject(state.current)) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    const status = normalizeStatus(state.status);
+    if (status === 'playing' || status === 'buffering' || status === 'reconnecting') {
+      invokeSession(session, 'pause');
+    } else {
+      invokeSession(session, 'play');
+    }
+  }
+
+  function createMiniPlayer({ kind, document: miniDoc, window: miniWindow, state }) {
+    if (!miniDoc || typeof miniDoc.createElement !== 'function') return null;
+    if (kind === 'pip' && miniDoc.head) {
+      const style = miniDoc.createElement('style');
+      style.textContent = MINI_STYLES;
+      miniDoc.head.append(style);
+    }
+    const root = miniElement(miniDoc, 'aside', {
+      class: 'audio-mini-player ' + (kind === 'inline' ? 'audio-mini-inline' : 'audio-mini-pip'),
+      'data-audio-mini-player': kind,
+      role: 'dialog',
+      'aria-label': '电台浮动小窗',
+      tabindex: '-1',
+    });
+    const artworkNode = miniElement(miniDoc, 'div', { class: 'audio-mini-artwork', 'aria-hidden': 'true' });
+    const titleNode = miniElement(miniDoc, 'strong', { class: 'audio-mini-title' });
+    const statusNode = miniElement(miniDoc, 'span', { class: 'audio-mini-status', role: 'status', 'aria-live': 'polite' });
+    const copy = miniElement(miniDoc, 'div', { class: 'audio-mini-copy' }, titleNode, statusNode);
+    const previous = miniElement(miniDoc, 'button', {
+      type: 'button', class: 'audio-mini-btn', 'data-audio-action': 'previous',
+      'aria-label': '上一台', title: '上一台',
+    }, '⏮');
+    const play = miniElement(miniDoc, 'button', {
+      type: 'button', class: 'audio-mini-btn', 'data-audio-action': 'play',
+      'aria-label': '播放', 'aria-pressed': 'false', 'aria-keyshortcuts': 'Space', title: '播放（空格）',
+    }, '▶');
+    const pause = miniElement(miniDoc, 'button', {
+      type: 'button', class: 'audio-mini-btn', 'data-audio-action': 'pause',
+      'aria-label': '暂停', 'aria-pressed': 'false', 'aria-keyshortcuts': 'Space', title: '暂停（空格）',
+    }, 'Ⅱ');
+    const stop = miniElement(miniDoc, 'button', {
+      type: 'button', class: 'audio-mini-btn', 'data-audio-action': 'stop',
+      'aria-label': '停止', title: '停止',
+    }, '■');
+    const next = miniElement(miniDoc, 'button', {
+      type: 'button', class: 'audio-mini-btn', 'data-audio-action': 'next',
+      'aria-label': '下一台', title: '下一台',
+    }, '⏭');
+    const close = miniElement(miniDoc, 'button', {
+      type: 'button', class: 'audio-mini-btn', 'data-audio-action': 'close',
+      'aria-label': '关闭小窗', title: '关闭小窗',
+    }, '×');
+    const controls = miniElement(miniDoc, 'div', { class: 'audio-mini-controls' },
+      previous, play, pause, stop, next, close);
+    root.append(artworkNode, copy, controls);
+    const container = miniDoc.body || miniDoc.documentElement;
+    if (!container || (typeof container.append !== 'function' && typeof container.appendChild !== 'function')) return null;
+    if (typeof container.append === 'function') container.append(root);
+    else container.appendChild(root);
+
+    const listeners = [];
+    const on = (node, type, handler) => {
+      if (node && typeof node.addEventListener === 'function') {
+        node.addEventListener(type, handler);
+        listeners.push([node, type, handler]);
+      }
+    };
+    on(previous, 'click', () => invokeSession(session, 'previous'));
+    on(play, 'click', () => invokeSession(session, 'play'));
+    on(pause, 'click', () => invokeSession(session, 'pause'));
+    on(stop, 'click', () => invokeSession(session, 'stop'));
+    on(next, 'click', () => invokeSession(session, 'next'));
+    on(close, 'click', () => closeMiniPlayer(kind === 'pip'));
+    if (kind === 'pip') {
+      on(miniDoc, 'keydown', event => handleSpaceShortcut(event, miniDoc));
+    }
+    let lastArtworkKey = '';
+
+    const update = nextState => {
+      const currentState = isObject(nextState) ? nextState : readSessionState(session);
+      const current = isObject(currentState && currentState.current) ? currentState.current : null;
+      if (!current) return;
+      const status = normalizeStatus(currentState.status);
+      const title = asText(current.title ?? current.name, '未命名电台');
+      setAttr(root, 'data-status', status);
+      setText(titleNode, title);
+      setAttr(titleNode, 'title', title);
+      setText(statusNode, STATUS_LABELS[status]);
+      setAttr(play, 'aria-pressed', status === 'playing' ? 'true' : 'false');
+      setAttr(pause, 'aria-pressed', status === 'paused' ? 'true' : 'false');
+      const queue = Array.isArray(currentState.queue) ? currentState.queue : [];
+      const canNavigate = queue.length > 1;
+      setHidden(previous, !canNavigate);
+      setHidden(next, !canNavigate);
+      setDisabled(previous, !canNavigate);
+      setDisabled(next, !canNavigate);
+      const artworkUrl = safeArtworkUrl(current.artwork);
+      const artworkKey = artworkUrl || ('glyph:' + firstGlyph(title));
+      if (artworkKey !== lastArtworkKey) {
+        lastArtworkKey = artworkKey;
+        if (artworkUrl) {
+          const image = miniElement(miniDoc, 'img', { src: artworkUrl, alt: '', draggable: 'false' });
+          if (typeof image.addEventListener === 'function') {
+            image.addEventListener('error', () => setHidden(image, true), { once: true });
+          }
+          replaceChildrenSafe(artworkNode, [image]);
+        } else {
+          replaceChildrenSafe(artworkNode, [miniElement(miniDoc, 'span', {}, firstGlyph(title))]);
+        }
+      }
+    };
+
+    update(state);
+    return {
+      kind,
+      window: miniWindow || null,
+      root,
+      focus() {
+        try {
+          if (miniWindow && typeof miniWindow.focus === 'function') miniWindow.focus();
+          else if (typeof root.focus === 'function') root.focus();
+        } catch { /* focus is best effort */ }
+      },
+      update,
+      destroy({ closeWindow = true } = {}) {
+        for (const [node, type, handler] of listeners) {
+          try { node.removeEventListener(type, handler); } catch { /* ignore */ }
+        }
+        if (kind === 'pip' && closeWindow && miniWindow && typeof miniWindow.close === 'function') {
+          try { miniWindow.close(); } catch { /* ignore */ }
+        }
+        if (kind === 'inline') {
+          try { root.remove?.(); } catch { /* ignore */ }
+        }
+      },
+    };
+  }
+
+  function closeMiniPlayer(closeWindow = true) {
+    const current = miniPlayer;
+    miniPlayer = null;
+    setAttr(miniButton, 'aria-pressed', 'false');
+    if (current) current.destroy({ closeWindow });
+  }
+
+  async function openMiniPlayer() {
+    if (miniPlayer) {
+      miniPlayer.focus();
+      return;
+    }
+    if (miniOpening || disposed) return;
+    miniOpening = true;
+    try {
+      const state = readSessionState(session);
+      if (!isObject(state.current)) return;
+      if (documentPictureInPicture && typeof documentPictureInPicture.requestWindow === 'function') {
+        let miniWindow = null;
+        try {
+          miniWindow = await documentPictureInPicture.requestWindow({ width: 360, height: 132 });
+          if (disposed) {
+            try { miniWindow?.close?.(); } catch { /* ignore */ }
+            return;
+          }
+          if (miniPlayer) {
+            try { miniWindow?.close?.(); } catch { /* ignore */ }
+            return;
+          }
+          const created = createMiniPlayer({
+            kind: 'pip',
+            document: miniWindow && miniWindow.document,
+            window: miniWindow,
+            state,
+          });
+          if (!created) throw new Error('mini_unavailable');
+          miniPlayer = created;
+          setAttr(miniButton, 'aria-pressed', 'true');
+          if (miniWindow && typeof miniWindow.addEventListener === 'function') {
+            miniWindow.addEventListener('pagehide', () => {
+              if (miniPlayer === created) closeMiniPlayer(false);
+            }, { once: true });
+          }
+          render(state);
+          return;
+        } catch {
+          try { if (miniWindow && typeof miniWindow.close === 'function') miniWindow.close(); } catch { /* ignore */ }
+        }
+      }
+      if (disposed || !doc || typeof doc.createElement !== 'function') return;
+      const created = createMiniPlayer({ kind: 'inline', document: doc, window: null, state });
+      if (!created) return;
+      miniPlayer = created;
+      setAttr(miniButton, 'aria-pressed', 'true');
+      render(state);
+    } finally {
+      miniOpening = false;
+    }
+  }
+
   function render(state) {
     if (disposed) return;
     latestState = isObject(state) ? state : {};
@@ -457,6 +741,7 @@ export function mountAudioDock(root, h, session, options = {}) {
       setHidden(dock, true);
       setHidden(spacer, true);
       setAttr(dock, 'data-status', 'idle');
+      if (miniPlayer) closeMiniPlayer();
       return;
     }
 
@@ -505,7 +790,8 @@ export function mountAudioDock(root, h, session, options = {}) {
 
     const queue = Array.isArray(latestState.queue) ? latestState.queue : [];
     const canNavigateQueue = queue.length > 1;
-    setHidden(queueControls, !canNavigateQueue);
+    setHidden(previousButton, !canNavigateQueue);
+    setHidden(nextButton, !canNavigateQueue);
     setDisabled(previousButton, !canNavigateQueue);
     setDisabled(nextButton, !canNavigateQueue);
 
@@ -564,6 +850,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     setHidden(detailMeta, !detailText);
 
     if (volumeDraft === null) updateVolumeUi(latestState.volume, latestState.muted === true);
+    if (miniPlayer) miniPlayer.update(latestState);
+    setAttr(miniButton, 'aria-pressed', miniPlayer ? 'true' : 'false');
   }
 
   function sendVolume(value, source) {
@@ -587,6 +875,13 @@ export function mountAudioDock(root, h, session, options = {}) {
   listen(stopButton, 'click', () => invokeSession(session, 'stop'));
   listen(previousButton, 'click', () => invokeSession(session, 'previous'));
   listen(nextButton, 'click', () => invokeSession(session, 'next'));
+  listen(miniButton, 'click', () => { void openMiniPlayer(); });
+  if (doc && typeof doc.addEventListener === 'function') {
+    doc.addEventListener('keydown', handleSpaceShortcut);
+    disposers.push(() => {
+      try { doc.removeEventListener('keydown', handleSpaceShortcut); } catch { /* ignore */ }
+    });
+  }
   if (onOpen) {
     listen(info, 'click', () => {
       try {
@@ -657,6 +952,7 @@ export function mountAudioDock(root, h, session, options = {}) {
 
   function destroy() {
     if (disposed) return;
+    if (miniPlayer) closeMiniPlayer();
     disposed = true;
     if (typeof unsubscribe === 'function') {
       try { unsubscribe(); } catch { /* ignore teardown errors */ }
