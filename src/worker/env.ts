@@ -18,4 +18,6 @@ export interface Env {
   HGHUB_ACCESS_CLIENT_SECRET?: string;
   /** Private Worker service binding for the independent HGhub bridge. */
   HGHUB_BRIDGE?: Fetcher;
+  /** 服务端电台目录镜像，逗号分隔的 https 基础地址；仅用于覆盖默认顺序。 */
+  RADIO_BROWSER_MIRRORS?: string;
 }

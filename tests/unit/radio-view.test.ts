@@ -1,0 +1,1141 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const { mountRadio } = await import(
+  pathToFileURL(resolve("public/assets/radio.js")).href
+);
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+class FakeNode extends EventTarget {
+  tagName: string;
+  children: Array<FakeNode | string> = [];
+  attributes = new Map<string, string>();
+  dataset: Record<string, string> = {};
+  parentNode: FakeNode | null = null;
+  hidden = false;
+  disabled = false;
+  value = "";
+  selected = false;
+  focused = false;
+  scrollTop = 0;
+  scrollLeft = 0;
+  addListenerCalls = 0;
+  removeListenerCalls = 0;
+  private text = "";
+
+  constructor(tag: string) {
+    super();
+    this.tagName = tag.toUpperCase();
+  }
+
+  get className(): string {
+    return this.attributes.get("class") || "";
+  }
+
+  set className(value: string) {
+    this.attributes.set("class", String(value));
+  }
+
+  get classList() {
+    const names = () => this.className.split(/\s+/).filter(Boolean);
+    const write = (values: string[]) => { this.className = values.join(" "); };
+    return {
+      add: (...items: string[]) => {
+        const next = names();
+        for (const item of items) if (!next.includes(item)) next.push(item);
+        write(next);
+      },
+      remove: (...items: string[]) => write(names().filter(item => !items.includes(item))),
+      contains: (item: string) => names().includes(item),
+      toggle: (item: string, force?: boolean) => {
+        const has = names().includes(item);
+        const active = force === undefined ? !has : Boolean(force);
+        const next = names().filter(name => name !== item);
+        if (active) next.push(item);
+        write(next);
+        return active;
+      },
+    };
+  }
+
+  setAttribute(name: string, value: unknown) {
+    const key = String(name);
+    const next = String(value);
+    this.attributes.set(key, next);
+    if (key === "value") this.value = next;
+    if (key === "hidden") this.hidden = true;
+    if (key === "disabled") this.disabled = true;
+    if (key === "selected") this.selected = true;
+  }
+
+  getAttribute(name: string) {
+    return this.attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string) {
+    return this.attributes.has(name);
+  }
+
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+    if (name === "hidden") this.hidden = false;
+    if (name === "disabled") this.disabled = false;
+  }
+
+  append(...items: unknown[]) {
+    for (const item of items.flat(Infinity)) {
+      if (item === null || item === undefined || item === false) continue;
+      if (item instanceof FakeNode) {
+        item.parentNode = this;
+        this.children.push(item);
+      } else {
+        this.children.push(String(item));
+      }
+    }
+  }
+
+  replaceChildren(...items: unknown[]) {
+    this.children = [];
+    this.text = "";
+    this.append(...items);
+  }
+
+  get textContent(): string {
+    if (this.children.length) {
+      return this.children.map(child => typeof child === "string" ? child : child.textContent).join("");
+    }
+    return this.text;
+  }
+
+  set textContent(value: unknown) {
+    this.children = [];
+    this.text = String(value ?? "");
+  }
+
+  override addEventListener(
+    type: string,
+    callback: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    this.addListenerCalls += 1;
+    super.addEventListener(type, callback, options);
+  }
+
+  override removeEventListener(
+    type: string,
+    callback: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ) {
+    this.removeListenerCalls += 1;
+    super.removeEventListener(type, callback, options);
+  }
+
+  focus() {
+    this.focused = true;
+  }
+
+  click() {
+    this.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+  }
+
+  override dispatchEvent(event: Event) {
+    if (!event.bubbles) return super.dispatchEvent(event);
+    let current: FakeNode | null = this;
+    while (current) {
+      Object.defineProperty(event, "target", { value: this, configurable: true });
+      Object.defineProperty(event, "currentTarget", { value: current, configurable: true });
+      EventTarget.prototype.dispatchEvent.call(current, event);
+      current = current.parentNode;
+    }
+    return !event.defaultPrevented;
+  }
+}
+
+function fakeH(tag: string, attrs?: Record<string, unknown> | null, ...children: unknown[]) {
+  const node = new FakeNode(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") node.className = String(value);
+    else if (key === "text") node.textContent = String(value);
+    else if (key === "dataset") node.dataset = { ...(value as Record<string, string>) };
+    else if (key === "on") {
+      for (const [event, handler] of Object.entries(value as Record<string, EventListener>)) {
+        node.addEventListener(event, handler);
+      }
+    } else if (key === "value") {
+      node.value = String(value);
+      node.setAttribute("value", value);
+    } else if (key === "hidden") {
+      node.hidden = Boolean(value);
+      if (value) node.setAttribute("hidden", "");
+    } else if (key === "disabled") {
+      node.disabled = Boolean(value);
+      if (value) node.setAttribute("disabled", "");
+    } else if (value === true) {
+      node.setAttribute(key, "");
+    } else {
+      node.setAttribute(key, String(value));
+    }
+  }
+  node.append(...children);
+  return node;
+}
+
+function findAll(root: FakeNode, predicate: (node: FakeNode) => boolean): FakeNode[] {
+  const matches: FakeNode[] = [];
+  const walk = (node: FakeNode) => {
+    if (predicate(node)) matches.push(node);
+    for (const child of node.children) if (child instanceof FakeNode) walk(child);
+  };
+  walk(root);
+  return matches;
+}
+
+function byAttr(root: FakeNode, name: string, value?: string) {
+  return findAll(root, node => {
+    const actual = node.getAttribute(name);
+    return value === undefined ? actual !== null : actual === value;
+  });
+}
+
+function byAction(root: FakeNode, action: string) {
+  return byAttr(root, "data-radio-action", action)[0];
+}
+
+function cards(root: FakeNode) {
+  return byAttr(root, "data-radio-id");
+}
+
+function fire(node: FakeNode, type: string, props: Record<string, unknown> = {}) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  for (const [key, value] of Object.entries(props)) {
+    Object.defineProperty(event, key, { value, configurable: true });
+  }
+  node.dispatchEvent(event);
+  return event;
+}
+
+async function settle(rounds = 8) {
+  for (let index = 0; index < rounds; index += 1) await Promise.resolve();
+}
+
+function makeFacets() {
+  return {
+    countries: [
+      { code: "CN", name: "中国大陆" },
+      { code: "US", name: "美国" },
+      { code: "JP", name: "日本" },
+    ],
+    languages: ["普通话", "英语", "日语"],
+    genres: ["新闻", "评论", "音乐", "谈话"],
+  };
+}
+
+function makeCatalog() {
+  return {
+    stations: [
+      {
+        id: "rst_cn", type: "radio", title: "中国之声", sourceId: "builtin:cn", sourceItemId: "cn-1",
+        isLive: true, countryCode: "CN", countryName: "中国大陆", region: "", city: "北京",
+        genres: ["新闻", "评论"], frequency: "FM 106.1", languages: ["普通话"],
+        artwork: "/api/radio/artwork/rst_cn",
+        streams: [
+          { id: "s1", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false },
+          { id: "s2", codec: "aac", bitrateKbps: 64, protocol: "progressive", hls: false },
+        ],
+      },
+      {
+        id: "rst_music", type: "radio", title: "音乐广播", sourceId: "builtin:cn", sourceItemId: "cn-2",
+        isLive: true, countryCode: "CN", countryName: "中国大陆", region: "上海", city: "上海",
+        genres: ["音乐"], frequency: "FM 101.7", languages: ["普通话"], tags: ["流行"],
+        streams: [{ id: "s3", codec: "aac", bitrateKbps: 96, protocol: "progressive", hls: false }],
+      },
+      {
+        id: "rst_jazz", type: "radio", title: "Jazz FM", sourceId: "builtin:us", sourceItemId: "us-1",
+        isLive: true, countryCode: "US", countryName: "美国", region: "纽约州", city: "纽约",
+        genres: ["音乐"], frequency: "91.5 MHz", languages: ["英语"], tags: ["爵士"],
+        streams: [{ id: "s4", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false }],
+      },
+      {
+        id: "rst_talk", type: "radio", title: "Tokyo Talk", sourceId: "builtin:jp", sourceItemId: "jp-1",
+        isLive: true, countryCode: "JP", countryName: "日本", region: "东京都", city: "东京",
+        genres: ["新闻", "谈话"], languages: ["日语"], streams: [],
+      },
+    ],
+    facets: {
+      countries: ["中国大陆", "美国", "日本"],
+      languages: ["普通话", "英语", "日语"],
+      genres: ["新闻", "评论", "音乐", "谈话"],
+    },
+    generatedAt: "2026-12-25T00:00:00.000Z",
+  };
+}
+
+function makeOnlineStation(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "rst_online",
+    type: "radio",
+    title: "Online Jazz",
+    sourceId: "radio-browser:1",
+    sourceItemId: "1",
+    isLive: true,
+    countryCode: "US",
+    countryName: "美国",
+    region: "纽约州",
+    city: "纽约",
+    genres: ["爵士"],
+    languages: ["英语"],
+    frequency: "88.1 FM",
+    artwork: "/api/radio/art/rst_online",
+    homepage: "https://upstream.example/home",
+    streams: [
+      {
+        id: "str_online",
+        codec: "mp3",
+        bitrateKbps: 128,
+        protocol: "progressive",
+        hls: false,
+        url: "https://upstream.example/live",
+        headers: { Authorization: "Bearer secret-token" },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeSearchResponse(stations: unknown[] = [], overrides: Record<string, unknown> = {}) {
+  return {
+    stations,
+    page: 1,
+    limit: 16,
+    hasMore: false,
+    unsupportedCount: 0,
+    stale: false,
+    source: "radio-browser",
+    ...overrides,
+  };
+}
+
+function requestInfo(path: string, init?: any) {
+  const url = new URL(String(path), "https://mytv.test");
+  return {
+    path: url.pathname,
+    params: url.searchParams,
+    raw: String(path),
+    init,
+  };
+}
+
+function requestCalls(api: any, pathname: string) {
+  return (api.mock.calls as any[][])
+    .map(call => requestInfo(call[0], call[1]))
+    .filter(call => call.path === pathname);
+}
+
+function searchCalls(api: any) {
+  return requestCalls(api, "/api/radio/search");
+}
+
+function localCards(root: FakeNode) {
+  return byAttr(root, "data-radio-origin", "local");
+}
+
+function onlineCards(root: FakeNode) {
+  return byAttr(root, "data-radio-origin", "online");
+}
+
+function allAttributeText(root: FakeNode) {
+  return findAll(root, () => true)
+    .flatMap(node => [...node.attributes.values()])
+    .join(" ");
+}
+
+function createSession(initialCurrent: unknown = null) {
+  let current = initialCurrent;
+  const listeners = new Set<(state: any) => void>();
+  const unsubscribe = vi.fn();
+  const subscribe = vi.fn((listener: (state: any) => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      unsubscribe();
+    };
+  });
+  let queue: any[] = current ? [current] : [];
+  let index = current ? 0 : -1;
+  const getState = vi.fn(() => ({ current, queue, index }));
+  const playItem = vi.fn(async (item: any, _options?: any) => {
+    current = { id: item.id, item };
+    queue = [item];
+    index = 0;
+    for (const listener of [...listeners]) listener(getState());
+  });
+  const setQueue = vi.fn(async (items: any[], nextIndex: number, _options?: any) => {
+    queue = Array.isArray(items) ? items.slice() : [];
+    index = Number.isInteger(nextIndex) ? nextIndex : 0;
+    current = queue[index] ? { id: queue[index].id, item: queue[index] } : null;
+    for (const listener of [...listeners]) listener(getState());
+  });
+  const emitCurrent = (next: unknown) => {
+    current = next;
+    const state = getState();
+    for (const listener of [...listeners]) listener(state);
+  };
+  return { getState, subscribe, playItem, setQueue, emitCurrent, unsubscribe, listeners };
+}
+
+function mountWith(catalog: unknown, session = createSession(), options: any = {}) {
+  const root = new FakeNode("main");
+  const facets = options.facets ?? makeFacets();
+  const api = options.api || vi.fn(async (path: string) => {
+    const { path: pathname } = requestInfo(path);
+    if (pathname === "/api/radio/catalog") {
+      if (options.catalogError) throw options.catalogError;
+      return options.catalog ?? catalog;
+    }
+    if (pathname === "/api/radio/facets") {
+      if (options.facetsError) throw options.facetsError;
+      return facets;
+    }
+    if (pathname === "/api/radio/search") {
+      if (options.searchError) throw options.searchError;
+      if (typeof options.search === "function") return options.search(path);
+      return options.search ?? makeSearchResponse([]);
+    }
+    throw new Error("unexpected request " + path);
+  });
+  const view = mountRadio(root as any, fakeH as any, api as any, session as any, options.mountOptions || {});
+  return { root, api, session, view };
+}
+
+async function typeQuery(root: FakeNode, value: string) {
+  const search = byAttr(root, "aria-label", "搜索电台")[0] as any;
+  search.value = value;
+  fire(search, "input");
+  return search;
+}
+
+describe("radio view", () => {
+  it("loads catalog and facets in parallel, renders metadata, and refreshes both", async () => {
+    let catalogRequests = 0;
+    let facetsRequests = 0;
+    let releaseCatalog!: (value: unknown) => void;
+    let releaseFacets!: (value: unknown) => void;
+    const api = vi.fn((path: string, _init?: any) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") {
+        catalogRequests += 1;
+        if (catalogRequests === 1) return new Promise(resolve => { releaseCatalog = resolve; });
+        return Promise.resolve(makeCatalog());
+      }
+      if (pathname === "/api/radio/facets") {
+        facetsRequests += 1;
+        if (facetsRequests === 1) return new Promise(resolve => { releaseFacets = resolve; });
+        return Promise.resolve(makeFacets());
+      }
+      throw new Error("unexpected request " + path);
+    });
+    const root = new FakeNode("main");
+    const session = createSession();
+    const view = mountRadio(root as any, fakeH as any, api as any, session as any);
+
+    expect(root.textContent).toContain("正在加载电台目录");
+    expect(catalogRequests).toBe(1);
+    expect(facetsRequests).toBe(1);
+    expect(searchCalls(api)).toHaveLength(0);
+    const catalogInit = requestCalls(api, "/api/radio/catalog")[0].init;
+    const facetsInit = requestCalls(api, "/api/radio/facets")[0].init;
+    expect(catalogInit.signal).toBeTruthy();
+    expect(facetsInit.signal).toBeTruthy();
+    expect(catalogInit.signal.aborted).toBe(false);
+    expect(facetsInit.signal.aborted).toBe(false);
+
+    releaseFacets(makeFacets());
+    await settle();
+    expect(root.textContent).toContain("正在加载电台目录");
+    releaseCatalog(makeCatalog());
+    await settle();
+
+    for (const label of ["推荐", "国内", "全球", "城市", "分类", "收藏", "最近收听"]) {
+      expect(byAttr(root, "data-radio-scope").some(button => button.textContent === label)).toBe(true);
+    }
+    expect(root.textContent).toContain("还没有最近收听");
+    expect(byAttr(root, "data-radio-category")).toHaveLength(4);
+    expect(localCards(root)).toHaveLength(4);
+    expect(byAttr(root, "data-radio-section", "online")[0].hidden).toBe(true);
+
+    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0] as any;
+    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
+    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.textContent)).toEqual(["全部地区", "中国大陆", "美国", "日本"]);
+    const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
+    expect(languageSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "普通话", "英语", "日语"]);
+
+    const china = byAttr(root, "data-radio-id", "rst_cn")[0];
+    expect(china.textContent).toContain("中国之声");
+    expect(china.textContent).toContain("中国大陆 · 北京");
+    expect(china.textContent).toContain("新闻");
+    expect(china.textContent).toContain("评论");
+    expect(china.textContent).toContain("FM 106.1");
+    expect(china.textContent).toContain("普通话");
+    expect(china.textContent).toContain("MP3");
+    expect(china.textContent).toContain("128 kbps");
+    expect(china.textContent).toContain("2 条线路");
+    const music = byAttr(root, "data-radio-id", "rst_music")[0];
+    expect(music.textContent.match(/上海/g)?.length).toBeGreaterThanOrEqual(1);
+    expect(music.textContent).toContain("中国大陆 · 上海");
+    expect(music.textContent).not.toContain("上海 · 上海");
+    const jazzCard = byAttr(root, "data-radio-id", "rst_jazz")[0];
+    expect(jazzCard.textContent).toContain("美国 · 纽约州 · 纽约");
+    const artworkImage = findAll(china, node => node.tagName === "IMG")[0];
+    expect(artworkImage.getAttribute("src")).toBe("/api/radio/artwork/rst_cn");
+
+    const talk = byAttr(root, "data-radio-id", "rst_talk")[0];
+    expect(talk.textContent).toContain("Tokyo Talk");
+    expect(talk.textContent).toContain("日语");
+    expect(talk.textContent).not.toContain("undefined");
+    expect(talk.textContent).not.toContain("kbps");
+    expect(talk.textContent).not.toContain("条线路");
+    expect(findAll(talk, node => node.tagName === "IMG")).toHaveLength(0);
+
+    await view.refresh();
+    await settle();
+    expect(catalogRequests).toBe(2);
+    expect(facetsRequests).toBe(2);
+    expect(searchCalls(api)).toHaveLength(0);
+    expect(localCards(root)).toHaveLength(4);
+    view.destroy();
+  });
+
+  it("keeps the local catalog usable when facets fail and degrades cleanly when both endpoints fail", async () => {
+    const fallbackCatalog = makeCatalog();
+    delete (fallbackCatalog as any).facets;
+    const facetsFailed = mountWith(fallbackCatalog, createSession(), { facetsError: new Error("facets down") });
+    await settle();
+    expect(facetsFailed.root.textContent).not.toContain("无法加载电台目录");
+    expect(localCards(facetsFailed.root)).toHaveLength(4);
+    const regionSelect = byAttr(facetsFailed.root, "aria-label", "按地区筛选")[0] as any;
+    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
+    const languageSelect = byAttr(facetsFailed.root, "aria-label", "按语言筛选")[0] as any;
+    expect(languageSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "普通话", "英语", "日语"]);
+    expect(searchCalls(facetsFailed.api)).toHaveLength(0);
+    facetsFailed.view.destroy();
+
+    vi.useFakeTimers();
+    const catalogFailed = mountWith(makeCatalog(), createSession(), {
+      catalogError: new Error("catalog down"),
+      facets: makeFacets(),
+      search: makeSearchResponse([makeOnlineStation()]),
+    });
+    await settle();
+    expect(catalogFailed.root.textContent).toContain("无法加载电台目录");
+    expect(localCards(catalogFailed.root)).toHaveLength(0);
+    const failedSearch = byAttr(catalogFailed.root, "aria-label", "搜索电台")[0] as any;
+    failedSearch.value = "jazz";
+    fire(failedSearch, "input");
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    expect(searchCalls(catalogFailed.api)).toHaveLength(1);
+    expect(onlineCards(catalogFailed.root)).toHaveLength(1);
+    catalogFailed.view.destroy();
+    vi.useRealTimers();
+
+    const bothFailed = mountWith(makeCatalog(), createSession(), {
+      catalogError: new Error("网络中断"),
+      facetsError: new Error("facets down"),
+    });
+    await settle();
+    expect(bothFailed.root.textContent).toContain("无法加载电台目录");
+    expect(bothFailed.root.textContent).toContain("网络中断");
+    expect(localCards(bothFailed.root)).toHaveLength(0);
+    bothFailed.view.destroy();
+  });
+
+  it("filters locally by text, region, language, category, and sidebar scopes without unintended online traffic", async () => {
+    vi.useFakeTimers();
+    const { root, api, view } = mountWith(makeCatalog(), createSession(), { search: makeSearchResponse([]) });
+    await settle();
+
+    const search = await typeQuery(root, "美");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    expect(searchCalls(api)).toHaveLength(0);
+    const clearSearch = byAction(root, "clear-search")!;
+    expect(clearSearch.hidden).toBe(false);
+    clearSearch.click();
+    expect(localCards(root)).toHaveLength(4);
+
+    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0] as any;
+    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
+    regionSelect.value = "US";
+    fire(regionSelect, "change");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    byAction(root, "clear-filters")!.click();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(searchCalls(api)).toHaveLength(0);
+
+    byAttr(root, "data-radio-category", "音乐")[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_music", "rst_jazz"]);
+    expect(byAttr(root, "data-radio-category", "音乐")[0].getAttribute("aria-pressed")).toBe("true");
+    byAttr(root, "data-radio-category", "音乐")[0].click();
+    byAction(root, "clear-filters")!.click();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(searchCalls(api)).toHaveLength(0);
+
+    const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
+    expect(languageSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "普通话", "英语", "日语"]);
+    languageSelect.value = "日语";
+    fire(languageSelect, "change");
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_talk"]);
+    byAction(root, "clear-filters")!.click();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(searchCalls(api)).toHaveLength(0);
+
+    byAttr(root, "data-radio-scope", "domestic")[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_cn", "rst_music"]);
+    byAttr(root, "data-radio-scope", "global")[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz", "rst_talk"]);
+    byAttr(root, "data-radio-scope", "favorites")[0].click();
+    expect(localCards(root)).toHaveLength(0);
+    expect(root.textContent).toContain("暂无收藏");
+    byAttr(root, "data-radio-scope", "recent")[0].click();
+    expect(localCards(root)).toHaveLength(0);
+    expect(byAction(root, "back-recommended")).toBeTruthy();
+    byAction(root, "back-recommended")!.click();
+    expect(localCards(root)).toHaveLength(4);
+    expect(searchCalls(api)).toHaveLength(0);
+    view.destroy();
+  });
+
+  it("debounces online searches for two or more characters and sends contract parameters", async () => {
+    vi.useFakeTimers();
+    const { root, api, view } = mountWith(makeCatalog(), createSession(), {
+      search: makeSearchResponse([makeOnlineStation()]),
+    });
+    await settle();
+    expect(searchCalls(api)).toHaveLength(0);
+
+    const search = await typeQuery(root, "j");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(searchCalls(api)).toHaveLength(0);
+
+    search.value = "ja";
+    fire(search, "input");
+    await vi.advanceTimersByTimeAsync(200);
+    search.value = "jazz";
+    fire(search, "input");
+    await vi.advanceTimersByTimeAsync(349);
+    expect(searchCalls(api)).toHaveLength(0);
+    expect(root.textContent).toContain("正在搜索在线目录");
+
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    const calls = searchCalls(api);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].path).toBe("/api/radio/search");
+    expect([...calls[0].params.entries()]).toEqual([
+      ["q", "jazz"],
+      ["countryCode", ""],
+      ["language", ""],
+      ["genre", ""],
+      ["page", "1"],
+      ["limit", "16"],
+    ]);
+    expect(calls[0].init.signal).toBeTruthy();
+    expect(calls[0].init.signal.aborted).toBe(false);
+    expect(root.textContent).toContain("在线目录");
+    expect(onlineCards(root)).toHaveLength(1);
+    expect(onlineCards(root)[0].textContent).toContain("Online Jazz");
+    view.destroy();
+  });
+
+  it("triggers online search when region, language, or category filters are active", async () => {
+    vi.useFakeTimers();
+    const { root, api, view } = mountWith(makeCatalog(), createSession(), {
+      search: makeSearchResponse([makeOnlineStation()]),
+    });
+    await settle();
+
+    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0] as any;
+    expect(regionSelect.children.filter((child: unknown) => child instanceof FakeNode).map((child: any) => child.value)).toEqual(["", "CN", "US", "JP"]);
+    regionSelect.value = "US";
+    fire(regionSelect, "change");
+    const languageSelect = byAttr(root, "aria-label", "按语言筛选")[0] as any;
+    languageSelect.value = "英语";
+    fire(languageSelect, "change");
+    const categorySelect = byAttr(root, "aria-label", "按分类筛选")[0] as any;
+    categorySelect.value = "音乐";
+    fire(categorySelect, "change");
+
+    await vi.advanceTimersByTimeAsync(349);
+    expect(searchCalls(api)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    let calls = searchCalls(api);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].params.get("q")).toBe("");
+    expect(calls[0].params.get("countryCode")).toBe("US");
+    expect(calls[0].params.get("language")).toBe("英语");
+    expect(calls[0].params.get("genre")).toBe("音乐");
+    expect(calls[0].params.get("page")).toBe("1");
+    expect(calls[0].params.get("limit")).toBe("16");
+
+    byAction(root, "clear-filters")!.click();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(searchCalls(api)).toHaveLength(1);
+    byAttr(root, "data-radio-category", "新闻")[0].click();
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    calls = searchCalls(api);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].params.get("countryCode")).toBe("");
+    expect(calls[1].params.get("language")).toBe("");
+    expect(calls[1].params.get("genre")).toBe("新闻");
+    view.destroy();
+  });
+
+  it("shows online empty, error, timeout, stale, and unsupported states without breaking the local directory", async () => {
+    vi.useFakeTimers();
+    const empty = mountWith(makeCatalog(), createSession(), { search: makeSearchResponse([]) });
+    await settle();
+    await typeQuery(empty.root, "ja");
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    expect(empty.root.textContent).toContain("在线目录没有找到匹配的电台");
+    expect(localCards(empty.root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    empty.view.destroy();
+
+    const failed = mountWith(makeCatalog(), createSession(), {
+      searchError: new Error("在线服务断开 https://upstream.example/secret"),
+    });
+    await settle();
+    await typeQuery(failed.root, "ja");
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    expect(failed.root.textContent).toContain("无法搜索在线目录");
+    expect(failed.root.textContent).toContain("在线服务断开");
+    expect(failed.root.textContent).not.toContain("upstream.example");
+    expect(localCards(failed.root)).toHaveLength(1);
+    failed.view.destroy();
+
+    const timedOut = mountWith(makeCatalog(), createSession(), {
+      search: () => new Promise(() => {}),
+      mountOptions: { onlineSearchTimeoutMs: 20 },
+    });
+    await settle();
+    await typeQuery(timedOut.root, "ja");
+    await vi.advanceTimersByTimeAsync(350);
+    expect(timedOut.root.textContent).toContain("正在搜索在线目录");
+    await vi.advanceTimersByTimeAsync(20);
+    await settle();
+    expect(timedOut.root.textContent).toContain("在线搜索超时");
+    expect(timedOut.root.textContent).toContain("超时");
+    timedOut.view.destroy();
+
+    const notices = mountWith(makeCatalog(), createSession(), {
+      search: makeSearchResponse([makeOnlineStation()], { stale: true, unsupportedCount: 3, hasMore: true }),
+    });
+    await settle();
+    await typeQuery(notices.root, "ja");
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    expect(notices.root.textContent).toContain("缓存结果");
+    expect(notices.root.textContent).toContain("3 个在线电台");
+    expect(notices.root.textContent).toContain("不支持");
+    expect(byAttr(notices.root, "data-radio-online-notice", "stale")).toHaveLength(1);
+    expect(byAttr(notices.root, "data-radio-online-notice", "unsupported")).toHaveLength(1);
+    notices.view.destroy();
+  });
+
+  it("plays an online result, highlights the current station, and hides upstream URLs", async () => {
+    vi.useFakeTimers();
+    const station = makeOnlineStation();
+    const external = makeOnlineStation({
+      id: "rst_external_art",
+      title: "External Art",
+      artwork: "https://upstream.example/logo.png",
+    });
+    const session = createSession();
+    const { root, view } = mountWith(makeCatalog(), session, {
+      search: makeSearchResponse([station, external]),
+    });
+    await settle();
+    await typeQuery(root, "jazz");
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+
+    const [onlineCard, externalCard] = onlineCards(root);
+    expect(onlineCard.textContent).toContain("Online Jazz");
+    expect(onlineCard.textContent).toContain("美国");
+    expect(onlineCard.textContent).toContain("英语");
+    expect(findAll(onlineCard, node => node.tagName === "IMG")[0].getAttribute("src")).toBe("/api/radio/art/rst_online");
+    expect(findAll(externalCard, node => node.tagName === "IMG")).toHaveLength(0);
+    expect(root.textContent).not.toContain("upstream.example");
+    expect(root.textContent).not.toContain("secret-token");
+    expect(allAttributeText(root)).not.toContain("upstream.example");
+    expect(allAttributeText(root)).not.toContain("secret-token");
+
+    onlineCard.click();
+    expect(session.setQueue).toHaveBeenCalledTimes(1);
+    expect(session.setQueue).toHaveBeenCalledWith([station, external], 0, { autoplay: true });
+    expect(onlineCard.classList.contains("is-current")).toBe(true);
+    expect(onlineCard.getAttribute("aria-current")).toBe("true");
+    expect(findAll(onlineCard, node => node.className === "radio-current-badge")[0].hidden).toBe(false);
+
+    session.emitCurrent(null);
+    expect(onlineCard.classList.contains("is-current")).toBe(false);
+    expect(onlineCard.getAttribute("aria-current")).toBeNull();
+    view.destroy();
+  });
+
+  it("aborts superseded searches and discards stale responses", async () => {
+    vi.useFakeTimers();
+    const pendingSearches: Array<{ signal?: AbortSignal; resolve: (value: unknown) => void }> = [];
+    const api = vi.fn((path: string, init?: any) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") return Promise.resolve(makeCatalog());
+      if (pathname === "/api/radio/facets") return Promise.resolve(makeFacets());
+      if (pathname === "/api/radio/search") {
+        return new Promise(resolve => {
+          pendingSearches.push({ signal: init?.signal, resolve });
+        });
+      }
+      throw new Error("unexpected request " + path);
+    });
+    const { root, view } = mountWith(makeCatalog(), createSession(), { api });
+    await settle();
+
+    const search = await typeQuery(root, "first");
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    expect(pendingSearches).toHaveLength(1);
+    expect(pendingSearches[0].signal?.aborted).toBe(false);
+
+    search.value = "second";
+    fire(search, "input");
+    expect(pendingSearches[0].signal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(350);
+    await settle();
+    expect(pendingSearches).toHaveLength(2);
+
+    pendingSearches[1].resolve(makeSearchResponse([makeOnlineStation({ id: "rst_second", title: "Second Online" })]));
+    await settle();
+    expect(onlineCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_second"]);
+
+    pendingSearches[0].resolve(makeSearchResponse([makeOnlineStation({ id: "rst_first", title: "First Online" })]));
+    await settle();
+    expect(onlineCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_second"]);
+    expect(root.textContent).not.toContain("First Online");
+    view.destroy();
+  });
+
+  it("aborts catalog, facets, and online search requests on destroy and removes listeners", async () => {
+    vi.useFakeTimers();
+    const pending: Record<string, { signal?: AbortSignal }> = {};
+    const api = vi.fn((path: string, init?: any) => {
+      const { path: pathname } = requestInfo(path);
+      pending[pathname] = { signal: init?.signal };
+      return new Promise(() => {});
+    });
+    const root = new FakeNode("main");
+    const session = createSession();
+    const view = mountRadio(root as any, fakeH as any, api as any, session as any);
+    const search = byAttr(root, "aria-label", "搜索电台")[0] as any;
+    const refresh = byAction(root, "refresh")!;
+    search.value = "jazz";
+    fire(search, "input");
+    await vi.advanceTimersByTimeAsync(350);
+
+    expect(pending["/api/radio/catalog"].signal?.aborted).toBe(false);
+    expect(pending["/api/radio/facets"].signal?.aborted).toBe(false);
+    expect(pending["/api/radio/search"].signal?.aborted).toBe(false);
+    expect(search.addListenerCalls).toBeGreaterThanOrEqual(2);
+    expect(refresh.addListenerCalls).toBeGreaterThanOrEqual(1);
+
+    view.destroy();
+    expect(pending["/api/radio/catalog"].signal?.aborted).toBe(true);
+    expect(pending["/api/radio/facets"].signal?.aborted).toBe(true);
+    expect(pending["/api/radio/search"].signal?.aborted).toBe(true);
+    expect(session.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(search.removeListenerCalls).toBeGreaterThanOrEqual(2);
+    expect(refresh.removeListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(root.children).toHaveLength(0);
+  });
+
+  it("shows an empty local result state and lets the user clear filters", async () => {
+    vi.useFakeTimers();
+    const { root, api, view } = mountWith(makeCatalog());
+    await settle();
+    const search = await typeQuery(root, "不存在的电台");
+    expect(localCards(root)).toHaveLength(0);
+    expect(root.textContent).toContain("没有找到匹配的电台");
+    const clear = byAction(root, "clear-filters")!;
+    expect(clear).toBeTruthy();
+    clear.click();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(search.value).toBe("");
+    expect(localCards(root)).toHaveLength(4);
+    expect(searchCalls(api)).toHaveLength(0);
+    view.destroy();
+  });
+
+  it("shows a loading error and retries catalog and facets", async () => {
+    let catalogAttempts = 0;
+    const api = vi.fn(async (path: string) => {
+      const { path: pathname } = requestInfo(path);
+      if (pathname === "/api/radio/catalog") {
+        catalogAttempts += 1;
+        if (catalogAttempts === 1) throw new Error("网络中断");
+        return makeCatalog();
+      }
+      if (pathname === "/api/radio/facets") return makeFacets();
+      throw new Error("unexpected request " + path);
+    });
+    const root = new FakeNode("main");
+    const view = mountRadio(root as any, fakeH as any, api as any, createSession() as any);
+    await settle();
+
+    expect(root.textContent).toContain("无法加载电台目录");
+    expect(root.textContent).toContain("网络中断");
+    expect(localCards(root)).toHaveLength(0);
+    expect(requestCalls(api, "/api/radio/catalog")).toHaveLength(1);
+    expect(requestCalls(api, "/api/radio/facets")).toHaveLength(1);
+
+    byAction(root, "retry")!.click();
+    await settle();
+    expect(requestCalls(api, "/api/radio/catalog")).toHaveLength(2);
+    expect(requestCalls(api, "/api/radio/facets")).toHaveLength(2);
+    expect(localCards(root)).toHaveLength(4);
+    view.destroy();
+  });
+
+  it("uses the account audio library for favorites, recent listening, and the visible queue", async () => {
+    const catalog = makeCatalog();
+    let favorites = [catalog.stations[1]];
+    let recent = [catalog.stations[2]];
+    const listeners = new Set<(event: any) => void>();
+    const emit = (kinds: string[]) => {
+      for (const listener of [...listeners]) listener({ kinds });
+    };
+    const library = {
+      available: true,
+      getFavorites: vi.fn(() => favorites.slice()),
+      getRecent: vi.fn(() => recent.slice()),
+      toggleFavorite: vi.fn((item: any) => {
+        const index = favorites.findIndex(entry => entry.id === item.id);
+        if (index >= 0) {
+          favorites = favorites.filter(entry => entry.id !== item.id);
+          emit(["radioFav"]);
+          return false;
+        }
+        favorites = [item, ...favorites];
+        emit(["radioFav"]);
+        return true;
+      }),
+      subscribe: vi.fn((listener: (event: any) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      }),
+    };
+    const session = createSession();
+    const { root, view } = mountWith(catalog, session, { mountOptions: { library } });
+    await settle();
+
+    const recentGrid = findAll(root, node => (node.className || "").includes("radio-recent-grid"))[0];
+    expect(recentGrid.hidden).toBe(false);
+    expect(findAll(recentGrid, node => node.getAttribute("data-radio-origin") === "recent")
+      .map(node => node.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    const favoriteButtons = byAttr(root, "data-radio-action", "favorite");
+    expect(favoriteButtons).toHaveLength(5);
+    const chinaFavorite = favoriteButtons.find(button => button.getAttribute("data-radio-id") === "rst_cn");
+    expect(chinaFavorite?.getAttribute("aria-pressed")).toBe("false");
+    chinaFavorite?.click();
+    expect(library.toggleFavorite).toHaveBeenCalledWith(catalog.stations[0]);
+    expect(chinaFavorite?.getAttribute("aria-pressed")).toBe("true");
+
+    byAttr(root, "data-radio-scope", "favorites")[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_cn", "rst_music"]);
+    const chinaFavoriteAgain = byAttr(root, "data-radio-action", "favorite")
+      .find(button => button.getAttribute("data-radio-id") === "rst_cn");
+    chinaFavoriteAgain?.click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_music"]);
+
+    byAttr(root, "data-radio-scope", "recent")[0].click();
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+    localCards(root)[0].click();
+    expect(session.setQueue).toHaveBeenCalledWith([catalog.stations[2]], 0, { autoplay: true });
+
+    recent = [catalog.stations[0], catalog.stations[2]];
+    emit(["radioRecent"]);
+    expect(localCards(root).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_cn", "rst_jazz"]);
+    view.destroy();
+    expect(listeners.size).toBe(0);
+  });
+
+  it("plays the original local catalog item with autoplay and follows session current-state changes", async () => {
+    const catalog = makeCatalog();
+    const session = createSession({ id: "rst_cn" });
+    const { root, view } = mountWith(catalog, session);
+    await settle();
+
+    const chinaCard = byAttr(root, "data-radio-id", "rst_cn")[0];
+    const jazzCard = byAttr(root, "data-radio-id", "rst_jazz")[0];
+    expect(chinaCard.classList.contains("is-current")).toBe(true);
+    expect(chinaCard.getAttribute("aria-current")).toBe("true");
+    expect(jazzCard.classList.contains("is-current")).toBe(false);
+
+    jazzCard.click();
+    expect(session.setQueue).toHaveBeenCalledTimes(1);
+    expect(session.setQueue).toHaveBeenCalledWith(catalog.stations, 2, { autoplay: true });
+    expect(jazzCard.classList.contains("is-current")).toBe(true);
+    expect(jazzCard.getAttribute("aria-current")).toBe("true");
+    expect(findAll(jazzCard, node => node.className === "radio-current-badge")[0].hidden).toBe(false);
+    expect(chinaCard.classList.contains("is-current")).toBe(false);
+    expect(chinaCard.getAttribute("aria-current")).toBeNull();
+
+    session.emitCurrent("rst_talk");
+    const talkCard = byAttr(root, "data-radio-id", "rst_talk")[0];
+    expect(talkCard.classList.contains("is-current")).toBe(true);
+    expect(jazzCard.classList.contains("is-current")).toBe(false);
+    for (const listener of session.listeners) listener({ status: "playing" });
+    expect(talkCard.classList.contains("is-current")).toBe(true);
+
+    chinaCard.focus();
+    fire(chinaCard, "keydown", { key: "ArrowRight" });
+    expect(byAttr(root, "data-radio-id", "rst_music")[0].focused).toBe(true);
+    view.destroy();
+  });
+
+  it("captures and restores filter, language, scope, and scroll state without storing URLs or station ids", async () => {
+    const previousWindow = (globalThis as any).window;
+    const fakeWindow = { scrollY: 480, scrollTo: vi.fn() };
+    (globalThis as any).window = fakeWindow;
+    try {
+      const catalog = makeCatalog();
+      catalog.stations[0] = { ...catalog.stations[0], playUrl: "https://secret.example/live?token=secret-token" } as any;
+      const session = createSession({ id: "rst_jazz" });
+      const first = mountWith(catalog, session);
+      await settle();
+
+      const search = await typeQuery(first.root, "美");
+      const regionSelect = byAttr(first.root, "aria-label", "按地区筛选")[0] as any;
+      regionSelect.value = "US";
+      fire(regionSelect, "change");
+      const languageSelect = byAttr(first.root, "aria-label", "按语言筛选")[0] as any;
+      languageSelect.value = "英语";
+      fire(languageSelect, "change");
+      const categorySelect = byAttr(first.root, "aria-label", "按分类筛选")[0] as any;
+      categorySelect.value = "音乐";
+      fire(categorySelect, "change");
+      first.root.scrollTop = 312;
+      const nav = findAll(first.root, node => node.className === "radio-nav")[0];
+      nav.scrollLeft = 88;
+
+      const snapshot = first.view.capture();
+      expect(snapshot).toMatchObject({
+        scope: "recommended",
+        query: "美",
+        region: "US",
+        language: "英语",
+        category: "音乐",
+        scrollY: 480,
+        scrollTop: 312,
+        navScrollLeft: 88,
+      });
+      const serialized = JSON.stringify(snapshot);
+      expect(serialized).not.toContain("secret");
+      expect(serialized).not.toContain("token");
+      expect(serialized).not.toContain("http");
+      expect(serialized).not.toContain("rst_jazz");
+      first.view.destroy();
+
+      const secondRoot = new FakeNode("main");
+      const secondApi = vi.fn(async (path: string) => {
+        const { path: pathname } = requestInfo(path);
+        if (pathname === "/api/radio/catalog") return makeCatalog();
+        if (pathname === "/api/radio/facets") return makeFacets();
+        if (pathname === "/api/radio/search") return makeSearchResponse([]);
+        throw new Error("unexpected request " + path);
+      });
+      const secondSession = createSession();
+      const secondView = mountRadio(secondRoot as any, fakeH as any, secondApi as any, secondSession as any);
+      await secondView.restore(snapshot);
+      await settle();
+
+      expect((byAttr(secondRoot, "aria-label", "搜索电台")[0] as any).value).toBe("美");
+      expect((byAttr(secondRoot, "aria-label", "按地区筛选")[0] as any).value).toBe("US");
+      expect((byAttr(secondRoot, "aria-label", "按语言筛选")[0] as any).value).toBe("英语");
+      expect((byAttr(secondRoot, "aria-label", "按分类筛选")[0] as any).value).toBe("音乐");
+      expect(localCards(secondRoot).map(card => card.getAttribute("data-radio-id"))).toEqual(["rst_jazz"]);
+      expect(secondRoot.scrollTop).toBe(312);
+      expect(findAll(secondRoot, node => node.className === "radio-nav")[0].scrollLeft).toBe(88);
+      expect(fakeWindow.scrollTo).toHaveBeenCalledWith({ top: 480, left: 0, behavior: "auto" });
+
+      await secondView.restore({ ...snapshot, region: "美国" });
+      await settle();
+      expect((byAttr(secondRoot, "aria-label", "按地区筛选")[0] as any).value).toBe("US");
+      secondView.destroy();
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  });
+
+  it("renders hostile metadata as text and rejects unsafe or upstream artwork URLs", async () => {
+    const { root, view } = mountWith({
+      items: [{
+        id: "rst_xss",
+        type: "radio",
+        title: '<img src=x onerror="alert(1)">',
+        region: "<svg onload=alert(1)>",
+        tags: ["<script>alert(1)</script>"],
+        artwork: "javascript:alert(1)",
+      }, {
+        id: "rst_remote_art",
+        type: "radio",
+        title: "Remote Art",
+        artwork: "https://upstream.example/logo.png",
+      }],
+    });
+    await settle();
+
+    const card = byAttr(root, "data-radio-id", "rst_xss")[0];
+    expect(card.textContent).toContain('<img src=x onerror="alert(1)">');
+    expect(card.textContent).toContain("<script>alert(1)</script>");
+    expect(findAll(card, node => ["IMG", "SCRIPT", "SVG"].includes(node.tagName))).toHaveLength(0);
+    const remote = byAttr(root, "data-radio-id", "rst_remote_art")[0];
+    expect(findAll(remote, node => node.tagName === "IMG")).toHaveLength(0);
+    expect(JSON.stringify(view.capture())).not.toContain("javascript");
+    expect(allAttributeText(root)).not.toContain("upstream.example");
+    view.destroy();
+  });
+
+  it("cleans up card and filter listeners after a loaded catalog is destroyed", async () => {
+    const { root, view, session } = mountWith(makeCatalog());
+    await settle();
+    const card = localCards(root)[0];
+    const regionSelect = byAttr(root, "aria-label", "按地区筛选")[0];
+    expect(card.addListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(regionSelect.addListenerCalls).toBeGreaterThanOrEqual(1);
+
+    view.destroy();
+    expect(card.removeListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(regionSelect.removeListenerCalls).toBeGreaterThanOrEqual(1);
+    expect(session.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(root.children).toHaveLength(0);
+  });
+});
+
+it("keeps the styles scoped to the radio page and leaves the global audio dock alone", () => {
+  const css = readFileSync(resolve("public/assets/radio.css"), "utf8");
+  expect(css).toContain(".radio-page .radio-app");
+  expect(css).toContain(".radio-page .radio-online");
+  expect(css).toContain(".radio-page .radio-online-notice-stale");
+  expect(css).toMatch(/padding:[^;]*calc\([^;]*env\(safe-area-inset-bottom/);
+  expect(css).not.toMatch(/(^|\n)\s*(body|html|:root)\b/);
+  expect(css).not.toContain("#audio-dock-root");
+  expect(css).toMatch(/@media \(max-width: 640px\)[\s\S]*grid-template-columns: minmax\(0, 1fr\)/);
+});

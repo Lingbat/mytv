@@ -2,6 +2,7 @@ import type { Env } from "../env";
 import type { ParsedPlaylist, SourceRow } from "../types";
 import { writeAudit } from "../lib/audit";
 import { HttpError, json, readJson } from "../lib/http";
+import { analyzeLivePlaylist, getLiveSourceContributions } from "../lib/live-source-analysis";
 import { countGroups, parsePlaylist } from "../lib/playlist";
 import { safeFetchText, validateSourceUrl } from "../lib/safe-fetch";
 import { requireAdmin, requireCsrf } from "../lib/session";
@@ -25,7 +26,7 @@ const PREFIX = "/api/admin/sources";
 const MAX_BODY_BYTES = 2_500_000;
 const SAMPLE_SIZE = 10;
 
-type RouteKind = "list" | "preview" | "inspect" | "item" | "refresh" | "content" | "versions";
+type RouteKind = "list" | "preview" | "inspect" | "contributions" | "item" | "refresh" | "content" | "versions";
 
 interface RouteMatch {
   kind: RouteKind;
@@ -39,6 +40,8 @@ function matchRoute(pathname: string): RouteMatch | null {
   if (rest === "") return { kind: "list", allowed: ["GET", "POST"] };
   if (rest === "/inspect") return { kind: "inspect", allowed: ["POST"] };
   if (rest === "/preview") return { kind: "preview", allowed: ["POST"] };
+  // Static route must be matched before the generic /:id route.
+  if (rest === "/contributions") return { kind: "contributions", allowed: ["GET"] };
   const match = /^\/([^/]+)(?:\/(refresh|content|versions))?$/.exec(rest);
   if (!match) return null;
   const id = match[1];
@@ -60,6 +63,14 @@ function decodeSourceId(raw: string): string {
     throw new HttpError(400, "invalid_source_id", "直播源 ID 无效");
   }
   return id;
+}
+
+function parseOptionalExcludeSourceId(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string") {
+    throw new HttpError(400, "invalid_source_id", "排除的直播源 ID 无效");
+  }
+  return decodeSourceId(value);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -180,9 +191,10 @@ async function handleInspect(request: Request): Promise<Response> {
   return json(result);
 }
 
-async function handlePreview(request: Request): Promise<Response> {
+async function handlePreview(request: Request, env: Env): Promise<Response> {
   const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
   const inputKind = parseInputKind(body.inputKind);
+  const excludeSourceId = parseOptionalExcludeSourceId(body.excludeSourceId);
   const nameHint = typeof body.name === "string" ? body.name : undefined;
   let loaded: LoadedPlaylist;
   if (inputKind === "url") {
@@ -191,6 +203,7 @@ async function handlePreview(request: Request): Promise<Response> {
     loaded = loadPlaylistForText(body.text, nameHint);
   }
   const { parsed } = loaded;
+  const incremental = await analyzeLivePlaylist(env, parsed, { excludeSourceId });
   return json({
     format: parsed.format,
     channelCount: parsed.channels.length,
@@ -202,6 +215,7 @@ async function handlePreview(request: Request): Promise<Response> {
       title: channel.title,
       lineCount: channel.lines.length,
     })),
+    incremental,
   });
 }
 
@@ -238,6 +252,7 @@ async function handleCreate(
   } else {
     loaded = loadPlaylistForText(body.text, name);
   }
+  const incremental = await analyzeLivePlaylist(env, loaded.parsed);
   const previousDefaultId = isDefault ? await getEnabledDefaultSourceId(env) : null;
   const sourceId = await createSourceWithVersion(env, {
     name,
@@ -262,6 +277,9 @@ async function handleCreate(
     format: loaded.parsed.format,
     channelCount: loaded.parsed.channels.length,
     urlCount: loaded.parsed.urlCount,
+    newChannelCount: incremental.newChannelCount,
+    newUniqueUrlCount: incremental.newUniqueUrlCount,
+    resourceDuplicateRate: incremental.resourceDuplicateRate,
     versionId: source.versionId,
   });
   if (isDefault) {
@@ -412,6 +430,10 @@ async function handleVersions(env: Env, id: string): Promise<Response> {
   return json({ sourceId: id, versions: await getSourceVersions(env, id) });
 }
 
+async function handleContributions(env: Env): Promise<Response> {
+  return json(await getLiveSourceContributions(env));
+}
+
 /**
  * Admin source management endpoints. All of them require an admin session;
  * every non-GET request also requires the session CSRF token.
@@ -436,7 +458,9 @@ export async function sourcesRoutes(
     case "list":
       return method === "GET" ? handleList(env) : handleCreate(request, env, auth.user.id);
     case "preview":
-      return handlePreview(request);
+      return handlePreview(request, env);
+    case "contributions":
+      return handleContributions(env);
     case "item":
       return handlePatch(request, env, id, auth.user.id);
     case "refresh":

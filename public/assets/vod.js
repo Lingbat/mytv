@@ -3464,8 +3464,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     if(v){v.pause();v.removeAttribute('src');v.load()}
     if(lease&&!keepLease){
       const id=lease;lease=null;
-      api('/api/play/stop',{method:'POST',body:{leaseId:id},...(keepalive?{keepalive:true}:{})}).catch(()=>{});
+      return api('/api/play/stop',{method:'POST',body:{leaseId:id},...(keepalive?{keepalive:true}:{})}).catch(()=>{});
     }
+    return Promise.resolve();
   }
   const stopVodForHubHook=()=>stop();
   catalog.stopVodForHub=stopVodForHubHook;

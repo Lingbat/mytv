@@ -1,0 +1,127 @@
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const read = (path: string) => readFileSync(resolve(path), "utf8");
+const app = read("public/assets/app.js");
+const index = read("public/index.html");
+const sw = read("public/sw.js");
+const workerIndex = read("src/worker/index.ts");
+const swShell = read("public/sw.js");
+const playback = read("src/worker/routes/playback.ts");
+const proxy = read("src/worker/routes/proxy.ts");
+const pkg = JSON.parse(read("package.json")) as { version: string };
+
+describe("0.14 电台统一音频接线", () => {
+  it("导航保持 直播｜点播｜电台｜遥控，且 0.14 不开放音乐入口", () => {
+    const nav = index.slice(index.indexOf('<nav class="primary-nav"'), index.indexOf("</nav>", index.indexOf('<nav class="primary-nav"')));
+    const live = nav.indexOf("直播");
+    const vod = nav.indexOf("点播");
+    const radio = nav.indexOf("电台");
+    const remote = nav.indexOf("遥控");
+    expect(live).toBeGreaterThanOrEqual(0);
+    expect(live).toBeLessThan(vod);
+    expect(vod).toBeLessThan(radio);
+    expect(radio).toBeLessThan(remote);
+    expect(nav).not.toContain("音乐");
+    expect(index).toContain('id="nav-radio" href="/radio"');
+    expect(index).toContain('href="/assets/audio-dock.css"');
+    expect(index).toContain('href="/assets/radio.css"');
+  });
+
+  it("全局音频条位于页面根节点之外，跨路由清理不会销毁音频会话", () => {
+    expect(index).toContain('<div id="audio-dock-root"></div>');
+    expect(index.indexOf('id="audio-dock-root"')).toBeGreaterThan(index.indexOf('id="app"'));
+    expect(app).toContain("import {createAudioSession} from './audio-session.js';");
+    expect(app).toContain("import {mountAudioDock} from './audio-dock.js';");
+    expect(app).toContain("import {mountRadio} from './radio.js';");
+    expect(app).toContain("mountRadio(main, h, apiRequest, session");
+    expect(app).toContain("mountAudioDock(root, h, ensureAudioSession()");
+    expect(app).toContain("function disposeAudio()");
+    expect(app).toContain("disposeAudio();");
+    const viewCleanup = app.slice(app.indexOf("function cleanupView()"), app.indexOf("/* ------------------------------- 全局 Toast"));
+    expect(viewCleanup).not.toContain("audioSession");
+    expect(viewCleanup).not.toContain("disposeAudio");
+  });
+
+  it("视频申请新租约前先暂停并释放音频冲突", () => {
+    const beforeFetch = app.slice(app.indexOf("// Any non-audio /api/play request"), app.indexOf("let response;", app.indexOf("// Any non-audio /api/play request")));
+    expect(beforeFetch).toContain("method === 'POST'");
+    expect(beforeFetch).toContain("path === '/api/play'");
+    expect(beforeFetch).toContain("!options.body.audioType");
+    expect(beforeFetch).toContain("audioSession.suspendForVideo");
+    expect(app).toContain("onPlaybackStarted: kind => reportPlaybackStart(kind)");
+    expect(app).toContain("audioType: item.type");
+  });
+
+  it("Worker 注册独立电台路由并复用统一播放租约", () => {
+    expect(workerIndex).toContain('import { radioRoutes } from "./routes/radio";');
+    expect(workerIndex).toContain("radioRoutes,");
+    expect(playback).toContain('async function handlePlay');
+    expect(playback).toContain('audioType !== "radio"');
+    expect(playback).toContain("resolveRadioPlayback(env, itemId, streamId)");
+    expect(playback).toContain("claimPlaybackLease(env");
+    expect(playback).toContain("createPlaybackToken(env");
+    expect(playback).toContain('["live", "vod", "hpp", "hghub", "radio"]');
+    expect(proxy).toContain("assertRadioPlaybackActive(env, payload.sv, payload.ci, payload.li)");
+  });
+
+  it("PWA 预缓存新模块但继续排除 API 与媒体代理", () => {
+    for (const asset of [
+      "/assets/audio-session.js",
+      "/assets/audio-dock.js",
+      "/assets/audio-dock.css",
+      "/assets/radio.js",
+      "/assets/radio.css",
+    ]) {
+      expect(sw).toContain(`'${asset}'`);
+    }
+    expect(sw).toContain(`const PWA_VERSION = '${pkg.version}'`);
+    expect(sw).toContain("pathname.startsWith('/api/')");
+    expect(sw).toContain("pathname === '/p' || pathname.startsWith('/p/')");
+  });
+});
+
+
+describe("0.14.1 电台来源管理接线", () => {
+  it("后台增加独立电台来源标签并挂载管理视图", () => {
+    expect(index).toContain('id="admin-nav-radio"');
+    expect(index).toContain('data-admin-tab="radio"');
+    expect(index).toContain('href="/assets/radio-admin.css"');
+    expect(app).toContain("import {mountRadioAdmin} from './radio-admin.js';");
+    expect(app).toContain("else if (tab === 'radio') tabCleanup = mountRadioAdmin(panel,{h,apiRequest});");
+    expect(app).toContain("'sources', 'radio', 'health'");
+    expect(workerIndex).toContain('import { radioAdminRoutes } from "./routes/radio-admin";');
+    expect(workerIndex).toContain("radioAdminRoutes,");
+    expect(swShell).toContain("'/assets/radio-admin.js'");
+    expect(swShell).toContain("'/assets/radio-admin.css'");
+  });
+});
+
+describe("0.14.3 账号收藏、最近收听与统一队列接线", () => {
+  it("全局创建音频库并随账号生命周期销毁，电台页注入同一实例", () => {
+    expect(app).toContain("import {createAudioLibrary} from './audio-library.js';");
+    expect(app).toContain("function ensureAudioLibrary()");
+    expect(app).toContain("createAudioLibrary({ sync: accountSync, session })");
+    expect(app).toContain("audioLibrary.restoreQueue?.()");
+    expect(app).toContain("library: ensureAudioLibrary()");
+    expect(app).toContain("function disposeAudioLibrary()");
+    expect(app).toContain("disposeAudioLibrary();");
+    expect(swShell).toContain("'/assets/audio-library.js'");
+  });
+
+  it("电台页使用统一队列、收藏与最近收听，全局音频条提供上一台/下一台", () => {
+    const radio = read("public/assets/radio.js");
+    const dock = read("public/assets/audio-dock.js");
+    expect(radio).toContain("options.library");
+    expect(radio).toContain("session.setQueue(items, target, { autoplay: true })");
+    expect(radio).toContain("toggleFavorite(entry)");
+    expect(radio).toContain("renderRecentSection()");
+    expect(radio).toContain("favoriteEntries");
+    expect(radio).toContain("recentEntries");
+    expect(dock).toContain("'data-audio-action': 'previous'");
+    expect(dock).toContain("'data-audio-action': 'next'");
+    expect(dock).toContain("invokeSession(session, 'previous')");
+    expect(dock).toContain("invokeSession(session, 'next')");
+  });
+});

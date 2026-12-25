@@ -10,12 +10,18 @@ import {openSync} from './sync.js';
 import {recordHealth,initHealth,renderHealth} from './health.js';
 let accountSync=null;
 import {mountHgHubAdmin} from './hghub-admin.js';
+import {mountRadioAdmin} from './radio-admin.js';
+import {renderIncrementalAnalysis, mountSourceContributions} from './live-source-insights.js';
 import {mountHgHubPanel} from './hghub-panel.js';
 import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
 import {initAi, syncAiAuth} from './ai.js';
 import {loadSourceMemory, preferredLiveLine, rememberSource, resetSourceMemory} from './source-memory.js';
 import {createStepHistory} from './navigation.js';
+import {createAudioSession} from './audio-session.js';
+import {createAudioLibrary} from './audio-library.js';
+import {mountAudioDock} from './audio-dock.js';
+import {mountRadio} from './radio.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -112,6 +118,11 @@ function captureAppStep() {
   if (route === '/vod' && renderedRoute === route && vodNavigation) {
     return {v:1, route, href, vod:vodNavigation.capture()};
   }
+  if (route === '/radio' && renderedRoute === route && radioNavigation) {
+    let radio = null;
+    try { radio = radioNavigation.capture(); } catch { radio = null; }
+    return {v:1, route, href, radio};
+  }
   if (route === '/live' && renderedRoute === '/live' && liveNavigation) {
     let live = null;
     try { live = liveNavigation.capture(); } catch { live = null; }
@@ -158,6 +169,19 @@ async function restoreAppStep(snapshot) {
     if(!target || !snapshot.vod)return;
     if(snapshot.vod.catalogActive)await target.ready;
     if(target===vodNavigation && seq===navigationRestoreSeq)await target.restore(snapshot.vod);
+    return;
+  }
+  if (route === '/radio') {
+    if (!authState.user || !authState.csrfToken) {
+      renderRoute({fromHistory: true});
+      return;
+    }
+    if (renderedRoute === '/radio' && radioNavigation) {
+      try { await radioNavigation.restore(snapshot.radio || null); } catch { /* keep page usable */ }
+      return;
+    }
+    if (seq !== navigationRestoreSeq) return;
+    renderRoute({fromHistory: true, radioSnapshot: snapshot.radio || null});
     return;
   }
   if (route === '/live') {
@@ -339,6 +363,11 @@ let stepHistory = null;
 let liveNavigation = null;
 let renderedRoute = null, vodNavigation = null;
 let navigationRestoreSeq = 0;
+let radioNavigation = null;
+let audioSession = null;
+let audioLibrary = null;
+let audioDockCleanup = null;
+let activeVideoStop = null;
 
 function loadHppCenterModule() {
   if (!hppCenterModulePromise) {
@@ -350,11 +379,85 @@ function loadHppCenterModule() {
   return hppCenterModulePromise;
 }
 
+function disposeAudioLibrary() {
+  try { audioLibrary?.destroy?.(); } catch { /* ignore library cleanup */ }
+  audioLibrary = null;
+}
+
+function disposeAudio() {
+  disposeAudioLibrary();
+  try { audioDockCleanup?.destroy?.(); } catch { /* ignore dock cleanup */ }
+  audioDockCleanup = null;
+  try { audioSession?.destroy?.(); } catch { /* ignore audio cleanup */ }
+  audioSession = null;
+}
+
+function ensureAudioSession() {
+  if (audioSession) return audioSession;
+  audioSession = createAudioSession({
+    resolveStream: (item, {streamId, leaseId, signal} = {}) => apiRequest('/api/play', {
+      method: 'POST',
+      redirectOn401: false,
+      signal,
+      body: {
+        audioType: item.type,
+        itemId: item.id,
+        ...(streamId ? {streamId} : {}),
+        ...(leaseId ? {leaseId} : {}),
+      },
+    }),
+    releaseLease: (leaseId, {keepalive = false} = {}) => apiRequest('/api/play/stop', {
+      method: 'POST',
+      redirectOn401: false,
+      keepalive,
+      body: {leaseId},
+    }),
+    onPlaybackStarted: kind => reportPlaybackStart(kind),
+    onBeforePlay: async () => {
+      // Starting unified audio is the symmetric half of media mutex: stop the
+      // active video controller and release its lease before resolving audio.
+      try { await activeVideoStop?.(); } catch { /* keep audio control available */ }
+      window.dispatchEvent(new CustomEvent('mytv:audio-will-play'));
+    },
+    getHls: () => window.Hls || null,
+    ...(typeof document !== 'undefined' ? {document} : {}),
+  });
+  return audioSession;
+}
+
+function ensureAudioLibrary() {
+  if (audioLibrary) return audioLibrary;
+  if (!accountSync || !authState.user) return null;
+  const session = ensureAudioSession();
+  audioLibrary = createAudioLibrary({ sync: accountSync, session });
+  try {
+    const state = session.getState?.();
+    if (!state || !Array.isArray(state.queue) || state.queue.length === 0) {
+      const result = audioLibrary.restoreQueue?.();
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    }
+  } catch { /* queue restoration is optional */ }
+  return audioLibrary;
+}
+
+function ensureAudioDock() {
+  if (audioDockCleanup) return;
+  const root = document.getElementById('audio-dock-root');
+  if (!root) return;
+  ensureAudioLibrary();
+  audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
+    onOpen: () => {
+      if (normalizePath(location.pathname) !== '/radio') navigate('/radio');
+    },
+  });
+}
+
 function clearAuth() {
   resetPlaybackBaseline();
   resetSourceMemory();
   if (stepHistory) stepHistory.reset();
   remoteControl?.dispose(); remoteControl=null; startReminders(null);
+  disposeAudio();
   accountSync?.close(); accountSync=null;
   authState = { user: null, csrfToken: null, expiresAt: null };
   syncAiAuth(false);
@@ -365,7 +468,10 @@ async function applyAuthPayload(data) {
       typeof data.csrfToken !== 'string' || !data.csrfToken) {
     throw new ApiError(0, 'invalid_response', '服务端返回了无法识别的登录信息，请稍后重试。');
   }
+  const previousUserId = authState.user?.id || null;
+  if (previousUserId && previousUserId !== data.user.id) disposeAudio();
   accountSync?.close();
+  disposeAudioLibrary();
   if (authState.user?.id !== data.user.id) resetSourceMemory();
   authState = {
     user: data.user,
@@ -379,6 +485,7 @@ async function applyAuthPayload(data) {
   if(session!==authState)store.close();
   else {accountSync=store; startReminders(store);remoteControl?.dispose();remoteControl=createRemote(h,apiRequest,navigate,showToast);}
   syncAiAuth(Boolean(authState.user));
+  ensureAudioDock();
 }
 
 function cleanupView() {
@@ -454,6 +561,9 @@ function abortedRequestError(signal) {
 }
 
 function reportPlaybackStart(kind) {
+  if (kind !== 'radio' && audioSession) {
+    void Promise.resolve(audioSession.suspendForVideo?.()).catch(() => {});
+  }
   void apiRequest('/api/play/started', {method:'POST', body:{kind}, redirectOn401:false}).catch(() => {});
 }
 
@@ -477,6 +587,18 @@ async function apiRequest(path, options = {}) {
         headers['X-MyTV-Refresh'] = '1';
       }
     } catch { /* Ignore caller headers that cannot be parsed. */ }
+  }
+
+  // Any non-audio /api/play request is a video lease. Release audio first so
+  // concurrency slots and playback ownership never overlap.
+  if (method === 'POST' && path === '/api/play' && audioSession && options.body &&
+      typeof options.body === 'object' && !options.body.audioType) {
+    try {
+      await Promise.race([
+        Promise.resolve(audioSession.suspendForVideo?.()),
+        new Promise(resolve => setTimeout(resolve, 1200)),
+      ]);
+    } catch { /* video play remains available even if audio teardown fails */ }
   }
 
   let response;
@@ -673,6 +795,23 @@ function renderRoute(options = {}) {
     else renderForbiddenPage();
     return;
   }
+  if (path === '/radio') {
+    document.title = '电台 · MyTV';
+    const main = h('main', {class:'radio-page',id:'main-content'});
+    appRoot.replaceChildren(renderTopbar('radio'), main);
+    const session = ensureAudioSession();
+    const mount = mountRadio(main, h, apiRequest, session, {
+      steps: ensureStepHistory(),
+      initial: options.radioSnapshot || null,
+      library: ensureAudioLibrary(),
+    });
+    radioNavigation = mount;
+    viewCleanup = () => {
+      if (radioNavigation === mount) radioNavigation = null;
+      try { mount.destroy?.(); } catch { /* keep navigation usable */ }
+    };
+    return;
+  }
   if (path === '/vod') {
     document.title = '点播 · MyTV';
     const main = h('main', {class:'cinema',id:'main-content'});
@@ -697,6 +836,12 @@ function renderRoute(options = {}) {
       onPlaying: () => reportPlaybackStart('hpp'),
       onProgress: (context, progress) => catalog.library?.recordPlayback?.(context, progress),
     });
+    const stopVodForAudio = async () => {
+      hppPlayer.destroy();
+      try { await catalog.stopVodForHub?.(); } catch { /* keep audio control available */ }
+      try { await catalog.stopHub?.(); } catch { /* keep audio control available */ }
+    };
+    activeVideoStop = stopVodForAudio;
     const privateZone = main.querySelector('.vprivate');
     const remoteCatalog = h('section', {class:'hghub-entry',hidden:true});
     hppRoot.after(remoteCatalog);
@@ -760,6 +905,7 @@ function renderRoute(options = {}) {
       }
     });
     viewCleanup = () => {
+      if (activeVideoStop === stopVodForAudio) activeVideoStop = null;
       vodNavigation=null;
       privateObserver.disconnect();
       releaseRemote?.();
@@ -812,6 +958,13 @@ function renderTopbar(active) {
     vodLink.classList.add('is-active');
     vodLink.setAttribute('aria-current','page');
   }
+  if (active === 'radio') {
+    const radioLink = byId('nav-radio',bar);
+    if (radioLink) {
+      radioLink.classList.add('is-active');
+      radioLink.setAttribute('aria-current','page');
+    }
+  }
   const liveLink = byId('nav-live', bar);
   if (active === 'live' && liveLink) {
     liveLink.classList.add('is-active');
@@ -846,6 +999,12 @@ async function handleLogoutClick(event) {
   button.textContent = '退出中…';
   try {
     window.dispatchEvent(new Event("mytv:save"));
+    try {
+      await Promise.race([
+        Promise.resolve(audioSession?.stop?.()),
+        new Promise(r=>setTimeout(r,800)),
+      ]);
+    } catch { /* logout must still clear local playback */ }
     await Promise.race([accountSync?.flush(),new Promise(r=>setTimeout(r,1200))]);
     await apiRequest('/api/auth/logout', { method: 'POST', redirectOn401: false });
     finishLogout();
@@ -1616,8 +1775,43 @@ function createPlaybackController(options) {
   let channel = null;
   let variant = 0;
   let routeChange = '';
+  let mappingVersion = 0;
   const physical = () => channel?.variants?.[variant] || channel;
   const triedSources = new Set();
+  const attemptedLineKeys = new Set();
+  function lineKeyFor(sourceIndex = variant, linePosition = lineIndex) {
+    const source = channel?.variants?.[sourceIndex] || channel;
+    const explicit = Array.isArray(source?.lineKeys) ? source.lineKeys[linePosition] : '';
+    if (typeof explicit === 'string' && explicit) return explicit;
+    return 'fallback:' + String(source?.id || channel?.id || '') + ':' + sourceIndex + ':' + linePosition;
+  }
+  let lineKeyOwnerChannel = null;
+  let lineKeyOwners = new Map();
+  function ensureLineKeyOwners() {
+    if (lineKeyOwnerChannel === channel) return;
+    lineKeyOwnerChannel = channel;
+    lineKeyOwners = new Map();
+    const variants = pickerVariants();
+    for (let i = 0; i < variants.length; i += 1) {
+      const count = Math.max(0, Number(variants[i]?.lineCount) || 0);
+      for (let j = 0; j < count; j += 1) {
+        const key = lineKeyFor(i, j);
+        if (!lineKeyOwners.has(key)) lineKeyOwners.set(key, i + ':' + j);
+      }
+    }
+  }
+  function isCanonicalLine(sourceIndex, linePosition) {
+    ensureLineKeyOwners();
+    return lineKeyOwners.get(lineKeyFor(sourceIndex, linePosition)) === sourceIndex + ':' + linePosition;
+  }
+  function hasUntriedLine(sourceIndex) {
+    const source = channel?.variants?.[sourceIndex] || channel;
+    const count = Math.max(0, Number(source?.lineCount) || 0);
+    for (let i = 0; i < count; i += 1) {
+      if (!attemptedLineKeys.has(lineKeyFor(sourceIndex, i)) && isCanonicalLine(sourceIndex, i)) return true;
+    }
+    return false;
+  }
   const picker = h('select',{class:'live-route','aria-label':'直播源与线路'});
   picker.hidden = true;
   elements.statusRow.append(picker);
@@ -1627,15 +1821,88 @@ function createPlaybackController(options) {
     if(channel.variants?.[source] && index>=0 && index<channel.variants[source].lineCount)
       void playChannel(channel,source,index);
   });
+  function pickerVariants() {
+    return Array.isArray(channel?.variants) && channel.variants.length ? channel.variants : [channel];
+  }
+  function rebuildPicker() {
+    picker.replaceChildren();
+    if (!channel) {
+      picker.hidden = true;
+      picker.disabled = true;
+      return;
+    }
+    const variants = pickerVariants();
+    const seen = new Set();
+    let ordinal = 0;
+    const total = Math.max(0, Number(channel.lineCount) || 0);
+    for (let i = 0; i < variants.length; i += 1) {
+      const item = variants[i] || {};
+      const count = Math.max(0, Number(item.lineCount) || 0);
+      for (let j = 0; j < count; j += 1) {
+        const key = lineKeyFor(i, j);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        ordinal += 1;
+        picker.append(new Option((item.sourceName || '直播源') + ' · 线路 ' + ordinal + '/' + Math.max(total, ordinal), i + ':' + j));
+      }
+    }
+    picker.hidden = !picker.options.length;
+    picker.disabled = picker.options.length < 2;
+  }
   function selectVariant(index){
-    variant=index;
-    triedSources.add(index);
+    const variants = pickerVariants();
+    const next = Math.max(0, Math.min(variants.length - 1, Number(index) || 0));
+    variant = next;
+    triedSources.add(next);
     attemptedLines.clear();
-    lineCount=physical().lineCount;
-    const past=sync.list('liveLine').find(item=>item.id===physical().id)?.stats;
+    lineCount = Math.max(0, Number(physical()?.lineCount) || 0);
+    const past=sync.list('liveLine').find(item=>item.id===physical()?.id)?.stats;
     stats=Array.isArray(past)?past.slice(0,64).map(row=>
       row&&['at','rate','delay','until','failures'].every(k=>Number.isFinite(row[k]))?row:null):[];
     lineIndex=rankLine();
+  }
+  function adoptChannel(nextChannel) {
+    if (disposed || !channel || !nextChannel || channelKeyOf(channel) !== channelKeyOf(nextChannel)) return false;
+    if (channel === nextChannel) return true;
+    const currentLineKey = lineKeyFor(variant, lineIndex);
+    const oldSourceId = physical()?.sourceId || '';
+    mappingVersion += 1;
+    channel = nextChannel;
+    const variants = pickerVariants();
+    let nextVariant = -1;
+    let nextLine = -1;
+    for (let i = 0; i < variants.length && nextVariant < 0; i += 1) {
+      const item = variants[i] || {};
+      const count = Math.max(0, Number(item.lineCount) || 0);
+      for (let j = 0; j < count; j += 1) {
+        const explicit = Array.isArray(item.lineKeys) ? item.lineKeys[j] : '';
+        const key = typeof explicit === 'string' && explicit
+          ? explicit
+          : 'fallback:' + String(item.id || nextChannel.id || '') + ':' + i + ':' + j;
+        if (key === currentLineKey) {
+          nextVariant = i;
+          nextLine = j;
+          break;
+        }
+      }
+    }
+    if (nextVariant < 0) {
+      nextVariant = variants.findIndex(item => item?.sourceId && item.sourceId === oldSourceId);
+      if (nextVariant < 0) nextVariant = 0;
+    }
+    variant = nextVariant;
+    lineCount = Math.max(0, Number(variants[variant]?.lineCount) || 0);
+    attemptedLines.clear();
+    triedSources.clear();
+    triedSources.add(variant);
+    const past = sync.list('liveLine').find(item => item.id === physical()?.id)?.stats;
+    stats = Array.isArray(past) ? past.slice(0, 64).map(row =>
+      row && ['at', 'rate', 'delay', 'until', 'failures'].every(k => Number.isFinite(row[k])) ? row : null) : [];
+    if (nextLine >= 0) lineIndex = nextLine;
+    else lineIndex = lineCount > 0 ? rankLine() : 0;
+    rebuildPicker();
+    paintHeader();
+    return true;
   }
   let lineIndex = 0;
   let lineCount = 0;
@@ -1667,7 +1934,7 @@ function createPlaybackController(options) {
     let best = lineCount;
     let highest = -Infinity;
     for (let i = 0; i < lineCount; i++) {
-      if (attemptedLines.has(i)) continue;
+      if (attemptedLines.has(i) || attemptedLineKeys.has(lineKeyFor(variant, i)) || !isCanonicalLine(variant, i)) continue;
       const row = stats[i];
       let score = 0;
       if (row && Date.now() - row.at < 7 * 86400000) {
@@ -1706,11 +1973,25 @@ function createPlaybackController(options) {
   }
 
   function lineLabel(index=lineIndex) {
-    const variants=channel?.variants;
-    const offset=variants?.slice(0,variant).reduce((n,v)=>n+v.lineCount,0)||0;
-    const total=variants?.reduce((n,v)=>n+v.lineCount,0)||lineCount;
     const name=physical()?.sourceName||getSourceName();
-    return (name?name+' · ':'')+'线路 '+(total>0?(offset+index+1)+'/'+total:'—');
+    const total=Number.isFinite(Number(channel?.lineCount)) ? Number(channel.lineCount) : lineCount;
+    const variants=channel?.variants?.length ? channel.variants : [physical() || channel];
+    const seen=new Set();
+    let ordinal=0;
+    for(let si=0;si<variants.length;si++){
+      const item=variants[si];
+      const count=Math.max(0,Number(item?.lineCount)||0);
+      for(let li=0;li<count;li++){
+        const key=lineKeyFor(si,li);
+        if(seen.has(key))continue;
+        seen.add(key);
+        ordinal+=1;
+        if(si===variant&&li===index){
+          return (name?name+' · ':'')+'线路 '+ordinal+'/'+(total>0?total:ordinal);
+        }
+      }
+    }
+    return (name?name+' · ':'')+'线路 '+(total>0?'—/'+total:'—');
   }
 
   function paintHeader() {
@@ -1913,6 +2194,7 @@ function createPlaybackController(options) {
   async function fetchAndStart(g, targetLine, reuseLease, token) {
     if (g !== gen || disposed || token !== attempt || !channel) return;
     startedAt = performance.now();
+    const mapping = mappingVersion;
     let effectiveLease = reuseLease || null;
     let resp;
     try {
@@ -1951,6 +2233,14 @@ function createPlaybackController(options) {
       if (resp?.leaseId && resp.leaseId !== leaseId && resp.leaseId !== effectiveLease)
         sendStopKeepalive(resp.leaseId);
       return;
+    }
+    if (mapping !== mappingVersion) {
+      // The catalog was refreshed while /api/play was in flight. The response
+      // refers to the old variant/lineIndex; discard it and resolve against
+      // the remapped channel instead of writing a mismatched grant.
+      if (resp?.leaseId && resp.leaseId !== leaseId && resp.leaseId !== effectiveLease)
+        sendStopKeepalive(resp.leaseId);
+      return fetchAndStart(g, lineIndex, leaseId, token);
     }
     if (!applyGrant(resp)) {
       finishFailure(g, '播放地址无效：服务端返回了无法识别的播放信息，请稍后重试。');
@@ -2101,6 +2391,7 @@ function createPlaybackController(options) {
     clearRenewTimer();
     destroyMedia();
     attemptedLines.add(lineIndex);
+    attemptedLineKeys.add(lineKeyFor(variant, lineIndex));
     noteLine(false);
     const next = rankLine();
     if (next < lineCount) {
@@ -2112,7 +2403,7 @@ function createPlaybackController(options) {
       void fetchAndStart(g, lineIndex, leaseId, token);
       return;
     }
-    const alternate=channel.variants?.findIndex((v,i)=>!triedSources.has(i)&&v.lineCount>0)??-1;
+    const alternate=channel.variants?.findIndex((v,i)=>!triedSources.has(i)&&hasUntriedLine(i))??-1;
     if(alternate>=0){
       routeChange='已自动换源（原 '+physical().sourceName+'）';
       selectVariant(alternate);
@@ -2127,6 +2418,7 @@ function createPlaybackController(options) {
       triedSources.clear();
       triedSources.add(variant);
       attemptedLines.clear();
+      attemptedLineKeys.clear();
       lineIndex = rankLine();
       paintHeader();
       setStatus('正在重试 '+lineLabel() + '…', 'loading');
@@ -2206,6 +2498,7 @@ function createPlaybackController(options) {
     const chId = physical().id;
     const renewalAttempt = attempt;
     const li = lineIndex;
+    const mapping = mappingVersion;
     try {
       let resp;
       try {
@@ -2223,6 +2516,15 @@ function createPlaybackController(options) {
         }
       }
       if (g !== gen || renewalAttempt !== attempt || disposed || finished) return;
+      if (mapping !== mappingVersion) {
+        if (resp?.leaseId && resp.leaseId !== leaseId) sendStopKeepalive(resp.leaseId);
+        clearRenewTimer();
+        renewTimer = window.setTimeout(() => {
+          renewTimer = null;
+          if (g === gen && !disposed && !finished) void renewLease(g);
+        }, 0);
+        return;
+      }
       const previousStrategy = strategy;
       if (!applyGrant(resp)) {
         finishFailure(g, '播放授权续期失败：服务端返回了无效的播放信息，请重新点击频道。');
@@ -2345,25 +2647,21 @@ function createPlaybackController(options) {
     linePass = 0;
     hasPlayed = false;
     attemptedLines.clear();
+    attemptedLineKeys.clear();
     triedSources.clear();
     selectVariant(source);
-    picker.replaceChildren();
-    let ordinal=0;
-    for(const [i,v] of (channel.variants||[]).entries()){
-      for(let j=0;j<v.lineCount;j++){
-        picker.append(new Option(v.sourceName+' · 线路 '+(++ordinal)+'/'+channel.lineCount,i+':'+j));
+    rebuildPicker();
+    // Prefer the last successfully played line for this stable channel key.
+    // The preference stores a variant-0 index, so it must not be applied to a
+    // manually selected alternate variant. A source-version refresh with no
+    // remembered index falls back to the existing health ranking above.
+    if (variant === 0) {
+      const rememberedLine = getPreferredLine(channelKeyOf(nextChannel));
+      if (Number.isInteger(rememberedLine) && rememberedLine >= 0 && rememberedLine < lineCount) {
+        lineIndex = rememberedLine;
       }
     }
-    picker.hidden=!picker.options.length;
-    picker.disabled=picker.options.length<2;
-    // Prefer the last successfully played line for this stable channel key.
-    // A remembered index that no longer exists (source version changed) falls
-    // back to the existing health ranking above.
-    const rememberedLine = getPreferredLine(channelKeyOf(nextChannel));
-    if (Number.isInteger(rememberedLine) && rememberedLine >= 0 && rememberedLine < lineCount) {
-      lineIndex = rememberedLine;
-    }
-    if(manualLine!==null)lineIndex=manualLine;
+    if (Number.isInteger(manualLine) && manualLine >= 0 && manualLine < lineCount) lineIndex = manualLine;
     elements.empty.hidden = true;
     elements.eyebrow.textContent = '正在连接';
     paintHeader();
@@ -2398,7 +2696,7 @@ function createPlaybackController(options) {
     return 'paused';
   }
 
-  function reset() {
+  function reset(resetOptions = {}) {
     gen += 1;
     attempt += 1;
     clearRenewTimer();
@@ -2418,9 +2716,10 @@ function createPlaybackController(options) {
     unsupportedFailures = 0;
     otherFailures = 0;
     linePass = 0;
-    if (oldLease) void releaseLeaseById(oldLease);
+    if (oldLease && resetOptions?.keepLease !== true) void releaseLeaseById(oldLease);
     if (onActiveChannel) onActiveChannel(null);
     showIdleDefaults();
+    return oldLease;
   }
 
   function dispose() {
@@ -2443,6 +2742,7 @@ function createPlaybackController(options) {
 
   return {
     playChannel,
+    adoptChannel,
     togglePlay,
     reset,
     dispose,
@@ -2490,6 +2790,7 @@ function renderLivePage(initialSnapshot = null) {
 
   const els = {
     sourceSelect: byId('source-select', root),
+    sourceRefresh: byId('live-refresh-btn', root),
     sourceMeta: byId('source-meta', root),
     groupNav: byId('group-nav', root),
     channelList: byId('channel-list', root),
@@ -2576,6 +2877,7 @@ function renderLivePage(initialSnapshot = null) {
   let sourceSeq = 0;
   let catalogSeq = 0;
   let catalogLoaded = false;
+  const sourceCatalogCache = new Map();
   let listRenderQueued = false;
   const unsubscribe = sync.subscribe(changed => {
     if (changed.has('liveOrder') && catalogLoaded) applyOrder();
@@ -2608,9 +2910,20 @@ function renderLivePage(initialSnapshot = null) {
     onActiveChannel: (id) => updateActiveChannel(id),
   });
 
+  const stopLiveForAudio = async () => {
+    const lease = playback.getLeaseId();
+    playback.reset({keepLease: true});
+    if (lease) {
+      await apiRequest('/api/play/stop', {
+        method: 'POST', body: {leaseId: lease}, redirectOn401: false,
+      }).catch(() => {});
+    }
+  };
+  activeVideoStop = stopLiveForAudio;
   const liveController = {capture: captureLiveState, restore: restoreLiveState};
   liveNavigation = liveController;
   viewCleanup = () => {
+    if (activeVideoStop === stopLiveForAudio) activeVideoStop = null;
     disposed = true;
     if (liveNavigation === liveController) liveNavigation = null;
     unsubscribe();
@@ -2750,6 +3063,26 @@ function renderLivePage(initialSnapshot = null) {
   }
   function closeAllViews() {
     for (const id of secondary.keys()) closeView(id);
+  }
+  function hasSecondaryChannel(key) {
+    if (!key) return false;
+    for (const slot of secondary.values()) {
+      if (slot.channelKey === key) return true;
+    }
+    return false;
+  }
+  function reconcileSecondaryViews() {
+    for (const id of [...secondary.keys()]) {
+      const slot = secondary.get(id);
+      if (!slot) continue;
+      const match = channels.find(ch => channelKeyOf(ch) === slot.channelKey) || null;
+      if (!match) {
+        closeView(id);
+        continue;
+      }
+      slot.channel = match;
+      if (slot.controller.getChannel() !== match) slot.controller.adoptChannel?.(match);
+    }
   }
   function resetLiveRuntime() {
     clearTimeout(digitTimeout);
@@ -2948,29 +3281,37 @@ function renderLivePage(initialSnapshot = null) {
     }
   }
   function addScreen(ch) {
-    if (!catalogLoaded || secondary.size >= 3 || secondary.has(ch.id) || playback.getActiveChannelId() === ch.id) return;
+    const key = channelKeyOf(ch);
+    const mainChannel = playback.getChannel();
+    if (!catalogLoaded || secondary.size >= 3 || hasSecondaryChannel(key) ||
+        (mainChannel && channelKeyOf(mainChannel) === key)) return;
+    const slotId = ch.id;
     const screen = h('video',{controls:true,playsinline:true,preload:'none','aria-label':'分屏 ' + ch.title});
     screen.muted = true;
     const status = h('span',{role:'status'});
     const statusRow = h('div',{class:'live-mini-status'}, status);
     const title = h('strong',{});
+    let controller;
+    let slot;
     const card = h('div',{class:'live-mini'},
-      h('div',{class:'live-mini-head'}, title,actionButton('重试',()=>controller.playChannel(ch),'btn-ghost'),
-        actionButton('关闭',()=>closeView(ch.id),'btn-ghost')),
+      h('div',{class:'live-mini-head'}, title,
+        actionButton('重试',()=>slot?.channel && controller?.playChannel(slot.channel),'btn-ghost'),
+        actionButton('关闭',()=>closeView(slotId),'btn-ghost')),
       h('div',{class:'video-shell'},screen), statusRow);
-    const controller = createPlaybackController({
+    controller = createPlaybackController({
       video:screen, sync,
       elements:{title,status,statusRow,empty:h('span'),badge:h('span'),eyebrow:h('span'),meta:h('span')},
       getPreferredLine: key => preferredLiveLine(key),
       onWatched() {
-        if (!disposed && secondary.has(ch.id)) {
-          sync.put('liveHistory',{id:channelKeyOf(ch),at:Date.now()});
+        if (!disposed && secondary.has(slotId)) {
+          sync.put('liveHistory',{id:slot?.channelKey || key,at:Date.now()});
           for (const old of sync.list('liveHistory').slice(60)) sync.remove('liveHistory',old.id);
           refreshLibrary();
         }
       },
     });
-    secondary.set(ch.id,{controller,card});
+    slot = {id:slotId, channel:ch, channelKey:key, controller, card};
+    secondary.set(slotId,slot);
     wall.classList.add('is-multi');
     wall.append(card);
     addView.disabled = secondary.size >= 3;
@@ -2985,7 +3326,8 @@ function renderLivePage(initialSnapshot = null) {
     const search = h('input',{type:'search',placeholder:'输入频道名称或台号','aria-label':'查找分屏频道'});
     function draw() {
       const q = search.value.trim().toLowerCase();
-      const matches = channels.filter(ch=>!secondary.has(ch.id) && ch !== playback.getChannel() &&
+      const mainChannel = playback.getChannel();
+      const matches = channels.filter(ch=>!hasSecondaryChannel(channelKeyOf(ch)) && (!mainChannel || channelKeyOf(ch) !== channelKeyOf(mainChannel)) &&
         (String(ch.number) === q || (ch.title+' '+ch.group).toLowerCase().includes(q)));
       list.replaceChildren(...matches.map(ch=>actionButton(ch.number+' · '+ch.title,()=>{
         modal.close();
@@ -3257,7 +3599,15 @@ function renderLivePage(initialSnapshot = null) {
     if (ch.group) {
       side.append(h('span', { class: 'channel-group-tag', title: '分组：' + String(ch.group) }, String(ch.group)));
     }
-    side.append(h('span', { class: 'channel-lines' }, formatNumber(ch.lineCount) + ' 线路'));
+    const uniqueCount = Number.isFinite(Number(ch.uniqueLineCount))
+      ? Number(ch.uniqueLineCount) : Math.max(0, Number(ch.lineCount) || 0);
+    const rawCount = Number.isFinite(Number(ch.rawLineCount)) ? Number(ch.rawLineCount) : uniqueCount;
+    const duplicateCount = Number.isFinite(Number(ch.duplicateLineCount))
+      ? Number(ch.duplicateLineCount) : Math.max(0, rawCount - uniqueCount);
+    const linesLabel = duplicateCount > 0
+      ? '原始 ' + formatNumber(rawCount) + ' / 独立 ' + formatNumber(uniqueCount) + ' / 去重 ' + formatNumber(duplicateCount)
+      : formatNumber(uniqueCount) + ' 线路';
+    side.append(h('span', { class: 'channel-lines' }, linesLabel));
 
     const mainButton = h('button', {
       type: 'button',
@@ -3607,6 +3957,19 @@ function renderLivePage(initialSnapshot = null) {
     void loadCatalog(next);
     if (stepHistory) stepHistory.push();
   });
+  if (els.sourceRefresh) {
+    els.sourceRefresh.addEventListener('click', () => {
+      if (els.sourceRefresh.disabled) return;
+      els.sourceRefresh.disabled = true;
+      els.sourceRefresh.textContent = '刷新中…';
+      const snapshot = selectedSourceId ? captureLiveState() : null;
+      void loadLiveSources(snapshot).finally(() => {
+        if (!root.isConnected) return;
+        els.sourceRefresh.disabled = false;
+        els.sourceRefresh.textContent = '刷新目录';
+      });
+    });
+  }
 
   /* ----------------------------- 数据加载 ----------------------------- */
 
@@ -3633,14 +3996,17 @@ function renderLivePage(initialSnapshot = null) {
     const restored = active ? null : findSnapshotChannel(null, state.restoredChannelKey);
     const previous = findSnapshotChannel(null, state.previousChannelKey);
     const current = playback.getChannel();
-    const keepPlayback = Boolean(active && current && current.id === active.id &&
-      channelKeyOf(current) === channelKeyOf(active));
+    // Refresh can replace source version/channel IDs while the media lease is
+    // still healthy. Preserve playback by stable channel key and remap the
+    // active lineKey onto the new catalog object instead of tearing down media.
+    const keepPlayback = Boolean(active && current && channelKeyOf(current) === channelKeyOf(active));
 
     if (!keepPlayback) {
       resetLiveRuntime();
       playback.reset();
     } else {
-      closeAllViews();
+      if (current !== active) playback.adoptChannel?.(active);
+      reconcileSecondaryViews();
     }
     renderGroupNav();
     renderChannelList();
@@ -3812,14 +4178,53 @@ function renderLivePage(initialSnapshot = null) {
     sourceName = (typeof info.name === 'string' && info.name)
       ? info.name
       : (matchedSource && matchedSource.name) || '';
-    els.sourceMeta.textContent = (sourceName || '当前直播源') + ' · ' + formatNumber(channels.length) +
-      ' 个频道 · ' + formatNumber(groups.length) + ' 个分组';
+    const loadedSources = Array.isArray(data.loadedSources) ? data.loadedSources : [];
+    const failedSources = Array.isArray(data.failedSources) ? data.failedSources : [];
+    const totalSources = loadedSources.length + failedSources.length;
+    const uniqueLines = Number.isFinite(Number(data.uniqueLineCount))
+      ? Number(data.uniqueLineCount)
+      : channels.reduce((sum, ch) => sum + Math.max(0, Number(ch.lineCount) || 0), 0);
+    const rawLines = Number.isFinite(Number(data.rawLineCount))
+      ? Number(data.rawLineCount)
+      : uniqueLines;
+    const duplicateLines = Number.isFinite(Number(data.duplicateLineCount))
+      ? Number(data.duplicateLineCount)
+      : Math.max(0, rawLines - uniqueLines);
+    const summaryParts = [];
+    summaryParts.push(totalSources > 0
+      ? loadedSources.length + '/' + totalSources + ' 个直播源'
+      : (sourceName || '当前直播源'));
+    summaryParts.push(formatNumber(channels.length) + ' 个频道');
+    summaryParts.push(formatNumber(rawLines) + ' 条原始线路');
+    summaryParts.push(formatNumber(uniqueLines) + ' 条独立线路');
+    if (duplicateLines > 0) summaryParts.push('去重 ' + formatNumber(duplicateLines) + ' 条');
+    let summary = summaryParts.join(' · ');
+    if (failedSources.length) {
+      const names = failedSources.slice(0, 3).map((src) => src.name || src.id || '未知来源');
+      summary += ' · 未加载：' + names.join('、') +
+        (failedSources.length > 3 ? ' 等 ' + failedSources.length + ' 个' : '');
+    }
+    els.sourceMeta.textContent = summary;
+    els.sourceMeta.title = failedSources.length
+      ? '未加载来源：' + failedSources.map((src) => src.name || src.id || '未知来源').join('、')
+      : '';
 
     catalogLoaded = true;
     if (snapshot) {
       applyLoadedSnapshot(snapshot);
     } else {
       normalizeLiveGroup();
+      const current = playback.getChannel();
+      const matched = current
+        ? channels.find((ch) => channelKeyOf(ch) === channelKeyOf(current)) || null
+        : null;
+      if (current && matched) {
+        if (current !== matched) playback.adoptChannel?.(matched);
+        updateActiveChannel(matched.id);
+      } else if (current) {
+        resetLiveRuntime();
+        playback.reset();
+      }
       restoredChannel = lastChannelKey
         ? (channels.find((ch) => channelKeyOf(ch) === lastChannelKey) || null)
         : null;
@@ -3851,8 +4256,12 @@ function renderLivePage(initialSnapshot = null) {
     let data;
     try {
       const ordered=sources.slice().sort((a,b)=>Number(b.id===sourceId)-Number(a.id===sourceId));
-      data=await loadMerged(ordered,id=>apiRequest('/api/live/catalog?sourceId='+encodeURIComponent(id),
-        {signal:AbortSignal.timeout?.(10000)}));
+      data=await loadMerged(ordered,async id=>{
+        const catalog=await apiRequest('/api/live/catalog?sourceId='+encodeURIComponent(id),
+          {signal:AbortSignal.timeout?.(10000)});
+        sourceCatalogCache.set(id,catalog);
+        return catalog;
+      },{fallback:id=>sourceCatalogCache.get(id)});
     } catch (err) {
       if (seq !== catalogSeq || disposed) return;
       if (options.restoreSeq !== undefined && options.restoreSeq !== restoreSeq) return;
@@ -3941,6 +4350,7 @@ function renderAdminPage() {
     panel.replaceChildren();
     if (tab === 'users') renderUsersTab(panel);
     else if (tab === 'sources') tabCleanup = renderSourcesTab(panel);
+    else if (tab === 'radio') tabCleanup = mountRadioAdmin(panel,{h,apiRequest});
     else if (tab === 'hghub') tabCleanup = mountHgHubAdmin(panel,{h,apiRequest});
     else if (tab === 'health') renderHealth(panel,h);
     else if (tab === 'settings') renderSettingsTab(panel);
@@ -4354,6 +4764,21 @@ function renderSourcesTab(panel) {
   const saveBtn = byId('source-save-btn', root);
   const saveHint = byId('source-save-hint', root);
   const previewResult = byId('source-preview-result', root);
+  const contributionsRoot = h('section', {
+    class: 'source-contributions',
+    id: 'source-contributions',
+    'data-testid': 'source-contributions',
+  });
+  listEl.before(contributionsRoot);
+  let contributionsCleanup = null;
+  const refreshContributions = () => {
+    if (contributionsCleanup) {
+      try { contributionsCleanup(); } catch { /* ignore cleanup failure */ }
+      contributionsCleanup = null;
+    }
+    if (!contributionsRoot.isConnected) return;
+    contributionsCleanup = mountSourceContributions(contributionsRoot, { h, apiRequest });
+  };
   const fileHintDefault = fileHint.textContent;
   const saveHintDefault = saveHint.textContent;
 
@@ -4484,6 +4909,10 @@ function renderSourcesTab(panel) {
         h('span', { class: 'chip' }, '线路数：' + formatNumber(urlCount)),
       ),
     );
+    if (data && data.incremental && typeof renderIncrementalAnalysis === 'function') {
+      const incrementalNode = renderIncrementalAnalysis(h, data.incremental);
+      if (incrementalNode) previewResult.append(incrementalNode);
+    }
 
     const groupsArr = Array.isArray(data && data.groups) ? data.groups : [];
     const groupsBlock = h('div', { class: 'preview-block' },
@@ -4865,6 +5294,7 @@ function renderSourcesTab(panel) {
         : [];
       sourcesById = new Map(sources.map((s) => [s.id, s]));
       renderSourcesList();
+      refreshContributions();
     } catch (err) {
       if (seq !== listSeq || !listEl.isConnected) return;
       if (err instanceof ApiError && err.status === 401) return;
@@ -5174,6 +5604,10 @@ function renderSourcesTab(panel) {
   return () => {
     hppAdminDisposed = true;
     inspectorCleanup?.();
+    if (contributionsCleanup) {
+      try { contributionsCleanup(); } catch { /* ignore cleanup failure */ }
+      contributionsCleanup = null;
+    }
     if (typeof hppAdminCleanup === 'function') {
       try { hppAdminCleanup(); } catch { /* ignore */ }
     }
@@ -5700,13 +6134,13 @@ function integrationTrim(value) {
 }
 
 function adminTabPath(tab) {
-  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations', 'hghub'];
+  const tabs = ['users', 'sources', 'radio', 'health', 'settings', 'audit', 'integrations', 'hghub'];
   if (tabs.indexOf(tab) < 0 || tab === 'users') return '/admin';
   return '/admin?tab=' + tab;
 }
 
 function adminInitialTab(search) {
-  const tabs = ['users', 'sources', 'health', 'settings', 'audit', 'integrations', 'hghub'];
+  const tabs = ['users', 'sources', 'radio', 'health', 'settings', 'audit', 'integrations', 'hghub'];
   try {
     const tab = new URLSearchParams(typeof search === 'string' ? search : '').get('tab');
     return tab && tabs.indexOf(tab) >= 0 ? tab : 'users';
@@ -6482,6 +6916,10 @@ document.addEventListener('click', (event) => {
 window.addEventListener('popstate', (event) => {
   if (stepHistory && stepHistory.handlePopState(event)) return;
   if (setupRequired !== null) renderRoute({fromHistory: true});
+});
+window.addEventListener('pagehide', () => {
+  if (!audioSession || typeof audioSession.stop !== 'function') return;
+  void Promise.resolve(audioSession.stop({keepalive: true})).catch(() => {});
 });
 
 void boot();

@@ -21,12 +21,16 @@
   <link rel="stylesheet" href="/assets/vod.css">
   <link rel="stylesheet" href="/assets/epg.css">
   <link rel="stylesheet" href="/assets/player.css">
+  <link rel="stylesheet" href="/assets/radio.css">
+  <link rel="stylesheet" href="/assets/audio-dock.css">
   <link rel="stylesheet" href="/assets/remote.css">
   <link rel="stylesheet" href="/assets/ai.css">
   <link rel="stylesheet" href="/assets/people.css">
   <link rel="stylesheet" href="/assets/hpp-center.css">
   <link rel="stylesheet" href="/assets/hghub-panel.css">
   <link rel="stylesheet" href="/assets/hghub-admin.css">
+  <link rel="stylesheet" href="/assets/radio-admin.css">
+  <link rel="stylesheet" href="/assets/live-source-insights.css">
   <script defer src="/assets/vendor/hls.min.js"></script>
   <script type="module" src="/assets/app.js"></script>
 </head>
@@ -39,6 +43,7 @@
     </div>
   </div>
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="audio-dock-root"></div>
   <noscript>
     <div class="boot-screen">
       <p>MyTV 需要启用 JavaScript 才能运行。请在浏览器设置中允许 JavaScript 后刷新页面。</p>
@@ -59,6 +64,7 @@
         <nav class="primary-nav" aria-label="主导航">
           <a class="nav-link" id="nav-live" href="/live" data-link>直播</a>
           <a class="nav-link" id="nav-vod" href="/vod" data-link>点播</a>
+          <a class="nav-link" id="nav-radio" href="/radio" data-link>电台</a>
           <button type="button" class="nav-link" id="nav-remote">遥控</button>
         </nav>
         <div class="topbar-right">
@@ -172,10 +178,13 @@
             <p class="page-sub">选一个频道，点击即可观看。线路失败时会自动尝试下一条。</p>
           </div>
           <div class="source-picker">
-            <div class="select-wrap" hidden>
-              <select hidden aria-label="直播源" id="source-select" data-testid="source-select" disabled>
-                <option value="">加载中…</option>
-              </select>
+            <div class="source-picker-tools">
+              <div class="select-wrap" hidden>
+                <select hidden aria-label="直播源" id="source-select" data-testid="source-select" disabled>
+                  <option value="">加载中…</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="live-refresh-btn" data-testid="live-refresh-btn">刷新目录</button>
             </div>
             <p class="source-meta" id="source-meta">正在加载直播源…</p>
           </div>
@@ -267,6 +276,10 @@
             <button type="button" class="admin-tab" role="tab" id="admin-nav-sources" data-testid="admin-nav-sources" data-admin-tab="sources" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">源</span>
               <span class="admin-tab-text"><span class="admin-tab-label">视频源</span><span class="admin-tab-desc">订阅分析与直播管理</span></span>
+            </button>
+            <button type="button" class="admin-tab" role="tab" id="admin-nav-radio" data-testid="admin-nav-radio" data-admin-tab="radio" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
+              <span class="admin-tab-icon" aria-hidden="true">电</span>
+              <span class="admin-tab-text"><span class="admin-tab-label">电台来源</span><span class="admin-tab-desc">M3U/TXT 导入与版本刷新</span></span>
             </button>
             <button type="button" class="admin-tab" role="tab" id="admin-nav-hghub" data-testid="admin-nav-hghub" data-admin-tab="hghub" aria-controls="admin-panel" aria-selected="false" tabindex="-1">
               <span class="admin-tab-icon" aria-hidden="true">插</span>

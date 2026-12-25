@@ -395,7 +395,7 @@ npm run dev
 
 Cloudflare 规定 Direct Upload 项目不能改成原生 Git 集成。如果你要保留一个已经用 `wrangler pages deploy` 部署的现有项目（而不是新建 Git 集成的 Pages 项目），可以用仓库自带的 GitHub Actions 工作流 `.github/workflows/deploy-production.yml` 自动执行同样的 Direct Upload：每次推送到 `main` 都会先跑类型检查、测试与构建，再上传到已有项目。
 
-1. 在 Cloudflare 控制台 **My Profile → API Tokens** 创建一个 API Token，至少授予该账号的 **Cloudflare Pages: Edit** 权限；不要把 Token 写进仓库文件。  
+1. 在 Cloudflare 控制台 **My Profile → API Tokens** 创建一个 API Token，至少授予该账号的 **Cloudflare Pages: Edit** 权限；不要把 Token 写进仓库文件。
 2. 在你的 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置：
    - Secret：`CLOUDFLARE_API_TOKEN`；
    - Variables：`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_PAGES_PROJECT`（上游限制为 `mytv-live`，Fork 使用其他项目名时请同步修改工作流的项目名检查），见[仓库工作流](../.github/workflows/deploy-production.yml)。

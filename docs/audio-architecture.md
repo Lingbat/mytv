@@ -1,0 +1,143 @@
+# MyTV 统一音频架构（0.14 电台 / 0.15 音乐）
+
+> 状态：0.14.0–0.14.3 本地实现基线。本文固定模块边界与数据契约；来源抽样证据见
+> `docs/audio-source-sampling.md`，阶段验收见 `docs/audio-handoff.md` 与
+> `docs/audio-0.14.*-validation.md`。
+
+## 1. 目标与边界
+
+- 电台（0.14）与音乐（0.15）共用一个全局音频会话和队列，不为每种来源创建独立播放器。
+- 页面只负责浏览、筛选和发送控制指令；音频元素、HLS 实例、租约、重连、定时器与
+  Media Session 都归 `AudioSession` 所有，生命周期独立于页面路由。
+- 收藏、最近收听、队列、遥控消息和地址栏只保存稳定标识，不保存播放地址、请求头或
+  临时令牌。播放地址仅在开播时由 Worker 解析。
+- 0.14 不开放音乐入口，也不创建音乐占位菜单；但数据形状和控制器方法为音乐保留。
+- 电台与直播、点播目录隔离；普通直播列表与点播收藏不得混入电台。
+
+## 2. 前端统一模型
+
+`AudioItem` 是页面与会话之间唯一的数据契约：
+
+```js
+{
+  id: "rst_...",             // 全局稳定标识
+  type: "radio",             // radio | music
+  title: "电台名称",
+  sourceId: "builtin:...",   // 来源标识
+  sourceItemId: "...",       // 来源内原生 ID
+  isLive: true,
+  capabilities: {
+    seekable: false,
+    hasLyrics: false,
+    hasQualityOptions: false,
+    hasAlternativeStreams: true
+  },
+  artwork: "",               // 可选，受控地址或空
+  artist: "",                // 音乐预留
+  album: "",                 // 音乐预留
+  duration: null,            // 音乐预留
+  streams: [                 // 仅公开元数据，不含 URL/请求头
+    { id: "str_...", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false }
+  ]
+}
+```
+
+### AudioSession
+
+`public/assets/audio-session.js` 导出 `createAudioSession(options)`，只持有一个音频元素
+（需要 HLS 时再持有一个 Hls 实例）和当前队列。对外方法与状态：
+
+```js
+session.subscribe(listener)              // 返回取消订阅函数
+session.getState()                       // { status, current, queue, index, volume, muted, ... }
+session.setQueue(items, index, options)  // 队列统一用于电台切台与未来音乐
+session.playItem(item, options)          // 单台直接播放
+session.play() / session.pause() / session.stop()
+session.next() / session.previous()
+session.selectStream(streamId)           // 手动换线
+session.retry()
+session.suspendForVideo()                // 影视开播前先暂停音频并释放冲突租约
+session.destroy()                        // 退出登录、账号切换、页面卸载时清理
+```
+
+状态使用 `idle | buffering | playing | paused | reconnecting | error | unsupported`。
+每次开播、切台、换线或重试都会递增内部代号；迟到响应、事件和定时器在代号不一致时丢弃。
+暂停不会持续重连；后台不启动定时恢复；切台、停止和销毁都会中止请求、销毁 HLS、清理
+音频源并释放旧租约。
+
+### 全局 AudioDock
+
+`public/assets/audio-dock.js` 挂在应用壳内、页面根节点之外，随路由切换保持存活。
+它只订阅 `AudioSession` 并发送播放/暂停/停止/切台/换线等命令，不直接持有网络或媒体
+实例。队列超过一项时在展开控制中提供上一台/下一台；电台页面和未来音乐页面复用这一个
+固定条；小屏展开为完整控制，直播流不展示时长或可拖动进度条。
+
+### AudioLibrary（0.14.3）
+
+`public/assets/audio-library.js` 复用 `openSync` 保存账号级 `radioFav`、`radioRecent`、
+`radioQueue` 三类记录。它只持久化 `normalizeAudioItem` 后的稳定公开元数据、受控展示
+字段和排序信息，URL、请求头、令牌、租约和临时播放地址不进入同步记录；每条记录满足
+`value.id === id` 且不超过 8192 字节。
+
+- 收藏按添加时间倒序，最近收听只在实际进入 `playing` 时写入。
+- `AudioSession` 队列变化时保存当前项窗口；登录后恢复队列使用
+  `setQueue(items, index, { autoplay: false })`，不自动开播。
+- `app.js` 在账号同步建立后创建同一个库实例并注入电台页；退出登录或账号切换时销毁
+  库订阅和音频会话，避免旧账号数据泄漏。
+- 将来音乐沿用同一库和队列，只需扩展公开元数据与 `type: "music"` 页面。
+
+## 3. Worker 与数据模型
+
+新增独立电台表，不改写现有 `sources` 的 `live/vod` 语义。
+
+- `radio_sources`：来源配置、启停、优先级与当前生效版本。上游地址只存服务端。
+- `radio_versions`：每次导入/刷新的不可变快照。新版本先完整校验，再原子切换
+  `active_version_id`；校验失败时旧版本继续可用。
+- `radio_stations`：版本快照中的台记录，带稳定 `station_id`、来源原生 ID、
+  `channel_index` 和公开元数据。
+- `radio_streams`：版本快照中的线路，包含服务端地址、允许请求头、编码、码率、协议、
+  `line_index` 与启停状态。公开 API 不返回地址或请求头。
+- `radio_health`：按需健康检查结果，不参与“解析成功即上线”的判断。
+
+稳定 ID 由来源与原生 ID 派生，不随版本刷新改变；线路 ID 由台 ID 与规范化地址派生。
+去重时综合来源、原生 ID、名称、地区、频率与线路，不按名称强制合并。
+
+### API
+
+- `GET /api/radio/catalog`：认证后返回电台公开元数据、可选筛选面与线路摘要。
+- `POST /api/play`：兼容既有 `{channelId, lineIndex}`；音频使用
+  `{audioType: "radio", itemId: "rst_...", streamId: "str_...", leaseId?}`。
+  Worker 每次复核来源启用状态、当前版本、台与线路归属，再复用统一租约和令牌签发。
+- `POST /api/play/stop`：释放当前账号的租约，幂等。
+- `POST /api/play/started`：仅记录固定类型；0.14 允许 `radio`，不记录台名、搜索词或地址。
+
+令牌仍由现有 `/p/<token>` 同源代理消费，只包含加密后的上游资源；浏览器不接触上游地址。
+沿用公网地址校验、协议限制、流式读取、Range 与 HLS 清单重写，不开放任意 URL 代理。
+
+## 4. 互斥与生命周期
+
+- 影视开播：先调用 `audioSession.suspendForVideo()` 暂停音频并释放冲突租约，再由影视
+  播放器申请自己的租约。
+- 电台/音乐开播：先暂停并清理当前影视实例，再调用音频会话解析播放地址。
+- 路由切换：只销毁页面视图；`AudioSession` 与全局 `AudioDock` 不属于 `viewCleanup`。
+- 退出登录、401、账号切换、PIN 锁定：立即 `stop()` + 释放租约 + 清空队列与媒体元数据。
+- `pagehide`：停止重连定时器，并用 keepalive 释放当前租约；不把令牌写入本地存储。
+
+## 5. 0.14 分阶段落地
+
+- `0.14.0`：抽样证据、迁移与内置已核验来源、`/radio` 最小浏览与选台、统一音频会话与固定条、
+  跨页不断播、影视互斥、停止/切台释放以及本地可控样本测试。
+- `0.14.1`：后台电台来源预览、M3U/TXT 导入、刷新、启停、多线路与去重。
+- `0.14.2`：Radio Browser 搜索与分类、镜像切换、受控台标代理与目录缓存。
+- `0.14.3`：账号收藏、最近收听、队列与跨设备同步（独立同步 kind）——已本地实现并验收。
+- `0.14.4`：续租、自动重连、备用线路、定时刷新与按需健康检查。
+- `0.14.5`：睡眠定时、Media Session、锁屏/蓝牙键与遥控选台。
+- `0.14.6`：UI 打磨、全量回归、长播与发布验收。
+
+## 6. 0.15 音乐预留
+
+音乐沿用 `AudioItem.type = "music"`、同一 `AudioSession` 队列以及同一全局 Dock；音乐页面
+只增加搜索、艺术家/专辑、歌单与沉浸页。`capabilities` 预留可拖动、歌词、音质与备用线路，
+不预埋空入口。第三方 JS 音源不得进入主 Worker、浏览器主页面或现有 HGhub 宿主；若后续
+确有需要，必须固定版本、摘要、网络白名单、超时、内存上限与撤销回滚，并在独立受限环境
+中评估。

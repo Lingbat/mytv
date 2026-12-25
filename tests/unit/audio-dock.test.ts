@@ -1,0 +1,480 @@
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const { mountAudioDock }: any = await import(pathToFileURL(resolve("public/assets/audio-dock.js")).href);
+
+class FakeNode extends EventTarget {
+  tagName: string;
+  attrs = new Map<string, string>();
+  children: Array<FakeNode | string> = [];
+  parentNode: FakeNode | null = null;
+  value = "";
+  listenerCounts = new Map<string, number>();
+  style = { setProperty: vi.fn() };
+
+  constructor(tag: string) {
+    super();
+    this.tagName = tag.toUpperCase();
+  }
+
+  get hidden() {
+    return this.attrs.has("hidden");
+  }
+
+  set hidden(value: boolean) {
+    if (value) this.attrs.set("hidden", "");
+    else this.attrs.delete("hidden");
+  }
+
+  get className() {
+    return this.attrs.get("class") ?? "";
+  }
+
+  set className(value: string) {
+    this.attrs.set("class", String(value));
+  }
+
+  get textContent() {
+    return this.children.map(child => child instanceof FakeNode ? child.textContent : child).join("");
+  }
+
+  set textContent(value: string) {
+    for (const child of this.children) {
+      if (child instanceof FakeNode) child.parentNode = null;
+    }
+    this.children = [];
+    if (value) this.children.push(String(value));
+  }
+
+  setAttribute(name: string, value: unknown) {
+    this.attrs.set(name, String(value));
+  }
+
+  getAttribute(name: string) {
+    return this.attrs.get(name) ?? null;
+  }
+
+  removeAttribute(name: string) {
+    this.attrs.delete(name);
+  }
+
+  append(...items: unknown[]) {
+    for (const item of items.flat(Infinity)) {
+      if (item === null || item === undefined || item === false) continue;
+      if (item instanceof FakeNode) {
+        if (item.parentNode) item.parentNode.removeChild(item);
+        item.parentNode = this;
+        this.children.push(item);
+      } else {
+        this.children.push(String(item));
+      }
+    }
+  }
+
+  replaceChildren(...items: unknown[]) {
+    for (const child of this.children) {
+      if (child instanceof FakeNode) child.parentNode = null;
+    }
+    this.children = [];
+    this.append(...items);
+  }
+
+  removeChild(child: FakeNode) {
+    this.children = this.children.filter(item => item !== child);
+    child.parentNode = null;
+  }
+
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: any) {
+    super.addEventListener(type, listener, options);
+    if (listener) this.listenerCounts.set(type, (this.listenerCounts.get(type) || 0) + 1);
+  }
+
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: any) {
+    super.removeEventListener(type, listener, options);
+    if (listener) this.listenerCounts.set(type, Math.max(0, (this.listenerCounts.get(type) || 0) - 1));
+  }
+
+  fire(type: string, init: Record<string, unknown> = {}) {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    for (const [key, value] of Object.entries(init)) {
+      Object.defineProperty(event, key, { value, configurable: true });
+    }
+    return this.dispatchEvent(event);
+  }
+
+  click() {
+    this.fire("click");
+  }
+
+  focus() {
+    this.fire("focus");
+  }
+
+  listenerTotal() {
+    let total = 0;
+    for (const count of this.listenerCounts.values()) total += count;
+    return total;
+  }
+}
+
+function h(tag: string, attrs?: Record<string, any> | null, ...children: unknown[]) {
+  const node = new FakeNode(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "hidden") node.hidden = Boolean(value);
+    else if (key === "value") { node.value = String(value); node.setAttribute(key, String(value)); }
+    else if (value === true) node.setAttribute(key, "");
+    else node.setAttribute(key, String(value));
+  }
+  node.append(...children);
+  return node;
+}
+
+function walk(root: FakeNode, visit: (node: FakeNode) => void) {
+  visit(root);
+  for (const child of root.children) {
+    if (child instanceof FakeNode) walk(child, visit);
+  }
+}
+
+function all(root: FakeNode, predicate: (node: FakeNode) => boolean) {
+  const found: FakeNode[] = [];
+  walk(root, node => { if (predicate(node)) found.push(node); });
+  return found;
+}
+
+function one(root: FakeNode, predicate: (node: FakeNode) => boolean) {
+  const node = all(root, predicate)[0];
+  if (!node) throw new Error("Fake DOM node not found");
+  return node;
+}
+
+function byAction(root: FakeNode, action: string) {
+  return one(root, node => node.getAttribute("data-audio-action") === action);
+}
+
+function byLabel(root: FakeNode, label: string) {
+  return one(root, node => node.getAttribute("aria-label") === label);
+}
+
+function radio(overrides: Record<string, any> = {}) {
+  return {
+    id: "rst_1",
+    type: "radio",
+    title: "城市交通广播",
+    sourceId: "builtin:test",
+    sourceItemId: "traffic",
+    isLive: true,
+    capabilities: {
+      seekable: false,
+      hasLyrics: false,
+      hasQualityOptions: false,
+      hasAlternativeStreams: true,
+    },
+    artwork: "",
+    artist: "",
+    album: "",
+    duration: null,
+    streams: [
+      { id: "str_1", codec: "mp3", bitrateKbps: 128, protocol: "progressive", hls: false },
+      { id: "str_2", codec: "aac", bitrateKbps: 64, protocol: "hls", hls: true },
+    ],
+    ...overrides,
+  };
+}
+
+function state(current: any = radio(), overrides: Record<string, any> = {}) {
+  return {
+    status: "playing",
+    current,
+    queue: current ? [current] : [],
+    index: current ? 0 : -1,
+    volume: 0.7,
+    muted: false,
+    streamId: current ? "str_1" : "",
+    ...overrides,
+  };
+}
+
+function createSession(initial = state(), mode: { immediate?: boolean; disableGetState?: boolean } = {}) {
+  let current = initial;
+  const listeners = new Set<(next: any) => void>();
+  const unsubscribeSpies: Array<ReturnType<typeof vi.fn>> = [];
+  let lastListener: ((next: any) => void) | null = null;
+
+  const api: Record<string, any> = {
+    subscribe: vi.fn((listener: (next: any) => void) => {
+      lastListener = listener;
+      listeners.add(listener);
+      if (mode.immediate) listener(current);
+      const off = vi.fn(() => { listeners.delete(listener); });
+      unsubscribeSpies.push(off);
+      return off;
+    }),
+    play: vi.fn(),
+    pause: vi.fn(),
+    stop: vi.fn(),
+    selectStream: vi.fn(),
+    previous: vi.fn(),
+    next: vi.fn(),
+    setVolume: vi.fn(),
+  };
+  if (!mode.disableGetState) api.getState = vi.fn(() => current);
+
+  return {
+    api,
+    emit(next: any) {
+      current = { ...current, ...next };
+      for (const listener of [...listeners]) listener(current);
+    },
+    emitWithoutState() {
+      for (const listener of [...listeners]) listener(undefined);
+    },
+    invokeCaptured(next: any) {
+      lastListener?.(next);
+    },
+    get listener() {
+      return lastListener;
+    },
+    get unsubscribeSpies() {
+      return unsubscribeSpies;
+    },
+  };
+}
+
+function mount(initial = state(), options: Record<string, any> = {}, mode = {}) {
+  const fake = createSession(initial, mode);
+  const root = new FakeNode("div");
+  const mounted = mountAudioDock(root, h, fake.api, options);
+  const dock = one(root, node => node.getAttribute("data-audio-dock") === "true");
+  const spacer = one(root, node => (node.getAttribute("class") || "").includes("audio-dock-spacer"));
+  return { root, dock, spacer, fake, mounted };
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("mountAudioDock", () => {
+  it("hides when there is no current item and renders from an immediate subscribe callback", () => {
+    const empty = mount(state(null), {}, { immediate: true });
+    expect(empty.dock.hidden).toBe(true);
+    expect(empty.spacer.hidden).toBe(true);
+
+    // A session that only supplies state through its immediate subscribe callback.
+    const immediateFake = createSession(state(), { immediate: true, disableGetState: true });
+    const immediateRoot = new FakeNode("div");
+    const immediate = mountAudioDock(immediateRoot, h, immediateFake.api);
+    const immediateDock = one(immediateRoot, node => node.getAttribute("data-audio-dock") === "true");
+    expect(immediateDock.hidden).toBe(false);
+    expect(one(immediateDock, node => node.getAttribute("class") === "audio-dock-title").textContent)
+      .toBe("城市交通广播");
+    expect(immediateFake.api.getState).toBeUndefined();
+    immediate.destroy();
+  });
+
+  it("renders station metadata, falls back to text artwork, and omits live duration/progress/seek controls", () => {
+    const { dock, spacer, root } = mount(state(), {}, { immediate: true });
+
+    expect(dock.hidden).toBe(false);
+    expect(spacer.hidden).toBe(false);
+    expect(dock.getAttribute("data-status")).toBe("playing");
+    expect(one(dock, node => node.getAttribute("class") === "audio-dock-title").textContent).toBe("城市交通广播");
+    const status = one(dock, node => node.getAttribute("role") === "status");
+    expect(status.textContent).toBe("正在播放");
+    expect(status.getAttribute("aria-live")).toBe("polite");
+
+    const fallback = one(dock, node => (node.getAttribute("class") || "").includes("audio-dock-artwork-fallback"));
+    expect(fallback.textContent).toBe("城");
+    expect(dock.textContent).not.toMatch(/\b\d{1,2}:\d{2}\b/);
+    expect(all(dock, node => node.tagName === "PROGRESS" || node.getAttribute("role") === "progressbar")).toHaveLength(0);
+    expect(all(dock, node => node.getAttribute("type") === "range" && node.getAttribute("aria-label") !== "音量")).toHaveLength(0);
+    expect(all(dock, node => node.getAttribute("data-audio-action") === "seek")).toHaveLength(0);
+
+    const artworkState = state(radio({ artwork: "/api/radio/art/1" }));
+    const session = createSession(artworkState, { immediate: true });
+    const host = new FakeNode("div");
+    const api = mountAudioDock(host, h, session.api);
+    const artDock = one(host, node => node.getAttribute("data-audio-dock") === "true");
+    const img = one(artDock, node => node.tagName === "IMG");
+    expect(img.getAttribute("src")).toBe("/api/radio/art/1");
+    expect(root.children.length).toBeGreaterThanOrEqual(2);
+    api.destroy();
+  });
+
+  it("wires play, pause, stop and stream switching through session methods", () => {
+    const { dock, fake, mounted } = mount(state(), {}, { immediate: true });
+    try {
+      byAction(dock, "play").click();
+      byAction(dock, "pause").click();
+      byAction(dock, "stop").click();
+      expect(fake.api.play).toHaveBeenCalledTimes(1);
+      expect(fake.api.pause).toHaveBeenCalledTimes(1);
+      expect(fake.api.stop).toHaveBeenCalledTimes(1);
+      expect(byAction(dock, "previous").getAttribute("disabled")).toBe("");
+      expect(byAction(dock, "next").getAttribute("disabled")).toBe("");
+
+      const select = byAction(dock, "stream");
+      expect(all(select, node => node.tagName === "OPTION").map(node => node.getAttribute("value")))
+        .toEqual(["str_1", "str_2"]);
+      select.value = "str_2";
+      select.fire("change");
+      expect(fake.api.selectStream).toHaveBeenCalledWith("str_2");
+
+      const single = state(radio({ streams: [radio().streams[0]] }));
+      fake.emit(single);
+      const wrapper = one(dock, node => (node.getAttribute("class") || "").includes("audio-dock-stream"));
+      expect(wrapper.hidden).toBe(true);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("shows previous and next controls only when the unified queue has multiple items", () => {
+    const first = radio();
+    const second = radio({ id: "rst_2", title: "第二台" });
+    const initial = state(first, { queue: [first, second], index: 0 });
+    const { dock, fake, mounted } = mount(initial, {}, { immediate: true });
+    try {
+      const controls = one(dock, node => node.getAttribute("data-audio-queue-controls") === "true");
+      expect(controls.hidden).toBe(false);
+      byAction(dock, "next").click();
+      byAction(dock, "previous").click();
+      expect(fake.api.next).toHaveBeenCalledTimes(1);
+      expect(fake.api.previous).toHaveBeenCalledTimes(1);
+
+      fake.emit({ queue: [first], index: 0 });
+      expect(controls.hidden).toBe(true);
+      expect(byAction(dock, "next").getAttribute("disabled")).toBe("");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("updates volume through the session and reflects state changes", () => {
+    const initial = state(undefined, { volume: 0.4 });
+    const { dock, fake, mounted } = mount(initial, {}, { immediate: true });
+    try {
+      const volume = byAction(dock, "volume");
+      expect(volume.getAttribute("aria-label")).toBe("音量");
+      expect(volume.value).toBe("0.4");
+
+      volume.value = "0.35";
+      volume.fire("input");
+      volume.fire("change");
+      expect(fake.api.setVolume).toHaveBeenCalledTimes(1);
+      expect(fake.api.setVolume).toHaveBeenCalledWith(0.35);
+
+      fake.emit({ volume: 0.8 });
+      expect(volume.value).toBe("0.8");
+      expect(one(dock, node => (node.getAttribute("class") || "") === "audio-dock-volume-value").textContent)
+        .toBe("80%");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("shows readable states for every playback condition", () => {
+    const { dock, fake, mounted } = mount(state(), {}, { immediate: true });
+    try {
+      const expected: Record<string, string> = {
+        playing: "正在播放",
+        buffering: "正在缓冲",
+        reconnecting: "正在重连",
+        paused: "已暂停",
+        error: "播放出错",
+        unsupported: "不支持",
+      };
+      for (const [status, label] of Object.entries(expected)) {
+        fake.emit({ status });
+        expect(dock.getAttribute("data-status")).toBe(status);
+        expect(dock.textContent).toContain(label);
+        expect(all(dock, node => node.getAttribute("role") === "status")).toHaveLength(1);
+      }
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("starts as a mini bar on small viewports and expands with keyboard-accessible aria state", async () => {
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({ matches: query.includes("max-width: 720px") })));
+    const { dock, mounted } = mount(state(), {}, { immediate: true });
+    try {
+      const expand = byAction(dock, "expand");
+      const details = one(dock, node => node.getAttribute("id") === expand.getAttribute("aria-controls"));
+      expect(expand.getAttribute("aria-label")).toBe("展开完整控制");
+      expect(expand.getAttribute("aria-expanded")).toBe("false");
+      expect(expand.getAttribute("aria-pressed")).toBe("false");
+      expect(details.hidden).toBe(true);
+
+      expand.click();
+      expect(expand.getAttribute("aria-label")).toBe("收起完整控制");
+      expect(expand.getAttribute("aria-expanded")).toBe("true");
+      expect(expand.getAttribute("aria-pressed")).toBe("true");
+      expect(details.hidden).toBe(false);
+      expect(byAction(dock, "volume").getAttribute("aria-label")).toBe("音量");
+
+      dock.fire("keydown", { key: "Escape" });
+      expect(details.hidden).toBe(true);
+      expect(expand.getAttribute("aria-expanded")).toBe("false");
+
+      const buttons = all(dock, node => node.tagName === "BUTTON");
+      for (const button of buttons) expect(button.getAttribute("aria-label")).toBeTruthy();
+      const css = await readFile(resolve("public/assets/audio-dock.css"), "utf8");
+      expect(css).toContain("position: fixed");
+      expect(css).toContain("@media (max-width: 720px)");
+      expect(css).toContain("audio-dock-spacer");
+      expect(css).toContain(":focus-visible");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("offers an optional accessible open action without changing the session contract", () => {
+    const onOpen = vi.fn();
+    const { dock, mounted } = mount(state(), { onOpen }, { immediate: true });
+    try {
+      const open = byAction(dock, "open");
+      expect(open.tagName).toBe("BUTTON");
+      expect(open.getAttribute("aria-label")).toBe("打开 城市交通广播");
+      open.click();
+      expect(onOpen).toHaveBeenCalledTimes(1);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("unsubscribes, removes listeners and timers, and ignores updates after destroy", () => {
+    const { root, dock, fake, mounted } = mount(state(), {}, { immediate: true });
+    expect(dock.listenerTotal()).toBeGreaterThan(0);
+
+    mounted.destroy();
+    expect(fake.unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
+    expect(dock.listenerTotal()).toBe(0);
+    expect(root.children).toHaveLength(0);
+    expect(all(dock, node => node.getAttribute("class") === "audio-dock-title")[0].textContent).toBe("城市交通广播");
+
+    const titleBefore = one(dock, node => node.getAttribute("class") === "audio-dock-title").textContent;
+    const statusBefore = one(dock, node => node.getAttribute("role") === "status").textContent;
+    fake.invokeCaptured(state(radio({ title: "销毁后的更新" }), { status: "paused" }));
+    fake.emit(state(radio({ title: "销毁后的更新" }), { status: "paused" }));
+    expect(one(dock, node => node.getAttribute("class") === "audio-dock-title").textContent).toBe(titleBefore);
+    expect(dock.textContent).toContain(statusBefore);
+
+    mounted.destroy();
+    expect(fake.unsubscribeSpies[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps DOM construction and runtime side effects inside the provided session boundary", async () => {
+    const source = await readFile(resolve("public/assets/audio-dock.js"), "utf8");
+    expect(source).not.toMatch(/\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
+    expect(source).not.toMatch(/\bdocument\.createElement\b/);
+    expect(source).not.toMatch(/\bnew\s+(?:Audio|Hls)\b|\bAudioContext\b/);
+    expect(source).not.toMatch(/\bfetch\s*\(/);
+    expect(source).not.toMatch(/\blocalStorage\b|\bsessionStorage\b/);
+  });
+});
