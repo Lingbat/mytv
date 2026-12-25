@@ -21,6 +21,7 @@ function jsonResponse(data: unknown, status = 200) {
 function sourceScript(handlerBody: string, sources = `{
     kw: { name: '酷我', type: 'music', actions: ['musicUrl', 'search'], qualitys: ['128k', '320k'], defaultQuality: '128k' },
     tx: { name: 'QQ', type: 'music', actions: ['musicUrl'], qualitys: ['320k'] },
+    qs: { name: '汽水', type: 'music', actions: ['musicUrl', 'search', 'lyric'], qualitys: ['128k'], defaultQuality: '128k' },
   }`) {
   return `/*!
  * @name 测试音源
@@ -81,6 +82,7 @@ describe("LX host sandbox", () => {
       expect(host.sources.kw.actions).toEqual(["musicUrl", "search"]);
       expect(host.sources.kw.qualitys).toEqual(["128k", "320k"]);
       expect(host.sources.tx.actions).toEqual(["musicUrl"]);
+      expect(host.sources.qs.actions).toEqual(["musicUrl", "search", "lyric"]);
       expect(host.sources.mg).toBeUndefined();
 
       const url = await host.call("musicUrl", {

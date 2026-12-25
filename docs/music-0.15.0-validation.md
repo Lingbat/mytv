@@ -159,6 +159,37 @@ QuickJS 宿主加载全部 10 个脚本：**10/10 成功发出 `inited`**，各�
 3. 两个协议的搜索结果统一写入全站共享 `music_tracks`（主键 `protocol + platform + id`），URL 解析结果另外按 `script/plugin × quality` 记录健康度与短 TTL 缓存；
 4. 插件与 LX 脚本同样**不入库、不进构建产物**，由管理员运行时导入并记录 sha256；注意 MusicFree 上游为 GPL-3.0、该订阅仓库无 license，仅作运行时资源引用。
 
+## 8.2 补充评估：`starry-music-plugins` 仓库本身与其上游（2026-12-25）
+
+**starry 仓库本身没有额外插件**：仅 `main` 分支，`plugins/` 与 `v2/` 各 7 个同名插件；对比确认 `v2/*.js` 与 `plugins/*.js` 字节完全一致，仅文件头多 19 字节的 `/*module.exports*/` 注释。`plugins.json`（指向 `plugins/`）、`starry-plugins.json`、`subscription.json`、`subscription-v2.json`（均指向 `v2/`）列出的都是同样 7 个插件。
+
+**上游仓库才是补充来源**（由各插件内 `srcUrl` 追溯）：
+
+1. **`hebijunge/musicfree-plugins`**（master）——最大补充库：
+   - **58 个 MusicFree 插件**：常用平台 7（QQ 音乐 1.9.59、酷我 1.9.49、酷狗 1.9.63、咪咕 1.9.42、网易云 1.9.72、汽水 1.9.64、B站 1.1.16）；有声书/电台 11（番茄畅听、番茄畅听·有声书、懒人听书、博看听书、猫耳FM、蜻蜓FM、喜马拉雅、荔枝FM、网易云电台、CCTV听音、相声评书）；其他音乐 11（5sing、千千音乐、一听音乐、街声、快音、Apple Music、华为音乐、Jamendo、聚合、JOOX音乐、好听轻音乐）；DJ/电音约 29 个；自建音乐库（Subsonic）1 个；海外 YouTube Music 1 个。订阅文件：`sub/githubio/{main,dj,radio,music,overseas,selfhosted,all}.json`。
+   - **洛雪 LX 六源合一脚本**：`plugins/lx.plugin.js`（v1.7.3，`lx-list.json` 引用），单文件声明 `tx/wy/kg/kw/mg/qs`，其中 `qs`（汽水）额外带 `search`、`lyric` 动作。
+   - 另有 55×2 个 CeruMusic 插件（`.ceru.js`）与 58 个 Baka V2 Provider——协议不同，暂不纳入。
+2. **`maotoumao/MusicFreePlugins`**（GPL-3.0，官方 MusicFree 插件库）——12 个插件：Audiomack、歌词网、歌词千寻、**Navidrome**、suno、udio、猫耳FM、快手、音悦台、Youtube、bilibili、**WebDAV**。其中 Navidrome / WebDAV 正好对应「自有曲库/NAS」路线，歌词网/歌词千寻可补歌词。
+3. **`hongmengv5/musicfree`**（汽水插件的 `srcUrl`）：当前 GitHub 返回 404（已删除或改名），汽水插件以 starry/hebijunge 内的打包版本为准。
+
+**“六源合一”LX 脚本在 `lx-host.mjs` 中实测**（2026-12-25，QuickJS 沙箱）：
+
+- 初始化：`tx/wy/kg/kw/mg/qs` 六源全部成功；`qs` 动作 `musicUrl + search + lyric`，其余五源 `musicUrl`。
+- 真实取链（320k 优先，失败降 128k；Range 0-4095，12 s 探测）：
+  - `tx` 320k → **206 audio/mpeg** 4,096 B（1.4 s）
+  - `wy` 320k → **206 audio/mpeg** 4,096 B（5.9 s）
+  - `kg` 320k → **206 audio/x-flac** 4,096 B（0.8 s）
+  - `kw` 320k → 失败（脚本自带 guard 报 `unknown magic`）；降 `128k` → **206 audio/mpeg** 4,096 B（1.1 s）
+  - `qs`（汽水）128k → **206 audio/mp4** 4,096 B（1.5 s）；`search qs` 关键词「晴天」→ 3 条（1.0 s）
+  - `mg`（咪咕）未测（无样曲元数据）
+- 结论：该脚本可作为 LX 适配器的**首选六源脚本**（一个脚本覆盖 5 个可用平台 + 汽水），但同样需要音质级健康与回退（kw 320k 失败、128k 成功）。
+
+**补充建议**：
+
+- LX 侧：以 `hebijunge` 六源合一为主，保留 `pdone` 的 `suyin`/`xinghai`/`qingliang` 等作为各平台备用脚本；
+- MusicFree 侧：优先评估/接入 `maotoumao` 官方的 **Navidrome、WebDAV、歌词网、歌词千寻**（自建曲库与歌词），再选 `hebijunge` 的 **QQ/网易云/酷我/酷狗/咪咕/汽水/B站**（版本比 starry 新）与 **猫耳FM/喜马拉雅/蜻蜓FM/荔枝FM**（听书/电台类）；DJ/电音、海外平台按需后续补充；
+- 所有第三方脚本继续只在后台运行时导入（sha256 固定、白名单、可回滚），不写入仓库/构建产物；`maotoumao` 为 GPL-3.0、starry 无 license，许可需在引入前逐个确认。
+
 ## 9. 验收结果
 
 | 项目 | 结果 |

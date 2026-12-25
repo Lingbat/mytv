@@ -32,7 +32,7 @@ export const LX_EVENT_NAMES = Object.freeze({
   showConfigView: "showConfigView",
 });
 
-export const LX_PLATFORM_CODES = Object.freeze(["kw", "kg", "tx", "wy", "mg"]);
+export const LX_PLATFORM_CODES = Object.freeze(["kw", "kg", "tx", "wy", "mg", "qs"]);
 export const LX_QUALITY_CODES = Object.freeze([
   "128k",
   "192k",
