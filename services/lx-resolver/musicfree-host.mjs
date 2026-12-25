@@ -98,6 +98,68 @@ export function parseMusicFreeScriptMeta(script, filename = "") {
   };
 }
 
+function normalizeCharsetLabel(raw) {
+  const value = String(raw || "").trim().toLowerCase().replace(/^["']|["']$/g, "");
+  if (!value || !/^[a-z0-9._-]{1,32}$/.test(value)) return "";
+  if (value === "utf8" || value === "utf-8") return "utf-8";
+  if (value === "utf16le" || value === "utf-16le" || value === "ucs2" || value === "ucs-2") return "utf-16le";
+  if (value === "utf16be" || value === "utf-16be") return "utf-16be";
+  if (value === "gb2312" || value === "gbk" || value === "x-gbk" || value === "gb_2312" || value === "gb18030") return "gb18030";
+  if (value === "big5" || value === "big5-hkscs") return "big5";
+  try {
+    return new TextDecoder(value).encoding;
+  } catch {
+    return "";
+  }
+}
+
+function looksProbablyTextBytes(bytes) {
+  const sample = bytes.subarray(0, Math.min(bytes.length, 1024));
+  if (!sample.length) return true;
+  let controls = 0;
+  for (const byte of sample) {
+    if (byte === 0) return false;
+    if ((byte < 0x09) || (byte > 0x0d && byte < 0x20)) controls += 1;
+  }
+  return controls <= Math.max(2, sample.length * 0.02);
+}
+
+function decodeResponseText(bytes, contentType = "") {
+  const buf = Buffer.from(bytes);
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return new TextDecoder("utf-8").decode(buf.subarray(3));
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(buf.subarray(2));
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(buf.subarray(2));
+  }
+  const charset = /charset\s*=\s*["']?([^;\s"']+)/i.exec(String(contentType || ""))?.[1] || "";
+  const declared = normalizeCharsetLabel(charset);
+  if (declared) {
+    try {
+      return new TextDecoder(declared, { fatal: true }).decode(buf);
+    } catch {
+      return buf.toString("latin1");
+    }
+  }
+  if (!looksProbablyTextBytes(buf)) return buf.toString("latin1");
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    // Legacy Chinese lyric APIs frequently omit charset and return GBK.
+  }
+  if (looksProbablyTextBytes(buf)) {
+    try {
+      return new TextDecoder("gb18030", { fatal: true }).decode(buf);
+    } catch {
+      // Fall through to byte-preserving latin1 for binary payloads.
+    }
+  }
+  return buf.toString("latin1");
+}
+
 export function validateMediaUrl(rawUrl, allowHosts) {
   const url = String(rawUrl || "");
   if (!url || url.length > MUSICFREE_LIMITS.maxMediaUrlChars) {
@@ -241,8 +303,11 @@ function normalizeMediaSource(raw) {
     throw new MusicFreeHostError("invalid_url", "插件未返回有效的播放地址");
   }
   const headers = normalizeHeaders(raw.headers);
-  const lowerType = String(raw.type || raw.kind || "").toLowerCase();
-  let kind = lowerType === "hls" || /\.m3u8(?:$|[?#])/i.test(rawUrl) ? "hls" : "progressive";
+  const lowerType = String(raw.type || raw.kind || raw.sourceType || raw.format || "").toLowerCase();
+  const hlsHint = raw.isHls === true
+    || /(?:^|\/)(?:hls|m3u8)$/i.test(lowerType)
+    || /mpegurl|m3u8/i.test(lowerType);
+  let kind = hlsHint || /\.m3u8(?:$|[?#])/i.test(rawUrl) ? "hls" : "progressive";
   return { url: rawUrl, headers, kind };
 }
 
@@ -398,9 +463,9 @@ export async function createMusicFreeHost(options = {}) {
       const response = fetched.response;
       target = fetched.url;
       const bytes = await readResponseBytes(response, limits.maxResponseBytes);
-      const raw = Buffer.from(bytes).toString("utf8");
-      let body = raw;
       const contentType = response.headers.get("content-type") || "";
+      const raw = decodeResponseText(bytes, contentType);
+      let body = raw;
       if (raw.trim() || /json/i.test(contentType)) {
         try { body = JSON.parse(raw); } catch { /* keep text */ }
       }
@@ -731,10 +796,33 @@ export async function createMusicFreeHost(options = {}) {
       } finally {
         promiseHandle.dispose();
       }
+      let prepared = null;
+      if (actionName === "getLyric") {
+        const helperResult = context.evalCode("globalThis.__mfPrepareLyricResult", "musicfree-lyric-transport.js");
+        if (helperResult.error) {
+          const message = guestErrorText(context, helperResult.error);
+          helperResult.error.dispose();
+          if (settled.owned) settled.handle.dispose();
+          throw new MusicFreeHostError("guest_error", message);
+        }
+        const helper = helperResult.value;
+        const preparedResult = context.callFunction(helper, context.undefined, [settled.handle]);
+        helper.dispose();
+        if (preparedResult.error) {
+          const info = guestErrorInfo(context, preparedResult.error);
+          preparedResult.error.dispose();
+          if (settled.owned) settled.handle.dispose();
+          throw new MusicFreeHostError(info.code || "guest_error", info.message);
+        }
+        prepared = preparedResult.value;
+      }
       let dumped;
       try {
-        dumped = context.dump(settled.handle);
+        dumped = context.dump(prepared || settled.handle);
       } finally {
+        if (prepared) {
+          try { prepared.dispose(); } catch { /* ignore */ }
+        }
         if (settled.owned) settled.handle.dispose();
       }
       if (actionName === "getMediaSource") {
@@ -857,17 +945,52 @@ function buildPrelude() {
     let out = "";
     for (let i = 0; i < bytes.length;) {
       const b0 = bytes[i++];
-      let code;
-      if (b0 < 0x80) code = b0;
-      else if ((b0 & 0xe0) === 0xc0) code = ((b0 & 31) << 6) | (bytes[i++] & 63);
-      else if ((b0 & 0xf0) === 0xe0) code = ((b0 & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
-      else if ((b0 & 0xf8) === 0xf0) {
-        code = ((b0 & 7) << 18) | ((bytes[i++] & 63) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
-        code -= 0x10000;
-        out += String.fromCharCode(0xd800 + (code >> 10), 0xdc00 + (code & 1023));
+      if (b0 < 0x80) {
+        out += String.fromCharCode(b0);
         continue;
-      } else code = 0xfffd;
-      out += String.fromCharCode(code);
+      }
+      let needed = 0;
+      let minimum = 0;
+      let code = 0;
+      if ((b0 & 0xe0) === 0xc0) { needed = 1; minimum = 0x80; code = b0 & 31; }
+      else if ((b0 & 0xf0) === 0xe0) { needed = 2; minimum = 0x800; code = b0 & 15; }
+      else if ((b0 & 0xf8) === 0xf0) { needed = 3; minimum = 0x10000; code = b0 & 7; }
+      else { out += "\ufffd"; continue; }
+      let valid = i + needed <= bytes.length;
+      for (let j = 0; j < needed && valid; j++) {
+        const next = bytes[i + j];
+        if ((next & 0xc0) !== 0x80) { valid = false; break; }
+        code = (code << 6) | (next & 63);
+      }
+      if (!valid || code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+        out += "\ufffd";
+        continue;
+      }
+      i += needed;
+      if (code < 0x10000) out += String.fromCharCode(code);
+      else {
+        const scalar = code - 0x10000;
+        out += String.fromCharCode(0xd800 + (scalar >> 10), 0xdc00 + (scalar & 1023));
+      }
+    }
+    return out;
+  }
+
+  function utf16leEncode(str) {
+    const text = String(str);
+    const out = new Uint8Array(text.length * 2);
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      out[i * 2] = code & 0xff;
+      out[i * 2 + 1] = code >> 8;
+    }
+    return out;
+  }
+
+  function utf16leDecode(bytes) {
+    let out = "";
+    for (let i = 0; i + 1 < bytes.length; i += 2) {
+      out += String.fromCharCode((bytes[i] & 0xff) | ((bytes[i + 1] & 0xff) << 8));
     }
     return out;
   }
@@ -930,6 +1053,7 @@ function buildPrelude() {
       }
       if (enc === "hex") return new MFBuffer(hexDecode(input));
       if (enc === "latin1" || enc === "binary") return new MFBuffer(latin1Encode(input));
+      if (enc === "utf16le" || enc === "utf-16le" || enc === "ucs2" || enc === "ucs-2") return new MFBuffer(utf16leEncode(input));
       return new MFBuffer(utf8Encode(input));
     }
     if (typeof input === "number") return new MFBuffer(new Uint8Array(Math.max(0, Math.trunc(input))));
@@ -977,6 +1101,7 @@ function buildPrelude() {
     if (fmt === "base64") return b64Encode(bytes);
     if (fmt === "base64url") return b64Encode(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
     if (fmt === "latin1" || fmt === "binary") return latin1Decode(bytes);
+    if (fmt === "utf16le" || fmt === "utf-16le" || fmt === "ucs2" || fmt === "ucs-2") return utf16leDecode(bytes);
     return utf8Decode(bytes);
   }
 
@@ -991,6 +1116,32 @@ function buildPrelude() {
   BufferShim.prototype = MFBuffer.prototype;
 
   globalThis.Buffer = BufferShim;
+  function prepareLyricTransport(value, depth) {
+    if (depth > 4) return null;
+    if (value instanceof ArrayBuffer) {
+      return { __mytvBinaryBase64: b64Encode(new Uint8Array(value)) };
+    }
+    if (ArrayBuffer.isView(value)) {
+      return { __mytvBinaryBase64: b64Encode(toBytes(value)) };
+    }
+    if (Array.isArray(value)) {
+      if (value.length > 0 && value.length <= 1048576 && value.every((item) => Number.isInteger(item) && item >= 0 && item <= 255)) {
+        return { __mytvBinaryBase64: b64Encode(new Uint8Array(value)) };
+      }
+      return value.slice(0, 1024).map((item) => prepareLyricTransport(item, depth + 1));
+    }
+    if (value && typeof value === "object") {
+      const out = {};
+      const keys = Object.keys(value).slice(0, 64);
+      for (const key of keys) {
+        if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+        out[key] = prepareLyricTransport(value[key], depth + 1);
+      }
+      return out;
+    }
+    return value;
+  }
+  globalThis.__mfPrepareLyricResult = function(value) { return prepareLyricTransport(value, 0); };
   globalThis.btoa = function (str) { return b64Encode(latin1Encode(String(str))); };
   globalThis.atob = function (str) { return latin1Decode(b64Decode(String(str))); };
   globalThis.escape = function (str) {

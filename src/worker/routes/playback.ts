@@ -273,6 +273,8 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
         streamId: lookup.streamId,
         lineCount: lookup.lineCount,
         kind: lookup.resource.kind,
+        ...(lookup.mime ? { mime: lookup.mime } : {}),
+        ...(lookup.codec ? { codec: lookup.codec } : {}),
         url: `/p/${signed.token}`,
         expiresAt: signed.expiresAt,
         leaseExpiresAt: Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at),

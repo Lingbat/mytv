@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 
 const {
@@ -22,6 +23,9 @@ const {
   isPrivateHostname,
   isHostAllowed,
 }: any = await import(pathToFileURL(resolve("services/lx-resolver/lx-host.mjs")).href);
+const { activeLyricIndex, alignLyricLines, parseLrc }: any = await import(
+  pathToFileURL(resolve("public/assets/music-lyrics.js")).href
+);
 
 const TOKEN = "unit-test-token-0123456789abcdef";
 const tempDirs: string[] = [];
@@ -45,6 +49,27 @@ function audioResponse(status = 206, bytes = "abc") {
     status,
     headers: { "content-type": "audio/mpeg" },
   });
+}
+
+const KRC_XOR_KEY = Buffer.from([
+  0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+  0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
+]);
+
+function makeKrcBytes(plainText: string) {
+  const compressed = deflateRawSync(Buffer.from(plainText, "utf8"));
+  const wire = Buffer.alloc(6 + compressed.length);
+  wire.write("krc1", 0, "ascii");
+  wire[4] = 0;
+  wire[5] = 0;
+  for (let i = 0; i < compressed.length; i += 1) {
+    wire[6 + i] = compressed[i] ^ KRC_XOR_KEY[(6 + i) % KRC_XOR_KEY.length];
+  }
+  return wire;
+}
+
+function gzipBase64(text: string) {
+  return gzipSync(Buffer.from(text, "utf8")).toString("base64");
 }
 
 function lxScript(handlerBody: string, sources = `{
@@ -274,6 +299,60 @@ describe("music resolver service", () => {
     expect(joinedLogs).not.toContain("topsecret");
     expect(joinedLogs).not.toContain("secret-query");
     expect(joinedLogs).not.toContain("stream.mp3?");
+  });
+
+  it("detects extensionless HLS manifests and progressive MIME from verified bytes", async () => {
+    const stateDir = await makeState([{
+      id: "lx-media-kind",
+      protocol: "lx",
+      platform: "kw",
+      allowHosts: ["cdn.example.test"],
+      source: lxScript(`
+  if (action === 'musicUrl') {
+    return info.musicInfo.mode === 'hls'
+      ? 'https://cdn.example.test/live?id=1'
+      : 'https://cdn.example.test/audio?id=2';
+  }
+  throw new Error('unsupported');
+`),
+    }]);
+    const manifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg.ts\n#EXT-X-ENDLIST\n";
+    const mp3 = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+      Buffer.alloc(32),
+    ]);
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async (url: string) => {
+        if (url.includes("id=1")) {
+          return new Response(manifest, {
+            status: 206,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        return new Response(mp3, {
+          status: 206,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      },
+    });
+    const resolveMode = (mode: string) => runRequest(handler, {
+      method: "POST",
+      url: "/resolve",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw", quality: "128k", musicInfo: { id: mode, mode } },
+    });
+
+    const hls = await resolveMode("hls");
+    expect(hls.status).toBe(200);
+    expect(hls.body).toMatchObject({ kind: "hls", mime: "application/vnd.apple.mpegurl" });
+
+    const progressive = await resolveMode("mp3");
+    expect(progressive.status).toBe(200);
+    expect(progressive.body).toMatchObject({
+      kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "mp3",
+    });
   });
 
   it("falls back from 320k to 128k and caches a successful resolution for 10 minutes", async () => {
@@ -651,6 +730,210 @@ module.exports = {
     });
     expect(unsupported.status).toBe(200);
     expect(unsupported.body).toEqual({ ok: false, code: "not_supported" });
+  });
+
+  it("preserves standard LRC timestamps, translations and multi-timestamp lines for timeline alignment", async () => {
+    const lyricText = [
+      "[ti:父亲写的散文诗]",
+      "[00:01.00]第一句",
+      "[00:03.50][00:09.25]副歌重复",
+      "[00:06.00]第三句",
+    ].join("\n");
+    const translationText = "[00:01.20]First line\n[00:03.50]Chorus\n[00:06.00]Third line";
+    const stateDir = await makeState([{
+      id: "mf-lrc",
+      protocol: "musicfree",
+      platform: "lrc",
+      allowHosts: [],
+      source: `
+module.exports = {
+  platform: "lrc",
+  async getLyric() {
+    return { lyric: ${JSON.stringify(lyricText)}, tlyric: ${JSON.stringify(translationText)} };
+  }
+};
+`,
+    }]);
+    const { handler } = await makeService(stateDir);
+    const response = await runRequest(handler, {
+      method: "POST",
+      url: "/lyric",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "lrc", musicInfo: { id: "lrc-1" } },
+    });
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ ok: true, lyric: lyricText, tlyric: translationText });
+
+    const lines = parseLrc(response.body.lyric);
+    expect(lines).toEqual([
+      { time: 1, text: "第一句" },
+      { time: 3.5, text: "副歌重复" },
+      { time: 6, text: "第三句" },
+      { time: 9.25, text: "副歌重复" },
+    ]);
+    const aligned = alignLyricLines(lines, parseLrc(response.body.tlyric));
+    expect(aligned[0].translation).toBe("First line");
+    expect(aligned[1].translation).toBe("Chorus");
+    expect(activeLyricIndex(aligned, 0.99)).toBe(-1);
+    expect(activeLyricIndex(aligned, 3.5)).toBe(1);
+    expect(activeLyricIndex(aligned, 9.3)).toBe(3);
+  });
+
+  it("decodes compressed KRC, ArrayBuffer/typed-array results and Latin-1 garbled strings into LRC", async () => {
+    const krcText = [
+      "[id:$00000000]",
+      "[ti:父亲写的散文诗]",
+      "[0,1200]<0,200,0>父亲<200,300,0>写的<500,200,0>散文诗",
+      "[1200,900]<0,300,0>许飞",
+    ].join("\n");
+    const krcBytes = makeKrcBytes(krcText);
+    const krcBase64 = krcBytes.toString("base64");
+    const expectedLrc = "[00:00.000]父亲写的散文诗\n[00:01.200]许飞";
+    const stateDir = await makeState([{
+      id: "mf-krc",
+      protocol: "musicfree",
+      platform: "krc",
+      allowHosts: ["api.example.test"],
+      source: `
+const axios = require("axios");
+module.exports = {
+  platform: "krc",
+  async getLyric(item) {
+    if (item.mode === "buffer") {
+      const response = await axios.get("https://api.example.test/krc.bin", { responseType: "arraybuffer" });
+      return { lyric: response.data, translation: "[00:00.00]父亲写的散文诗" };
+    }
+    if (item.mode === "rawtext") {
+      const response = await axios.get("https://api.example.test/krc.bin");
+      return { lyric: response.data };
+    }
+    if (item.mode === "arraybuffer") {
+      const bytes = Buffer.from(${JSON.stringify(krcBase64)}, "base64");
+      return { lyric: new Uint8Array(bytes).buffer };
+    }
+    const bytes = Buffer.from(${JSON.stringify(krcBase64)}, "base64");
+    return { rawLrc: bytes.toString("latin1") };
+  }
+};
+`,
+    }]);
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async (url: string) => {
+        if (url === "https://api.example.test/krc.bin") {
+          return new Response(krcBytes, {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        throw new Error("unexpected fetch");
+      },
+    });
+    const runLyric = (mode: string) => runRequest(handler, {
+      method: "POST",
+      url: "/lyric",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "krc", musicInfo: { id: "krc-1", mode } },
+    });
+
+    const binary = await runLyric("buffer");
+    expect(binary.status).toBe(200);
+    expect(binary.body).toEqual({
+      ok: true,
+      lyric: expectedLrc,
+      tlyric: "[00:00.00]父亲写的散文诗",
+    });
+    expect(binary.body.lyric).not.toContain("\ufffd");
+
+    const arrayBuffer = await runLyric("arraybuffer");
+    expect(arrayBuffer.status).toBe(200);
+    expect(arrayBuffer.body).toEqual({ ok: true, lyric: expectedLrc });
+
+    const latin1 = await runLyric("latin1");
+    expect(latin1.status).toBe(200);
+    expect(latin1.body).toEqual({ ok: true, lyric: expectedLrc });
+    expect(latin1.body.lyric).not.toContain("\ufffd");
+
+    const rawText = await runLyric("rawtext");
+    expect(rawText.status).toBe(200);
+    expect(rawText.body).toEqual({ ok: true, lyric: expectedLrc });
+    expect(parseLrc(latin1.body.lyric)).toEqual([
+      { time: 0, text: "父亲写的散文诗" },
+      { time: 1.2, text: "许飞" },
+    ]);
+  });
+
+  it("decodes Base64 gzip QRC XML and GBK lyric responses without mojibake", async () => {
+    const qrcContent = [
+      "[ti:QRC歌曲]",
+      "[ar:测试歌手]",
+      "[0,1500]第一句(0,300)(300,200)",
+      "[1500,2000]第二句(0,400)",
+    ].join("\n");
+    const qrcXml = `<QrcInfos><LyricInfo><Lyric_1 LyricType="1" LyricContent="${qrcContent
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/\n/g, "&#10;")}"/></LyricInfo></QrcInfos>`;
+    const qrcBase64 = gzipBase64(qrcXml);
+    const gbkText = Buffer.concat([
+      Buffer.from("[00:02.00]", "ascii"),
+      Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xb8, 0xe8, 0xb4, 0xca]),
+    ]);
+    const stateDir = await makeState([{
+      id: "mf-qrc-gbk",
+      protocol: "musicfree",
+      platform: "mixed",
+      allowHosts: ["api.example.test"],
+      source: `
+const axios = require("axios");
+module.exports = {
+  platform: "mixed",
+  async getLyric(item) {
+    if (item.mode === "qrc") return { lrc: ${JSON.stringify(qrcBase64)} };
+    const withCharset = await axios.get("https://api.example.test/gbk");
+    const withoutCharset = await axios.get("https://api.example.test/gbk-no-header");
+    return { lyric: withCharset.data, tlyric: withoutCharset.data };
+  }
+};
+`,
+    }]);
+    const { handler } = await makeService(stateDir, {
+      fetchImpl: async (url: string) => {
+        if (url === "https://api.example.test/gbk") {
+          return new Response(gbkText, {
+            status: 200,
+            headers: { "content-type": "text/plain; charset=gbk" },
+          });
+        }
+        if (url === "https://api.example.test/gbk-no-header") {
+          return new Response(gbkText, {
+            status: 200,
+            headers: { "content-type": "text/plain" },
+          });
+        }
+        throw new Error("unexpected fetch");
+      },
+    });
+    const qrc = await runRequest(handler, {
+      method: "POST",
+      url: "/lyric",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "mixed", musicInfo: { id: "qrc-1", mode: "qrc" } },
+    });
+    expect(qrc.status).toBe(200);
+    expect(qrc.body).toEqual({ ok: true, lyric: "[00:00.000]第一句\n[00:01.500]第二句" });
+
+    const gbk = await runRequest(handler, {
+      method: "POST",
+      url: "/lyric",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "mixed", musicInfo: { id: "gbk-1", mode: "gbk" } },
+    });
+    expect(gbk.status).toBe(200);
+    expect(gbk.body).toEqual({
+      ok: true,
+      lyric: "[00:02.00]中文歌词",
+      tlyric: "[00:02.00]中文歌词",
+    });
   });
 
   it("treats scriptId as a preference and falls back to a healthy matching script", async () => {
@@ -2285,6 +2568,43 @@ module.exports = {
 
       expect(await host.call("getLyric", [{ id: "m1" }])).toEqual({ lyric: "[00:00.00]lyric" });
       expect(await host.call("getCover", [{ id: "m1" }])).toBe("https://cdn.example.test/cover.jpg");
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it("honors MusicFree HLS type hints and keeps Buffer UTF-8/UTF-16 decoding bounded", async () => {
+    const script = `
+module.exports = {
+  platform: "edge",
+  getMediaSource(item) {
+    return item.mode === "hls"
+      ? { url: "https://cdn.example.test/live?id=1", type: "application/vnd.apple.mpegurl" }
+      : { url: "https://cdn.example.test/audio.mp3" };
+  },
+  getLyric() {
+    return {
+      malformed: Buffer.from([0xc4, 0xe7]).toString("utf8"),
+      utf16: Buffer.from([0x2d, 0x4e, 0x87, 0x65]).toString("utf16le"),
+      encoded: Buffer.from("hello").toString("base64")
+    };
+  }
+};
+`;
+    const host = await createMusicFreeHost({
+      script,
+      filename: "edge.js",
+      allowHosts: ["cdn.example.test"],
+      fetchImpl: async () => jsonResponse({}),
+    });
+    try {
+      expect(await host.call("getMediaSource", [{ mode: "hls" }, "high"])).toMatchObject({ kind: "hls" });
+      expect(await host.call("getMediaSource", [{ mode: "mp3" }, "high"])).toMatchObject({ kind: "progressive" });
+      const lyric = await host.call("getLyric", [{}]);
+      expect(lyric.utf16).toBe("中文");
+      expect(lyric.encoded).toBe("aGVsbG8=");
+      expect(lyric.malformed).toContain("\ufffd");
+      expect(lyric.malformed).not.toContain("\u0000");
     } finally {
       host.dispose();
     }

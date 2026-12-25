@@ -80,9 +80,15 @@ export interface MusicTrackDTO {
   qualities: string[];
 }
 
+export interface MusicTopLikedTrackDTO extends MusicTrackDTO {
+  likeCount: number;
+  rank: number;
+}
+
 export interface MusicRecommendationsDTO {
   forYou: MusicTrackDTO[];
   discover: MusicTrackDTO[];
+  topLiked: MusicTopLikedTrackDTO[];
   personalized: boolean;
 }
 
@@ -189,6 +195,8 @@ export interface ResolvedMusicPlayback {
   streamId: string;
   resource: PlaybackResource;
   trackId: string;
+  mime?: string;
+  codec?: string;
 }
 
 interface MusicTrackRow {
@@ -1366,7 +1374,34 @@ export async function getMusicRecommendations(
     }
   }
 
-  return { forYou, discover, personalized };
+  const topLiked: MusicTopLikedTrackDTO[] = [];
+  if (take > 0) {
+    const topLikedResult = await env.DB.prepare(
+      `SELECT ${TRACK_COLUMNS}, COUNT(*) AS like_count
+       FROM account_items f
+       INNER JOIN music_tracks t ON t.id = f.item_id
+       WHERE f.kind = 'musicFav' AND f.payload IS NOT NULL
+       GROUP BY t.id
+       ORDER BY like_count DESC, updated_at DESC, t.id ASC
+       LIMIT ?`,
+    )
+      .bind(take)
+      .all<MusicTrackRow & { like_count: number }>();
+
+    let rank = 0;
+    for (const row of topLikedResult.results ?? []) {
+      const likeCount = Number(row.like_count);
+      if (!Number.isFinite(likeCount) || likeCount <= 0) continue;
+      rank += 1;
+      topLiked.push({
+        ...trackDtoFromRow(row),
+        likeCount: Math.floor(likeCount),
+        rank,
+      });
+    }
+  }
+
+  return { forYou, discover, topLiked, personalized };
 }
 
 export async function listMusicPlaylists(env: Env): Promise<MusicPlaylistSummary[]> {
@@ -1589,10 +1624,14 @@ function parseResolvedMusicResource(body: Record<string, unknown>): PlaybackReso
   ) {
     throw resolveFailed();
   }
+  const resolvedMime = normalizeAudioMime(body.mime);
   return {
     url: parsed.toString(),
     headers: sanitizeUpstreamHeaders(rawHeaders),
     kind: kind as PlaybackResourceKind,
+    ...(kind === "progressive" && /^(?:audio|video)\//.test(resolvedMime)
+      ? { mime: resolvedMime }
+      : {}),
   };
 }
 
@@ -1681,6 +1720,12 @@ export async function resolveMusicPlayback(
   const resolvedQuality = typeof reply.body.quality === "string" && reply.body.quality.trim()
     ? reply.body.quality.trim()
     : quality;
+  const resolvedMime = normalizeAudioMime(reply.body.mime);
+  const resolvedCodec = normalizeAudioSafeToken(
+    reply.body.codec,
+    MAX_AUDIO_CODEC_LENGTH,
+    AUDIO_CODEC_PATTERN,
+  );
   return {
     versionId: musicPlaybackVersionId(row.id),
     channelIndex: 0,
@@ -1689,6 +1734,8 @@ export async function resolveMusicPlayback(
     streamId: resolvedQuality,
     resource,
     trackId: row.id,
+    ...(resolvedMime !== "application/octet-stream" ? { mime: resolvedMime } : {}),
+    ...(resolvedCodec ? { codec: resolvedCodec } : {}),
   };
 }
 

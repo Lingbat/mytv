@@ -72,6 +72,23 @@ describe("activeLyricIndex", () => {
     expect(activeLyricIndex(lines, 3.5)).toBe(1);
     expect(activeLyricIndex(lines, 20)).toBe(2);
   });
+
+  it("解析 Resolver 归一化后的毫秒时间戳并随播放时间滚动，保留多时间戳", () => {
+    const parsed = parseLrc(
+      "[00:00.000]第一句\n[00:02.400][00:05.100]副歌\n[00:08.750]尾句",
+    );
+    expect(parsed).toEqual([
+      { time: 0, text: "第一句" },
+      { time: 2.4, text: "副歌" },
+      { time: 5.1, text: "副歌" },
+      { time: 8.75, text: "尾句" },
+    ]);
+    expect(activeLyricIndex(parsed, 0)).toBe(0);
+    expect(activeLyricIndex(parsed, 2.399)).toBe(0);
+    expect(activeLyricIndex(parsed, 2.4)).toBe(1);
+    expect(activeLyricIndex(parsed, 5.1)).toBe(2);
+    expect(activeLyricIndex(parsed, 8.75)).toBe(3);
+  });
 });
 
 describe("alignLyricLines", () => {

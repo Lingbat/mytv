@@ -282,6 +282,8 @@ describe("POST /api/play for music", () => {
           quality: "320k",
           url: "https://cdn.example.test/audio/qingtian.mp3",
           kind: "progressive",
+          mime: "audio/mpeg",
+          codec: "mp3",
           headers: {
             "user-agent": "MusicAgent/1.0",
             referer: "https://ref.example/player",
@@ -314,6 +316,8 @@ describe("POST /api/play for music", () => {
       streamId: "320k",
       lineCount: 1,
       kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "mp3",
       url: expect.stringMatching(/^\/p\//),
       leaseId: expect.any(String),
       expiresAt: expect.any(Number),
@@ -351,6 +355,7 @@ describe("POST /api/play for music", () => {
         referer: "https://ref.example/player",
       },
       kind: "progressive",
+      mime: "audio/mpeg",
     });
 
     const second = await api("/api/play", {
@@ -404,6 +409,8 @@ describe("POST /api/play for music", () => {
       platform: "kw",
       url: "https://cdn.example.test/audio/qingtian.mp3",
       kind: "progressive",
+      mime: "audio/mpeg",
+      codec: "mp3",
       headers: { "user-agent": "MusicAgent/1.0", referer: "https://ref.example/" },
     }));
 
@@ -422,7 +429,7 @@ describe("POST /api/play for music", () => {
       expect(headers.has("cookie")).toBe(false);
       return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x01]), {
         status: 200,
-        headers: { "content-type": "audio/mpeg", "content-length": "4" },
+        headers: { "content-type": "text/plain", "content-length": "4" },
       });
     });
     vi.stubGlobal("fetch", upstreamFetch);

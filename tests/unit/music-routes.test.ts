@@ -191,6 +191,13 @@ function insertAccountItem(input: {
   );
 }
 
+function insertTestUser(userId: string): void {
+  db.prepare(
+    `INSERT INTO users (id, username, password_hash, role, disabled, created_at, updated_at)
+     VALUES (?, ?, 'hash', 'user', 0, 1, 1)`,
+  ).run(userId, userId);
+}
+
 
 async function expectedEntityId(
   entityType: "album" | "artist" | "playlist",
@@ -1506,6 +1513,7 @@ describe("music recommendations", () => {
     const payload = await response.json() as any;
     expect(payload.personalized).toBe(false);
     expect(payload.forYou).toEqual([]);
+    expect(payload.topLiked).toEqual([]);
     expect(payload.discover.map((track: any) => track.id)).toEqual(ids.slice(14).reverse());
 
     const one = await api("/api/music/recommendations?limit=1");
@@ -1648,6 +1656,9 @@ describe("music recommendations", () => {
     for (const track of [...payload.forYou, ...payload.discover]) {
       expect(Object.keys(track).sort()).toEqual(publicKeys);
     }
+    expect(payload.topLiked).toHaveLength(1);
+    expect(payload.topLiked[0]).toMatchObject({ id: seedFav, likeCount: 1, rank: 1 });
+    expect(Object.keys(payload.topLiked[0]).sort()).toEqual([...publicKeys, "likeCount", "rank"].sort());
     const serialized = JSON.stringify(payload);
     for (const forbidden of [
       "scriptId",
@@ -1702,7 +1713,10 @@ describe("music recommendations", () => {
     });
 
     const memberAfter = await (await api("/api/music/recommendations")).json() as any;
-    expect(memberAfter).toEqual(memberBefore);
+    expect(memberAfter.personalized).toBe(memberBefore.personalized);
+    expect(memberAfter.forYou).toEqual(memberBefore.forYou);
+    expect(memberAfter.discover).toEqual(memberBefore.discover);
+    expect(memberAfter.topLiked.map((track: any) => track.id)).toContain(adminSeed);
 
     const adminResponse = await api("/api/music/recommendations", { token: ADMIN_TOKEN });
     expect(adminResponse.status).toBe(200);
@@ -1710,6 +1724,151 @@ describe("music recommendations", () => {
     expect(adminPayload.personalized).toBe(true);
     expect(adminPayload.forYou.map((track: any) => track.id)).toEqual([adminCandidate]);
     expect(adminPayload.forYou.map((track: any) => track.id)).not.toContain(adminSeed);
+  });
+
+  it("aggregates real sitewide favorite counts into stable topLiked ranks without leaking account data", async () => {
+    const base = 1_700_000_250_000;
+    insertTestUser("listener-2");
+    insertTestUser("listener-3");
+
+    const mostLiked = await insertTrack({
+      platform: "kw",
+      platformId: "top-liked-most",
+      title: "全站最多喜欢",
+      scriptId: "private-top-script",
+      meta: { url: "https://upstream.example/top-secret", token: "top-secret" },
+      updatedAt: base + 300,
+    });
+    const second = await insertTrack({
+      platform: "tx",
+      platformId: "top-liked-second",
+      title: "全站第二喜欢",
+      updatedAt: base + 900,
+    });
+    const tiedA = await insertTrack({
+      platform: "wy",
+      platformId: "top-liked-tied-a",
+      title: "同票曲目 A",
+      updatedAt: base + 500,
+    });
+    const tiedB = await insertTrack({
+      platform: "mg",
+      platformId: "top-liked-tied-b",
+      title: "同票曲目 B",
+      updatedAt: base + 500,
+    });
+    const deletedFavorite = await insertTrack({
+      platform: "other",
+      platformId: "top-liked-deleted-favorite",
+      title: "已取消喜欢",
+      updatedAt: base + 700,
+    });
+    const missingTrack = `mu_${"f".repeat(32)}`;
+
+    for (const userId of ["member", "admin", "listener-2"]) {
+      insertAccountItem({
+        userId,
+        kind: "musicFav",
+        itemId: mostLiked,
+        payload: { id: mostLiked, privateToken: "payload-must-not-leak" },
+        stamp: accountStamp(base + 10),
+      });
+    }
+    for (const userId of ["member", "admin"]) {
+      insertAccountItem({
+        userId,
+        kind: "musicFav",
+        itemId: second,
+        payload: { id: second },
+        stamp: accountStamp(base + 11),
+      });
+    }
+    insertAccountItem({
+      userId: "member",
+      kind: "musicFav",
+      itemId: tiedA,
+      payload: { id: tiedA },
+      stamp: accountStamp(base + 12),
+    });
+    insertAccountItem({
+      userId: "admin",
+      kind: "musicFav",
+      itemId: tiedB,
+      payload: { id: tiedB },
+      stamp: accountStamp(base + 13),
+    });
+
+    // Other personal kinds and favorite rows for missing tracks must not become chart rows.
+    insertAccountItem({
+      userId: "listener-3",
+      kind: "musicRecent",
+      itemId: tiedA,
+      payload: { id: tiedA, privateToken: "recent-must-not-leak" },
+      stamp: accountStamp(base + 14),
+    });
+    for (const userId of ["member", "admin"]) {
+      insertAccountItem({
+        userId,
+        kind: "musicFav",
+        itemId: missingTrack,
+        payload: { id: missingTrack },
+        stamp: accountStamp(base + 15),
+      });
+    }
+    insertAccountItem({
+      userId: "member",
+      kind: "musicFav",
+      itemId: deletedFavorite,
+      payload: null,
+      stamp: accountStamp(base + 16),
+    });
+    insertAccountItem({
+      userId: "member",
+      kind: "musicFav",
+      itemId: "not-a-track-id",
+      payload: { id: "not-a-track-id" },
+      stamp: accountStamp(base + 17),
+    });
+
+    const response = await api("/api/music/recommendations?limit=24");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const payload = await response.json() as any;
+    const tiedIds = [tiedA, tiedB].sort();
+    expect(payload.topLiked.map((track: any) => track.id)).toEqual([
+      mostLiked,
+      second,
+      ...tiedIds,
+    ]);
+    expect(payload.topLiked.map((track: any) => track.likeCount)).toEqual([3, 2, 1, 1]);
+    expect(payload.topLiked.map((track: any) => track.rank)).toEqual([1, 2, 3, 4]);
+    expect(payload.topLiked.map((track: any) => track.id)).not.toContain(missingTrack);
+    expect(payload.topLiked.map((track: any) => track.id)).not.toContain(deletedFavorite);
+
+    const publicKeys = [
+      "album", "artist", "artwork", "durationMs", "id", "likeCount", "platform",
+      "protocol", "qualities", "rank", "title", "trackId",
+    ].sort();
+    for (const track of payload.topLiked) {
+      expect(Object.keys(track).sort()).toEqual(publicKeys);
+    }
+    const serialized = JSON.stringify(payload.topLiked);
+    for (const forbidden of [
+      "member", "admin", "listener-2", "listener-3", "payload", "privateToken",
+      "payload-must-not-leak", "recent-must-not-leak", "script_id", "private-top-script",
+      "upstream.example", "top-secret", "like_count",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    const limited = await api("/api/music/recommendations?limit=2");
+    const limitedPayload = await limited.json() as any;
+    expect(limitedPayload.topLiked.map((track: any) => track.id)).toEqual([mostLiked, second]);
+    expect(limitedPayload.topLiked.map((track: any) => track.rank)).toEqual([1, 2]);
+
+    const one = await api("/api/music/recommendations?limit=1");
+    const onePayload = await one.json() as any;
+    expect(onePayload.topLiked.map((track: any) => track.id)).toEqual([mostLiked]);
   });
 
   it("skips corrupt payloads and invalid ids while honoring item_id fallback", async () => {

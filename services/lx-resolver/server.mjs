@@ -12,6 +12,7 @@ import { promises as fs } from "node:fs";
 import { lookup as dnsLookupDefault } from "node:dns/promises";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import {
   LX_LIMITS,
   assertPublicHostname,
@@ -541,28 +542,6 @@ function validateStreamUrl(rawUrl, allowHosts) {
   return target;
 }
 
-async function readLimitedResponse(response, maxBytes) {
-  const reader = response.body?.getReader?.();
-  if (!reader) {
-    if (typeof response.arrayBuffer === "function") {
-      const buffer = await response.arrayBuffer();
-      return Math.min(buffer.byteLength, maxBytes);
-    }
-    return 0;
-  }
-  let bytes = 0;
-  try {
-    while (bytes < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += Math.min(value.byteLength, maxBytes - bytes);
-    }
-  } finally {
-    try { await reader.cancel(); } catch { /* ignore */ }
-  }
-  return bytes;
-}
-
 async function probeStream(options) {
   const {
     url,
@@ -585,7 +564,7 @@ async function probeStream(options) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
     let response;
-    let bytes = 0;
+    let bytes = new Uint8Array(0);
     let contentType = "";
     try {
       response = await fetchImpl(current.href, {
@@ -612,7 +591,8 @@ async function probeStream(options) {
         continue;
       }
 
-      bytes = await readLimitedResponse(response, maxBytes);
+      const sample = await readLimitedBytes(response, maxBytes);
+      bytes = sample.bytes;
       contentType = response.headers?.get?.("content-type") || "";
     } catch (error) {
       if (error instanceof ResolverError) throw error;
@@ -625,11 +605,31 @@ async function probeStream(options) {
     }
 
     const activeContent = /(?:html|javascript|ecmascript|svg|xml)/i.test(contentType);
+    let kind = "";
+    let mime = "";
+    let codec = "";
+    if (!activeContent && (response.status === 200 || response.status === 206)) {
+      const normalizedMime = normalizeAudioMime(contentType);
+      if (normalizedMime === HLS_MIME || looksLikeHlsBytes(bytes)) {
+        kind = "hls";
+        mime = HLS_MIME;
+      } else {
+        const parsed = parseProgressiveAudio({ bytes, contentType });
+        if (parsed.probeSource !== "headers" || normalizedMime.startsWith("audio/") || normalizedMime.startsWith("video/")) {
+          kind = "progressive";
+          mime = normalizeAudioMime(parsed.mime);
+          codec = String(parsed.codec || "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 128);
+        }
+      }
+    }
     return {
       ok: (response.status === 200 || response.status === 206) && !activeContent,
       status: response.status,
       contentType,
-      bytes,
+      bytes: bytes.byteLength,
+      kind,
+      mime,
+      codec,
       url: current.href,
     };
   }
@@ -1145,19 +1145,443 @@ function normalizeEntityDetailResponse(raw, context, page) {
   return { items: normalizeItemList(rawItems, context, normalizeSearchItem), hasMore };
 }
 
+const KRC_XOR_KEY = Buffer.from([
+  0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+  0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
+]);
+const MAX_DECODED_LYRIC_BYTES = 1024 * 1024;
+const MAX_LYRIC_TEXT_CHARS = 256 * 1024;
+const LYRIC_FIELD_KEYS = Object.freeze([
+  "lyric", "lrc", "rawLrc", "rawLyric", "lyricText", "krc", "qrc", "wordLyric", "content", "text",
+]);
+const LYRIC_TRANSLATION_KEYS = Object.freeze([
+  "tlyric", "translation", "transLyric", "tlyricText", "trans", "subtitle",
+]);
+const LYRIC_CONTAINER_KEYS = Object.freeze(["data", "result", "lyrics", "lyricData", "payload"]);
+const LYRIC_MARKER_KEY = "__mytvBinaryBase64";
+
+function asBytes(value) {
+  if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (value instanceof ArrayBuffer) return Buffer.from(value);
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (Array.isArray(value) && value.length > 0 && value.every((item) => Number.isInteger(item) && item >= 0 && item <= 255)) {
+    return Buffer.from(value);
+  }
+  if (isPlainObject(value)) {
+    if (typeof value[LYRIC_MARKER_KEY] === "string") {
+      return decodeBase64Bytes(value[LYRIC_MARKER_KEY]);
+    }
+    const keys = Object.keys(value);
+    if (!keys.length) return null;
+    let maxIndex = -1;
+    for (const key of keys) {
+      if (!/^(?:0|[1-9]\d*)$/.test(key)) return null;
+      const index = Number(key);
+      if (!Number.isSafeInteger(index) || index > MAX_DECODED_LYRIC_BYTES) return null;
+      if (index > maxIndex) maxIndex = index;
+      const byte = value[key];
+      if (!Number.isInteger(byte) || byte < 0 || byte > 255) return null;
+    }
+    if (maxIndex < 0 || keys.length !== maxIndex + 1) return null;
+    const bytes = Buffer.alloc(keys.length);
+    for (const key of keys) bytes[Number(key)] = value[key];
+    return bytes;
+  }
+  return null;
+}
+
+function decodeHexBytes(raw) {
+  const compact = String(raw || "").replace(/\s+/g, "");
+  if (compact.length < 16 || compact.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(compact)) return null;
+  try {
+    const bytes = Buffer.from(compact, "hex");
+    return bytes.length ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeUtf8Fatal(bytes) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function decodeLegacyText(bytes) {
+  const buf = Buffer.from(bytes);
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return new TextDecoder("utf-8").decode(buf.subarray(3));
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(buf.subarray(2));
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(buf.subarray(2));
+  }
+  if (buf.length >= 4 && buf.length % 2 === 0) {
+    const sample = Math.min(buf.length, 512);
+    let evenZeros = 0;
+    let oddZeros = 0;
+    for (let i = 0; i < sample; i += 2) {
+      if (buf[i] === 0) evenZeros += 1;
+      if (buf[i + 1] === 0) oddZeros += 1;
+    }
+    const pairs = sample / 2;
+    if (oddZeros > pairs * 0.35 && evenZeros < pairs * 0.05) return new TextDecoder("utf-16le").decode(buf);
+    if (evenZeros > pairs * 0.35 && oddZeros < pairs * 0.05) return new TextDecoder("utf-16be").decode(buf);
+  }
+
+  const utf8 = decodeUtf8Fatal(buf);
+  if (utf8 !== null) return utf8;
+  try {
+    return new TextDecoder("gb18030", { fatal: true }).decode(buf);
+  } catch {
+    return buf.toString("latin1");
+  }
+}
+
+function decodeBase64Bytes(raw) {
+  const compact = String(raw || "").replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (!compact || compact.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null;
+  const padded = compact.padEnd(Math.ceil(compact.length / 4) * 4, "=");
+  try {
+    const bytes = Buffer.from(padded, "base64");
+    return bytes.length ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasLyricStructure(text) {
+  return typeof text === "string" && (
+    /\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/.test(text)
+    || /\[\d{1,9},\d{1,9}\]/.test(text)
+    || /\[(?:ti|ar|al|by|offset):/i.test(text)
+    || /LyricContent\s*=/i.test(text)
+  );
+}
+
+function lyricReadabilityScore(text) {
+  if (typeof text !== "string" || !text.trim()) return -Infinity;
+  const sample = text.slice(0, 4096);
+  if (sample.includes("\ufffd")) return -100;
+  let score = 0;
+  if (/\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/.test(sample)) score += 24;
+  if (/\[\d{1,9},\d{1,9}\]/.test(sample)) score += 24;
+  if (/\[(?:ti|ar|al|by|offset):/i.test(sample)) score += 6;
+  if (sample.includes("#EXTM3U")) score -= 20;
+  let cjk = 0;
+  let controls = 0;
+  let mojibake = 0;
+  for (const ch of sample) {
+    const code = ch.codePointAt(0);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk += 1;
+    else if (code < 0x20 && ch !== "\n" && ch !== "\r" && ch !== "\t") controls += 1;
+    else if (code >= 0x80 && code <= 0xff) mojibake += 1;
+  }
+  if (cjk) score += Math.min(18, Math.log2(cjk + 1) * 3);
+  if (controls > Math.max(2, sample.length / 80)) score -= 40;
+  if (mojibake > 8 && !cjk && !/\[\d{1,3}:\d{1,2}/.test(sample)) score -= 12;
+  return score;
+}
+
+function safeInflate(bytes, kind) {
+  if (!bytes || bytes.length < 2 || bytes.length > MAX_DECODED_LYRIC_BYTES * 2) return null;
+  try {
+    const options = { maxOutputLength: MAX_DECODED_LYRIC_BYTES };
+    const output = kind === "gzip"
+      ? gunzipSync(bytes, options)
+      : kind === "zlib"
+        ? inflateSync(bytes, options)
+        : inflateRawSync(bytes, options);
+    return output && output.length && output.length <= MAX_DECODED_LYRIC_BYTES ? Buffer.from(output) : null;
+  } catch {
+    return null;
+  }
+}
+
+function validatedInflatedBytes(bytes, kind) {
+  const output = safeInflate(bytes, kind);
+  if (!output) return null;
+  const text = decodeLegacyText(output);
+  if (!text || text.includes("\ufffd")) return null;
+  for (const ch of text.slice(0, 4096)) {
+    const code = ch.codePointAt(0);
+    if (code < 0x20 && ch !== "\n" && ch !== "\r" && ch !== "\t") return null;
+  }
+  return output;
+}
+
+function inflateLyricBytes(bytes) {
+  if (!bytes || bytes.length < 2) return null;
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    const gzip = validatedInflatedBytes(bytes, "gzip");
+    if (gzip) return gzip;
+  }
+  if ((bytes[0] & 0x0f) === 8 && (((bytes[0] << 8) | bytes[1]) % 31) === 0) {
+    const zlib = validatedInflatedBytes(bytes, "zlib");
+    if (zlib) return zlib;
+  }
+  return validatedInflatedBytes(bytes, "raw");
+}
+
+function decodeCompressedLyricBytes(bytes) {
+  const buf = Buffer.from(bytes);
+  const header = buf.indexOf(Buffer.from("krc1"));
+  if (header >= 0) {
+    // Match the common MusicFree/LX plugin sequence: XOR from header+4 with
+    // the key offset derived from the krc1 position, then inflate header+6.
+    const pluginXor = Buffer.from(buf);
+    for (let i = header + 4; i < pluginXor.length; i += 1) {
+      pluginXor[i] ^= KRC_XOR_KEY[(i - header) % KRC_XOR_KEY.length];
+    }
+    const simpleXor = Buffer.from(buf.subarray(header + 4));
+    for (let i = 0; i < simpleXor.length; i += 1) simpleXor[i] ^= KRC_XOR_KEY[i % KRC_XOR_KEY.length];
+    for (const candidate of [
+      pluginXor.subarray(header + 6), pluginXor.subarray(header + 4),
+      simpleXor.subarray(2), simpleXor,
+      buf.subarray(header + 6), buf.subarray(header + 4),
+    ]) {
+      const inflated = inflateLyricBytes(candidate);
+      if (inflated) return inflated;
+    }
+    // Some relays return a KRC with a readable header already inflated.
+    for (const candidate of [pluginXor.subarray(header + 6), simpleXor.subarray(2)]) {
+      const text = decodeUtf8Fatal(candidate);
+      if (text && text.includes("[")) return Buffer.from(candidate);
+    }
+  }
+
+  const direct = inflateLyricBytes(buf);
+  if (direct) return direct;
+
+  // QRC relays occasionally prepend a short magic/version prefix before zlib.
+  const maxScan = Math.min(32, buf.length - 2);
+  for (let offset = 1; offset <= maxScan; offset += 1) {
+    if ((buf[offset] & 0x0f) === 8 && (((buf[offset] << 8) | buf[offset + 1]) % 31) === 0) {
+      const inflated = validatedInflatedBytes(buf.subarray(offset), "zlib");
+      if (inflated) return inflated;
+    }
+  }
+  return null;
+}
+
+function decodeHtmlEntities(text) {
+  return String(text || "")
+    .replace(/&#(x[0-9a-f]+|\d+);/gi, (_, entity) => {
+      const code = entity[0].toLowerCase() === "x" ? parseInt(entity.slice(1), 16) : parseInt(entity, 10);
+      return Number.isSafeInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function extractQrcXmlLyric(text) {
+  const source = String(text || "");
+  if (!/<(?:QrcInfos|Lyric_1)\b/i.test(source)) return source;
+  const doubleQuoted = /LyricContent\s*=\s*"([\s\S]*?)"/i.exec(source);
+  const singleQuoted = /LyricContent\s*=\s*'([\s\S]*?)'/i.exec(source);
+  const embedded = doubleQuoted?.[1] || singleQuoted?.[1];
+  return embedded !== undefined ? decodeHtmlEntities(embedded) : source;
+}
+
+function formatLrcTimestamp(milliseconds) {
+  const total = Math.max(0, Math.trunc(Number(milliseconds) || 0));
+  const minutes = Math.floor(total / 60000);
+  const seconds = Math.floor((total % 60000) / 1000);
+  const millis = total % 1000;
+  return `[${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(millis).padStart(3, "0")}]`;
+}
+
+function normalizeKrcOrQrcText(text) {
+  if (typeof text !== "string" || !text) return "";
+  let source = extractQrcXmlLyric(text);
+  source = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!source.includes("\n") && source.includes("\\n")) source = source.replace(/\\n/g, "\n");
+  const output = [];
+  let converted = 0;
+  for (const rawLine of source.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const timed = /^\[(\d{1,10}),(\d{1,10})\](.*)$/.exec(line);
+    if (timed) {
+      const startMs = Number(timed[1]);
+      if (!Number.isFinite(startMs)) continue;
+      const lyric = timed[3]
+        .replace(/<\s*-?\d+(?:\s*,\s*-?\d+){1,2}\s*>/g, "")
+        .replace(/\(\s*-?\d+\s*,\s*-?\d+(?:\s*,\s*-?\d+)?\s*\)/g, "")
+        .trim();
+      if (!lyric) continue;
+      output.push(formatLrcTimestamp(startMs) + lyric);
+      converted += 1;
+      continue;
+    }
+    if (/^\[[A-Za-z_][\w-]*:[^\]]*\]$/.test(line)) continue;
+    output.push(line);
+  }
+  return converted > 0 ? output.join("\n") : source;
+}
+
+function decodeReadableLyricText(text) {
+  const normalized = normalizeKrcOrQrcText(text);
+  if (!normalized) return "";
+  if (normalized.length > MAX_LYRIC_TEXT_CHARS) {
+    throw new ResolverError("resolve_failed", "歌词内容过大", 502);
+  }
+  return normalized;
+}
+
+function looksLikeBinaryLyricString(text) {
+  if (typeof text !== "string" || !text || /[\u0100-\uffff]/.test(text)) return false;
+  if (/\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/.test(text) || /\[\d{1,9},\d{1,9}\]/.test(text)) return false;
+  let high = 0;
+  let control = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x80) high += 1;
+    else if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) control += 1;
+  }
+  return control > 0 || high >= 3;
+}
+
+function decodeLyricBytes(bytes, depth) {
+  if (!bytes || !bytes.length || depth > 5) return null;
+  if (bytes.length > MAX_DECODED_LYRIC_BYTES) {
+    throw new ResolverError("resolve_failed", "歌词内容过大", 502);
+  }
+  const inflated = decodeCompressedLyricBytes(bytes);
+  if (inflated) {
+    const text = decodeLegacyText(inflated);
+    if (hasLyricStructure(text) || lyricReadabilityScore(text) >= 6) return decodeReadableLyricText(text);
+  }
+  const text = decodeLegacyText(bytes);
+  if (!text) return null;
+  if (text.trim().startsWith("{") || text.trim().startsWith("\"")) {
+    try {
+      const parsed = JSON.parse(text);
+      const nested = decodeLyricValue(parsed, depth + 1);
+      if (nested !== null) return nested;
+    } catch { /* not JSON */ }
+  }
+  if (hasLyricStructure(text) || lyricReadabilityScore(text) >= 12) return decodeReadableLyricText(text);
+  return null;
+}
+
+function decodeLyricString(text, depth) {
+  if (typeof text !== "string" || depth > 5) return null;
+  let source = text.replace(/^\uFEFF/, "");
+  if (!source.trim()) return "";
+  if (source.includes("\ufffd") && !hasLyricStructure(source)) return null;
+  const trimmed = source.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("\"")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string" || isPlainObject(parsed)) {
+        const nested = decodeLyricValue(parsed, depth + 1);
+        if (nested !== null) return nested;
+      }
+    } catch { /* plain lyric text */ }
+  }
+  const dataUri = /^data:[^,]*;base64,([\s\S]+)$/i.exec(trimmed);
+  if (dataUri) {
+    const bytes = decodeBase64Bytes(dataUri[1]);
+    if (bytes) return decodeLyricBytes(bytes, depth + 1);
+  }
+  if (looksLikeBinaryLyricString(source)) {
+    const bytes = Buffer.from(source, "latin1");
+    return decodeLyricBytes(bytes, depth + 1);
+  }
+  const compact = trimmed.replace(/\s+/g, "");
+  if (compact.length >= 16 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(compact) && compact.length % 4 !== 1) {
+    const bytes = decodeBase64Bytes(compact);
+    if (bytes) {
+      const decoded = decodeLyricBytes(bytes, depth + 1);
+      if (decoded !== null && (lyricReadabilityScore(decoded) >= 6 || hasLyricStructure(decoded))) return decoded;
+    }
+  }
+  const hex = decodeHexBytes(compact);
+  if (hex) {
+    const decoded = decodeLyricBytes(hex, depth + 1);
+    if (decoded !== null && (lyricReadabilityScore(decoded) >= 6 || hasLyricStructure(decoded))) return decoded;
+  }
+  return decodeReadableLyricText(source);
+}
+
+function decodeLyricValue(value, depth = 0) {
+  if (value === undefined || value === null || depth > 5) return null;
+  if (typeof value === "string") return decodeLyricString(value, depth);
+  const bytes = asBytes(value);
+  if (bytes) return decodeLyricBytes(bytes, depth + 1);
+  if (Array.isArray(value)) {
+    const parts = [];
+    for (const item of value.slice(0, 1000)) {
+      const decoded = decodeLyricValue(item, depth + 1);
+      if (decoded) parts.push(decoded);
+    }
+    return parts.length ? decodeReadableLyricText(parts.join("\n")) : null;
+  }
+  if (!isPlainObject(value)) return null;
+  for (const key of LYRIC_FIELD_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    const decoded = decodeLyricValue(value[key], depth + 1);
+    if (decoded !== null && decoded !== "") return decoded;
+  }
+  for (const key of LYRIC_CONTAINER_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    const decoded = decodeLyricValue(value[key], depth + 1);
+    if (decoded !== null && decoded !== "") return decoded;
+  }
+  return null;
+}
+
+function pickLyricField(raw, keys, depth) {
+  let present = false;
+  let first = undefined;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    present = true;
+    const decoded = decodeLyricValue(raw[key], depth + 1);
+    if (decoded === null) continue;
+    if (first === undefined) first = decoded;
+    if (decoded !== "") return decoded;
+  }
+  return present ? (first ?? "") : undefined;
+}
+
 function normalizeLyric(raw) {
-  if (typeof raw === "string") return { ok: true, lyric: raw };
+  if (typeof raw === "string" || asBytes(raw)) {
+    const lyric = decodeLyricValue(raw);
+    if (lyric === null) return null;
+    return { ok: true, lyric };
+  }
   if (!isPlainObject(raw)) return null;
-  const lyricValue = raw.lyric ?? raw.lrc ?? raw.rawLrc ?? raw.rawLyric ?? raw.lyricText;
-  const tlyricValue = raw.tlyric ?? raw.translation ?? raw.transLyric ?? raw.tlyricText;
-  const lyric = typeof lyricValue === "string" ? lyricValue : (typeof raw.data === "string" ? raw.data : undefined);
-  const tlyric = typeof tlyricValue === "string" ? tlyricValue : undefined;
-  if (lyric === undefined && tlyric === undefined) return null;
-  return {
-    ok: true,
-    ...(lyric !== undefined ? { lyric } : {}),
-    ...(tlyric !== undefined ? { tlyric } : {}),
-  };
+  const lyric = pickLyricField(raw, LYRIC_FIELD_KEYS, 0);
+  const tlyric = pickLyricField(raw, LYRIC_TRANSLATION_KEYS, 0);
+  if (lyric !== undefined || tlyric !== undefined) {
+    return {
+      ok: true,
+      ...(lyric !== undefined ? { lyric } : {}),
+      ...(tlyric !== undefined ? { tlyric } : {}),
+    };
+  }
+  for (const key of LYRIC_CONTAINER_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    const nested = raw[key];
+    if (typeof nested === "string" || asBytes(nested)) {
+      const value = decodeLyricValue(nested);
+      return value === null ? null : { ok: true, lyric: value };
+    }
+    if (isPlainObject(nested)) {
+      const result = normalizeLyric(nested);
+      if (result) return result;
+    }
+  }
+  return null;
 }
 
 function mapHostError(error) {
@@ -1550,6 +1974,8 @@ export async function createResolverService(options = {}) {
             const urlObject = validateStreamUrl(source.url, candidate.allowHosts);
             const headers = mergeHeaders(defaultStreamHeaders(platform), source.headers || {});
             let kind = source.kind === "hls" ? "hls" : detectKind(urlObject.href);
+            let mime = "";
+            let codec = "";
             let playUrl = urlObject.href;
             const lastRequestStatus = host.requestLog?.length
               ? Number(host.requestLog[host.requestLog.length - 1].status) || 0
@@ -1580,7 +2006,10 @@ export async function createResolverService(options = {}) {
                 continue;
               }
               playUrl = probe.url || playUrl;
-              if (/mpegurl/i.test(probe.contentType)) kind = "hls";
+              if (probe.kind === "hls") kind = "hls";
+              else if (kind !== "hls" && probe.kind === "progressive") kind = "progressive";
+              if (probe.mime && probe.mime !== "application/octet-stream") mime = probe.mime;
+              if (probe.codec) codec = probe.codec;
             }
             recordHealth(candidate.id, {
               platform,
@@ -1597,6 +2026,8 @@ export async function createResolverService(options = {}) {
               quality,
               url: playUrl,
               kind,
+              ...(mime ? { mime } : {}),
+              ...(codec ? { codec } : {}),
               headers,
               ms: Math.max(0, now() - startedAtResolve),
             };

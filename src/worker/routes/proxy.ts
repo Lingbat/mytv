@@ -556,7 +556,7 @@ export async function proxyRoutes(
   // 9. Not a playlist: stream the upstream body untouched. Only a small
   //    allowlist of response headers is exposed; no upstream URL ever is.
   const out = new Headers();
-  out.set("content-type", contentType || guessMediaContentType(finalUrl.pathname));
+  out.set("content-type", resource.mime || contentType || guessMediaContentType(finalUrl.pathname));
   if (hppId || claimsMusic) out.set("content-security-policy", "default-src 'none'; sandbox");
   out.set("cache-control", "no-store");
   out.set("x-content-type-options", "nosniff");

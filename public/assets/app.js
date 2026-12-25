@@ -24,7 +24,7 @@ import {createAudioLibrary} from './audio-library.js';
 import {mountAudioDock} from './audio-dock.js';
 import {mountRadio} from './radio.js';
 import {mountMusic} from './music.js';
-import {createMusicCollections} from './music-collections.js';
+import {createMusicCollections, createMusicEntityLikes} from './music-collections.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
  *
@@ -386,10 +386,12 @@ let renderedRoute = null, vodNavigation = null;
 let navigationRestoreSeq = 0;
 let radioNavigation = null;
 let musicNavigation = null;
+let pendingMusicLyrics = false;
 let audioSession = null;
 let audioLibrary = null;
 let musicLibrary = null;
 let musicCollections = null;
+let musicEntityLikes = null;
 let audioDockCleanup = null;
 let activeVideoStop = null;
 
@@ -410,6 +412,8 @@ function disposeAudioLibrary() {
   musicLibrary = null;
   try { musicCollections?.destroy?.(); } catch { /* ignore music collection cleanup */ }
   musicCollections = null;
+  try { musicEntityLikes?.destroy?.(); } catch { /* ignore music entity like cleanup */ }
+  musicEntityLikes = null;
 }
 
 function disposeAudio() {
@@ -500,19 +504,44 @@ function ensureMusicCollections() {
   return musicCollections;
 }
 
+function ensureMusicEntityLikes() {
+  if (musicEntityLikes) return musicEntityLikes;
+  if (!accountSync || !authState.user) return null;
+  musicEntityLikes = createMusicEntityLikes({ sync: accountSync });
+  return musicEntityLikes;
+}
+
+function ensureDockLibrary(audioKind) {
+  if (audioKind === 'radio') return ensureAudioLibrary();
+  if (audioKind === 'music') return ensureMusicLibrary();
+  return null;
+}
+
 function ensureAudioDock() {
   if (audioDockCleanup) return;
   const root = document.getElementById('audio-dock-root');
   if (!root) return;
   ensureAudioLibrary();
   audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
-    getLibrary: () => ensureMusicLibrary(),
+    getLibrary: ensureDockLibrary,
     onOpen: () => {
       let current = null;
       try { current = ensureAudioSession().getState?.().current || null; } catch { current = null; }
       const target = current && current.type === 'music' ? '/music' : '/radio';
       if (normalizePath(location.pathname) !== target) navigate(target);
     },
+    onLyrics: () => {
+      const route = normalizePath(location.pathname);
+      if (route === '/music' && musicNavigation) {
+        try { return Boolean(musicNavigation.toggleLyrics?.()); } catch { return false; }
+      }
+      pendingMusicLyrics = true;
+      navigate('/music');
+      const opened = Boolean(musicNavigation && musicNavigation.isLyricsOpen?.());
+      if (!opened) pendingMusicLyrics = false;
+      return opened;
+    },
+    loadLyrics: (trackId) => apiRequest('/api/music/lyric/' + encodeURIComponent(trackId)),
   });
 }
 
@@ -871,10 +900,20 @@ function renderRoute(options = {}) {
       initial: options.musicSnapshot || null,
       library: ensureMusicLibrary(),
       collections: ensureMusicCollections(),
+      entityLikes: ensureMusicEntityLikes(),
+      onLyricsChange: open => { audioDockCleanup?.setLyricsOpen?.(open); },
+      onLyricsFocusReturn: () => {
+        if (normalizePath(location.pathname) === '/music') audioDockCleanup?.focusLyricsButton?.();
+      },
     });
     musicNavigation = mount;
+    if (pendingMusicLyrics) {
+      pendingMusicLyrics = false;
+      try { mount.openLyrics?.(); } catch { /* keep the music page usable */ }
+    }
     viewCleanup = () => {
       if (musicNavigation === mount) musicNavigation = null;
+      audioDockCleanup?.setLyricsOpen?.(false);
       try { mount.destroy?.(); } catch { /* keep navigation usable */ }
     };
     return;

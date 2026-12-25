@@ -330,7 +330,7 @@ def check_browser(engine):
     print("PASS video start releases radio lease before requesting the video lease")
 
     before_audio_resume = len(events)
-    page.locator('[data-audio-action="play"]').click()
+    page.locator('[data-audio-action="toggle-play"]').click()
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 1 && !document.querySelector('audio[data-mytv-audio]').paused")
     resume_tail = events[before_audio_resume:]
     video_stop = next((i for i, e in enumerate(resume_tail) if e["type"] == "stop" and str(e.get("leaseId", "")).startswith("lease-video")), -1)
@@ -352,7 +352,7 @@ def check_browser(engine):
     dock.locator(".audio-dock-launcher").hover()
     dock.locator(".audio-dock-bar").wait_for(state="visible")
     assert "本地 HLS 对照台" in dock.inner_text()
-    page.locator('[data-audio-action="play"]').click()
+    page.locator('[data-audio-action="toggle-play"]').click()
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 1 && !document.querySelector('audio[data-mytv-audio]').paused")
     assert dock.get_attribute("data-surface") == "full"
     page.locator('[data-audio-action="stop"]').click()
