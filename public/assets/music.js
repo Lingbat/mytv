@@ -1,4 +1,4 @@
-// Music browser view (0.15.6.1): multi-type search, entity detail, audio-info,
+// Music browser view (0.15.6.2): multi-type search, entity detail, audio-info,
 // recommendations, playlists, favorites, collections and session-cached lyrics.
 // Playback, leases, queues and account sync remain owned by the global
 // AudioSession / AudioLibrary / AudioDock; this module only renders and calls
@@ -87,6 +87,7 @@ const MUSIC_CAPABILITIES = Object.freeze({
 });
 const RESOLVER_UNAVAILABLE_COPY = '音乐解析服务暂不可用，请稍后重试。';
 const LYRICS_ERROR_FALLBACK = '歌词加载失败，请稍后重试。';
+const LYRICS_CORRUPTED_COPY = '歌词内容异常，请点击“重试”重新获取。';
 const LYRIC_PANEL_ID = 'music-lyrics-panel';
 const RECOMMENDATIONS_LIMIT = 6;
 const AUDIO_INFO_DIALOG_ID = 'music-audio-info-panel';
@@ -1146,6 +1147,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       renderLyricsError('无法识别当前歌曲，暂时无法加载歌词。');
       return;
     }
+    if (force) lyricsCache.delete(trackId);
     const cached = !force ? lyricsCache.get(trackId) : null;
     if (cached) {
       lyricsState.loading = false;
@@ -1161,8 +1163,9 @@ export function mountMusic(root, h, api, session, options = {}) {
     renderLyricsLoading();
     let payload;
     try {
+      const refreshQuery = force ? '?refresh=1' : '';
       payload = await api(
-        '/api/music/lyric/' + encodeURIComponent(trackId),
+        '/api/music/lyric/' + encodeURIComponent(trackId) + refreshQuery,
         controller ? { signal: controller.signal } : undefined,
       );
     } catch (error) {
@@ -1181,6 +1184,11 @@ export function mountMusic(root, h, api, session, options = {}) {
     lyricsState.loading = false;
     if (lyricsState.controller === controller) lyricsState.controller = null;
     const normalized = normalizeLyricPayload(payload);
+    if (normalized.lyric.includes('\uFFFD') || normalized.tlyric.includes('\uFFFD')) {
+      lyricsState.error = LYRICS_CORRUPTED_COPY;
+      renderLyricsError(LYRICS_CORRUPTED_COPY);
+      return;
+    }
     lyricsCache.set(trackId, normalized);
     showLyricsPayload(normalized);
   }

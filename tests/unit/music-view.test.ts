@@ -1032,6 +1032,38 @@ describe("music lyrics view", () => {
     failed.view.destroy();
   });
 
+  it("检测到乱码歌词时不展示乱码，重试会绕过服务端歌词缓存", async () => {
+    let lyricCalls = 0;
+    const api = makeApi({
+      lyrics: () => {
+        lyricCalls += 1;
+        if (lyricCalls === 1) {
+          return { lyric: "[00:00.00]��Ǘд�ļ", tlyric: "", available: true };
+        }
+        return { lyric: "[00:00.00]父亲写的散文诗 - 许飞", tlyric: "", available: true };
+      },
+    });
+    const { root, view } = mountWith({
+      session: createSession(buildMusicItem(TRACKS[0])),
+      api,
+    });
+    await settle();
+    expect(view.openLyrics()).toBe(true);
+    await settle();
+    expect(lyricsPanel(root).textContent).toContain("歌词内容异常，请点击“重试”重新获取。");
+    expect(lyricsPanel(root).textContent).not.toContain("��Ǘд�ļ");
+
+    const retry = byAction(root, "retry-lyrics");
+    expect(retry).toBeTruthy();
+    fire(retry, "click");
+    await settle();
+    expect(lyricsPanel(root).textContent).toContain("父亲写的散文诗 - 许飞");
+    const calls = requestCalls(api, "/api/music/lyric/mu_track_1");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].params.get("refresh")).toBe("1");
+    view.destroy();
+  });
+
   it("切换曲目自动刷新歌词，切到电台时关闭并清空面板", async () => {
     const session = createSession(buildMusicItem(TRACKS[0]));
     const api = makeApi({

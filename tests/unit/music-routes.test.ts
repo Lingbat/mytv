@@ -709,12 +709,13 @@ describe("music lyrics", () => {
 
     expect(cache.puts).toHaveLength(1);
     const cacheKey = cache.puts[0];
-    expect(cacheKey).toBe(`https://mytv.test/__mytv_internal/music/lyric/${trackId}`);
+    expect(cacheKey).toBe(`https://mytv.test/__mytv_internal/music/lyric/v2/${trackId}`);
     expect(cacheKey).not.toContain("member");
     expect(cacheKey).not.toContain(MEMBER_TOKEN);
     const cachedEntry = cache.entries.get(cacheKey)!;
     expect(cachedEntry.headers.get("cache-control")).toBe("public, max-age=604800");
-    const envelope = await cachedEntry.clone().json() as { expiresAt: number; payload: any };
+    const envelope = await cachedEntry.clone().json() as { version: number; expiresAt: number; payload: any };
+    expect(envelope.version).toBe(2);
     expect(envelope.expiresAt).toBeGreaterThan(Date.now() + 6 * 24 * 60 * 60 * 1000);
     expect(envelope.expiresAt).toBeLessThanOrEqual(Date.now() + 7 * 24 * 60 * 60 * 1000);
     expect(envelope.payload).toEqual(payload);
@@ -729,6 +730,92 @@ describe("music lyrics", () => {
     expect(await otherUser.json()).toEqual(payload);
     expect(resolverFetch).toHaveBeenCalledTimes(1);
     expect(cache.puts).toHaveLength(1);
+  });
+
+  it("invalidates corrupted lyric cache entries and does not cache replacement characters", async () => {
+    const trackId = await insertTrack({
+      protocol: "musicfree",
+      platform: "kw",
+      platformId: "lyric-corrupt-cache",
+      title: "父亲写的散文诗",
+      artist: "许飞",
+      scriptId: "mf-kuwo",
+    });
+    const cacheKey = `https://mytv.test/__mytv_internal/music/lyric/v2/${trackId}`;
+    cache.entries.set(cacheKey, new Response(JSON.stringify({
+      version: 2,
+      expiresAt: Date.now() + 60_000,
+      payload: {
+        lyric: "[00:00.00]��Ǘд�",
+        tlyric: "",
+        available: true,
+      },
+    }), { headers: { "content-type": "application/json" } }));
+
+    mockResolver(() => resolverJson({
+      ok: true,
+      lyric: "[00:00.00]父亲写的散文诗 - 许飞",
+      tlyric: "",
+    }));
+
+    const fresh = await api(`/api/music/lyric/${trackId}`);
+    expect(fresh.status).toBe(200);
+    expect(await fresh.json()).toEqual({
+      lyric: "[00:00.00]父亲写的散文诗 - 许飞",
+      tlyric: "",
+      available: true,
+    });
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    mockResolver(() => resolverJson({
+      ok: true,
+      lyric: "[00:00.00]�ı�",
+      tlyric: "",
+    }));
+    const corrupted = await api(`/api/music/lyric/${trackId}?refresh=1`);
+    expect(corrupted.status).toBe(200);
+    expect((await corrupted.json() as any).lyric).toContain("\uFFFD");
+    expect(cache.puts).toHaveLength(1);
+    const cached = await cache.entries.get(cacheKey)!.clone().json() as any;
+    expect(cached.payload.lyric).toBe("[00:00.00]父亲写的散文诗 - 许飞");
+  });
+
+  it("bypasses and overwrites the lyric cache when refresh=1 is requested", async () => {
+    const trackId = await insertTrack({
+      protocol: "musicfree",
+      platform: "kw",
+      platformId: "lyric-force-refresh",
+      title: "旧歌词",
+      scriptId: "mf-kuwo",
+    });
+    let resolverCalls = 0;
+    mockResolver(() => {
+      resolverCalls += 1;
+      return resolverJson({
+        ok: true,
+        lyric: resolverCalls === 1 ? "[00:00.00]旧缓存" : "[00:00.00]新歌词",
+        tlyric: "",
+      });
+    });
+
+    const first = await api(`/api/music/lyric/${trackId}`);
+    expect((await first.json() as any).lyric).toBe("[00:00.00]旧缓存");
+    const cached = await api(`/api/music/lyric/${trackId}`);
+    expect((await cached.json() as any).lyric).toBe("[00:00.00]旧缓存");
+    expect(resolverCalls).toBe(1);
+
+    const refreshed = await api(`/api/music/lyric/${trackId}?refresh=1`);
+    expect(refreshed.status).toBe(200);
+    expect(await refreshed.json()).toEqual({
+      lyric: "[00:00.00]新歌词",
+      tlyric: "",
+      available: true,
+    });
+    expect(resolverCalls).toBe(2);
+
+    const afterRefresh = await api(`/api/music/lyric/${trackId}`);
+    expect((await afterRefresh.json() as any).lyric).toBe("[00:00.00]新歌词");
+    expect(resolverCalls).toBe(2);
   });
 
   it("returns an empty available:false payload for not_supported and no_source", async () => {

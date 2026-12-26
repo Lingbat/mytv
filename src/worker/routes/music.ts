@@ -43,6 +43,8 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
  * Search, lyric and playlist responses are never browser-cached; only
  * resolver-backed search (10 minutes) and lyric (7 days) payloads are cached
  * server-side with Cache API keys that contain no user/session data.
+ * Lyric caching is schema-versioned so resolver/parser fixes can invalidate
+ * previously cached payloads without waiting for the seven-day TTL.
  */
 
 const SEARCH_PATH = "/api/music/search";
@@ -58,6 +60,7 @@ const PLAYLISTS_PATH = "/api/music/playlists";
 const PLAYLIST_PREFIX = "/api/music/playlists/";
 const SEARCH_CACHE_PATH = "/__mytv_internal/music/search";
 const LYRIC_CACHE_PATH_PREFIX = "/__mytv_internal/music/lyric/";
+const LYRIC_CACHE_SCHEMA_VERSION = 2;
 const MAX_SEARCH_QUERY_LENGTH = 200;
 const MAX_PLATFORM_LENGTH = 64;
 const SEARCH_PAGE_MAX = 1000;
@@ -87,6 +90,7 @@ interface CachedSearchPayload {
 }
 
 interface CachedLyricPayload {
+  version: number;
   expiresAt: number;
   payload: MusicLyricResult;
 }
@@ -240,13 +244,21 @@ async function writeCachedSearch(
 function isMusicLyricResult(value: unknown): value is MusicLyricResult {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value as Record<string, unknown>;
-  return typeof payload.lyric === "string"
-    && typeof payload.tlyric === "string"
-    && typeof payload.available === "boolean";
+  if (
+    typeof payload.lyric !== "string"
+    || typeof payload.tlyric !== "string"
+    || typeof payload.available !== "boolean"
+  ) {
+    return false;
+  }
+  return !payload.lyric.includes("\uFFFD") && !payload.tlyric.includes("\uFFFD");
 }
 
 function lyricCacheKey(request: Request, trackId: string): Request {
-  const url = new URL(`${LYRIC_CACHE_PATH_PREFIX}${trackId}`, new URL(request.url).origin);
+  const url = new URL(
+    `${LYRIC_CACHE_PATH_PREFIX}v${LYRIC_CACHE_SCHEMA_VERSION}/${trackId}`,
+    new URL(request.url).origin,
+  );
   return new Request(url.toString(), { method: "GET" });
 }
 
@@ -260,7 +272,8 @@ async function readCachedLyric(
     if (!hit) return null;
     const data = await hit.json() as Partial<CachedLyricPayload>;
     if (
-      typeof data.expiresAt !== "number"
+      data.version !== LYRIC_CACHE_SCHEMA_VERSION
+      || typeof data.expiresAt !== "number"
       || !Number.isFinite(data.expiresAt)
       || data.expiresAt <= Date.now()
       || !isMusicLyricResult(data.payload)
@@ -283,9 +296,10 @@ async function writeCachedLyric(
   key: Request,
   payload: MusicLyricResult,
 ): Promise<void> {
-  if (!cache) return;
+  if (!cache || !isMusicLyricResult(payload)) return;
   try {
     const envelope: CachedLyricPayload = {
+      version: LYRIC_CACHE_SCHEMA_VERSION,
       expiresAt: Date.now() + MUSIC_LYRIC_CACHE_TTL_MS,
       payload,
     };
@@ -454,7 +468,8 @@ export async function musicRoutes(
     }
     const cache = defaultCache();
     const key = lyricCacheKey(request, trackId);
-    const cached = await readCachedLyric(cache, key);
+    const refresh = new URL(request.url).searchParams.get("refresh") === "1";
+    const cached = refresh ? null : await readCachedLyric(cache, key);
     if (cached) return json(cached);
     const lyric = await resolveMusicLyric(env, trackId, auth.user.id);
     await writeCachedLyric(cache, key, lyric);
