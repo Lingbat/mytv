@@ -59,6 +59,14 @@ const MUSICFREE_ENTITY_ACTIONS = Object.freeze({
   sheet: Object.freeze(["getMusicSheetInfo", "getPlaylistInfo"]),
 });
 const MAX_RESULT_ITEMS = 50;
+const MAX_DISCOVERY_SOURCES = 8;
+const MAX_TOP_LIST_CHARTS = 80;
+const MAX_TOP_LIST_DETAIL_ITEMS = 100;
+const MAX_RECOMMEND_SHEET_ITEMS = 30;
+const MAX_RECOMMEND_TAG_GROUPS = 100;
+const MAX_RECOMMEND_TAGS_PER_GROUP = 200;
+const MAX_HOT_SEARCH_WORDS = 50;
+const MAX_HOT_SEARCH_WORD_CHARS = 80;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PLATFORM_REFERERS = {
   kw: "https://www.kuwo.cn/",
@@ -1143,6 +1151,290 @@ function normalizeEntityDetailResponse(raw, context, page) {
   const rawItems = extractListItems(value);
   const hasMore = resolveHasMore(value, page, rawItems.length, MAX_RESULT_ITEMS);
   return { items: normalizeItemList(rawItems, context, normalizeSearchItem), hasMore };
+}
+
+function parseDiscoveryProtocol(value) {
+  const protocol = String(value ?? "").trim().toLowerCase();
+  if (!protocol) return "musicfree";
+  if (!SUPPORTED_PROTOCOLS.has(protocol)) {
+    throw new ResolverError("invalid_request", "protocol 必须是 lx 或 musicfree", 400);
+  }
+  return protocol;
+}
+
+function cloneJsonPlainObject(value, field, maxChars = 64 * 1024) {
+  if (!isPlainObject(value)) {
+    throw new ResolverError("invalid_request", `${field} 必须是对象`, 400);
+  }
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    throw new ResolverError("invalid_request", `${field} 必须可序列化为 JSON`, 400);
+  }
+  if (typeof text !== "string" || text.length > maxChars) {
+    throw new ResolverError("invalid_request", `${field} 过大`, 400);
+  }
+  const parsed = JSON.parse(text);
+  if (!isPlainObject(parsed)) {
+    throw new ResolverError("invalid_request", `${field} 必须是对象`, 400);
+  }
+  return parsed;
+}
+
+function readTagField(value, field, maxLength = 256) {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new ResolverError("invalid_request", `${field} 必须是字符串`, 400);
+  }
+  const text = String(value).trim();
+  if (text.length > maxLength) {
+    throw new ResolverError("invalid_request", `${field} 过长`, 400);
+  }
+  return text;
+}
+
+function parseRecommendTagInput(body) {
+  if (!isPlainObject(body.tag)) {
+    throw new ResolverError("invalid_request", "tag 必须是对象", 400);
+  }
+  const id = readTagField(body.tag.id, "tag.id");
+  const title = readTagField(body.tag.title, "tag.title");
+  if (!id && !title) {
+    throw new ResolverError("invalid_request", "tag 至少需要 id 或 title", 400);
+  }
+  return { id, title };
+}
+
+function pickNestedArray(container, keys) {
+  if (!isPlainObject(container)) return [];
+  for (const key of keys) {
+    if (Array.isArray(container[key])) return container[key];
+  }
+  return [];
+}
+
+function extractTopListGroups(value) {
+  if (Array.isArray(value)) return value;
+  if (!isPlainObject(value)) return [];
+  return pickNestedArray(value, ["data", "groups", "list", "result", "topLists"]);
+}
+
+function normalizeChartMeta(raw, context) {
+  if (!isPlainObject(raw)) return null;
+  const title = pickFirstString(raw, ["title", "name", "chartName", "topName", "bangName", "label"]);
+  const platformIdRaw = pickFirstString(raw, [
+    "platformId", "id", "chartId", "topId", "bangId", "toplistId", "mid", "rid", "hash", "key",
+  ]);
+  if (!title && !platformIdRaw) return null;
+  const platformId = platformIdRaw || sha256(stableStringify(raw)).slice(0, 24);
+  const description = pickFirstString(raw, [
+    "description", "desc", "introduction", "intro", "summary", "remark", "updateFrequency", "updateInfo",
+  ]).slice(0, 2000);
+  const artwork = normalizeArtwork(
+    raw.artwork ?? raw.cover ?? raw.pic ?? raw.img ?? raw.picture ?? raw.coverUrl ?? raw.imgUrl ?? raw.picUrl
+      ?? raw.coverImg ?? raw.coverImage ?? raw.meta?.picture,
+  );
+  const trackCount = readTrackCount(raw);
+  const meta = isPlainObject(raw.meta) ? { ...raw, ...raw.meta } : { ...raw };
+  return {
+    protocol: context.protocol,
+    platform: context.platform,
+    scriptId: context.scriptId,
+    platformId: String(platformId).slice(0, 256),
+    groupTitle: context.groupTitle,
+    title: title || String(platformId).slice(0, 256),
+    description,
+    artwork,
+    trackCount: trackCount === undefined ? 0 : trackCount,
+    meta,
+  };
+}
+
+function normalizeTopLists(raw, context) {
+  const value = coerceResponseValue(raw);
+  const groupsRaw = extractTopListGroups(value);
+  const groups = [];
+  let chartCount = 0;
+  for (const groupRaw of groupsRaw) {
+    if (chartCount >= MAX_TOP_LIST_CHARTS) break;
+    if (!isPlainObject(groupRaw)) continue;
+    const title = pickFirstString(groupRaw, ["title", "name", "groupTitle", "label"]);
+    const chartsRaw = pickNestedArray(groupRaw, ["data", "charts", "list", "items"]);
+    const charts = [];
+    for (const chartRaw of chartsRaw) {
+      if (chartCount >= MAX_TOP_LIST_CHARTS) break;
+      const chart = normalizeChartMeta(chartRaw, { ...context, groupTitle: title });
+      if (!chart) continue;
+      charts.push(chart);
+      chartCount += 1;
+    }
+    if (charts.length > 0) groups.push({ title, charts });
+  }
+  return groups;
+}
+
+function normalizeRecommendTagItem(raw, pinnedFallback = false) {
+  let id = "";
+  let title = "";
+  if (typeof raw === "string") {
+    title = raw.replace(/\s+/g, " ").trim();
+    id = title;
+  } else if (isPlainObject(raw)) {
+    title = pickFirstString(raw, ["title", "name", "label", "tagName", "text"]);
+    id = pickFirstString(raw, ["id", "tagId", "key", "value", "code"]);
+    if (!title) title = id;
+    if (!id) id = title;
+  }
+  if (!id || !title) return null;
+  return {
+    id: id.slice(0, 128),
+    title: title.slice(0, 128),
+    pinned: Boolean(pinnedFallback || (isPlainObject(raw) && raw.pinned === true)),
+  };
+}
+
+function normalizeRecommendTagGroups(raw) {
+  let value = coerceResponseValue(raw);
+  if (isPlainObject(value) && isPlainObject(value.data) && (Array.isArray(value.data.data) || Array.isArray(value.data.pinned))) {
+    value = value.data;
+  }
+  const pinnedRaw = Array.isArray(value?.pinned) ? value.pinned : [];
+  const pinnedTags = [];
+  const pinnedKeys = new Set();
+  for (const item of pinnedRaw) {
+    const tag = normalizeRecommendTagItem(item, true);
+    if (!tag) continue;
+    const key = tag.id || tag.title;
+    if (pinnedKeys.has(key)) continue;
+    pinnedKeys.add(key);
+    pinnedTags.push(tag);
+    if (pinnedTags.length >= MAX_RECOMMEND_TAGS_PER_GROUP) break;
+  }
+  const groupsRaw = Array.isArray(value) ? value : (Array.isArray(value?.data) ? value.data : []);
+  const groups = [];
+  if (pinnedTags.length > 0) groups.push({ title: "推荐", tags: pinnedTags });
+  const flatTags = [];
+  for (const groupRaw of groupsRaw) {
+    if (!isPlainObject(groupRaw)) continue;
+    const hasNestedList = ["data", "tags", "list", "items"].some((key) => Array.isArray(groupRaw[key]));
+    if (!hasNestedList) {
+      const solo = normalizeRecommendTagItem(groupRaw, false);
+      if (solo) flatTags.push(solo);
+      continue;
+    }
+    if (groups.length >= MAX_RECOMMEND_TAG_GROUPS) break;
+    const title = pickFirstString(groupRaw, ["title", "name", "groupTitle", "label"]);
+    const nested = pickNestedArray(groupRaw, ["data", "tags", "list", "items"]);
+    const tags = [];
+    const seen = new Set();
+    for (const tagRaw of nested) {
+      const tag = normalizeRecommendTagItem(tagRaw, false);
+      if (!tag) continue;
+      const key = tag.id || tag.title;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (pinnedKeys.has(key)) tag.pinned = true;
+      tags.push(tag);
+      if (tags.length >= MAX_RECOMMEND_TAGS_PER_GROUP) break;
+    }
+    if (tags.length > 0) groups.push({ title, tags });
+  }
+  if (flatTags.length > 0 && groups.length < MAX_RECOMMEND_TAG_GROUPS) {
+    const deduped = [];
+    const seen = new Set();
+    for (const tag of flatTags) {
+      const key = tag.id || tag.title;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (pinnedKeys.has(key)) tag.pinned = true;
+      deduped.push(tag);
+      if (deduped.length >= MAX_RECOMMEND_TAGS_PER_GROUP) break;
+    }
+    if (deduped.length > 0) groups.push({ title: "", tags: deduped });
+  }
+  return groups.slice(0, MAX_RECOMMEND_TAG_GROUPS);
+}
+
+function readHasMoreFlag(source, page, rawCount) {
+  if (!isPlainObject(source)) return undefined;
+  if (typeof source.isEnd === "boolean") return !source.isEnd;
+  if (typeof source.hasMore === "boolean") return source.hasMore;
+  if (typeof source.more === "boolean") return source.more;
+  if (source.total !== undefined && source.total !== null && Number.isFinite(Number(source.total))) {
+    return page * rawCount < Number(source.total);
+  }
+  return undefined;
+}
+
+function resolveRecommendSheetsHasMore(value, page, rawCount, limit) {
+  if (rawCount > limit) return true;
+  let flag = readHasMoreFlag(value, page, rawCount);
+  if (flag === undefined && isPlainObject(value)) flag = readHasMoreFlag(value.data, page, rawCount);
+  if (flag !== undefined) return flag;
+  return rawCount >= limit;
+}
+
+function normalizeRecommendSheets(raw, context, page) {
+  const value = coerceResponseValue(raw);
+  const rawItems = extractListItems(value);
+  const hasMore = resolveRecommendSheetsHasMore(value, page, rawItems.length, MAX_RECOMMEND_SHEET_ITEMS);
+  const items = [];
+  for (const item of rawItems) {
+    if (items.length >= MAX_RECOMMEND_SHEET_ITEMS) break;
+    const normalized = normalizeEntityItem(item, context);
+    if (normalized) items.push(normalized);
+  }
+  return { items, hasMore };
+}
+
+function resolveTopListDetailHasMore(value, rawCount, limit) {
+  let flag = readHasMoreFlag(value, 1, rawCount);
+  if (flag === undefined && isPlainObject(value)) flag = readHasMoreFlag(value.data, 1, rawCount);
+  if (flag !== undefined) return flag;
+  return rawCount > limit;
+}
+
+function extractHotSearchList(value) {
+  if (Array.isArray(value)) return value;
+  if (!isPlainObject(value)) return [];
+  const direct = pickNestedArray(value, ["data", "words", "hotSearch", "hotList", "list", "items", "result"]);
+  if (direct.length > 0) return direct;
+  if (isPlainObject(value.data)) {
+    for (const key of ["words", "hotSearch", "hotList", "list", "items", "result", "data"]) {
+      if (Array.isArray(value.data[key])) return value.data[key];
+    }
+  }
+  return [];
+}
+
+function extractHotSearchWord(raw) {
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  if (!isPlainObject(raw)) return "";
+  return pickFirstString(raw, [
+    "word", "keyword", "title", "name", "text", "query", "hotWord", "searchWord", "wordName", "key",
+  ]);
+}
+
+function normalizeHotSearchWords(raw) {
+  const value = coerceResponseValue(raw);
+  const items = extractHotSearchList(value);
+  const words = [];
+  const seen = new Set();
+  for (const item of items) {
+    const rawWord = extractHotSearchWord(item);
+    if (!rawWord) continue;
+    const compact = rawWord.replace(/\s+/g, " ").trim();
+    if (!compact) continue;
+    const word = Array.from(compact).slice(0, MAX_HOT_SEARCH_WORD_CHARS).join("");
+    const key = word.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    words.push(word);
+    if (words.length >= MAX_HOT_SEARCH_WORDS) break;
+  }
+  return words;
 }
 
 const KRC_XOR_KEY = Buffer.from([
@@ -2582,6 +2874,250 @@ export async function createResolverService(options = {}) {
     return { ok: false, code: "not_supported" };
   };
 
+  const discoveryNotSupported = (event, fields) => {
+    log("info", event, fields);
+    return { ok: false, code: "not_supported" };
+  };
+
+  const aggregateDiscoveryPlatforms = async ({
+    platform,
+    scriptId,
+    action,
+    field,
+    normalize,
+    failureEvent,
+    successEvent,
+  }) => {
+    const candidates = selectCandidates("musicfree", platform, scriptId, "auto");
+    const limited = platform ? candidates.slice(0, 8) : candidates.slice(0, MAX_DISCOVERY_SOURCES);
+    const platforms = [];
+    const failuresByPlatform = new Map();
+    const succeeded = new Set();
+    for (const candidate of limited) {
+      const declaredPlatform = candidate.platforms[0] && candidate.platforms[0] !== "*" ? candidate.platforms[0] : "";
+      const fallbackPlatform = platform || declaredPlatform || candidate.id;
+      if (!fallbackPlatform) continue;
+      if (succeeded.has(fallbackPlatform)) continue;
+      let host = null;
+      let resolvedPlatform = fallbackPlatform;
+      try {
+        host = await createHost(candidate);
+        resolvedPlatform = platform || host.platform || fallbackPlatform;
+        if (succeeded.has(resolvedPlatform)) continue;
+        if (!host.has(action)) {
+          if (!failuresByPlatform.has(resolvedPlatform)) failuresByPlatform.set(resolvedPlatform, "not_supported");
+          continue;
+        }
+        const raw = await host.call(action, []);
+        const value = normalize(raw, {
+          protocol: "musicfree",
+          platform: resolvedPlatform,
+          scriptId: candidate.id,
+        });
+        succeeded.add(resolvedPlatform);
+        failuresByPlatform.delete(resolvedPlatform);
+        platforms.push({ platform: resolvedPlatform, [field]: value });
+      } catch (error) {
+        const mapped = mapHostError(error);
+        if (!succeeded.has(resolvedPlatform) && !failuresByPlatform.has(resolvedPlatform)) {
+          failuresByPlatform.set(resolvedPlatform, mapped.code);
+        }
+        log("warn", failureEvent, {
+          platform: resolvedPlatform,
+          scriptId: candidate.id,
+          code: mapped.code,
+        });
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+    const failures = Array.from(failuresByPlatform.entries()).map(([failedPlatform, code]) => ({
+      platform: failedPlatform,
+      code,
+    }));
+    log("info", successEvent, {
+      platform: platform || "",
+      platforms: platforms.length,
+      failures: failures.length,
+    });
+    return { ok: true, platforms, failures };
+  };
+
+  const topLists = async (body = {}) => {
+    const protocol = parseDiscoveryProtocol(body.protocol);
+    const platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    if (protocol === "lx") return discoveryNotSupported("top_lists_not_supported", { protocol, platform: platform || "" });
+    return aggregateDiscoveryPlatforms({
+      platform,
+      scriptId,
+      action: "getTopLists",
+      field: "groups",
+      normalize: normalizeTopLists,
+      failureEvent: "top_lists_script_failed",
+      successEvent: "top_lists_success",
+    });
+  };
+
+  const topListDetail = async (body = {}) => {
+    const protocol = parseDiscoveryProtocol(body.protocol);
+    if (protocol === "lx") return discoveryNotSupported("top_list_detail_not_supported", { protocol });
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    let platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    if (!platform && scriptId) {
+      const script = catalog.scripts.find((item) => item.id === scriptId);
+      if (script && script.platforms.length === 1 && !script.platforms.includes("*")) platform = script.platforms[0];
+    }
+    platform = requireNonEmptyString(platform, "platform", 64).toLowerCase();
+    const musicInfo = cloneJsonPlainObject(body.musicInfo, "musicInfo", 64 * 1024);
+    const candidates = selectCandidates("musicfree", platform, scriptId, "auto");
+    let lastError = null;
+    let capabilitySeen = false;
+    let emptySuccess = null;
+    for (const candidate of candidates) {
+      let host = null;
+      try {
+        host = await createHost(candidate);
+        if (!host.has("getTopListDetail")) continue;
+        capabilitySeen = true;
+        const raw = await host.call("getTopListDetail", [musicInfo]);
+        const value = coerceResponseValue(raw);
+        const rawItems = extractListItems(value);
+        const truncated = rawItems.length > MAX_TOP_LIST_DETAIL_ITEMS;
+        const context = {
+          protocol: "musicfree",
+          platform: platform || host.platform || candidate.platforms[0],
+          scriptId: candidate.id,
+        };
+        const items = [];
+        for (const item of rawItems) {
+          if (items.length >= MAX_TOP_LIST_DETAIL_ITEMS) break;
+          const normalized = normalizeSearchItem(item, context);
+          if (normalized) items.push(normalized);
+        }
+        const hasMore = resolveTopListDetailHasMore(value, rawItems.length, MAX_TOP_LIST_DETAIL_ITEMS);
+        if (items.length > 0) {
+          log("info", "top_list_detail_success", {
+            platform,
+            scriptId: candidate.id,
+            items: items.length,
+            hasMore,
+            truncated,
+          });
+          return { ok: true, items, hasMore, truncated };
+        }
+        emptySuccess = { ok: true, items: [], hasMore, truncated };
+      } catch (error) {
+        lastError = mapHostError(error);
+        log("warn", "top_list_detail_script_failed", {
+          platform,
+          scriptId: candidate.id,
+          code: lastError.code,
+        });
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+    if (emptySuccess) return emptySuccess;
+    if (lastError) throw lastError;
+    if (!capabilitySeen) log("info", "top_list_detail_not_supported", { protocol, platform });
+    return { ok: false, code: "not_supported" };
+  };
+
+  const recommendTags = async (body = {}) => {
+    const protocol = parseDiscoveryProtocol(body.protocol);
+    const platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    if (protocol === "lx") return discoveryNotSupported("recommend_tags_not_supported", { protocol, platform: platform || "" });
+    return aggregateDiscoveryPlatforms({
+      platform,
+      scriptId,
+      action: "getRecommendSheetTags",
+      field: "groups",
+      normalize: normalizeRecommendTagGroups,
+      failureEvent: "recommend_tags_script_failed",
+      successEvent: "recommend_tags_success",
+    });
+  };
+
+  const recommendSheets = async (body = {}) => {
+    const protocol = parseDiscoveryProtocol(body.protocol);
+    if (protocol === "lx") return discoveryNotSupported("recommend_sheets_not_supported", { protocol });
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    let platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    if (!platform && scriptId) {
+      const script = catalog.scripts.find((item) => item.id === scriptId);
+      if (script && script.platforms.length === 1 && !script.platforms.includes("*")) platform = script.platforms[0];
+    }
+    platform = requireNonEmptyString(platform, "platform", 64).toLowerCase();
+    const pageRaw = body.page === undefined ? 1 : Number(body.page);
+    if (!Number.isInteger(pageRaw) || pageRaw < 1 || pageRaw > 10_000) {
+      throw new ResolverError("invalid_request", "page 必须是正整数", 400);
+    }
+    const tag = parseRecommendTagInput(body);
+    const candidates = selectCandidates("musicfree", platform, scriptId, "auto");
+    let lastError = null;
+    let capabilitySeen = false;
+    let emptySuccess = null;
+    for (const candidate of candidates) {
+      let host = null;
+      try {
+        host = await createHost(candidate);
+        if (!host.has("getRecommendSheetsByTag")) continue;
+        capabilitySeen = true;
+        const raw = await host.call("getRecommendSheetsByTag", [tag, pageRaw]);
+        const normalized = normalizeRecommendSheets(raw, {
+          protocol: "musicfree",
+          platform: platform || host.platform || candidate.platforms[0],
+          scriptId: candidate.id,
+          entityType: "sheet",
+        }, pageRaw);
+        if (normalized.items.length > 0) {
+          log("info", "recommend_sheets_success", {
+            platform,
+            scriptId: candidate.id,
+            tagId: tag.id,
+            page: pageRaw,
+            items: normalized.items.length,
+            hasMore: normalized.hasMore,
+          });
+          return { ok: true, items: normalized.items, hasMore: normalized.hasMore };
+        }
+        emptySuccess = { ok: true, items: [], hasMore: normalized.hasMore };
+      } catch (error) {
+        lastError = mapHostError(error);
+        log("warn", "recommend_sheets_script_failed", {
+          platform,
+          scriptId: candidate.id,
+          page: pageRaw,
+          code: lastError.code,
+        });
+      } finally {
+        try { host?.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+    if (emptySuccess) return emptySuccess;
+    if (lastError) throw lastError;
+    if (!capabilitySeen) log("info", "recommend_sheets_not_supported", { protocol, platform });
+    return { ok: false, code: "not_supported" };
+  };
+
+  const hotSearch = async (body = {}) => {
+    const protocol = parseDiscoveryProtocol(body.protocol);
+    const platform = optionalString(body.platform, "platform", 64)?.toLowerCase();
+    const scriptId = optionalString(body.scriptId, "scriptId", 128);
+    if (protocol === "lx") return discoveryNotSupported("hot_search_not_supported", { protocol, platform: platform || "" });
+    return aggregateDiscoveryPlatforms({
+      platform,
+      scriptId,
+      action: "getHotSearch",
+      field: "words",
+      normalize: normalizeHotSearchWords,
+      failureEvent: "hot_search_script_failed",
+      successEvent: "hot_search_success",
+    });
+  };
+
   const listScripts = async () => {
     const ordered = catalog.scripts
       .slice()
@@ -2642,6 +3178,11 @@ export async function createResolverService(options = {}) {
     search,
     entity,
     lyric,
+    topLists,
+    topListDetail,
+    recommendTags,
+    recommendSheets,
+    hotSearch,
     health,
     listScripts,
     reload,
@@ -2663,6 +3204,18 @@ export function createRequestHandler(service, options = {}) {
   const maxBodyBytes = Number.isFinite(Number(options.maxBodyBytes))
     ? Math.max(1, Number(options.maxBodyBytes))
     : DEFAULT_BODY_LIMIT_BYTES;
+  const postHandlers = {
+    "/resolve": (body) => service.resolve(body),
+    "/audio-info": (body) => service.audioInfo(body),
+    "/search": (body) => service.search(body),
+    "/entity": (body) => service.entity(body),
+    "/lyric": (body) => service.lyric(body),
+    "/top-lists": (body) => service.topLists(body),
+    "/top-list-detail": (body) => service.topListDetail(body),
+    "/recommend-tags": (body) => service.recommendTags(body),
+    "/recommend-sheets": (body) => service.recommendSheets(body),
+    "/hot-search": (body) => service.hotSearch(body),
+  };
 
   return async function handleRequest(req, res) {
     const startedAt = Date.now();
@@ -2693,49 +3246,13 @@ export function createRequestHandler(service, options = {}) {
             payload = { ok: true, scripts: await service.listScripts() };
             status = 200;
           }
-        } else if (route === "/resolve") {
+        } else if (Object.prototype.hasOwnProperty.call(postHandlers, route)) {
           if (method !== "POST") {
             status = 405;
             payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
           } else {
             const body = await readJsonBody(req, maxBodyBytes);
-            payload = await service.resolve(body);
-            status = 200;
-          }
-        } else if (route === "/audio-info") {
-          if (method !== "POST") {
-            status = 405;
-            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
-          } else {
-            const body = await readJsonBody(req, maxBodyBytes);
-            payload = await service.audioInfo(body);
-            status = 200;
-          }
-        } else if (route === "/search") {
-          if (method !== "POST") {
-            status = 405;
-            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
-          } else {
-            const body = await readJsonBody(req, maxBodyBytes);
-            payload = await service.search(body);
-            status = 200;
-          }
-        } else if (route === "/entity") {
-          if (method !== "POST") {
-            status = 405;
-            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
-          } else {
-            const body = await readJsonBody(req, maxBodyBytes);
-            payload = await service.entity(body);
-            status = 200;
-          }
-        } else if (route === "/lyric") {
-          if (method !== "POST") {
-            status = 405;
-            payload = { ok: false, code: "method_not_allowed", message: "仅支持 POST" };
-          } else {
-            const body = await readJsonBody(req, maxBodyBytes);
-            payload = await service.lyric(body);
+            payload = await postHandlers[route](body);
             status = 200;
           }
         } else {

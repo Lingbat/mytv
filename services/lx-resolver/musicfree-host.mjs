@@ -27,6 +27,11 @@ export const MUSICFREE_ACTIONS = Object.freeze([
   "getArtistWorks",
   "getMusicSheetInfo",
   "getPlaylistInfo",
+  "getTopLists",
+  "getTopListDetail",
+  "getRecommendSheetTags",
+  "getRecommendSheetsByTag",
+  "getHotSearch",
 ]);
 
 const MUSICFREE_SEARCH_TYPE_ALIASES = Object.freeze({ playlist: "sheet" });

@@ -1670,6 +1670,778 @@ module.exports = {
     expect(logs.join("\n")).not.toContain("top-secret-token");
     expect(logs.join("\n")).not.toContain("config-secret-value");
   });
+
+  it("exposes only the five discovery actions in MusicFree capability metadata", async () => {
+    const plugin = `
+module.exports = {
+  platform: "discover",
+  async search() { return { isEnd: true, data: [] }; },
+  async getTopLists() { return []; },
+  async getTopListDetail() { return { isEnd: true, musicList: [] }; },
+  async getRecommendSheetTags() { return { pinned: [], data: [] }; },
+  async getRecommendSheetsByTag() { return { isEnd: true, data: [] }; },
+  async getHotSearch() { return []; },
+  async getDailyRecommendations() { return []; },
+  async getPersonalRadar() { return []; }
+};
+`;
+    const stateDir = await makeState([{
+      id: "mf-discover",
+      protocol: "musicfree",
+      platform: "discover",
+      allowHosts: [],
+      source: plugin,
+    }]);
+    const { handler } = await makeService(stateDir);
+    const scriptsRes = await runRequest(handler, { url: "/scripts", headers: auth() });
+    expect(scriptsRes.status).toBe(200);
+    const entry = scriptsRes.body.scripts.find((item: any) => item.id === "mf-discover");
+    expect(entry.actions).toEqual([
+      "search",
+      "getTopLists",
+      "getTopListDetail",
+      "getRecommendSheetTags",
+      "getRecommendSheetsByTag",
+      "getHotSearch",
+    ]);
+    expect(entry.actions).not.toContain("getDailyRecommendations");
+    expect(entry.actions).not.toContain("getPersonalRadar");
+  });
+
+  it("aggregates top lists with grouping, caps each platform at 80 charts and isolates failures", async () => {
+    const kwPlugin = `
+const kwCharts = (prefix, count) => Array.from({ length: count }, (_, index) => ({
+  id: prefix + (index + 1),
+  title: prefix + " 榜单 " + (index + 1),
+  cover: "https://cdn.example.test/" + prefix + "-" + (index + 1) + ".jpg",
+  description: "每日更新",
+  songCount: 50 + index,
+}));
+module.exports = {
+  platform: "kw",
+  async getTopLists() {
+    return [
+      { title: "热门榜", data: kwCharts("hot", 50) },
+      { title: "分类榜", data: kwCharts("cat", 35) },
+    ];
+  }
+};
+`;
+    const txFailPlugin = `
+module.exports = {
+  platform: "tx",
+  async getTopLists() {
+    const error = new Error("upstream https://api.example.test/leak?token=discover-secret-token failed");
+    error.code = "upstream_unreachable";
+    throw error;
+  }
+};
+`;
+    const stateDir = await makeState([
+      {
+        id: "mf-kw-top",
+        protocol: "musicfree",
+        platform: "kw",
+        priority: 200,
+        allowHosts: ["cdn.example.test"],
+        source: kwPlugin,
+      },
+      {
+        id: "mf-tx-top",
+        protocol: "musicfree",
+        platform: "tx",
+        priority: 100,
+        allowHosts: ["api.example.test"],
+        config: { token: "discover-config-secret" },
+        source: txFailPlugin,
+      },
+    ]);
+    const { handler, logs } = await makeService(stateDir);
+
+    const unauthorized = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      body: { protocol: "musicfree" },
+    });
+    expect(unauthorized.status).toBe(401);
+
+    const wrongMethod = await runRequest(handler, { method: "GET", url: "/top-lists", headers: auth() });
+    expect(wrongMethod.status).toBe(405);
+
+    const aggregate = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "musicfree" },
+    });
+    expect(aggregate.status).toBe(200);
+    expect(aggregate.body.ok).toBe(true);
+    expect(aggregate.body.platforms).toHaveLength(1);
+    expect(aggregate.body.platforms[0].platform).toBe("kw");
+    const groups = aggregate.body.platforms[0].groups;
+    expect(groups.map((group: any) => group.title)).toEqual(["热门榜", "分类榜"]);
+    const charts = groups.flatMap((group: any) => group.charts);
+    expect(charts).toHaveLength(80);
+    expect(charts[0]).toMatchObject({
+      protocol: "musicfree",
+      platform: "kw",
+      scriptId: "mf-kw-top",
+      platformId: "hot1",
+      groupTitle: "热门榜",
+      title: "hot 榜单 1",
+      description: "每日更新",
+      artwork: "https://cdn.example.test/hot-1.jpg",
+      trackCount: 50,
+    });
+    expect(Object.keys(charts[0]).sort()).toEqual([
+      "artwork",
+      "description",
+      "groupTitle",
+      "meta",
+      "platform",
+      "platformId",
+      "protocol",
+      "scriptId",
+      "title",
+      "trackCount",
+    ]);
+    expect(charts[0].meta).toMatchObject({ id: "hot1", title: "hot 榜单 1", songCount: 50 });
+    expect(aggregate.body.failures).toEqual([{ platform: "tx", code: "upstream_unreachable" }]);
+    const aggregateText = JSON.stringify(aggregate.body);
+    expect(aggregateText).not.toContain("discover-secret-token");
+    expect(aggregateText).not.toContain("discover-config-secret");
+    expect(aggregateText).not.toContain("token=");
+    expect(logs.join("\n")).not.toContain("discover-secret-token");
+    expect(logs.join("\n")).not.toContain("discover-config-secret");
+
+    const single = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "kw" },
+    });
+    expect(single.status).toBe(200);
+    expect(single.body.platforms).toHaveLength(1);
+    expect(single.body.failures).toEqual([]);
+
+    const failedSingle = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx" },
+    });
+    expect(failedSingle.status).toBe(200);
+    expect(failedSingle.body).toEqual({
+      ok: true,
+      platforms: [],
+      failures: [{ platform: "tx", code: "upstream_unreachable" }],
+    });
+
+    const lx = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "lx", platform: "kw" },
+    });
+    expect(lx.status).toBe(200);
+    expect(lx.body).toEqual({ ok: false, code: "not_supported" });
+
+    const badProtocol = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "other" },
+    });
+    expect(badProtocol.status).toBe(400);
+    expect(badProtocol.body).toMatchObject({ ok: false, code: "invalid_request" });
+
+    const missingPlatform = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "missing" },
+    });
+    expect(missingPlatform.status).toBe(404);
+    expect(missingPlatform.body).toMatchObject({ ok: false, code: "no_source" });
+
+    const tooLongPlatform = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "x".repeat(65) },
+    });
+    expect(tooLongPlatform.status).toBe(400);
+
+    const badScriptId = await runRequest(handler, {
+      method: "POST",
+      url: "/top-lists",
+      headers: auth(),
+      body: { protocol: "musicfree", scriptId: 123 },
+    });
+    expect(badScriptId.status).toBe(400);
+  });
+
+  it("normalizes top list detail musicList shapes, truncates at 100 tracks and validates musicInfo", async () => {
+    const plugin = `
+module.exports = {
+  platform: "tx",
+  async getTopListDetail(topListItem) {
+    if (!topListItem || topListItem.id !== "chart-1") {
+      return { isEnd: true, musicList: [] };
+    }
+    if (topListItem.mode === "wide") {
+      const musicList = [];
+      for (let i = 1; i <= 120; i += 1) {
+        musicList.push({
+          id: "tr-" + i,
+          title: "曲目 " + i,
+          artist: "歌手甲",
+          album: { name: "专辑甲" },
+          artwork: "https://cdn.example.test/cover.jpg",
+          duration: 200 + i,
+          qualities: ["high", "standard"],
+          extra: { codec: "flac" },
+        });
+      }
+      return {
+        isEnd: false,
+        topListItem: { id: "chart-1", title: "飙升榜", cover: "https://cdn.example.test/top.jpg" },
+        musicList,
+      };
+    }
+    return {
+      isEnd: true,
+      cover: "https://cdn.example.test/other.jpg",
+      title: "热歌榜",
+      musicList: [
+        { id: "one-1", title: "单曲一", artist: "歌手乙", duration: 180, meta: { origin: "detail" } },
+        { id: "one-2", title: "单曲二", artist: "歌手丙", interval: "03:20" },
+      ],
+    };
+  }
+};
+`;
+    const stateDir = await makeState([{
+      id: "mf-chart-detail",
+      protocol: "musicfree",
+      platform: "tx",
+      allowHosts: ["cdn.example.test"],
+      source: plugin,
+    }]);
+    const { handler } = await makeService(stateDir);
+
+    const wide = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: {
+        protocol: "musicfree",
+        platform: "tx",
+        musicInfo: { id: "chart-1", title: "飙升榜", mode: "wide" },
+      },
+    });
+    expect(wide.status).toBe(200);
+    expect(wide.body.ok).toBe(true);
+    expect(wide.body.truncated).toBe(true);
+    expect(wide.body.hasMore).toBe(true);
+    expect(wide.body.items).toHaveLength(100);
+    expect(wide.body.items[0]).toMatchObject({
+      protocol: "musicfree",
+      platform: "tx",
+      scriptId: "mf-chart-detail",
+      platformId: "tr-1",
+      title: "曲目 1",
+      artist: "歌手甲",
+      album: "专辑甲",
+      artwork: "https://cdn.example.test/cover.jpg",
+      durationMs: 201000,
+      qualities: ["high", "standard"],
+    });
+    expect(wide.body.items[0].meta).toMatchObject({ id: "tr-1", extra: { codec: "flac" } });
+    expect(wide.body.items[99].platformId).toBe("tr-100");
+
+    const objectShape = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: {
+        protocol: "musicfree",
+        platform: "tx",
+        musicInfo: { id: "chart-1", title: "热歌榜", mode: "object" },
+      },
+    });
+    expect(objectShape.status).toBe(200);
+    expect(objectShape.body.ok).toBe(true);
+    expect(objectShape.body.truncated).toBe(false);
+    expect(objectShape.body.hasMore).toBe(false);
+    expect(objectShape.body.items).toHaveLength(2);
+    expect(objectShape.body.items[0]).toMatchObject({
+      platformId: "one-1",
+      title: "单曲一",
+      artist: "歌手乙",
+      durationMs: 180000,
+    });
+    expect(objectShape.body.items[0].meta).toMatchObject({ id: "one-1", origin: "detail" });
+    expect(objectShape.body.items[1]).toMatchObject({ platformId: "one-2", durationMs: 200000 });
+
+    const inferred = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: {
+        protocol: "musicfree",
+        scriptId: "mf-chart-detail",
+        musicInfo: { id: "chart-1", mode: "object" },
+      },
+    });
+    expect(inferred.status).toBe(200);
+    expect(inferred.body.items).toHaveLength(2);
+
+    const missingMusicInfo = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx" },
+    });
+    expect(missingMusicInfo.status).toBe(400);
+    expect(missingMusicInfo.body).toMatchObject({ ok: false, code: "invalid_request" });
+
+    const arrayMusicInfo = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", musicInfo: [] },
+    });
+    expect(arrayMusicInfo.status).toBe(400);
+
+    const missingPlatform = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: { protocol: "musicfree", musicInfo: { id: "chart-1" } },
+    });
+    expect(missingPlatform.status).toBe(400);
+
+    const oversized = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: {
+        protocol: "musicfree",
+        platform: "tx",
+        musicInfo: { id: "chart-1", blob: "x".repeat(70 * 1024) },
+      },
+    });
+    expect(oversized.status).toBe(400);
+
+    const lx = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: { protocol: "lx" },
+    });
+    expect(lx.status).toBe(200);
+    expect(lx.body).toEqual({ ok: false, code: "not_supported" });
+  });
+
+  it("merges pinned and grouped recommend tags and backfills qishui pinned-only tags into a group", async () => {
+    const txPlugin = `
+module.exports = {
+  platform: "tx",
+  async getRecommendSheetTags() {
+    return {
+      pinned: [
+        { id: "p1", title: "精选", url: "https://secret.example.test/tag", token: "tag-secret-token" },
+        { id: "p2", name: "华语" },
+      ],
+      data: [
+        { title: "风格", data: [
+          { id: "t1", title: "流行" },
+          { id: "p1", title: "精选" },
+        ] },
+        { title: "场景", data: [
+          { id: "t2", title: "夜晚" },
+          { id: "t2", title: "夜晚" },
+        ] },
+        { title: "空分组", data: [] },
+      ],
+    };
+  }
+};
+`;
+    const qishuiPlugin = `
+module.exports = {
+  platform: "qishui",
+  async getRecommendSheetTags() {
+    return {
+      pinned: [
+        { id: "q1", title: "热歌" },
+        { id: "q2", title: "新歌" },
+      ],
+      data: [],
+    };
+  }
+};
+`;
+    const stateDir = await makeState([
+      {
+        id: "mf-tx-tags",
+        protocol: "musicfree",
+        platform: "tx",
+        priority: 200,
+        allowHosts: ["secret.example.test"],
+        source: txPlugin,
+      },
+      {
+        id: "mf-qishui-tags",
+        protocol: "musicfree",
+        platform: "qishui",
+        priority: 100,
+        allowHosts: [],
+        source: qishuiPlugin,
+      },
+    ]);
+    const { handler } = await makeService(stateDir);
+
+    const aggregate = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-tags",
+      headers: auth(),
+      body: { protocol: "musicfree" },
+    });
+    expect(aggregate.status).toBe(200);
+    expect(aggregate.body.ok).toBe(true);
+    expect(aggregate.body.failures).toEqual([]);
+    expect(aggregate.body.platforms.map((item: any) => item.platform)).toEqual(["tx", "qishui"]);
+    const txGroups = aggregate.body.platforms[0].groups;
+    expect(txGroups).toEqual([
+      {
+        title: "推荐",
+        tags: [
+          { id: "p1", title: "精选", pinned: true },
+          { id: "p2", title: "华语", pinned: true },
+        ],
+      },
+      {
+        title: "风格",
+        tags: [
+          { id: "t1", title: "流行", pinned: false },
+          { id: "p1", title: "精选", pinned: true },
+        ],
+      },
+      {
+        title: "场景",
+        tags: [{ id: "t2", title: "夜晚", pinned: false }],
+      },
+    ]);
+    expect(Object.keys(txGroups[0].tags[0]).sort()).toEqual(["id", "pinned", "title"]);
+    expect(aggregate.body.platforms[1].groups).toEqual([
+      {
+        title: "推荐",
+        tags: [
+          { id: "q1", title: "热歌", pinned: true },
+          { id: "q2", title: "新歌", pinned: true },
+        ],
+      },
+    ]);
+    const tagsText = JSON.stringify(aggregate.body);
+    expect(tagsText).not.toContain("tag-secret-token");
+    expect(tagsText).not.toContain("secret.example.test");
+
+    const qishui = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-tags",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "qishui" },
+    });
+    expect(qishui.status).toBe(200);
+    expect(qishui.body.platforms).toHaveLength(1);
+    expect(qishui.body.platforms[0].platform).toBe("qishui");
+
+    const lx = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-tags",
+      headers: auth(),
+      body: { protocol: "lx" },
+    });
+    expect(lx.status).toBe(200);
+    expect(lx.body).toEqual({ ok: false, code: "not_supported" });
+
+    const badPlatform = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-tags",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: 42 },
+    });
+    expect(badPlatform.status).toBe(400);
+  });
+
+  it("pages recommend sheets by isEnd, caps each page at 30 entities and validates tag/page", async () => {
+    const plugin = `
+module.exports = {
+  platform: "tx",
+  async getRecommendSheetsByTag(tag, page) {
+    const count = page === 1 ? 35 : 5;
+    const items = [];
+    for (let i = 1; i <= count; i += 1) {
+      items.push({
+        id: tag.id + "-p" + page + "-" + i,
+        title: tag.title + " 歌单 " + i,
+        cover: "https://cdn.example.test/sheet-" + i + ".jpg",
+        description: "推荐歌单",
+        songCount: 10 + i,
+        creator: "编辑",
+        url: "https://secret.example.test/sheet",
+        token: "sheet-secret-token",
+      });
+    }
+    return { data: items, isEnd: page >= 2 };
+  }
+};
+`;
+    const stateDir = await makeState([{
+      id: "mf-sheets",
+      protocol: "musicfree",
+      platform: "tx",
+      allowHosts: ["cdn.example.test"],
+      source: plugin,
+    }]);
+    const { handler } = await makeService(stateDir);
+
+    const page1 = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: { id: "hot", title: "热门" }, page: 1 },
+    });
+    expect(page1.status).toBe(200);
+    expect(page1.body.ok).toBe(true);
+    expect(page1.body.hasMore).toBe(true);
+    expect(page1.body.items).toHaveLength(30);
+    expect(page1.body.items[0]).toMatchObject({
+      protocol: "musicfree",
+      platform: "tx",
+      entityType: "sheet",
+      scriptId: "mf-sheets",
+      platformId: "hot-p1-1",
+      title: "热门 歌单 1",
+      artist: "编辑",
+      artwork: "https://cdn.example.test/sheet-1.jpg",
+      description: "推荐歌单",
+      trackCount: 11,
+    });
+
+    const page2 = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: { id: "hot", title: "热门" }, page: 2 },
+    });
+    expect(page2.status).toBe(200);
+    expect(page2.body.hasMore).toBe(false);
+    expect(page2.body.items).toHaveLength(5);
+    expect(page2.body.items[0].platformId).toBe("hot-p2-1");
+
+    const titleOnlyTag = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: { title: "华语" }, page: 2 },
+    });
+    expect(titleOnlyTag.status).toBe(200);
+    expect(titleOnlyTag.body.items[0].title).toBe("华语 歌单 1");
+
+    const missingTag = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", page: 1 },
+    });
+    expect(missingTag.status).toBe(400);
+    expect(missingTag.body).toMatchObject({ ok: false, code: "invalid_request" });
+
+    const stringTag = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: "热门", page: 1 },
+    });
+    expect(stringTag.status).toBe(400);
+
+    const emptyTag = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: {}, page: 1 },
+    });
+    expect(emptyTag.status).toBe(400);
+
+    const longTag = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: { id: "x".repeat(257) }, page: 1 },
+    });
+    expect(longTag.status).toBe(400);
+
+    const badPage = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: { id: "hot" }, page: 0 },
+    });
+    expect(badPage.status).toBe(400);
+
+    const fractionalPage = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "tx", tag: { id: "hot" }, page: 1.5 },
+    });
+    expect(fractionalPage.status).toBe(400);
+
+    const missingPlatform = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", tag: { id: "hot" }, page: 1 },
+    });
+    expect(missingPlatform.status).toBe(400);
+
+    const lx = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "lx" },
+    });
+    expect(lx.status).toBe(200);
+    expect(lx.body).toEqual({ ok: false, code: "not_supported" });
+
+    const missingPlatformSource = await runRequest(handler, {
+      method: "POST",
+      url: "/recommend-sheets",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "missing", tag: { id: "hot" }, page: 1 },
+    });
+    expect(missingPlatformSource.status).toBe(404);
+  });
+
+  it("normalizes string and object hot searches, dedupes, caps at 50 words and 80 chars, and isolates failures", async () => {
+    const txPlugin = `
+module.exports = {
+  platform: "tx",
+  async getHotSearch() {
+    const words = ["长".repeat(100), "周杰伦", "周杰伦", "   ", ""];
+    for (let i = 0; i < 60; i += 1) words.push("热词" + i);
+    return words;
+  }
+};
+`;
+    const kwPlugin = `
+module.exports = {
+  platform: "kw",
+  async getHotSearch() {
+    return [
+      { word: "陈奕迅" },
+      { keyword: "邓紫棋" },
+      { title: "薛之谦" },
+      { name: "陈奕迅" },
+      { hotWord: " 王菲 " },
+      "周杰伦",
+    ];
+  }
+};
+`;
+    const badPlugin = `
+module.exports = {
+  platform: "bad",
+  async getHotSearch() {
+    const error = new Error("upstream https://api.example.test/leak?token=hot-secret-token failed");
+    error.code = "upstream_unreachable";
+    throw error;
+  }
+};
+`;
+    const stateDir = await makeState([
+      {
+        id: "mf-bad-hot",
+        protocol: "musicfree",
+        platform: "bad",
+        priority: 300,
+        allowHosts: ["api.example.test"],
+        config: { token: "hot-config-secret" },
+        source: badPlugin,
+      },
+      {
+        id: "mf-kw-hot",
+        protocol: "musicfree",
+        platform: "kw",
+        priority: 200,
+        allowHosts: [],
+        source: kwPlugin,
+      },
+      {
+        id: "mf-tx-hot",
+        protocol: "musicfree",
+        platform: "tx",
+        priority: 100,
+        allowHosts: [],
+        source: txPlugin,
+      },
+    ]);
+    const { handler, logs } = await makeService(stateDir);
+
+    const aggregate = await runRequest(handler, {
+      method: "POST",
+      url: "/hot-search",
+      headers: auth(),
+      body: { protocol: "musicfree" },
+    });
+    expect(aggregate.status).toBe(200);
+    expect(aggregate.body.ok).toBe(true);
+    expect(aggregate.body.platforms.map((item: any) => item.platform)).toEqual(["kw", "tx"]);
+    const kw = aggregate.body.platforms.find((item: any) => item.platform === "kw");
+    expect(kw.words).toEqual(["陈奕迅", "邓紫棋", "薛之谦", "王菲", "周杰伦"]);
+    const tx = aggregate.body.platforms.find((item: any) => item.platform === "tx");
+    expect(tx.words).toHaveLength(50);
+    expect(tx.words[0]).toBe("长".repeat(80));
+    expect(tx.words[1]).toBe("周杰伦");
+    expect(new Set(tx.words).size).toBe(tx.words.length);
+    expect(aggregate.body.failures).toEqual([{ platform: "bad", code: "upstream_unreachable" }]);
+    const aggregateText = JSON.stringify(aggregate.body);
+    expect(aggregateText).not.toContain("hot-secret-token");
+    expect(aggregateText).not.toContain("hot-config-secret");
+    expect(aggregateText).not.toContain("token=");
+    expect(logs.join("\n")).not.toContain("hot-secret-token");
+    expect(logs.join("\n")).not.toContain("hot-config-secret");
+
+    const single = await runRequest(handler, {
+      method: "POST",
+      url: "/hot-search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "kw" },
+    });
+    expect(single.status).toBe(200);
+    expect(single.body.platforms).toHaveLength(1);
+    expect(single.body.failures).toEqual([]);
+
+    const lx = await runRequest(handler, {
+      method: "POST",
+      url: "/hot-search",
+      headers: auth(),
+      body: { protocol: "lx" },
+    });
+    expect(lx.status).toBe(200);
+    expect(lx.body).toEqual({ ok: false, code: "not_supported" });
+
+    const badPlatform = await runRequest(handler, {
+      method: "POST",
+      url: "/hot-search",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: ["kw"] },
+    });
+    expect(badPlatform.status).toBe(400);
+  });
 });
 
 describe("resolver audio info", () => {
@@ -2812,6 +3584,46 @@ module.exports = {
       });
     } finally {
       aliasHost.dispose();
+    }
+  });
+
+  it("whitelists the five discovery actions and keeps account-only actions out of host meta", async () => {
+    const script = `
+module.exports = {
+  platform: "discover",
+  getTopLists() { return []; },
+  getTopListDetail() { return { isEnd: true, musicList: [] }; },
+  getRecommendSheetTags() { return { pinned: [], data: [] }; },
+  getRecommendSheetsByTag() { return { isEnd: true, data: [] }; },
+  getHotSearch() { return []; },
+  getDailyRecommendations() { return []; },
+  getPersonalRadar() { return []; }
+};
+`;
+    const host = await createMusicFreeHost({
+      script,
+      filename: "discover.js",
+      fetchImpl: async () => jsonResponse({}),
+    });
+    try {
+      const discoveryActions = [
+        "getTopLists",
+        "getTopListDetail",
+        "getRecommendSheetTags",
+        "getRecommendSheetsByTag",
+        "getHotSearch",
+      ];
+      expect(host.actions).toEqual(discoveryActions);
+      expect(host.meta.actions).toEqual(discoveryActions);
+      for (const action of discoveryActions) {
+        expect(host.has(action)).toBe(true);
+      }
+      expect(host.has("getDailyRecommendations")).toBe(false);
+      expect(host.has("getPersonalRadar")).toBe(false);
+      await expect(host.call("getTopLists", [])).resolves.toEqual([]);
+      await expect(host.call("getHotSearch", [])).resolves.toEqual([]);
+    } finally {
+      host.dispose();
     }
   });
 });
