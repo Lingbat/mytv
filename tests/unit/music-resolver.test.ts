@@ -2573,6 +2573,58 @@ module.exports = {
     }
   });
 
+  it("provides TextDecoder with gb18030/utf-8/utf-16 support to MusicFree plugins", async () => {
+    const script = `
+module.exports = {
+  platform: "kw",
+  getLyric() {
+    return {
+      rawLrc: [
+        new TextDecoder("gb18030").decode(new Uint8Array([0xb8, 0xb8, 0xc7, 0xd7])),
+        new TextDecoder("utf-8").decode(new Uint8Array([0xe4, 0xb8, 0xad])),
+        new TextDecoder("utf-16le").decode(new Uint8Array([0x2d, 0x4e]))
+      ].join("|")
+    };
+  }
+};
+`;
+    const host = await createMusicFreeHost({
+      script,
+      filename: "decoder.js",
+      allowHosts: [],
+      fetchImpl: async () => jsonResponse({}),
+    });
+    try {
+      expect(await host.call("getLyric", [{}])).toEqual({ rawLrc: "父亲|中|中" });
+    } finally {
+      host.dispose();
+    }
+
+    const stateDir = await makeState([{
+      id: "mf-gb18030-lyric",
+      protocol: "musicfree",
+      platform: "kw",
+      allowHosts: [],
+      source: `
+module.exports = {
+  platform: "kw",
+  getLyric() {
+    return { rawLrc: "[00:00.000]<378,-378>" + new TextDecoder("gb18030").decode(new Uint8Array([0xb8, 0xb8, 0xc7, 0xd7])) + "<810,54>" };
+  }
+};
+`,
+    }]);
+    const { handler } = await makeService(stateDir);
+    const response = await runRequest(handler, {
+      method: "POST",
+      url: "/lyric",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "kw", musicInfo: { id: "kw-gbk-1" } },
+    });
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ ok: true, lyric: "[00:00.000]父亲" });
+  });
+
   it("honors MusicFree HLS type hints and keeps Buffer UTF-8/UTF-16 decoding bounded", async () => {
     const script = `
 module.exports = {

@@ -1390,6 +1390,13 @@ function extractQrcXmlLyric(text) {
   return embedded !== undefined ? decodeHtmlEntities(embedded) : source;
 }
 
+function stripInlineLyricTiming(text) {
+  return String(text || "")
+    .replace(/<\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*>/g, "")
+    .replace(/\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)/g, "")
+    .trim();
+}
+
 function formatLrcTimestamp(milliseconds) {
   const total = Math.max(0, Math.trunc(Number(milliseconds) || 0));
   const minutes = Math.floor(total / 60000);
@@ -1405,6 +1412,7 @@ function normalizeKrcOrQrcText(text) {
   if (!source.includes("\n") && source.includes("\\n")) source = source.replace(/\\n/g, "\n");
   const output = [];
   let converted = 0;
+  let inlineChanged = false;
   for (const rawLine of source.split("\n")) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -1412,19 +1420,18 @@ function normalizeKrcOrQrcText(text) {
     if (timed) {
       const startMs = Number(timed[1]);
       if (!Number.isFinite(startMs)) continue;
-      const lyric = timed[3]
-        .replace(/<\s*-?\d+(?:\s*,\s*-?\d+){1,2}\s*>/g, "")
-        .replace(/\(\s*-?\d+\s*,\s*-?\d+(?:\s*,\s*-?\d+)?\s*\)/g, "")
-        .trim();
+      const lyric = stripInlineLyricTiming(timed[3]);
       if (!lyric) continue;
       output.push(formatLrcTimestamp(startMs) + lyric);
       converted += 1;
       continue;
     }
     if (/^\[[A-Za-z_][\w-]*:[^\]]*\]$/.test(line)) continue;
-    output.push(line);
+    const cleaned = stripInlineLyricTiming(line);
+    if (cleaned !== line) inlineChanged = true;
+    if (cleaned) output.push(cleaned);
   }
-  return converted > 0 ? output.join("\n") : source;
+  return converted > 0 || inlineChanged ? output.join("\n") : source;
 }
 
 function decodeReadableLyricText(text) {

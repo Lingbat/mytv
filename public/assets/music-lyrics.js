@@ -4,6 +4,8 @@
 const TIMESTAMP_PATTERN = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
 const METADATA_TAG_PATTERN = /\[(?:ti|ar|al|by|offset):[^\]]*\]/gi;
 const METADATA_LINE_PATTERN = /^(?:\[(?:ti|ar|al|by|offset):[^\]]*\]\s*)+$/i;
+const INLINE_WORD_TIMING_TAG_PATTERN = /<\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*>/g;
+const INLINE_WORD_TIMING_PAREN_PATTERN = /\(\s*-?\d+(?:\s*,\s*-?\d+){1,3}\s*\)/g;
 
 function parseTimestamp(minutes, seconds, fraction) {
   const minuteNumber = Number(minutes);
@@ -21,6 +23,14 @@ function parseTimestamp(minutes, seconds, fraction) {
 
 function cleanLine(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function cleanLyricText(value) {
+  return cleanLine(
+    String(value || '')
+      .replace(INLINE_WORD_TIMING_TAG_PATTERN, '')
+      .replace(INLINE_WORD_TIMING_PAREN_PATTERN, '')
+  );
 }
 
 /**
@@ -48,12 +58,12 @@ export function parseLrc(text) {
     const withoutMetadata = line.replace(METADATA_TAG_PATTERN, '');
     const matches = [...withoutMetadata.matchAll(TIMESTAMP_PATTERN)];
     if (!matches.length) {
-      const content = cleanLine(withoutMetadata);
+      const content = cleanLyricText(withoutMetadata);
       if (content) plain.push({ time: null, text: content });
       continue;
     }
 
-    const lyricText = cleanLine(withoutMetadata.replace(TIMESTAMP_PATTERN, ''));
+    const lyricText = cleanLyricText(withoutMetadata.replace(TIMESTAMP_PATTERN, ''));
     if (!lyricText) continue;
     for (const match of matches) {
       const time = parseTimestamp(match[1], match[2], match[3]);

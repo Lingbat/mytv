@@ -569,6 +569,23 @@ export async function createMusicFreeHost(options = {}) {
     return context.undefined;
   });
 
+  const textDecodeBridge = makeFunction("__mfTextDecode", (base64Handle, encodingHandle) => {
+    let text = "";
+    try {
+      const base64Text = context.getString(base64Handle) || "";
+      const requested = context.getString(encodingHandle) || "utf-8";
+      const encoding = normalizeCharsetLabel(requested) || "utf-8";
+      const bytes = Buffer.from(base64Text, "base64");
+      if (bytes.length && bytes.length <= limits.maxResponseBytes) {
+        try { text = new TextDecoder(encoding).decode(bytes); }
+        catch { text = Buffer.from(bytes).toString("utf8"); }
+      }
+    } catch {
+      text = "";
+    }
+    return context.newString(text);
+  });
+
   const timerBridge = makeFunction("__mfSetTimeout", (fnHandle, msHandle, repeatHandle) => {
     const delay = Math.max(0, Math.min(limits.maxTimerMs, Math.trunc(context.getNumber(msHandle) || 0)));
     const repeat = context.getNumber(repeatHandle) === 1;
@@ -1116,6 +1133,32 @@ function buildPrelude() {
   BufferShim.prototype = MFBuffer.prototype;
 
   globalThis.Buffer = BufferShim;
+  function normalizeTextDecoderLabel(value) {
+    const raw = String(value || "utf-8").trim().toLowerCase();
+    if (!raw || !/^[a-z0-9._-]{1,32}$/.test(raw)) return "utf-8";
+    if (raw === "utf8") return "utf-8";
+    if (raw === "utf16le" || raw === "utf-16le" || raw === "ucs2" || raw === "ucs-2") return "utf-16le";
+    if (raw === "utf16be" || raw === "utf-16be") return "utf-16be";
+    if (raw === "gbk" || raw === "gb2312" || raw === "gb_2312" || raw === "x-gbk") return "gb18030";
+    return raw;
+  }
+  function TextDecoderShim(label, options) {
+    if (!(this instanceof TextDecoderShim)) return new TextDecoderShim(label, options);
+    this.encoding = normalizeTextDecoderLabel(label);
+    this.fatal = Boolean(options && options.fatal);
+    this.ignoreBOM = Boolean(options && options.ignoreBOM);
+  }
+  TextDecoderShim.prototype.decode = function(input) {
+    if (input === undefined || input === null) return "";
+    const bytes = toBytes(input);
+    if (!bytes.length) return "";
+    if (typeof globalThis.__mfTextDecode === "function") {
+      try { return String(globalThis.__mfTextDecode(b64Encode(bytes), this.encoding)); } catch { /* fall back */ }
+    }
+    if (this.encoding === "utf-16le") return utf16leDecode(bytes);
+    return utf8Decode(bytes);
+  };
+  globalThis.TextDecoder = TextDecoderShim;
   function prepareLyricTransport(value, depth) {
     if (depth > 4) return null;
     if (value instanceof ArrayBuffer) {

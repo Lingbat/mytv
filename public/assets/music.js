@@ -1,4 +1,4 @@
-// Music browser view (0.15.6): multi-type search, entity detail, audio-info,
+// Music browser view (0.15.6.1): multi-type search, entity detail, audio-info,
 // recommendations, playlists, favorites, collections and session-cached lyrics.
 // Playback, leases, queues and account sync remain owned by the global
 // AudioSession / AudioLibrary / AudioDock; this module only renders and calls
@@ -2547,7 +2547,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       return [renderLoadingBlock('正在加载共享歌单…')];
     }
     if (!playlists.items.length) {
-      return [renderEmptyBlock('暂无共享歌单', '共享歌单上线后会展示在这里，敬请期待。', '♫')];
+      return [renderEmptyBlock('暂无共享歌单', '管理员还没有创建共享歌单，可以先在“收藏”中创建自己的收藏夹；共享歌单创建后会展示在这里。', '♫')];
     }
     return [
       h('div', { class: 'music-section-head' },
