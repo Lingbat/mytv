@@ -13,6 +13,11 @@ const ROUTES = new Map([
   ["entity", { method: "POST", upstream: "/entity" }],
   ["audio-info", { method: "POST", upstream: "/audio-info" }],
   ["lyric", { method: "POST", upstream: "/lyric" }],
+  ["top-lists", { method: "POST", upstream: "/top-lists" }],
+  ["top-list-detail", { method: "POST", upstream: "/top-list-detail" }],
+  ["recommend-tags", { method: "POST", upstream: "/recommend-tags" }],
+  ["recommend-sheets", { method: "POST", upstream: "/recommend-sheets" }],
+  ["hot-search", { method: "POST", upstream: "/hot-search" }],
 ]);
 
 const ALLOWED_UPSTREAM_STATUSES = new Set([200, 400, 404, 413, 502]);

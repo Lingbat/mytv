@@ -211,6 +211,15 @@ async function expectedEntityId(
   return `me_${digest.slice(0, 32)}`;
 }
 
+async function expectedChartId(
+  protocol: "lx" | "musicfree",
+  platform: string,
+  platformId: string,
+): Promise<string> {
+  const digest = await sha256Hex(JSON.stringify([protocol, platform, platformId]));
+  return `mc_${digest.slice(0, 32)}`;
+}
+
 async function insertEntity(input: {
   entityType?: "album" | "artist" | "playlist";
   protocol?: "lx" | "musicfree";
@@ -313,6 +322,7 @@ beforeEach(async () => {
     "migrations/0015_music.sql",
     "migrations/0016_music_entities.sql",
     "migrations/0017_music_audio_info.sql",
+    "migrations/0018_music_discovery.sql",
   ]) {
     db.exec(readFileSync(file, "utf8"));
   }
@@ -341,6 +351,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   db.close();
 });
@@ -3638,5 +3649,971 @@ describe("migrations/0017_music_audio_info.sql", () => {
     expect(db.prepare(
       "SELECT COUNT(*) AS c FROM music_audio_info WHERE track_id = ?",
     ).get(trackId)).toEqual({ c: 0 });
+  });
+});
+
+describe("music discovery bridge integration and daily snapshots", () => {
+  const discoveryCacheKey = (platform: string) => `v1:platform=${platform}`;
+
+  function makeChartMeta(platform: string, platformId: string, title: string, groupTitle = "热门榜") {
+    return {
+      protocol: "musicfree",
+      platform,
+      scriptId: `secret-${platform}-script`,
+      platformId,
+      groupTitle,
+      title,
+      description: "每日更新",
+      artwork: `https://img.example/${platformId}.jpg`,
+      trackCount: 50,
+      meta: { id: platformId, title, secret: "private-chart-meta" },
+    };
+  }
+
+  function publicChartsPayload(platform = "tx", title = "旧榜") {
+    return {
+      platforms: [{
+        platform,
+        groups: [{
+          title: "热门榜",
+          charts: [{
+            id: `mc_${"a".repeat(32)}`,
+            protocol: "musicfree",
+            platform,
+            groupTitle: "热门榜",
+            title,
+            description: "旧快照",
+            artwork: "https://img.example/old.jpg",
+            trackCount: 20,
+          }],
+        }],
+      }],
+      failures: [],
+    };
+  }
+
+  function seedDiscoveryCacheRow(input: {
+    kind: "charts" | "recommend-tags" | "hot-search";
+    platform: string;
+    payload: unknown | null;
+    schemaVersion?: number;
+    fetchedAt?: number;
+    expiresAt: number;
+    leaseUntil?: number;
+    lastStatus?: string;
+    lastErrorCode?: string;
+  }): void {
+    const now = Date.now();
+    const payloadJson = input.payload === null
+      ? ""
+      : JSON.stringify({ schemaVersion: input.schemaVersion ?? 1, ...(input.payload as Record<string, unknown>) });
+    db.prepare(
+      `INSERT INTO music_discovery_cache
+         (kind, platform, cache_key, payload_json, fetched_at, expires_at, lease_until,
+          last_status, last_error_code, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(kind, platform, cache_key) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         fetched_at = excluded.fetched_at,
+         expires_at = excluded.expires_at,
+         lease_until = excluded.lease_until,
+         last_status = excluded.last_status,
+         last_error_code = excluded.last_error_code,
+         updated_at = excluded.updated_at`,
+    ).run(
+      input.kind,
+      input.platform,
+      discoveryCacheKey(input.platform),
+      payloadJson,
+      input.fetchedAt ?? now,
+      input.expiresAt,
+      input.leaseUntil ?? 0,
+      input.lastStatus ?? "ready",
+      input.lastErrorCode ?? "",
+      now,
+    );
+  }
+
+  function readDiscoveryCacheRow(kind: string, platform: string): Record<string, any> {
+    return db.prepare(
+      `SELECT * FROM music_discovery_cache
+       WHERE kind = ? AND platform = ? AND cache_key = ?`,
+    ).get(kind, platform, discoveryCacheKey(platform)) as Record<string, any>;
+  }
+
+  async function seedMusicChart(input: {
+    platform?: string;
+    platformId?: string;
+    title?: string;
+    meta?: Record<string, unknown>;
+  } = {}): Promise<string> {
+    const platform = input.platform ?? "tx";
+    const platformId = input.platformId ?? "chart-1";
+    const title = input.title ?? "飙升榜";
+    const id = await expectedChartId("musicfree", platform, platformId);
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO music_charts
+         (id, protocol, platform, platform_id, script_id, group_title, group_order, chart_order,
+          title, description, artwork, track_count, meta_json, created_at, updated_at)
+       VALUES (?, 'musicfree', ?, ?, 'secret-chart-script', '热门榜', 0, 0, ?, '每日更新',
+               'https://img.example/chart.jpg', 50, ?, ?, ?)`,
+    ).run(
+      id,
+      platform,
+      platformId,
+      title,
+      JSON.stringify(input.meta ?? { id: platformId, title, secret: "private-chart-meta" }),
+      now,
+      now,
+    );
+    return id;
+  }
+
+  it("authenticates all discovery endpoints and validates platform, refresh, tag and page parameters", async () => {
+    const chartId = `mc_${"a".repeat(32)}`;
+    for (const path of [
+      "/api/music/charts",
+      `/api/music/charts/${chartId}`,
+      "/api/music/recommend-tags",
+      "/api/music/recommend-sheets?platform=tx&tagId=hot",
+      "/api/music/hot-search",
+    ]) {
+      const response = await api(path, { token: null });
+      expect(response.status).toBe(401);
+    }
+
+    for (const path of [
+      `/api/music/charts?platform=${"x".repeat(65)}`,
+      "/api/music/charts?platform=tx%00",
+      "/api/music/charts?refresh=yes",
+      "/api/music/recommend-tags?platform=bad%20name",
+      "/api/music/recommend-sheets?platform=tx",
+      "/api/music/recommend-sheets?platform=tx&tagId=hot&page=0",
+      "/api/music/recommend-sheets?platform=tx&tagId=hot&page=10001",
+      "/api/music/recommend-sheets?platform=tx&tagId=hot&page=abc",
+      "/api/music/recommend-sheets?tagId=hot",
+    ]) {
+      const response = await api(path);
+      expect(response.status).toBe(400);
+      expect((await response.json() as any).error.code).toBe("invalid_music_discovery_query");
+    }
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    mockResolver(() => resolverJson({ ok: true, items: [], hasMore: false }));
+    const boundary = await api("/api/music/recommend-sheets?platform=tx&tagTitle=%E6%96%B0%E6%AD%8C&page=10000");
+    expect(boundary.status).toBe(200);
+    expect(await boundary.json()).toEqual({ items: [], hasMore: false });
+    const call = resolverFetch.mock.calls[0];
+    expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({
+      protocol: "musicfree",
+      platform: "tx",
+      tag: { title: "新歌" },
+      page: 10000,
+    });
+  });
+
+  it("aggregates and filters charts, persists server-only chart meta, and strips private fields", async () => {
+    const requests: Array<Record<string, any>> = [];
+    mockResolver((url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      requests.push(body);
+      if (url.pathname !== "/v1/top-lists") return resolverJson({ ok: false, code: "not_found" }, 404);
+      const platform = body.platform;
+      const platforms = platform
+        ? [{ platform, groups: [{ title: "热门榜", charts: [makeChartMeta(platform, "chart-1", "飙升榜")] }] }]
+        : [
+          { platform: "tx", groups: [{ title: "热门榜", charts: [makeChartMeta("tx", "chart-tx", "QQ热歌榜")] }] },
+          { platform: "kw", groups: [{ title: "分类榜", charts: [makeChartMeta("kw", "chart-kw", "酷我飙升榜", "分类榜")] }] },
+        ];
+      return resolverJson({
+        ok: true,
+        platforms,
+        failures: platform ? [] : [{ platform: "bad", code: "upstream_unreachable" }],
+      });
+    });
+
+    const aggregate = await api("/api/music/charts");
+    expect(aggregate.status).toBe(200);
+    const aggregateBody = await aggregate.json() as any;
+    expect(aggregateBody.platforms.map((item: any) => item.platform)).toEqual(["tx", "kw"]);
+    expect(aggregateBody.failures).toEqual([{ platform: "bad", code: "upstream_unreachable" }]);
+    expect(requests[0]).toEqual({ protocol: "musicfree" });
+    expect(requests[0]).not.toHaveProperty("platform");
+
+    const single = await api("/api/music/charts?platform=TX");
+    expect(single.status).toBe(200);
+    expect(requests[1]).toEqual({ protocol: "musicfree", platform: "tx" });
+    const singleBody = await single.json() as any;
+    expect(singleBody.platforms).toHaveLength(1);
+    expect(singleBody.platforms[0].platform).toBe("tx");
+    expect(singleBody.failures).toEqual([]);
+    const publicChart = singleBody.platforms[0].groups[0].charts[0];
+    expect(publicChart.id).toBe(await expectedChartId("musicfree", "tx", "chart-1"));
+    expect(Object.keys(publicChart).sort()).toEqual([
+      "artwork", "description", "groupTitle", "id", "platform", "protocol", "title", "trackCount",
+    ]);
+    const publicText = JSON.stringify(singleBody);
+    expect(publicText).not.toContain("secret-tx-script");
+    expect(publicText).not.toContain("private-chart-meta");
+    expect(publicText).not.toContain("platformId");
+    expect(publicText).not.toContain("scriptId");
+
+    const stored = db.prepare(
+      "SELECT * FROM music_charts WHERE protocol = 'musicfree' AND platform = 'tx' AND platform_id = 'chart-1'",
+    ).get() as Record<string, any>;
+    expect(stored).toMatchObject({
+      id: publicChart.id,
+      script_id: "secret-tx-script",
+      group_title: "热门榜",
+      title: "飙升榜",
+      track_count: 50,
+    });
+    expect(JSON.parse(stored.meta_json)).toMatchObject({ id: "chart-1", secret: "private-chart-meta" });
+
+    const snapshot = readDiscoveryCacheRow("charts", "tx");
+    expect(snapshot).toMatchObject({ last_status: "ready", lease_until: 0 });
+    expect(JSON.parse(snapshot.payload_json).schemaVersion).toBe(1);
+    expect(snapshot.payload_json).not.toContain("private-chart-meta");
+    expect(snapshot.payload_json).not.toContain("secret-tx-script");
+    expect(snapshot.payload_json).not.toContain("platformId");
+  });
+
+  it("rejects corrupt or wrong-version D1 snapshots and refetches instead of serving private or stale structure", async () => {
+    const wrongVersion = publicChartsPayload("tx", "错误版本快照");
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "tx",
+      payload: wrongVersion,
+      schemaVersion: 2,
+      expiresAt: Date.now() + 60_000,
+      lastStatus: "ready",
+    });
+    const badStructure = publicChartsPayload("kw", "坏结构快照");
+    (badStructure.platforms[0].groups[0].charts[0] as any).meta = { token: "snapshot-secret" };
+    (badStructure.platforms[0].groups[0].charts[0] as any).scriptId = "snapshot-script";
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "kw",
+      payload: badStructure,
+      schemaVersion: 1,
+      expiresAt: Date.now() + 60_000,
+      lastStatus: "ready",
+    });
+
+    let call = 0;
+    mockResolver((url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      call += 1;
+      return resolverJson({
+        ok: true,
+        platforms: [{
+          platform: body.platform,
+          groups: [{ title: "热门榜", charts: [makeChartMeta(body.platform, `fresh-${call}`, `新快照-${call}`)] }],
+        }],
+        failures: [],
+      });
+    });
+
+    const tx = await api("/api/music/charts?platform=tx");
+    expect(tx.status).toBe(200);
+    expect((await tx.json() as any).platforms[0].groups[0].charts[0].title).toBe("新快照-1");
+    const kw = await api("/api/music/charts?platform=kw");
+    expect(kw.status).toBe(200);
+    const kwBody = await kw.json() as any;
+    expect(kwBody.platforms[0].groups[0].charts[0].title).toBe("新快照-2");
+    expect(JSON.stringify(kwBody)).not.toContain("snapshot-secret");
+    expect(JSON.stringify(kwBody)).not.toContain("snapshot-script");
+    expect(resolverFetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(readDiscoveryCacheRow("charts", "tx").payload_json).schemaVersion).toBe(1);
+    expect(readDiscoveryCacheRow("charts", "kw").payload_json).not.toContain("snapshot-secret");
+  });
+
+  it("serves charts, recommend tags and hot search from D1 daily snapshots and refreshes after Shanghai midnight", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T15:00:00.000Z")); // 23:00 Asia/Shanghai
+    db.prepare("UPDATE sessions SET created_at = ?, expires_at = ?")
+      .run(Date.now() - 1000, Date.now() + 600_000);
+    const counters = { charts: 0, tags: 0, hot: 0 };
+    mockResolver((url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      if (url.pathname === "/v1/top-lists") {
+        counters.charts += 1;
+        const platform = body.platform || "tx";
+        return resolverJson({
+          ok: true,
+          platforms: [{
+            platform,
+            groups: [{ title: "热门榜", charts: [makeChartMeta(platform, `chart-${counters.charts}`, `榜单-${counters.charts}`)] }],
+          }],
+          failures: [],
+        });
+      }
+      if (url.pathname === "/v1/recommend-tags") {
+        counters.tags += 1;
+        return resolverJson({
+          ok: true,
+          platforms: [{
+            platform: "tx",
+            groups: [{ title: "风格", tags: [{ id: "pop", title: `标签-${counters.tags}`, pinned: false }] }],
+          }],
+          failures: [],
+        });
+      }
+      if (url.pathname === "/v1/hot-search") {
+        counters.hot += 1;
+        return resolverJson({
+          ok: true,
+          platforms: [{ platform: "tx", words: [`热词-${counters.hot}`] }],
+          failures: [],
+        });
+      }
+      return resolverJson({ ok: false, code: "not_found" }, 404);
+    });
+
+    const firstCharts = await api("/api/music/charts?platform=tx");
+    const firstTags = await api("/api/music/recommend-tags?platform=tx");
+    const firstHot = await api("/api/music/hot-search?platform=tx");
+    expect(firstCharts.status).toBe(200);
+    expect(firstTags.status).toBe(200);
+    expect(firstHot.status).toBe(200);
+    expect(counters).toEqual({ charts: 1, tags: 1, hot: 1 });
+    expect((await firstCharts.json() as any).stale).toBeUndefined();
+
+    const sameDayCharts = await api("/api/music/charts?platform=tx");
+    const sameDayTags = await api("/api/music/recommend-tags?platform=tx");
+    const sameDayHot = await api("/api/music/hot-search?platform=tx");
+    expect(sameDayCharts.status).toBe(200);
+    expect(sameDayTags.status).toBe(200);
+    expect(sameDayHot.status).toBe(200);
+    expect(counters).toEqual({ charts: 1, tags: 1, hot: 1 });
+
+    const firstMidnight = Date.parse("2026-12-26T16:00:00.000Z");
+    for (const [kind, payload] of [
+      ["charts", await sameDayCharts.json()],
+      ["recommend-tags", await sameDayTags.json()],
+      ["hot-search", await sameDayHot.json()],
+    ] as const) {
+      expect((payload as any).stale).toBeUndefined();
+      expect(readDiscoveryCacheRow(kind, "tx").expires_at).toBe(firstMidnight);
+    }
+
+    vi.setSystemTime(new Date("2026-12-26T16:00:01.000Z")); // 00:00:01 Asia/Shanghai next day
+    db.prepare("UPDATE sessions SET created_at = ?, expires_at = ?")
+      .run(Date.now() - 1000, Date.now() + 600_000);
+    const nextCharts = await api("/api/music/charts?platform=tx");
+    const nextTags = await api("/api/music/recommend-tags?platform=tx");
+    const nextHot = await api("/api/music/hot-search?platform=tx");
+    expect(nextCharts.status).toBe(200);
+    expect(nextTags.status).toBe(200);
+    expect(nextHot.status).toBe(200);
+    expect(counters).toEqual({ charts: 2, tags: 2, hot: 2 });
+    expect((await nextCharts.json() as any).platforms[0].groups[0].charts[0].title).toBe("榜单-2");
+    expect((await nextTags.json() as any).platforms[0].groups[0].tags[0].title).toBe("标签-2");
+    expect((await nextHot.json() as any).platforms[0].words).toEqual(["热词-2"]);
+    const secondMidnight = Date.parse("2026-12-27T16:00:00.000Z");
+    expect(readDiscoveryCacheRow("charts", "tx").expires_at).toBe(secondMidnight);
+  });
+
+  it("returns sanitized recommend tags and hot search DTOs with failures and single-source isolation", async () => {
+    mockResolver((url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      if (url.pathname === "/v1/recommend-tags") {
+        if (body.platform === "bad") {
+          return resolverJson({
+            ok: true,
+            platforms: [],
+            failures: [{ platform: "bad", code: "upstream_unreachable" }],
+          });
+        }
+        return resolverJson({
+          ok: true,
+          platforms: [{
+            platform: body.platform || "tx",
+            scriptId: "private-tag-script",
+            groups: [{
+              title: "风格",
+              scriptId: "private-group-script",
+              tags: [{ id: "pop", title: "流行", pinned: true, platformId: "private-tag-id", meta: { token: "tag-secret" } }],
+            }],
+          }],
+          failures: [{ platform: "kw", code: "timeout" }],
+        });
+      }
+      if (url.pathname === "/v1/hot-search") {
+        return resolverJson({
+          ok: true,
+          platforms: [{
+            platform: body.platform || "tx",
+            scriptId: "private-hot-script",
+            words: ["周杰伦", "周杰伦", "陈奕迅"],
+          }],
+          failures: [{ platform: "bad", code: "upstream_unreachable" }],
+        });
+      }
+      return resolverJson({ ok: false, code: "not_found" }, 404);
+    });
+
+    const tags = await api("/api/music/recommend-tags");
+    expect(tags.status).toBe(200);
+    const tagsBody = await tags.json() as any;
+    expect(tagsBody.platforms[0].groups[0].tags[0]).toEqual({ id: "pop", title: "流行", pinned: true });
+    expect(tagsBody.failures).toEqual([{ platform: "kw", code: "timeout" }]);
+    expect(JSON.stringify(tagsBody)).not.toContain("private-tag");
+    expect(JSON.stringify(tagsBody)).not.toContain("tag-secret");
+    const tagsSnapshot = readDiscoveryCacheRow("recommend-tags", "all");
+    expect(tagsSnapshot.payload_json).not.toContain("private-tag-script");
+    expect(tagsSnapshot.payload_json).not.toContain("tag-secret");
+
+    resolverFetch.mockClear();
+    const tagsAgain = await api("/api/music/recommend-tags");
+    expect(tagsAgain.status).toBe(200);
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    const tagsSingle = await api("/api/music/recommend-tags?platform=tx");
+    expect(tagsSingle.status).toBe(200);
+    expect((await tagsSingle.json() as any).platforms[0].platform).toBe("tx");
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    resolverFetch.mockClear();
+    const hot = await api("/api/music/hot-search");
+    expect(hot.status).toBe(200);
+    const hotBody = await hot.json() as any;
+    expect(hotBody.platforms[0]).toEqual({ platform: "tx", words: ["周杰伦", "陈奕迅"] });
+    expect(hotBody.failures).toEqual([{ platform: "bad", code: "upstream_unreachable" }]);
+    expect(JSON.stringify(hotBody)).not.toContain("private-hot-script");
+    expect(readDiscoveryCacheRow("hot-search", "all").payload_json).not.toContain("private-hot-script");
+
+    const hotSingle = await api("/api/music/hot-search?platform=kw");
+    expect(hotSingle.status).toBe(200);
+    const hotSingleBody = await hotSingle.json() as any;
+    expect(hotSingleBody.platforms[0].platform).toBe("kw");
+    expect(resolverFetch).toHaveBeenCalledTimes(2);
+
+    resolverFetch.mockClear();
+    const failed = await api("/api/music/recommend-tags?platform=bad");
+    expect(failed.status).toBe(200);
+    expect(await failed.json()).toEqual({
+      platforms: [],
+      failures: [{ platform: "bad", code: "upstream_unreachable" }],
+    });
+    const failedRow = readDiscoveryCacheRow("recommend-tags", "bad");
+    expect(failedRow.payload_json).toBe("");
+    expect(failedRow.last_status).toBe("retry");
+    expect(failedRow.last_error_code).toBe("upstream_unreachable");
+    expect(failedRow.expires_at).toBeGreaterThan(Date.now() + 4 * 60 * 1000);
+    expect(failedRow.expires_at).toBeLessThan(Date.now() + 6 * 60 * 1000);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    const backoff = await api("/api/music/recommend-tags?platform=bad");
+    expect(backoff.status).toBe(503);
+    expect((await backoff.json() as any).error.code).toBe("music_discovery_retry_later");
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns stale snapshots immediately while an expired lease is held and honors refresh=1 without breaking the lease", async () => {
+    const payload = publicChartsPayload("tx", "旧快照榜");
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "tx",
+      payload,
+      fetchedAt: 1000,
+      expiresAt: Date.now() - 1000,
+      leaseUntil: Date.now() + 10_000,
+      lastStatus: "ready",
+    });
+    mockResolver(() => {
+      throw new Error("resolver must not be called while lease is held");
+    });
+
+    const stale = await api("/api/music/charts?platform=tx");
+    expect(stale.status).toBe(200);
+    const staleBody = await stale.json() as any;
+    expect(staleBody.stale).toBe(true);
+    expect(staleBody.platforms[0].groups[0].charts[0].title).toBe("旧快照榜");
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "tx",
+      payload,
+      fetchedAt: 1000,
+      expiresAt: Date.now() + 60_000,
+      leaseUntil: Date.now() + 10_000,
+      lastStatus: "ready",
+    });
+    const forced = await api("/api/music/charts?platform=tx&refresh=1");
+    expect(forced.status).toBe(200);
+    expect((await forced.json() as any).stale).toBe(true);
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "tx",
+      payload,
+      fetchedAt: 1000,
+      expiresAt: Date.now() + 60_000,
+      leaseUntil: 0,
+      lastStatus: "ready",
+    });
+    resolverFetch.mockReset();
+    mockResolver(() => resolverJson({
+      ok: true,
+      platforms: [{
+        platform: "tx",
+        groups: [{ title: "热门榜", charts: [makeChartMeta("tx", "chart-forced", "强制刷新榜")] }],
+      }],
+      failures: [],
+    }));
+    const refreshed = await api("/api/music/charts?platform=tx&refresh=1");
+    expect(refreshed.status).toBe(200);
+    expect((await refreshed.json() as any).platforms[0].groups[0].charts[0].title).toBe("强制刷新榜");
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("single-flights an expired snapshot refresh and lets a concurrent no-cache request wait then read the new snapshot", async () => {
+    let releaseUpstream: ((response: Response) => void) | null = null;
+    mockResolver(() => new Promise<Response>((resolve) => {
+      releaseUpstream = resolve;
+    }));
+
+    const firstPromise = api("/api/music/charts?platform=tx");
+    for (let i = 0; i < 50 && resolverFetch.mock.calls.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    const secondPromise = api("/api/music/charts?platform=tx");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(releaseUpstream).not.toBeNull();
+    releaseUpstream!(resolverJson({
+      ok: true,
+      platforms: [{
+        platform: "tx",
+        groups: [{ title: "热门榜", charts: [makeChartMeta("tx", "chart-singleflight", "单飞榜")] }],
+      }],
+      failures: [],
+    }));
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect((await first.json() as any).platforms[0].groups[0].charts[0].title).toBe("单飞榜");
+    expect((await second.json() as any).platforms[0].groups[0].charts[0].title).toBe("单飞榜");
+  });
+
+  it("returns music_discovery_refreshing after waiting for a no-cache lease that does not complete", async () => {
+    const now = Date.now();
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "tx",
+      payload: null,
+      expiresAt: 0,
+      leaseUntil: now + 10_000,
+      lastStatus: "refreshing",
+    });
+    mockResolver(() => {
+      throw new Error("resolver must not be called");
+    });
+
+    const pending = api("/api/music/charts?platform=tx");
+    const response = await pending;
+    expect(response.status).toBe(503);
+    expect((await response.json() as any).error.code).toBe("music_discovery_refreshing");
+    expect(resolverFetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the old snapshot and applies a five-minute retry backoff when refresh fails", async () => {
+    const payload = publicChartsPayload("tx", "可用旧榜");
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "tx",
+      payload,
+      fetchedAt: 1234,
+      expiresAt: Date.now() - 1000,
+      lastStatus: "ready",
+    });
+    const oldRow = readDiscoveryCacheRow("charts", "tx");
+    mockResolver(() => resolverJson({ ok: false, code: "upstream_unreachable" }, 502));
+
+    const failed = await api("/api/music/charts?platform=tx");
+    expect(failed.status).toBe(200);
+    expect(await failed.json()).toMatchObject({
+      stale: true,
+      platforms: [{ platform: "tx", groups: [{ title: "热门榜" }] }],
+    });
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    const row = readDiscoveryCacheRow("charts", "tx");
+    expect(row.payload_json).toBe(oldRow.payload_json);
+    expect(row.fetched_at).toBe(1234);
+    expect(row.last_status).toBe("retry");
+    expect(row.lease_until).toBe(0);
+    expect(row.last_error_code).toBe("music_charts_failed");
+    expect(row.expires_at).toBeGreaterThan(Date.now() + 4 * 60 * 1000);
+    expect(row.expires_at).toBeLessThan(Date.now() + 6 * 60 * 1000);
+
+    resolverFetch.mockClear();
+    const duringBackoff = await api("/api/music/charts?platform=tx");
+    expect(duringBackoff.status).toBe(200);
+    expect((await duringBackoff.json() as any).stale).toBe(true);
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    resolverFetch.mockReset();
+    mockResolver(() => resolverJson({
+      ok: true,
+      platforms: [{
+        platform: "tx",
+        groups: [{ title: "热门榜", charts: [makeChartMeta("tx", "chart-refreshed", "刷新后榜首")] }],
+      }],
+      failures: [],
+    }));
+    const forced = await api("/api/music/charts?platform=tx&refresh=1");
+    expect(forced.status).toBe(200);
+    expect((await forced.json() as any).platforms[0].groups[0].charts[0].title).toBe("刷新后榜首");
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect(readDiscoveryCacheRow("charts", "tx").last_status).toBe("ready");
+  });
+
+  it("maps missing charts and non-mc ids to 404, malformed resolver output to 502, and unavailable resolver to 503", async () => {
+    for (const path of [
+      "/api/music/charts/not-a-chart",
+      `/api/music/charts/mc_${"b".repeat(32)}`,
+    ]) {
+      const response = await api(path);
+      expect(response.status).toBe(404);
+      expect((await response.json() as any).error.code).toBe("music_chart_not_found");
+    }
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    mockResolver(() => resolverJson({ ok: true }));
+    const malformed = await api("/api/music/charts?platform=kw");
+    expect(malformed.status).toBe(502);
+    expect((await malformed.json() as any).error.code).toBe("music_charts_failed");
+    const retryBackoff = await api("/api/music/charts?platform=kw");
+    expect(retryBackoff.status).toBe(503);
+
+    delete env.LX_RESOLVER;
+    delete env.LX_RESOLVER_TOKEN;
+    delete env.LX_RESOLVER_URL;
+    const unavailable = await api("/api/music/hot-search?platform=tx");
+    expect(unavailable.status).toBe(503);
+    expect((await unavailable.json() as any).error.code).toBe("music_resolver_unavailable");
+  });
+
+  it("caches chart detail for 30 minutes with a schema-versioned key, upserts playable tracks, and deletes corrupt/expired cache entries", async () => {
+    const chartId = await seedMusicChart({
+      meta: { id: "chart-1", title: "飙升榜", secret: "private-chart-meta" },
+    });
+    const trackPlatformId = "song-1";
+    const trackId = await expectedTrackId("musicfree", "tx", trackPlatformId);
+    const makeDetailReply = (title = "歌曲一") => resolverJson({
+      ok: true,
+      hasMore: true,
+      truncated: false,
+      items: [{
+        protocol: "musicfree",
+        platform: "tx",
+        scriptId: "secret-track-script",
+        platformId: trackPlatformId,
+        title,
+        artist: "歌手甲",
+        album: "专辑甲",
+        artwork: "https://img.example/song.jpg",
+        durationMs: 201000,
+        qualities: ["320k", "flac"],
+        meta: { songId: trackPlatformId, secret: "private-track-meta", token: "track-token" },
+      }],
+    });
+    mockResolver((url, init) => {
+      expect(url.pathname).toBe("/v1/top-list-detail");
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      expect(body).toMatchObject({
+        protocol: "musicfree",
+        platform: "tx",
+        scriptId: "secret-chart-script",
+        musicInfo: { id: "chart-1", title: "飙升榜", secret: "private-chart-meta" },
+      });
+      return makeDetailReply();
+    });
+
+    const response = await api(`/api/music/charts/${chartId}`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.chart.id).toBe(chartId);
+    expect(Object.keys(body.chart).sort()).toEqual([
+      "artwork", "description", "groupTitle", "id", "platform", "protocol", "title", "trackCount",
+    ]);
+    expect(body.hasMore).toBe(true);
+    expect(body.truncated).toBe(false);
+    expect(body.tracks[0]).toEqual({
+      id: trackId,
+      protocol: "musicfree",
+      platform: "tx",
+      trackId: trackPlatformId,
+      title: "歌曲一",
+      artist: "歌手甲",
+      album: "专辑甲",
+      artwork: "https://img.example/song.jpg",
+      durationMs: 201000,
+      qualities: ["320k", "flac"],
+    });
+    const responseText = JSON.stringify(body);
+    expect(responseText).not.toContain("private-chart-meta");
+    expect(responseText).not.toContain("private-track-meta");
+    expect(responseText).not.toContain("secret-chart-script");
+    expect(responseText).not.toContain("platformId");
+    expect(responseText).not.toContain("scriptId");
+
+    const trackRow = db.prepare("SELECT * FROM music_tracks WHERE id = ?").get(trackId) as Record<string, any>;
+    expect(trackRow.script_id).toBe("secret-track-script");
+    expect(JSON.parse(trackRow.meta_json)).toMatchObject({ songId: "song-1", secret: "private-track-meta" });
+
+    expect(cache.puts).toHaveLength(1);
+    const cacheKey = cache.puts[0];
+    expect(cacheKey).toBe(`https://mytv.test/__mytv_internal/music/discovery/v1/chart/${chartId}`);
+    expect(cacheKey).not.toContain("member");
+    expect(cacheKey).not.toContain("session");
+    const envelope = await cache.entries.get(cacheKey)!.clone().json() as any;
+    expect(envelope.version).toBe(1);
+    expect(envelope.expiresAt).toBeGreaterThan(Date.now() + 29 * 60 * 1000);
+    expect(envelope.expiresAt).toBeLessThan(Date.now() + 31 * 60 * 1000);
+
+    resolverFetch.mockClear();
+    const cached = await api(`/api/music/charts/${chartId}`);
+    expect(cached.status).toBe(200);
+    expect((await cached.json() as any).tracks[0].title).toBe("歌曲一");
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    cache.entries.set(cacheKey, new Response(JSON.stringify({
+      version: 1,
+      expiresAt: Date.now() + 60_000,
+      payload: { ...body, tracks: "corrupt", scriptId: "bad-private" },
+    }), { headers: { "content-type": "application/json" } }));
+    resolverFetch.mockReset();
+    mockResolver(() => makeDetailReply("坏缓存修复"));
+    const repaired = await api(`/api/music/charts/${chartId}`);
+    expect(repaired.status).toBe(200);
+    expect((await repaired.json() as any).tracks[0].title).toBe("坏缓存修复");
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect(cache.puts).toHaveLength(2);
+
+    const expiredEnvelope = await cache.entries.get(cacheKey)!.clone().json() as any;
+    expiredEnvelope.expiresAt = Date.now() - 1;
+    cache.entries.set(cacheKey, new Response(JSON.stringify(expiredEnvelope), {
+      headers: { "content-type": "application/json" },
+    }));
+    resolverFetch.mockReset();
+    mockResolver(() => makeDetailReply("过期重取"));
+    const refreshed = await api(`/api/music/charts/${chartId}`);
+    expect(refreshed.status).toBe(200);
+    expect((await refreshed.json() as any).tracks[0].title).toBe("过期重取");
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+
+    resolverFetch.mockReset();
+    mockResolver(() => makeDetailReply());
+    const forced = await api(`/api/music/charts/${chartId}?refresh=1`);
+    expect(forced.status).toBe(200);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses playlist entities for recommend sheets, caches with public keys, and keeps entity detail on /api/music/entity/:id", async () => {
+    const sheetId = await expectedEntityId("playlist", "musicfree", "tx", "sheet-1");
+    mockResolver((url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, any>;
+      if (url.pathname === "/v1/recommend-sheets") {
+        return resolverJson({
+          ok: true,
+          hasMore: true,
+          items: [{
+            protocol: "musicfree",
+            platform: "tx",
+            entityType: "sheet",
+            scriptId: "secret-sheet-script",
+            platformId: "sheet-1",
+            title: "推荐歌单",
+            artist: "编辑",
+            artwork: "https://img.example/sheet.jpg",
+            description: "歌单简介",
+            trackCount: 21,
+            meta: { id: "sheet-1", secret: "private-sheet-meta", token: "sheet-token" },
+          }],
+        });
+      }
+      if (url.pathname === "/v1/entity") {
+        expect(body).toMatchObject({
+          protocol: "musicfree",
+          platform: "tx",
+          entityType: "sheet",
+          entityId: "sheet-1",
+          scriptId: "secret-sheet-script",
+          page: 1,
+          musicInfo: { id: "sheet-1", secret: "private-sheet-meta" },
+        });
+        return resolverJson({ ok: true, items: [], hasMore: false });
+      }
+      return resolverJson({ ok: false, code: "not_found" }, 404);
+    });
+
+    const response = await api("/api/music/recommend-sheets?platform=tx&tagId=hot&tagTitle=%E7%83%AD%E9%97%A8&page=2");
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.hasMore).toBe(true);
+    expect(body.items[0]).toEqual({
+      id: sheetId,
+      entityType: "playlist",
+      protocol: "musicfree",
+      platform: "tx",
+      trackId: "sheet-1",
+      title: "推荐歌单",
+      artist: "编辑",
+      artwork: "https://img.example/sheet.jpg",
+      description: "歌单简介",
+      trackCount: 21,
+    });
+    expect(JSON.stringify(body)).not.toContain("secret-sheet-script");
+    expect(JSON.stringify(body)).not.toContain("private-sheet-meta");
+    expect(JSON.stringify(body)).not.toContain("platformId");
+
+    const entityRow = db.prepare("SELECT * FROM music_entities WHERE id = ?").get(sheetId) as Record<string, any>;
+    expect(entityRow).toMatchObject({
+      entity_type: "playlist",
+      protocol: "musicfree",
+      platform: "tx",
+      platform_id: "sheet-1",
+      script_id: "secret-sheet-script",
+      title: "推荐歌单",
+      track_count: 21,
+    });
+    expect(JSON.parse(entityRow.meta_json)).toMatchObject({ id: "sheet-1", secret: "private-sheet-meta" });
+
+    expect(cache.puts).toHaveLength(1);
+    const cacheKey = cache.puts[0];
+    expect(cacheKey).toBe(
+      "https://mytv.test/__mytv_internal/music/discovery/v1/recommend-sheets?platform=tx&tagId=hot&tagTitle=%E7%83%AD%E9%97%A8&page=2",
+    );
+    expect(cacheKey).not.toContain("member");
+    expect(cacheKey).not.toContain("session");
+    const envelope = await cache.entries.get(cacheKey)!.clone().json() as any;
+    expect(envelope.version).toBe(1);
+    expect(envelope.expiresAt).toBeGreaterThan(Date.now() + 29 * 60 * 1000);
+    expect(envelope.expiresAt).toBeLessThan(Date.now() + 31 * 60 * 1000);
+
+    resolverFetch.mockClear();
+    const cached = await api("/api/music/recommend-sheets?platform=tx&tagId=hot&tagTitle=%E7%83%AD%E9%97%A8&page=2");
+    expect(cached.status).toBe(200);
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    cache.entries.set(cacheKey, new Response(JSON.stringify({
+      version: 0,
+      expiresAt: Date.now() + 60_000,
+      payload: body,
+    }), { headers: { "content-type": "application/json" } }));
+    resolverFetch.mockReset();
+    mockResolver(() => resolverJson({ ok: true, hasMore: false, items: [] }));
+    const repaired = await api("/api/music/recommend-sheets?platform=tx&tagId=hot&tagTitle=%E7%83%AD%E9%97%A8&page=2");
+    expect(repaired.status).toBe(200);
+    expect(await repaired.json()).toEqual({ items: [], hasMore: false });
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect(cache.puts).toHaveLength(2);
+
+    resolverFetch.mockReset();
+    mockResolver((url, init) => {
+      if (url.pathname === "/v1/entity") return resolverJson({ ok: true, items: [], hasMore: false });
+      return resolverJson({ ok: true, hasMore: false, items: [] });
+    });
+    const detail = await api(`/api/music/entity/${sheetId}`);
+    expect(detail.status).toBe(200);
+    expect((await detail.json() as any).entity).toMatchObject({
+      id: sheetId,
+      entityType: "playlist",
+      title: "推荐歌单",
+    });
+    const detailCall = resolverFetch.mock.calls[0];
+    expect(JSON.parse(String((detailCall[1] as RequestInit).body))).toMatchObject({
+      entityType: "sheet",
+      entityId: "sheet-1",
+    });
+  });
+});
+
+describe("migrations/0018_music_discovery.sql", () => {
+  it("is idempotent and enforces chart and discovery-cache constraints and indexes", () => {
+    expect(() => db.exec(readFileSync("migrations/0018_music_discovery.sql", "utf8")))
+      .not.toThrow();
+
+    const chartColumns = db.prepare("PRAGMA table_info(music_charts)").all() as Array<{ name: string }>;
+    expect(chartColumns.map((column) => column.name)).toEqual(expect.arrayContaining([
+      "id", "protocol", "platform", "platform_id", "script_id", "group_title", "group_order",
+      "chart_order", "title", "description", "artwork", "track_count", "meta_json",
+      "created_at", "updated_at",
+    ]));
+    const cacheColumns = db.prepare("PRAGMA table_info(music_discovery_cache)").all() as Array<{ name: string }>;
+    expect(cacheColumns.map((column) => column.name)).toEqual(expect.arrayContaining([
+      "kind", "platform", "cache_key", "payload_json", "fetched_at", "expires_at",
+      "lease_until", "last_status", "last_error_code", "updated_at",
+    ]));
+
+    const now = Date.now();
+    const insertChart = db.prepare(
+      `INSERT INTO music_charts
+         (id, protocol, platform, platform_id, script_id, group_title, group_order, chart_order,
+          title, description, artwork, track_count, meta_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertChart.run(
+      `mc_${"a".repeat(32)}`, "musicfree", "tx", "chart-1", "script-1", "热门榜", 0, 0,
+      "飙升榜", "每日更新", "https://img.example/chart.jpg", 50, '{"id":"chart-1"}', now, now,
+    );
+    expect(() => insertChart.run(
+      `mc_${"b".repeat(32)}`, "musicfree", "tx", "chart-1", "script-1", "重复", 0, 1,
+      "重复榜单", "", "", 0, "{}", now, now,
+    )).toThrow();
+    expect(() => insertChart.run(
+      `mc_${"c".repeat(32)}`, "unknown", "tx", "chart-2", "", "", 0, 0,
+      "非法协议", "", "", 0, "{}", now, now,
+    )).toThrow();
+    expect(() => insertChart.run(
+      `mc_${"d".repeat(32)}`, "musicfree", "tx", "chart-3", "", "", -1, 0,
+      "非法顺序", "", "", 0, "{}", now, now,
+    )).toThrow();
+    expect(() => insertChart.run(
+      `mc_${"e".repeat(32)}`, "musicfree", "tx", "chart-4", "", "", 0, 0,
+      "", "", "", -1, "{}", now, now,
+    )).toThrow();
+    expect(() => insertChart.run(
+      `mc_${"f".repeat(32)}`, "musicfree", "tx", "chart-5", "", "", 0, 0,
+      "非法元数据", "", "", 0, "", now, now,
+    )).toThrow();
+
+    const insertCache = db.prepare(
+      `INSERT INTO music_discovery_cache
+         (kind, platform, cache_key, payload_json, fetched_at, expires_at, lease_until,
+          last_status, last_error_code, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertCache.run("charts", "tx", "v1:platform=tx", "", 0, 0, 0, "ready", "", now);
+    const defaults = db.prepare(
+      "SELECT * FROM music_discovery_cache WHERE kind = 'charts' AND platform = 'tx' AND cache_key = 'v1:platform=tx'",
+    ).get() as Record<string, any>;
+    expect(defaults).toMatchObject({ payload_json: "", fetched_at: 0, expires_at: 0, lease_until: 0, last_status: "ready", last_error_code: "" });
+    expect(() => insertCache.run("charts", "tx", "v1:platform=tx", "", 0, 0, 0, "ready", "", now)).toThrow();
+    expect(() => insertCache.run("unknown", "tx", "v1:platform=tx", "", 0, 0, 0, "ready", "", now)).toThrow();
+    expect(() => insertCache.run("charts", "tx", "negative-expiry", "", 0, -1, 0, "ready", "", now)).toThrow();
+    expect(() => insertCache.run("charts", "tx", "bad-status", "", 0, 0, 0, "", "", now)).toThrow();
+
+    const chartIndexes = (db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'music_charts'",
+    ).all() as Array<{ name: string }>).map((row) => row.name);
+    expect(chartIndexes).toEqual(expect.arrayContaining([
+      "idx_music_charts_platform_order", "idx_music_charts_updated",
+    ]));
+    const cacheIndexes = (db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'music_discovery_cache'",
+    ).all() as Array<{ name: string }>).map((row) => row.name);
+    expect(cacheIndexes).toEqual(expect.arrayContaining([
+      "idx_music_discovery_cache_expires", "idx_music_discovery_cache_lease",
+    ]));
   });
 });

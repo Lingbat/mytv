@@ -2,14 +2,24 @@ import type { Env } from "../env";
 import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import {
   createMusicPlaylist,
+  getMusicChartDetail,
   getMusicEntityDetail,
+  getMusicHotSearch,
   getMusicPlaylist,
+  getMusicRecommendSheets,
+  getMusicRecommendTags,
   getMusicRecommendations,
   getMusicTrack,
   getMusicTracksByIds,
+  isMusicChartDetailResult,
+  isMusicChartId,
   isMusicEntityId,
+  isMusicRecommendSheetsResult,
   isMusicTrackId,
+  listMusicCharts,
   listMusicPlaylists,
+  MUSIC_DISCOVERY_CACHE_TTL_MS,
+  MUSIC_DISCOVERY_SCHEMA_VERSION,
   MUSIC_LYRIC_CACHE_TTL_MS,
   MUSIC_SEARCH_CACHE_TTL_MS,
   parseMusicPlaylistInput,
@@ -20,8 +30,10 @@ import {
   updateMusicPlaylist,
   type MusicEntitySearchResult,
   type MusicEntityType,
+  type MusicChartDetailResult,
   type MusicLyricResult,
   type MusicProtocol,
+  type MusicRecommendSheetsResult,
   type MusicSearchResult,
 } from "../lib/music-store";
 import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
@@ -30,6 +42,11 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
  * Authenticated music library endpoints.
  *   GET  /api/music/search?type=music|album|artist|playlist
  *   GET  /api/music/recommendations?limit=12
+ *   GET  /api/music/charts?platform=tx&refresh=0
+ *   GET  /api/music/charts/:chartId?refresh=0
+ *   GET  /api/music/recommend-tags?platform=tx&refresh=0
+ *   GET  /api/music/recommend-sheets?platform=tx&tagId=...&tagTitle=...&page=1&refresh=0
+ *   GET  /api/music/hot-search?platform=tx&refresh=0
  *   GET  /api/music/entity/:id?page=1
  *   GET  /api/music/track/:id
  *   GET  /api/music/tracks?ids=...
@@ -49,6 +66,11 @@ import { requireAdmin, requireAuth, requireCsrf } from "../lib/session";
 
 const SEARCH_PATH = "/api/music/search";
 const RECOMMENDATIONS_PATH = "/api/music/recommendations";
+const CHARTS_PATH = "/api/music/charts";
+const CHARTS_PREFIX = "/api/music/charts/";
+const RECOMMEND_TAGS_PATH = "/api/music/recommend-tags";
+const RECOMMEND_SHEETS_PATH = "/api/music/recommend-sheets";
+const HOT_SEARCH_PATH = "/api/music/hot-search";
 const ENTITY_PREFIX = "/api/music/entity/";
 const TRACK_PREFIX = "/api/music/track/";
 const TRACKS_PATH = "/api/music/tracks";
@@ -61,10 +83,13 @@ const PLAYLIST_PREFIX = "/api/music/playlists/";
 const SEARCH_CACHE_PATH = "/__mytv_internal/music/search";
 const LYRIC_CACHE_PATH_PREFIX = "/__mytv_internal/music/lyric/";
 const LYRIC_CACHE_SCHEMA_VERSION = 2;
+const DISCOVERY_CACHE_PATH_PREFIX = "/__mytv_internal/music/discovery/";
 const MAX_SEARCH_QUERY_LENGTH = 200;
 const MAX_PLATFORM_LENGTH = 64;
+const MAX_DISCOVERY_TAG_LENGTH = 128;
 const SEARCH_PAGE_MAX = 1000;
 const ENTITY_PAGE_MAX = 10000;
+const DISCOVERY_PAGE_MAX = 10000;
 const SEARCH_LIMIT_MAX = 50;
 const RECOMMENDATIONS_LIMIT_DEFAULT = 12;
 const RECOMMENDATIONS_LIMIT_MAX = 24;
@@ -316,6 +341,179 @@ async function writeCachedLyric(
   }
 }
 
+interface CachedDiscoveryPayload<T> {
+  version: number;
+  expiresAt: number;
+  payload: T;
+}
+
+interface DiscoveryBaseQuery {
+  platform?: string;
+  refresh: boolean;
+}
+
+interface RecommendSheetsQuery {
+  platform: string;
+  tagId: string;
+  tagTitle: string;
+  page: number;
+  refresh: boolean;
+}
+
+function invalidDiscoveryQuery(message = "音乐发现参数无效"): HttpError {
+  return new HttpError(400, "invalid_music_discovery_query", message);
+}
+
+function hasControlCharacters(value: string): boolean {
+  return /[\u0000-\u001f\u007f]/.test(value);
+}
+
+function parseDiscoveryPlatform(params: URLSearchParams, required: boolean): string | undefined {
+  if (!params.has("platform")) {
+    if (required) throw invalidDiscoveryQuery("音乐平台参数无效");
+    return undefined;
+  }
+  const raw = (params.get("platform") || "").trim();
+  if (
+    !raw
+    || raw.length > MAX_PLATFORM_LENGTH
+    || hasControlCharacters(raw)
+    || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw)
+  ) {
+    throw invalidDiscoveryQuery("音乐平台参数无效");
+  }
+  return raw.toLowerCase();
+}
+
+function parseDiscoveryRefresh(params: URLSearchParams): boolean {
+  if (!params.has("refresh")) return false;
+  const raw = params.get("refresh");
+  if (raw === "0") return false;
+  if (raw === "1") return true;
+  throw invalidDiscoveryQuery("音乐刷新参数无效");
+}
+
+function parseDiscoveryPage(params: URLSearchParams): number {
+  if (!params.has("page")) return 1;
+  const raw = params.get("page");
+  if (raw === null || !/^\d+$/.test(raw)) throw invalidDiscoveryQuery("音乐发现分页参数无效");
+  const page = Number(raw);
+  if (!Number.isSafeInteger(page) || page < 1 || page > DISCOVERY_PAGE_MAX) {
+    throw invalidDiscoveryQuery("音乐发现分页参数无效");
+  }
+  return page;
+}
+
+function parseDiscoveryBaseQuery(params: URLSearchParams): DiscoveryBaseQuery {
+  const platform = parseDiscoveryPlatform(params, false);
+  const refresh = parseDiscoveryRefresh(params);
+  return { ...(platform ? { platform } : {}), refresh };
+}
+
+function parseRecommendSheetsQuery(params: URLSearchParams): RecommendSheetsQuery {
+  const platform = parseDiscoveryPlatform(params, true)!;
+  const tagId = (params.get("tagId") || "").trim();
+  const tagTitle = (params.get("tagTitle") || "").trim();
+  if (
+    (!tagId && !tagTitle)
+    || tagId.length > MAX_DISCOVERY_TAG_LENGTH
+    || tagTitle.length > MAX_DISCOVERY_TAG_LENGTH
+    || hasControlCharacters(tagId)
+    || hasControlCharacters(tagTitle)
+  ) {
+    throw invalidDiscoveryQuery("推荐歌单标签参数无效");
+  }
+  return {
+    platform,
+    tagId,
+    tagTitle,
+    page: parseDiscoveryPage(params),
+    refresh: parseDiscoveryRefresh(params),
+  };
+}
+
+function chartDetailCacheKey(request: Request, chartId: string): Request {
+  const url = new URL(
+    `${DISCOVERY_CACHE_PATH_PREFIX}v${MUSIC_DISCOVERY_SCHEMA_VERSION}/chart/${chartId}`,
+    new URL(request.url).origin,
+  );
+  return new Request(url.toString(), { method: "GET" });
+}
+
+function recommendSheetsCacheKey(request: Request, query: RecommendSheetsQuery): Request {
+  const url = new URL(
+    `${DISCOVERY_CACHE_PATH_PREFIX}v${MUSIC_DISCOVERY_SCHEMA_VERSION}/recommend-sheets`,
+    new URL(request.url).origin,
+  );
+  url.searchParams.set("platform", query.platform);
+  if (query.tagId) url.searchParams.set("tagId", query.tagId);
+  if (query.tagTitle) url.searchParams.set("tagTitle", query.tagTitle);
+  url.searchParams.set("page", String(query.page));
+  return new Request(url.toString(), { method: "GET" });
+}
+
+async function deleteCachedDiscovery(cache: Cache | undefined, key: Request): Promise<void> {
+  if (!cache || typeof cache.delete !== "function") return;
+  try {
+    await cache.delete(key);
+  } catch {
+    // Cache API failures must not fail the request.
+  }
+}
+
+async function readCachedDiscovery<T>(
+  cache: Cache | undefined,
+  key: Request,
+  validate: (value: unknown) => value is T,
+): Promise<T | null> {
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(key);
+    if (!hit) return null;
+    const data = await hit.json() as Partial<CachedDiscoveryPayload<T>>;
+    if (
+      data.version !== MUSIC_DISCOVERY_SCHEMA_VERSION
+      || typeof data.expiresAt !== "number"
+      || !Number.isFinite(data.expiresAt)
+      || data.expiresAt <= Date.now()
+      || !validate(data.payload)
+    ) {
+      await deleteCachedDiscovery(cache, key);
+      return null;
+    }
+    return data.payload as T;
+  } catch {
+    await deleteCachedDiscovery(cache, key);
+    return null;
+  }
+}
+
+async function writeCachedDiscovery<T>(
+  cache: Cache | undefined,
+  key: Request,
+  payload: T,
+  validate: (value: unknown) => value is T,
+): Promise<void> {
+  if (!cache || !validate(payload)) return;
+  try {
+    const envelope: CachedDiscoveryPayload<T> = {
+      version: MUSIC_DISCOVERY_SCHEMA_VERSION,
+      expiresAt: Date.now() + MUSIC_DISCOVERY_CACHE_TTL_MS,
+      payload,
+    };
+    const response = new Response(JSON.stringify(envelope), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": `public, max-age=${Math.floor(MUSIC_DISCOVERY_CACHE_TTL_MS / 1000)}`,
+      },
+    });
+    await cache.put(key, response);
+  } catch {
+    // Cache API failures must never fail an otherwise successful discovery response.
+  }
+}
+
 function parseTrackIds(params: URLSearchParams): string[] {
   const raw = params.get("ids");
   if (raw === null) {
@@ -390,6 +588,78 @@ async function handleEntityDetail(request: Request, env: Env, path: string): Pro
   return json(detail);
 }
 
+async function handleCharts(request: Request, env: Env, path: string): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  const params = new URL(request.url).searchParams;
+  if (path === CHARTS_PATH) {
+    const query = parseDiscoveryBaseQuery(params);
+    const result = await listMusicCharts(env, query.platform, auth.user.id, {
+      refresh: query.refresh,
+    });
+    return json(result);
+  }
+
+  const chartId = decodePathId(
+    path.slice(CHARTS_PREFIX.length),
+    () => new HttpError(404, "music_chart_not_found", "音乐榜单不存在"),
+  );
+  if (!isMusicChartId(chartId)) {
+    throw new HttpError(404, "music_chart_not_found", "音乐榜单不存在");
+  }
+  const refresh = parseDiscoveryRefresh(params);
+  const cache = defaultCache();
+  const key = chartDetailCacheKey(request, chartId);
+  const validateChartDetail = (value: unknown): value is MusicChartDetailResult => (
+    isMusicChartDetailResult(value) && value.chart.id === chartId
+  );
+  const cached = refresh ? null : await readCachedDiscovery(cache, key, validateChartDetail);
+  if (cached) return json(cached);
+  const detail = await getMusicChartDetail(env, chartId, auth.user.id);
+  await writeCachedDiscovery(cache, key, detail, validateChartDetail);
+  return json(detail);
+}
+
+async function handleRecommendTags(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  const query = parseDiscoveryBaseQuery(new URL(request.url).searchParams);
+  const result = await getMusicRecommendTags(env, query.platform, auth.user.id, {
+    refresh: query.refresh,
+  });
+  return json(result);
+}
+
+async function handleRecommendSheets(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  const query = parseRecommendSheetsQuery(new URL(request.url).searchParams);
+  const cache = defaultCache();
+  const key = recommendSheetsCacheKey(request, query);
+  const cached = query.refresh
+    ? null
+    : await readCachedDiscovery(cache, key, isMusicRecommendSheetsResult);
+  if (cached) return json(cached);
+  const result = await getMusicRecommendSheets(
+    env,
+    query.platform,
+    {
+      ...(query.tagId ? { id: query.tagId } : {}),
+      ...(query.tagTitle ? { title: query.tagTitle } : {}),
+    },
+    query.page,
+    auth.user.id,
+  );
+  await writeCachedDiscovery(cache, key, result, isMusicRecommendSheetsResult);
+  return json(result);
+}
+
+async function handleHotSearch(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAuth(request, env);
+  const query = parseDiscoveryBaseQuery(new URL(request.url).searchParams);
+  const result = await getMusicHotSearch(env, query.platform, auth.user.id, {
+    refresh: query.refresh,
+  });
+  return json(result);
+}
+
 function decodePathId(raw: string, notFound: () => HttpError): string {
   if (!raw || raw.includes("/")) throw notFound();
   let decoded: string;
@@ -412,6 +682,10 @@ export async function musicRoutes(
   const path = normalizedPath(pathname);
   const isSearch = path === SEARCH_PATH;
   const isRecommendations = path === RECOMMENDATIONS_PATH;
+  const isCharts = path === CHARTS_PATH || path.startsWith(CHARTS_PREFIX);
+  const isRecommendTags = path === RECOMMEND_TAGS_PATH;
+  const isRecommendSheets = path === RECOMMEND_SHEETS_PATH;
+  const isHotSearch = path === HOT_SEARCH_PATH;
   const isEntity = path.startsWith(ENTITY_PREFIX);
   const isTracks = path === TRACKS_PATH;
   const isLyric = path === LYRIC_PATH || path.startsWith(LYRIC_PREFIX);
@@ -422,6 +696,10 @@ export async function musicRoutes(
   if (
     !isSearch
     && !isRecommendations
+    && !isCharts
+    && !isRecommendTags
+    && !isRecommendSheets
+    && !isHotSearch
     && !isEntity
     && !isTracks
     && !isLyric
@@ -441,6 +719,26 @@ export async function musicRoutes(
   if (isRecommendations) {
     requireMethod(request, ["GET"]);
     return handleRecommendations(request, env);
+  }
+
+  if (isCharts) {
+    requireMethod(request, ["GET"]);
+    return handleCharts(request, env, path);
+  }
+
+  if (isRecommendTags) {
+    requireMethod(request, ["GET"]);
+    return handleRecommendTags(request, env);
+  }
+
+  if (isRecommendSheets) {
+    requireMethod(request, ["GET"]);
+    return handleRecommendSheets(request, env);
+  }
+
+  if (isHotSearch) {
+    requireMethod(request, ["GET"]);
+    return handleHotSearch(request, env);
   }
 
   if (isEntity) {

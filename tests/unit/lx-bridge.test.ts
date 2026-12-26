@@ -103,6 +103,11 @@ describe("LX Bridge Worker template", () => {
       ["/v1/audio-info", "/audio-info", { protocol: "musicfree", platform: "qishui", quality: "320k", musicInfo: { songId: "1" } }],
       ["/v1/resolve", "/resolve", { protocol: "musicfree", platform: "qishui", musicInfo: { id: "1" } }],
       ["/v1/lyric", "/lyric", { protocol: "lx", platform: "kw", musicInfo: { id: "1" } }],
+      ["/v1/top-lists", "/top-lists", { protocol: "musicfree", platform: "tx" }],
+      ["/v1/top-list-detail", "/top-list-detail", { protocol: "musicfree", platform: "tx", musicInfo: { id: "chart-1" } }],
+      ["/v1/recommend-tags", "/recommend-tags", { protocol: "musicfree", platform: "tx" }],
+      ["/v1/recommend-sheets", "/recommend-sheets", { protocol: "musicfree", platform: "tx", tag: { id: "hot", title: "热门" }, page: 1 }],
+      ["/v1/hot-search", "/hot-search", { protocol: "musicfree", platform: "tx" }],
     ] as const) {
       const response = await handleRequest(post(ingress, payload, {
         authorization: "Bearer attacker-token",
@@ -133,6 +138,8 @@ describe("LX Bridge Worker template", () => {
     expect((await handleRequest(request("/v1/health", { method: "POST", body: "{}" }), env)).status).toBe(405);
     expect((await handleRequest(request("/v1/entity"), env)).status).toBe(405);
     expect((await handleRequest(request("/v1/audio-info"), env)).status).toBe(405);
+    expect((await handleRequest(request("/v1/top-lists"), env)).status).toBe(405);
+    expect((await handleRequest(request("/v1/hot-search"), env)).status).toBe(405);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -167,6 +174,12 @@ describe("LX Bridge Worker template", () => {
 
     const tooLarge = await handleRequest(post("/v1/search", { keyword: "x".repeat(1024 * 1024) }), env);
     expect(tooLarge.status).toBe(413);
+    const discoveryTooLarge = await handleRequest(post("/v1/top-list-detail", {
+      protocol: "musicfree",
+      platform: "tx",
+      musicInfo: { blob: "x".repeat(1024 * 1024) },
+    }), env);
+    expect(discoveryTooLarge.status).toBe(413);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
