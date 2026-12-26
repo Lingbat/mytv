@@ -1718,12 +1718,15 @@ const kwCharts = (prefix, count) => Array.from({ length: count }, (_, index) => 
   songCount: 50 + index,
 }));
 module.exports = {
-  platform: "kw",
+  platform: "kuwo-display",
   async getTopLists() {
     return [
       { title: "热门榜", data: kwCharts("hot", 50) },
       { title: "分类榜", data: kwCharts("cat", 35) },
     ];
+  },
+  async getTopListDetail(topListItem) {
+    return { isEnd: true, musicList: [{ id: "track-" + topListItem.id, title: "榜单曲目", artist: "歌手" }] };
   }
 };
 `;
@@ -1823,6 +1826,24 @@ module.exports = {
     expect(single.status).toBe(200);
     expect(single.body.platforms).toHaveLength(1);
     expect(single.body.failures).toEqual([]);
+
+    // Plugin platform fields are display names (for example kuwo/qq); the
+    // resolver must expose registry codes so subsequent detail calls select
+    // the same candidate platform.
+    const detailByRegistryCode = await runRequest(handler, {
+      method: "POST",
+      url: "/top-list-detail",
+      headers: auth(),
+      body: { protocol: "musicfree", platform: "kw", musicInfo: { id: "hot1" } },
+    });
+    expect(detailByRegistryCode.status).toBe(200);
+    expect(detailByRegistryCode.body.ok).toBe(true);
+    expect(detailByRegistryCode.body.items).toHaveLength(1);
+    expect(detailByRegistryCode.body.items[0]).toMatchObject({
+      platform: "kw",
+      platformId: "track-hot1",
+      title: "榜单曲目",
+    });
 
     const failedSingle = await runRequest(handler, {
       method: "POST",

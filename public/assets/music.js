@@ -1,4 +1,4 @@
-// Music browser view (0.15.6.2): multi-type search, entity detail, audio-info,
+// Music browser view (0.15.7): multi-type search, entity detail, audio-info,
 // recommendations, playlists, favorites, collections and session-cached lyrics.
 // Playback, leases, queues and account sync remain owned by the global
 // AudioSession / AudioLibrary / AudioDock; this module only renders and calls

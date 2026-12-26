@@ -2902,7 +2902,10 @@ export async function createResolverService(options = {}) {
       let resolvedPlatform = fallbackPlatform;
       try {
         host = await createHost(candidate);
-        resolvedPlatform = platform || host.platform || fallbackPlatform;
+        // Always expose the registry platform code (tx/kw/wy/kg/mg/qishui),
+        // not the display name exported by the plugin (for example qq/kugou).
+        // Downstream detail requests select candidates by this registry code.
+        resolvedPlatform = platform || declaredPlatform || fallbackPlatform;
         if (succeeded.has(resolvedPlatform)) continue;
         if (!host.has(action)) {
           if (!failuresByPlatform.has(resolvedPlatform)) failuresByPlatform.set(resolvedPlatform, "not_supported");
@@ -2986,7 +2989,7 @@ export async function createResolverService(options = {}) {
         const truncated = rawItems.length > MAX_TOP_LIST_DETAIL_ITEMS;
         const context = {
           protocol: "musicfree",
-          platform: platform || host.platform || candidate.platforms[0],
+          platform: platform || candidate.platforms[0],
           scriptId: candidate.id,
         };
         const items = [];
@@ -3068,7 +3071,7 @@ export async function createResolverService(options = {}) {
         const raw = await host.call("getRecommendSheetsByTag", [tag, pageRaw]);
         const normalized = normalizeRecommendSheets(raw, {
           protocol: "musicfree",
-          platform: platform || host.platform || candidate.platforms[0],
+          platform: platform || candidate.platforms[0],
           scriptId: candidate.id,
           entityType: "sheet",
         }, pageRaw);
