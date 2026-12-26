@@ -92,6 +92,107 @@ ENTITIES = [
     },
 ]
 
+RECOMMEND_SHEET_ENTITIES = [
+    {
+        "id": "me_sheet_1",
+        "entityType": "playlist",
+        "protocol": "lx",
+        "platform": "tx",
+        "trackId": "sheet-1",
+        "title": "通勤精选",
+        "artist": "编辑",
+        "artwork": "/icons/icon-192.png",
+        "description": "适合通勤的 playlist",
+        "trackCount": 20,
+    },
+    {
+        "id": "me_sheet_2",
+        "entityType": "playlist",
+        "protocol": "lx",
+        "platform": "tx",
+        "trackId": "sheet-2",
+        "title": "夜晚放松",
+        "artist": "编辑",
+        "artwork": "",
+        "description": "夜晚放松歌单",
+        "trackCount": 15,
+    },
+]
+
+CHART_ID_TX = "mc_" + "1" * 32
+CHART_ID_KW = "mc_" + "2" * 32
+
+CHART_TX = {
+    "id": CHART_ID_TX,
+    "protocol": "lx",
+    "platform": "tx",
+    "groupTitle": "热门榜",
+    "title": "QQ 热歌榜",
+    "description": "实时热门歌曲",
+    "artwork": "/icons/icon-192.png",
+    "trackCount": 100,
+}
+
+CHART_TX_STYLE = {
+    "id": "mc_" + "3" * 32,
+    "protocol": "lx",
+    "platform": "tx",
+    "groupTitle": "风格榜",
+    "title": "华语流行榜",
+    "description": "华语流行趋势",
+    "artwork": "",
+    "trackCount": 50,
+}
+
+CHART_KW = {
+    "id": CHART_ID_KW,
+    "protocol": "lx",
+    "platform": "kw",
+    "groupTitle": "热门榜",
+    "title": "酷我热歌榜",
+    "description": "酷我热门",
+    "artwork": "",
+    "trackCount": 80,
+}
+
+
+def charts_response(platform):
+    if platform == "kw":
+        groups = [{"title": "热门榜", "charts": [CHART_KW]}]
+    elif platform == "tx":
+        groups = [
+            {"title": "热门榜", "charts": [CHART_TX]},
+            {"title": "风格榜", "charts": [CHART_TX_STYLE]},
+        ]
+    else:
+        groups = []
+    return {"platforms": [{"platform": platform, "groups": groups}], "failures": []}
+
+
+def recommend_tags_response():
+    return {
+        "platforms": [{
+            "platform": "tx",
+            "groups": [
+                {"title": "推荐", "tags": [{"id": "pinned-hot", "title": "精选推荐", "pinned": True}]},
+                {
+                    "title": "心情",
+                    "tags": [
+                        {"id": "calm", "title": "治愈", "pinned": False},
+                        {"id": "night", "title": "夜晚", "pinned": False},
+                    ],
+                },
+            ],
+        }],
+        "failures": [],
+    }
+
+
+def hot_search_response(platform):
+    words = ["酷我热词", "夜曲"] if platform == "kw" else ["周杰伦", "起风了", "夜曲"]
+    return {"platforms": [{"platform": platform, "words": words}], "failures": []}
+
+
 fixtures = {
     "/api/me": {"user": {"id": "local", "username": "local"}, "csrfToken": "fixture"},
     "/api/privacy": {"pinSet": True, "unlocked": False},
@@ -231,6 +332,60 @@ def intercept(route):
                 "cached": False,
             }
         return route.fulfill(json=payload)
+    if path == "/api/music/charts":
+        query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
+        platform = query.get("platform", "tx") or "tx"
+        events.append({
+            "type": "charts",
+            "platform": platform,
+            "refresh": query.get("refresh", ""),
+        })
+        return route.fulfill(json=charts_response(platform))
+    if path.startswith("/api/music/charts/"):
+        chart_id = unquote(path.rsplit("/", 1)[-1])
+        query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
+        events.append({"type": "chart-detail", "id": chart_id, "refresh": query.get("refresh", "")})
+        chart = CHART_KW if chart_id == CHART_ID_KW else CHART_TX
+        return route.fulfill(json={
+            "chart": chart,
+            "tracks": TRACKS[:2],
+            "hasMore": False,
+            "truncated": True,
+        })
+    if path == "/api/music/recommend-tags":
+        query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
+        events.append({
+            "type": "recommend-tags",
+            "platform": query.get("platform", "tx") or "tx",
+            "refresh": query.get("refresh", ""),
+        })
+        payload = recommend_tags_response()
+        platform = query.get("platform", "tx") or "tx"
+        payload["platforms"][0]["platform"] = platform
+        return route.fulfill(json=payload)
+    if path == "/api/music/recommend-sheets":
+        query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
+        page_number = int(query.get("page", "1") or "1")
+        events.append({
+            "type": "recommend-sheets",
+            "platform": query.get("platform", ""),
+            "tagId": query.get("tagId", ""),
+            "tagTitle": query.get("tagTitle", ""),
+            "page": page_number,
+            "refresh": query.get("refresh", ""),
+        })
+        if page_number <= 1:
+            return route.fulfill(json={"items": [RECOMMEND_SHEET_ENTITIES[0]], "hasMore": True})
+        return route.fulfill(json={"items": [RECOMMEND_SHEET_ENTITIES[1]], "hasMore": False})
+    if path == "/api/music/hot-search":
+        query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
+        platform = query.get("platform", "tx") or "tx"
+        events.append({
+            "type": "hot-search",
+            "platform": platform,
+            "refresh": query.get("refresh", ""),
+        })
+        return route.fulfill(json=hot_search_response(platform))
     if path == "/api/music/search":
         query = {key: values[0] for key, values in parse_qs(url.query).items() if values}
         page_number = int(query.get("page", "1") or "1")
@@ -250,7 +405,10 @@ def intercept(route):
         query = parse_qs(url.query)
         page_number = int((query.get("page") or ["1"])[0] or "1")
         events.append({"type": "entity-detail", "id": entity_id, "page": page_number})
-        entity = next((item for item in ENTITIES if item["id"] == entity_id), None)
+        entity = next(
+            (item for item in ENTITIES + RECOMMEND_SHEET_ENTITIES if item["id"] == entity_id),
+            None,
+        )
         if entity is None:
             return route.fulfill(status=404, json={
                 "error": {"code": "music_entity_not_found", "message": "音乐实体不存在"},
@@ -403,8 +561,9 @@ def check_browser(engine):
     assert "深夜电台" in page.locator('[data-music-home-section="playlists"]').inner_text()
     assert page.locator(".music-tabs").get_attribute("role") == "tablist"
     nav_tabs = page.locator(".music-tabs [data-music-tab]")
-    assert nav_tabs.count() == 5
-    assert [nav_tabs.nth(i).inner_text() for i in range(5)] == ["首页", "歌单", "喜欢", "收藏", "最近"]
+    assert nav_tabs.count() == 6
+    assert [nav_tabs.nth(i).inner_text() for i in range(6)] == ["首页", "发现", "歌单", "喜欢", "收藏", "最近"]
+    assert page.locator("[data-music-home-discover-entry]").is_visible()
     assert page.locator('.music-tab[data-music-tab="search"]').count() == 0
     assert page.locator('.music-app').get_attribute("data-music-tab") == "home"
     assert page.locator("[data-music-search-types]").count() == 0
@@ -1081,6 +1240,169 @@ def check_browser(engine):
         fresh.on("pageerror", lambda error: errors.append(error.stack))
         fresh.set_default_timeout(9000)
         return fresh
+
+    home_state["mode"] = "data"
+    discover_page = fresh_page()
+    discover_start = len(events)
+    discover_page.goto("http://localhost/music")
+    discover_page.locator(".music-app").wait_for()
+    discover_page.locator("[data-music-home-discover-entry]").wait_for(state="visible")
+    assert discover_page.locator(".music-tabs [data-music-tab]").count() == 6
+    assert "发现平台榜单 / 推荐歌单" in discover_page.locator("[data-music-home-discover-entry]").inner_text()
+
+    for _ in range(30):
+        prefetched = {
+            event.get("platform")
+            for event in events[discover_start:]
+            if event["type"] in ("charts", "recommend-tags", "hot-search")
+        }
+        if prefetched == {"tx"} and len([
+            event for event in events[discover_start:]
+            if event["type"] in ("charts", "recommend-tags", "hot-search")
+        ]) >= 3:
+            break
+        discover_page.wait_for_timeout(100)
+    assert any(e["type"] == "charts" and e["platform"] == "tx" for e in events[discover_start:])
+    assert any(e["type"] == "recommend-tags" and e["platform"] == "tx" for e in events[discover_start:])
+    assert any(e["type"] == "hot-search" and e["platform"] == "tx" for e in events[discover_start:])
+    assert not any(e["type"] == "search" for e in events[discover_start:])
+
+    discover_page.locator("[data-music-home-discover-entry]").click()
+    discover_page.locator('[data-music-discover]').wait_for(state="visible")
+    assert discover_page.locator(".music-app").get_attribute("data-music-tab") == "discover"
+    assert discover_page.locator('.music-tab[data-music-tab="discover"]').get_attribute("aria-selected") == "true"
+    assert discover_page.locator('.music-tab[data-music-tab="discover"]').get_attribute("aria-current") == "page"
+    platform_buttons = discover_page.locator("[data-music-discover-platform]")
+    assert platform_buttons.count() == 6
+    assert [platform_buttons.nth(i).inner_text() for i in range(6)] == [
+        "QQ 音乐", "酷我", "网易云", "酷狗", "咪咕", "汽水音乐",
+    ]
+    assert discover_page.locator('[data-music-discover-platform="tx"]').get_attribute("aria-pressed") == "true"
+    discover_page.locator('[data-music-discover-state="ready"]').wait_for(state="visible")
+    assert discover_page.locator('[data-music-chart-group="热门榜"]').count() == 1
+    assert discover_page.locator('[data-music-chart-group="风格榜"]').count() == 1
+    assert "QQ 热歌榜" in discover_page.locator('[data-music-chart="' + CHART_ID_TX + '"]').inner_text()
+    assert "100 首曲目" in discover_page.locator('[data-music-chart="' + CHART_ID_TX + '"]').inner_text()
+
+    discover_page.locator('[data-music-chart="' + CHART_ID_TX + '"]').click()
+    chart_detail = discover_page.locator('[data-music-chart-detail="' + CHART_ID_TX + '"]')
+    chart_detail.wait_for(state="visible")
+    chart_detail_text = chart_detail.inner_text()
+    assert "QQ 热歌榜" in chart_detail_text and "100 首曲目" in chart_detail_text
+    assert "已展示前 2 首" in chart_detail.locator("[data-music-chart-truncated]").inner_text()
+    assert any(
+        e["type"] == "chart-detail" and e["id"] == CHART_ID_TX
+        for e in events[discover_start:]
+    )
+    discover_page.locator('[data-music-action="play-chart-all"]').click()
+    discover_page.locator('[data-audio-dock="true"]').wait_for(state="visible")
+    discover_page.wait_for_function(
+        "document.querySelector('[data-music-id=\"" + TRACKS[0]["id"] + "\"]')?.getAttribute('aria-current') === 'true'"
+    )
+    play_events = [
+        e for e in events[discover_start:] if e["type"] == "play" and e.get("audioType") == "music"
+    ]
+    assert play_events[-1]["itemId"] == TRACKS[0]["id"], play_events[-1]
+    discover_page.locator('[data-music-track="' + TRACKS[1]["id"] + '"]').click()
+    discover_page.wait_for_function(
+        "document.querySelector('[data-music-id=\"" + TRACKS[1]["id"] + "\"]')?.getAttribute('aria-current') === 'true'"
+    )
+    play_events = [
+        e for e in events[discover_start:] if e["type"] == "play" and e.get("audioType") == "music"
+    ]
+    assert play_events[-1]["itemId"] == TRACKS[1]["id"], play_events[-1]
+    discover_page.locator('[data-music-action="discover-chart-back"]').click()
+    discover_page.locator('[data-music-chart="' + CHART_ID_TX + '"]').wait_for(state="visible")
+
+    discover_page.locator('[data-music-discover-platform="kw"]').click()
+    discover_page.locator('[data-music-chart="' + CHART_ID_KW + '"]').wait_for(state="visible")
+    assert discover_page.locator('[data-music-discover-platform="kw"]').get_attribute("aria-pressed") == "true"
+    assert "酷我热歌榜" in discover_page.locator('[data-music-chart="' + CHART_ID_KW + '"]').inner_text()
+    discover_page.locator('[data-music-discover-platform="tx"]').click()
+    discover_page.locator('[data-music-chart="' + CHART_ID_TX + '"]').wait_for(state="visible")
+    assert len([
+        e for e in events[discover_start:] if e["type"] == "charts" and e["platform"] == "kw"
+    ]) == 1
+    assert len([
+        e for e in events[discover_start:] if e["type"] == "charts" and e["platform"] == "tx"
+    ]) == 1
+
+    discover_page.locator(
+        '[data-music-subtab="discover"][data-music-subtab-value="recommends"]'
+    ).click()
+    discover_page.locator('[data-music-recommend-tags-state="ready"]').wait_for(state="visible")
+    assert discover_page.locator('[data-music-recommend-tag-group="pinned"]').count() == 1
+    assert "精选推荐" in discover_page.locator('[data-music-discover-tag-id="pinned-hot"]').inner_text()
+    assert "治愈" in discover_page.locator('[data-music-recommend-tag-group="心情"]').inner_text()
+    discover_page.locator('[data-music-discover-tag-id="pinned-hot"]').click()
+    discover_page.locator('[data-music-entity="me_sheet_1"]').wait_for(state="visible")
+    sheet_events = [e for e in events[discover_start:] if e["type"] == "recommend-sheets"]
+    assert sheet_events[-1]["platform"] == "tx" and sheet_events[-1]["page"] == 1, sheet_events[-1]
+    assert sheet_events[-1]["tagId"] == "pinned-hot" and sheet_events[-1]["tagTitle"] == "精选推荐"
+    discover_page.locator('[data-music-action="discover-recommend-more"]').click()
+    discover_page.locator('[data-music-entity="me_sheet_2"]').wait_for(state="visible")
+    sheet_events = [e for e in events[discover_start:] if e["type"] == "recommend-sheets"]
+    assert sheet_events[-1]["page"] == 2, sheet_events[-1]
+    assert discover_page.locator('[data-music-action="discover-recommend-more"]').count() == 0
+
+    discover_page.locator('[data-music-entity="me_sheet_1"]').click()
+    discover_page.locator('[data-music-entity-detail="me_sheet_1"]').wait_for(state="visible")
+    assert "返回发现" in discover_page.locator('[data-music-action="entity-back"]').inner_text()
+    discover_page.locator('[data-music-action="entity-back"]').click()
+    discover_page.locator('[data-music-discover]').wait_for(state="visible")
+    assert discover_page.locator('[data-music-discover-platform="tx"]').get_attribute("aria-pressed") == "true"
+    assert discover_page.locator(
+        '[data-music-subtab="discover"][data-music-subtab-value="recommends"]'
+    ).get_attribute("aria-selected") == "true"
+    assert discover_page.locator('[data-music-discover-tag-id="pinned-hot"]').get_attribute("aria-pressed") == "true"
+    assert discover_page.locator('[data-music-entity="me_sheet_1"]').is_visible()
+
+    discover_page.locator("#nav-radio").click()
+    discover_page.locator(".radio-app").wait_for()
+    discover_page.go_back()
+    discover_page.locator(".music-app").wait_for()
+    discover_page.locator('[data-music-discover]').wait_for(state="visible")
+    assert discover_page.locator(".music-app").get_attribute("data-music-tab") == "discover"
+    assert discover_page.locator('[data-music-discover-platform="tx"]').get_attribute("aria-pressed") == "true"
+    assert discover_page.locator(
+        '[data-music-subtab="discover"][data-music-subtab-value="recommends"]'
+    ).get_attribute("aria-selected") == "true"
+    assert discover_page.locator('[data-music-discover-tag-id="pinned-hot"]').get_attribute("aria-pressed") == "true"
+
+    discover_page.locator(".music-search-input").fill("")
+    discover_page.locator(".music-search-submit").click()
+    discover_page.locator('[data-music-hot-search]').wait_for(state="visible")
+    assert discover_page.locator(".music-app").get_attribute("data-music-tab") == "search"
+    assert "QQ 音乐" in discover_page.locator("[data-music-hot-platform-label]").inner_text()
+    discover_page.locator('[data-music-hot-word="周杰伦"]').wait_for(state="visible")
+    discover_page.locator('[data-music-hot-word="周杰伦"]').click()
+    discover_page.wait_for_function(
+        "document.querySelector('.music-search-input').value === '周杰伦'"
+        " && document.querySelectorAll('.music-track').length >= 1"
+    )
+    search_events = [e for e in events[discover_start:] if e["type"] == "search"]
+    assert search_events[-1]["q"] == "周杰伦", search_events[-1]
+    assert "热搜" in discover_page.locator("[data-music-hot-search]").inner_text()
+
+    discover_page.set_viewport_size({"width": 390, "height": 844})
+    assert discover_page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert discover_page.locator(".music-tabs").evaluate("el => getComputedStyle(el).overflowX") == "auto"
+    assert discover_page.locator('[data-music-hot-search]').is_visible()
+    discover_page.locator('.music-tab[data-music-tab="discover"]').click()
+    discover_page.locator('[data-music-discover]').wait_for(state="visible")
+    assert discover_page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert discover_page.locator("[data-music-discover-platforms]").evaluate("el => getComputedStyle(el).overflowX") == "auto"
+    mobile_sheet = discover_page.locator('[data-music-entity="me_sheet_1"]')
+    assert mobile_sheet.bounding_box()["width"] <= 390
+    discover_page.locator(
+        '[data-music-subtab="discover"][data-music-subtab-value="charts"]'
+    ).click()
+    discover_page.locator('[data-music-discover-state="ready"]').wait_for(state="visible")
+    assert discover_page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    mobile_chart = discover_page.locator('[data-music-chart="' + CHART_ID_TX + '"]')
+    assert mobile_chart.bounding_box()["width"] <= 390
+    discover_page.close()
+    print("PASS discover prefetch, platforms, charts, playback, recommends paging/detail, restore, hot search and mobile")
 
     home_state["mode"] = "empty"
     empty_page = fresh_page()

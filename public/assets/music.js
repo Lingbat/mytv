@@ -7,15 +7,36 @@
 import { activeLyricIndex, alignLyricLines, parseLrc } from './music-lyrics.js';
 import { normalizeCollectionName } from './music-collections.js';
 
-const TABS = Object.freeze(['home', 'playlists', 'favorites', 'collections', 'recent']);
-const SNAPSHOT_TABS = Object.freeze(['home', 'search', 'playlists', 'favorites', 'collections', 'recent']);
+const TABS = Object.freeze(['home', 'discover', 'playlists', 'favorites', 'collections', 'recent']);
+const SNAPSHOT_TABS = Object.freeze(['home', 'discover', 'search', 'playlists', 'favorites', 'collections', 'recent']);
 const TAB_LABELS = Object.freeze({
   home: '首页',
+  discover: '发现',
   search: '搜索',
   playlists: '歌单',
   favorites: '喜欢',
   collections: '收藏',
   recent: '最近',
+});
+const DISCOVER_DEFAULT_PLATFORM = 'tx';
+const DISCOVER_PLATFORM_OPTIONS = Object.freeze([
+  Object.freeze({ value: 'tx', label: 'QQ 音乐' }),
+  Object.freeze({ value: 'kw', label: '酷我' }),
+  Object.freeze({ value: 'wy', label: '网易云' }),
+  Object.freeze({ value: 'kg', label: '酷狗' }),
+  Object.freeze({ value: 'mg', label: '咪咕' }),
+  Object.freeze({ value: 'qishui', label: '汽水音乐' }),
+]);
+const DISCOVER_PLATFORM_VALUES = new Set(DISCOVER_PLATFORM_OPTIONS.map(option => option.value));
+const DISCOVER_SECTIONS = Object.freeze(['charts', 'recommends']);
+const DISCOVER_SECTION_LABELS = Object.freeze({
+  charts: '榜单',
+  recommends: '推荐歌单',
+});
+const DISCOVERY_ENDPOINTS = Object.freeze({
+  charts: '/api/music/charts',
+  tags: '/api/music/recommend-tags',
+  hot: '/api/music/hot-search',
 });
 const SEARCH_LIMIT = 20;
 const HOME_ITEM_LIMIT = 6;
@@ -579,6 +600,16 @@ function sortSearchItems(items, type, sort) {
   return indexed.map(entry => entry.item);
 }
 
+function normalizeDiscoverPlatform(value, fallback = '') {
+  const key = cleanText(value).toLowerCase();
+  return DISCOVER_PLATFORM_VALUES.has(key) ? key : fallback;
+}
+
+function normalizeDiscoverSection(value) {
+  const key = cleanText(value).toLowerCase();
+  return DISCOVER_SECTIONS.includes(key) ? key : 'charts';
+}
+
 function normalizeSnapshot(value) {
   if (!isObject(value)) return null;
   const limitText = (input, max = 200) => (typeof input === 'string' ? input.slice(0, max) : '');
@@ -594,7 +625,12 @@ function normalizeSnapshot(value) {
   const likesType = LIKES_TYPES.includes(rawLikesType) ? rawLikesType : 'music';
   const rawCollectionsType = cleanText(value.collectionsType).toLowerCase();
   const collectionsType = COLLECTIONS_TYPES.includes(rawCollectionsType) ? rawCollectionsType : 'folders';
-  const entityId = tab === 'search' ? limitText(value.entityId, 128) : '';
+  const restoresEntity = tab === 'search' || tab === 'discover';
+  const entityId = restoresEntity ? limitText(value.entityId, 128) : '';
+  const discoverSection = normalizeDiscoverSection(value.discoverSection);
+  const discoverPlatform = normalizeDiscoverPlatform(value.discoverPlatform);
+  const discoverTagId = limitText(value.discoverTagId, 128);
+  const discoverTagTitle = limitText(value.discoverTagTitle, 128);
   return {
     v: 1,
     tab,
@@ -608,6 +644,160 @@ function normalizeSnapshot(value) {
     collectionId: tab === 'collections' && collectionsType === 'folders' ? limitText(value.collectionId, 160) : '',
     likesType,
     collectionsType,
+    discoverSection,
+    discoverPlatform,
+    chartId: discoverSection === 'charts' ? limitText(value.chartId, 128) : '',
+    discoverTagId,
+    discoverTagTitle,
+  };
+}
+
+function normalizeChartMeta(raw, platformFallback = '', groupTitleFallback = '') {
+  if (!isObject(raw)) return null;
+  const id = cleanText(raw.id).slice(0, 128);
+  const title = cleanText(raw.title ?? raw.name).slice(0, 256);
+  if (!id || !title) return null;
+  const count = finiteNumber(raw.trackCount);
+  const platform = normalizeDiscoverPlatform(raw.platform)
+    || normalizeDiscoverPlatform(platformFallback)
+    || cleanText(raw.platform).toLowerCase();
+  return {
+    id,
+    protocol: cleanText(raw.protocol).toLowerCase().slice(0, 32),
+    platform,
+    groupTitle: cleanText(raw.groupTitle ?? groupTitleFallback).slice(0, 256),
+    title,
+    description: entityDescription(raw.description ?? raw.desc),
+    artwork: safeArtworkUrl(raw.artwork ?? raw.cover),
+    trackCount: count !== null && count >= 0 ? Math.floor(count) : null,
+  };
+}
+
+function findDiscoveryPlatformEntry(payload, platform) {
+  const entries = isObject(payload) && Array.isArray(payload.platforms) ? payload.platforms : [];
+  const exact = entries.find(entry => isObject(entry) && normalizeDiscoverPlatform(entry.platform) === platform);
+  if (exact) return exact;
+  return entries.find(entry => isObject(entry) && !cleanText(entry.platform)) || null;
+}
+
+function hasDiscoveryFailure(payload, platform) {
+  const failures = isObject(payload) && Array.isArray(payload.failures) ? payload.failures : [];
+  return failures.some(failure => isObject(failure) && normalizeDiscoverPlatform(failure.platform) === platform);
+}
+
+function normalizeChartsPayload(payload, platform) {
+  const normalizedPlatform = normalizeDiscoverPlatform(platform, DISCOVER_DEFAULT_PLATFORM);
+  const entry = findDiscoveryPlatformEntry(payload, normalizedPlatform);
+  const groups = [];
+  const rawGroups = entry && Array.isArray(entry.groups) ? entry.groups : [];
+  for (const rawGroup of rawGroups) {
+    if (!isObject(rawGroup)) continue;
+    const groupTitle = cleanText(rawGroup.title ?? rawGroup.name).slice(0, 256);
+    const rawCharts = Array.isArray(rawGroup.charts) ? rawGroup.charts : [];
+    const charts = [];
+    const seen = new Set();
+    for (const rawChart of rawCharts) {
+      const chart = normalizeChartMeta(rawChart, normalizedPlatform, groupTitle);
+      if (!chart || seen.has(chart.id)) continue;
+      seen.add(chart.id);
+      charts.push(chart);
+    }
+    if (charts.length) groups.push({ title: groupTitle, charts });
+  }
+  return {
+    platform: normalizedPlatform,
+    groups,
+    failed: hasDiscoveryFailure(payload, normalizedPlatform),
+    stale: Boolean(isObject(payload) && payload.stale === true),
+  };
+}
+
+function normalizeRecommendTagsPayload(payload, platform) {
+  const normalizedPlatform = normalizeDiscoverPlatform(platform, DISCOVER_DEFAULT_PLATFORM);
+  const entry = findDiscoveryPlatformEntry(payload, normalizedPlatform);
+  const groups = [];
+  const rawGroups = entry && Array.isArray(entry.groups) ? entry.groups : [];
+  for (const rawGroup of rawGroups) {
+    if (!isObject(rawGroup)) continue;
+    const title = cleanText(rawGroup.title ?? rawGroup.name).slice(0, 256);
+    const rawTags = Array.isArray(rawGroup.tags) ? rawGroup.tags : [];
+    const tags = [];
+    const seen = new Set();
+    for (const rawTag of rawTags) {
+      if (!isObject(rawTag)) continue;
+      const tagTitle = cleanText(rawTag.title ?? rawTag.name).slice(0, 128);
+      const id = cleanText(rawTag.id ?? rawTag.tagId).slice(0, 128) || tagTitle;
+      if (!id || !tagTitle) continue;
+      const key = id || tagTitle;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tags.push({ id, title: tagTitle, pinned: rawTag.pinned === true });
+    }
+    if (tags.length) groups.push({ title, tags });
+  }
+  return {
+    platform: normalizedPlatform,
+    groups,
+    failed: hasDiscoveryFailure(payload, normalizedPlatform),
+    stale: Boolean(isObject(payload) && payload.stale === true),
+  };
+}
+
+function normalizeHotSearchPayload(payload, platform) {
+  const normalizedPlatform = normalizeDiscoverPlatform(platform, DISCOVER_DEFAULT_PLATFORM);
+  const entry = findDiscoveryPlatformEntry(payload, normalizedPlatform);
+  const words = [];
+  const seen = new Set();
+  const rawWords = entry && Array.isArray(entry.words) ? entry.words : [];
+  for (const rawWord of rawWords) {
+    const word = cleanText(rawWord).slice(0, 120);
+    const key = word.toLowerCase();
+    if (!word || seen.has(key)) continue;
+    seen.add(key);
+    words.push(word);
+  }
+  return {
+    platform: normalizedPlatform,
+    words,
+    failed: hasDiscoveryFailure(payload, normalizedPlatform),
+    stale: Boolean(isObject(payload) && payload.stale === true),
+  };
+}
+
+function normalizeRecommendSheetsPayload(payload) {
+  const rawItems = isObject(payload) && Array.isArray(payload.items) ? payload.items : [];
+  const items = [];
+  const seen = new Set();
+  for (const raw of rawItems) {
+    const entity = normalizeEntity(raw, 'playlist');
+    if (!entity || seen.has(entity.id)) continue;
+    seen.add(entity.id);
+    items.push(entity);
+  }
+  return {
+    items,
+    hasMore: Boolean(isObject(payload) && payload.hasMore === true),
+  };
+}
+
+function normalizeChartDetailPayload(payload, chartId) {
+  const raw = isObject(payload) ? payload : {};
+  const rawChart = normalizeChartMeta(raw.chart, '', '');
+  const chart = rawChart && (!chartId || rawChart.id === chartId) ? rawChart : null;
+  const rawTracks = Array.isArray(raw.tracks) ? raw.tracks : [];
+  const tracks = [];
+  const seen = new Set();
+  for (const rawTrack of rawTracks) {
+    const track = normalizeTrack(rawTrack);
+    if (!track || seen.has(track.id)) continue;
+    seen.add(track.id);
+    tracks.push(track);
+  }
+  return {
+    chart,
+    tracks,
+    hasMore: raw.hasMore === true,
+    truncated: raw.truncated === true,
   };
 }
 
@@ -671,6 +861,11 @@ export function mountMusic(root, h, api, session, options = {}) {
     collectionId: initial?.collectionId || '',
     likesType: initial?.likesType || 'music',
     collectionsType: initial?.collectionsType || 'folders',
+    discoverSection: initial?.discoverSection || 'charts',
+    discoverPlatform: initial?.discoverPlatform || '',
+    chartId: initial?.chartId || '',
+    discoverTagId: initial?.discoverTagId || '',
+    discoverTagTitle: initial?.discoverTagTitle || '',
   };
 
   const library = options.library && typeof options.library === 'object' ? options.library : null;
@@ -802,6 +997,40 @@ export function mountMusic(root, h, api, session, options = {}) {
     tracks: [],
     error: '',
   };
+  const discoveryCache = {
+    charts: new Map(),
+    tags: new Map(),
+    hot: new Map(),
+  };
+  const chartDetail = {
+    id: '',
+    loading: false,
+    loaded: false,
+    error: '',
+    chart: null,
+    tracks: [],
+    hasMore: false,
+    truncated: false,
+    seq: 0,
+    controller: null,
+    pending: null,
+  };
+  const recommendSheets = {
+    platform: '',
+    tagId: '',
+    tagTitle: '',
+    page: 0,
+    items: [],
+    hasMore: false,
+    loading: false,
+    loadingMore: false,
+    loaded: false,
+    error: '',
+    moreError: '',
+    seq: 0,
+    controller: null,
+    pending: null,
+  };
   let searchSeq = 0;
   let searchController = null;
   let entitySeq = 0;
@@ -822,8 +1051,10 @@ export function mountMusic(root, h, api, session, options = {}) {
   const entityLikeButtons = new Map();
   const subTabButtons = new Map();
   const tabButtons = new Map();
+  const discoverPlatformButtons = new Map();
   const listenerOffs = new Set();
   let pendingSubTabFocus = null;
+  let pendingDiscoverPlatformFocus = '';
 
   function bind(target, type, handler) {
     if (!target || typeof target.addEventListener !== 'function') return;
@@ -2067,7 +2298,9 @@ export function mountMusic(root, h, api, session, options = {}) {
       ? '← 返回喜欢'
       : returnTab === 'collections'
         ? '← 返回收藏'
-        : '← 返回搜索';
+        : returnTab === 'discover'
+          ? '← 返回发现'
+          : '← 返回搜索';
     const back = h('button', {
       type: 'button',
       class: 'music-button music-back-button',
@@ -2191,7 +2424,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       'data-music-action': 'search-home',
     }, '返回首页');
     bind(homeButton, 'click', () => activateTab('home'));
-    return [
+    const nodes = [
       h('div', { class: 'music-search-view-head', 'data-music-search-head': '' },
         h('div', { class: 'music-search-view-copy' },
           h('h2', { class: 'music-section-title' }, '搜索结果'),
@@ -2201,6 +2434,8 @@ export function mountMusic(root, h, api, session, options = {}) {
       ),
       refs.searchOptions,
     ];
+    if (!state.entityId) nodes.push(renderHotSearchSection());
+    return nodes;
   }
 
   function renderSearchPanel() {
@@ -2437,6 +2672,24 @@ export function mountMusic(root, h, api, session, options = {}) {
     );
   }
 
+  function renderHomeDiscoveryEntry() {
+    const button = h('button', {
+      type: 'button',
+      class: 'music-home-discovery-entry',
+      'data-music-home-discover-entry': '',
+      'data-music-action': 'home-discover',
+      'aria-label': '发现平台榜单与推荐歌单',
+    },
+      h('span', { class: 'music-home-discovery-entry-copy' },
+        h('strong', { class: 'music-home-discovery-entry-title' }, '发现平台榜单 / 推荐歌单'),
+        h('span', { class: 'music-home-discovery-entry-desc' }, '浏览 QQ 音乐、酷我、网易云、酷狗、咪咕与汽水音乐的公开榜单和推荐歌单。'),
+      ),
+      h('span', { class: 'music-home-discovery-entry-arrow', 'aria-hidden': 'true' }, '→'),
+    );
+    bind(button, 'click', () => activateTab('discover'));
+    return button;
+  }
+
   function renderHomePanel() {
     const personalizedForYou = recommendations.personalized ? recommendations.forYou : [];
     const hasPersonalData = Boolean(
@@ -2472,6 +2725,7 @@ export function mountMusic(root, h, api, session, options = {}) {
         ),
         showWelcome ? null : renderHomeActions(),
       ),
+      renderHomeDiscoveryEntry(),
     ];
 
     if (showWelcome && !loadingHome) {
@@ -3803,15 +4057,921 @@ export function mountMusic(root, h, api, session, options = {}) {
     return nodes;
   }
 
+  function activeDiscoverPlatform() {
+    return normalizeDiscoverPlatform(state.discoverPlatform)
+      || normalizeDiscoverPlatform(state.platform)
+      || DISCOVER_DEFAULT_PLATFORM;
+  }
+
+  function activeHotPlatform() {
+    return normalizeDiscoverPlatform(state.platform)
+      || normalizeDiscoverPlatform(state.discoverPlatform)
+      || DISCOVER_DEFAULT_PLATFORM;
+  }
+
+  function discoverPlatformLabel(platform) {
+    const key = normalizeDiscoverPlatform(platform);
+    const option = DISCOVER_PLATFORM_OPTIONS.find(item => item.value === key);
+    return option?.label || platformLabel(key) || 'QQ 音乐';
+  }
+
+  function abortDiscoverTarget(target) {
+    if (!target || !target.controller) return;
+    const controller = target.controller;
+    target.controller = null;
+    try { controller.abort(); } catch { /* ignore abort failures */ }
+  }
+
+  function discoveryEntry(kind, platform) {
+    const map = discoveryCache[kind];
+    if (!map) return null;
+    let entry = map.get(platform);
+    if (!entry) {
+      entry = {
+        loading: false,
+        loaded: false,
+        error: '',
+        stale: false,
+        data: null,
+        seq: 0,
+        controller: null,
+        pending: null,
+      };
+      map.set(platform, entry);
+    }
+    return entry;
+  }
+
+  function rerenderDiscoveryUi(kind) {
+    if (destroyed || !mounted) return;
+    if (kind === 'hot') {
+      if (state.tab === 'search' && !state.entityId) renderActivePanel();
+      return;
+    }
+    if (state.tab === 'discover' && !state.entityId) renderActivePanel();
+  }
+
+  function notifyDiscoveryUi(kind) {
+    try { rerenderDiscoveryUi(kind); } catch { /* background discovery must not break the page */ }
+  }
+
+  function rerenderDiscoverPanel() {
+    if (destroyed || !mounted) return;
+    if (state.tab === 'discover' && !state.entityId) renderActivePanel();
+  }
+
+  function notifyDiscoverPanel() {
+    try { rerenderDiscoverPanel(); } catch { /* background discovery must not break the page */ }
+  }
+
+  function loadDiscoveryResource(kind, platform, { force = false } = {}) {
+    if (destroyed) return Promise.resolve();
+    const normalizedPlatform = normalizeDiscoverPlatform(platform, DISCOVER_DEFAULT_PLATFORM);
+    const entry = discoveryEntry(kind, normalizedPlatform);
+    if (!entry) return Promise.resolve();
+    if (!force) {
+      if (entry.loading && entry.pending) return entry.pending;
+      if (entry.loaded) return Promise.resolve();
+    }
+    const seq = ++entry.seq;
+    abortDiscoverTarget(entry);
+    let controller = null;
+    if (typeof AbortController === 'function') {
+      controller = new AbortController();
+      entry.controller = controller;
+    }
+    entry.loading = true;
+    entry.error = '';
+    let url = DISCOVERY_ENDPOINTS[kind] + '?platform=' + encodeURIComponent(normalizedPlatform);
+    if (force) url += '&refresh=1';
+    const pending = (async () => {
+      try {
+        const payload = await api(url, controller ? { signal: controller.signal } : undefined);
+        if (destroyed || seq !== entry.seq) return;
+        if (kind === 'charts') {
+          const data = normalizeChartsPayload(payload, normalizedPlatform);
+          entry.data = data;
+          entry.stale = data.stale;
+          entry.error = data.failed ? '该平台的榜单暂时不可用，请稍后重试。' : '';
+        } else if (kind === 'tags') {
+          const data = normalizeRecommendTagsPayload(payload, normalizedPlatform);
+          entry.data = data;
+          entry.stale = data.stale;
+          entry.error = data.failed ? '该平台的推荐标签暂时不可用，请稍后重试。' : '';
+        } else {
+          const data = normalizeHotSearchPayload(payload, normalizedPlatform);
+          entry.data = data;
+          entry.stale = data.stale;
+          entry.error = data.failed ? '热搜暂不可用，请稍后重试。' : '';
+        }
+        entry.loading = false;
+        entry.loaded = true;
+        notifyDiscoveryUi(kind);
+      } catch (error) {
+        if (destroyed || seq !== entry.seq) return;
+        entry.loading = false;
+        entry.loaded = true;
+        if (error && error.name === 'AbortError') {
+          notifyDiscoveryUi(kind);
+          return;
+        }
+        const fallback = kind === 'charts'
+          ? '榜单加载失败，请稍后重试。'
+          : kind === 'tags'
+            ? '推荐标签加载失败，请稍后重试。'
+            : '热搜暂不可用，请稍后重试。';
+        entry.error = musicErrorMessage(error, fallback);
+        notifyDiscoveryUi(kind);
+      } finally {
+        if (entry.controller === controller) entry.controller = null;
+      }
+    })();
+    entry.pending = pending;
+    notifyDiscoveryUi(kind);
+    return pending;
+  }
+
+  function resetRecommendSheets() {
+    recommendSheets.seq += 1;
+    abortDiscoverTarget(recommendSheets);
+    recommendSheets.platform = '';
+    recommendSheets.tagId = '';
+    recommendSheets.tagTitle = '';
+    recommendSheets.page = 0;
+    recommendSheets.items = [];
+    recommendSheets.hasMore = false;
+    recommendSheets.loading = false;
+    recommendSheets.loadingMore = false;
+    recommendSheets.loaded = false;
+    recommendSheets.error = '';
+    recommendSheets.moreError = '';
+    recommendSheets.pending = null;
+  }
+
+  function loadRecommendSheets({
+    platform,
+    tagId,
+    tagTitle,
+    page = 1,
+    append = false,
+    force = false,
+  } = {}) {
+    if (destroyed) return Promise.resolve();
+    const normalizedPlatform = normalizeDiscoverPlatform(platform, activeDiscoverPlatform());
+    const id = cleanText(tagId).slice(0, 128);
+    const title = cleanText(tagTitle).slice(0, 128);
+    if (!id && !title) return Promise.resolve();
+    if (append) {
+      if (recommendSheets.loading || recommendSheets.loadingMore || !recommendSheets.hasMore) return Promise.resolve();
+      if (recommendSheets.platform !== normalizedPlatform || recommendSheets.tagId !== id) return Promise.resolve();
+    } else if (!force) {
+      if (recommendSheets.loading && recommendSheets.pending
+          && recommendSheets.platform === normalizedPlatform
+          && recommendSheets.tagId === id
+          && recommendSheets.page === 0) {
+        return recommendSheets.pending;
+      }
+      if (recommendSheets.loaded && !recommendSheets.error
+          && recommendSheets.platform === normalizedPlatform
+          && recommendSheets.tagId === id) {
+        return Promise.resolve();
+      }
+    }
+    const requestPage = append ? Math.max(1, Math.floor(Number(page) || 1)) : 1;
+    const seq = ++recommendSheets.seq;
+    abortDiscoverTarget(recommendSheets);
+    let controller = null;
+    if (typeof AbortController === 'function') {
+      controller = new AbortController();
+      recommendSheets.controller = controller;
+    }
+    recommendSheets.platform = normalizedPlatform;
+    recommendSheets.tagId = id;
+    recommendSheets.tagTitle = title;
+    if (append) {
+      recommendSheets.loadingMore = true;
+      recommendSheets.moreError = '';
+    } else {
+      recommendSheets.loading = true;
+      recommendSheets.loadingMore = false;
+      recommendSheets.loaded = false;
+      recommendSheets.items = [];
+      recommendSheets.page = 0;
+      recommendSheets.hasMore = false;
+      recommendSheets.error = '';
+      recommendSheets.moreError = '';
+    }
+    let query = '?platform=' + encodeURIComponent(normalizedPlatform) + '&page=' + requestPage;
+    if (id) query += '&tagId=' + encodeURIComponent(id);
+    if (title) query += '&tagTitle=' + encodeURIComponent(title);
+    if (force) query += '&refresh=1';
+    const url = '/api/music/recommend-sheets' + query;
+    const pending = (async () => {
+      try {
+        const payload = await api(url, controller ? { signal: controller.signal } : undefined);
+        if (destroyed || seq !== recommendSheets.seq
+            || recommendSheets.platform !== normalizedPlatform
+            || recommendSheets.tagId !== id) return;
+        const normalized = normalizeRecommendSheetsPayload(payload);
+        if (append) {
+          const seen = new Set(recommendSheets.items.map(item => item.id));
+          recommendSheets.items = recommendSheets.items.concat(normalized.items.filter(item => !seen.has(item.id)));
+        } else {
+          recommendSheets.items = normalized.items;
+        }
+        recommendSheets.page = requestPage;
+        recommendSheets.hasMore = normalized.hasMore;
+        recommendSheets.loading = false;
+        recommendSheets.loadingMore = false;
+        recommendSheets.loaded = true;
+        recommendSheets.error = '';
+        recommendSheets.moreError = '';
+        notifyDiscoverPanel();
+      } catch (error) {
+        if (destroyed || seq !== recommendSheets.seq) return;
+        if (append) {
+          recommendSheets.loadingMore = false;
+          if (error && error.name === 'AbortError') {
+            notifyDiscoverPanel();
+            return;
+          }
+          recommendSheets.moreError = musicErrorMessage(error, '加载更多失败，请稍后重试。');
+        } else {
+          recommendSheets.loading = false;
+          recommendSheets.loaded = true;
+          if (error && error.name === 'AbortError') {
+            notifyDiscoverPanel();
+            return;
+          }
+          recommendSheets.error = musicErrorMessage(error, '推荐歌单加载失败，请稍后重试。');
+        }
+        notifyDiscoverPanel();
+      } finally {
+        if (recommendSheets.controller === controller) recommendSheets.controller = null;
+      }
+    })();
+    recommendSheets.pending = pending;
+    notifyDiscoverPanel();
+    return pending;
+  }
+
+  function loadChartDetail(chartId, { force = false } = {}) {
+    if (destroyed) return Promise.resolve();
+    const id = cleanText(chartId).slice(0, 128);
+    if (!id) return Promise.resolve();
+    if (!force) {
+      if (chartDetail.loading && chartDetail.id === id && chartDetail.pending) return chartDetail.pending;
+      if (chartDetail.id === id && chartDetail.loaded && !chartDetail.error) return Promise.resolve();
+    }
+    const seq = ++chartDetail.seq;
+    abortDiscoverTarget(chartDetail);
+    let controller = null;
+    if (typeof AbortController === 'function') {
+      controller = new AbortController();
+      chartDetail.controller = controller;
+    }
+    const switched = chartDetail.id !== id;
+    chartDetail.id = id;
+    chartDetail.loading = true;
+    chartDetail.error = '';
+    if (switched) {
+      chartDetail.loaded = false;
+      chartDetail.tracks = [];
+      chartDetail.hasMore = false;
+      chartDetail.truncated = false;
+      if (!isObject(chartDetail.chart) || cleanText(chartDetail.chart.id) !== id) chartDetail.chart = null;
+    }
+    const url = '/api/music/charts/' + encodeURIComponent(id) + (force ? '?refresh=1' : '');
+    const pending = (async () => {
+      try {
+        const payload = await api(url, controller ? { signal: controller.signal } : undefined);
+        if (destroyed || seq !== chartDetail.seq || chartDetail.id !== id) return;
+        const normalized = normalizeChartDetailPayload(payload, id);
+        if (normalized.chart) chartDetail.chart = normalized.chart;
+        chartDetail.tracks = normalized.tracks;
+        chartDetail.hasMore = normalized.hasMore;
+        chartDetail.truncated = normalized.truncated;
+        chartDetail.loading = false;
+        chartDetail.loaded = true;
+        chartDetail.error = normalized.chart ? '' : '榜单不存在或已下架。';
+        notifyDiscoverPanel();
+      } catch (error) {
+        if (destroyed || seq !== chartDetail.seq || chartDetail.id !== id) return;
+        chartDetail.loading = false;
+        chartDetail.loaded = true;
+        if (error && error.name === 'AbortError') {
+          notifyDiscoverPanel();
+          return;
+        }
+        chartDetail.error = musicErrorMessage(error, '榜单详情加载失败，请稍后重试。');
+        notifyDiscoverPanel();
+      } finally {
+        if (chartDetail.controller === controller) chartDetail.controller = null;
+      }
+    })();
+    chartDetail.pending = pending;
+    notifyDiscoverPanel();
+    return pending;
+  }
+
+  function ensureDiscoverSurface({ force = false } = {}) {
+    const platform = activeDiscoverPlatform();
+    if (state.discoverSection === 'charts') {
+      if (state.chartId) return loadChartDetail(state.chartId, { force });
+      return loadDiscoveryResource('charts', platform, { force });
+    }
+    const tasks = [loadDiscoveryResource('tags', platform, { force })];
+    if (cleanText(state.discoverTagId) || cleanText(state.discoverTagTitle)) {
+      tasks.push(loadRecommendSheets({
+        platform,
+        tagId: state.discoverTagId,
+        tagTitle: state.discoverTagTitle,
+        page: 1,
+        append: false,
+        force,
+      }));
+    }
+    return Promise.all(tasks).then(() => {});
+  }
+
+  function ensureHotSearch({ force = false } = {}) {
+    return loadDiscoveryResource('hot', activeHotPlatform(), { force });
+  }
+
+  function selectDiscoverPlatform(platform) {
+    const next = normalizeDiscoverPlatform(platform);
+    if (!next || destroyed) return;
+    const focusTarget = pendingDiscoverPlatformFocus;
+    const previous = activeDiscoverPlatform();
+    state.discoverPlatform = next;
+    if (previous !== next) {
+      state.chartId = '';
+      state.discoverTagId = '';
+      state.discoverTagTitle = '';
+      resetRecommendSheets();
+      if (chartDetail.loading) {
+        chartDetail.seq += 1;
+        abortDiscoverTarget(chartDetail);
+        chartDetail.loading = false;
+        chartDetail.pending = null;
+        chartDetail.id = '';
+        chartDetail.loaded = false;
+        chartDetail.error = '';
+      }
+    }
+    renderActivePanel();
+    const surfaceTask = ensureDiscoverSurface();
+    if (focusTarget) {
+      pendingDiscoverPlatformFocus = '';
+      const refocus = () => {
+        if (destroyed || activeDiscoverPlatform() !== focusTarget || state.tab !== 'discover' || state.entityId) return;
+        discoverPlatformButtons.get(focusTarget)?.focus?.();
+      };
+      refocus();
+      void surfaceTask.then(refocus).catch(() => {});
+    }
+  }
+
+  function onDiscoverPlatformKeyDown(event) {
+    const key = event && event.key;
+    if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown' && key !== 'Home' && key !== 'End') return;
+    const target = event && event.target;
+    const from = target && typeof target.getAttribute === 'function'
+      ? target.getAttribute('data-music-discover-platform')
+      : '';
+    const values = DISCOVER_PLATFORM_OPTIONS.map(option => option.value);
+    let index = values.indexOf(from);
+    if (index < 0) index = Math.max(0, values.indexOf(activeDiscoverPlatform()));
+    let nextIndex = index;
+    if (key === 'ArrowLeft' || key === 'ArrowUp') nextIndex = (index - 1 + values.length) % values.length;
+    else if (key === 'ArrowRight' || key === 'ArrowDown') nextIndex = (index + 1) % values.length;
+    else if (key === 'Home') nextIndex = 0;
+    else if (key === 'End') nextIndex = values.length - 1;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    pendingDiscoverPlatformFocus = values[nextIndex];
+    selectDiscoverPlatform(values[nextIndex]);
+  }
+
+  function selectDiscoverSection(section) {
+    const next = normalizeDiscoverSection(section);
+    if (next === state.discoverSection) return;
+    const focusTarget = pendingSubTabFocus;
+    state.discoverSection = next;
+    state.chartId = '';
+    if (chartDetail.loading) {
+      chartDetail.seq += 1;
+      abortDiscoverTarget(chartDetail);
+      chartDetail.loading = false;
+      chartDetail.pending = null;
+      chartDetail.id = '';
+      chartDetail.loaded = false;
+      chartDetail.error = '';
+    }
+    renderActivePanel();
+    const surfaceTask = ensureDiscoverSurface();
+    if (focusTarget) {
+      pendingSubTabFocus = null;
+      const refocus = () => {
+        if (destroyed || state.discoverSection !== next || state.tab !== 'discover' || state.entityId) return;
+        subTabButtons.get(focusTarget.prefix + ':' + focusTarget.value)?.focus?.();
+      };
+      refocus();
+      void surfaceTask.then(refocus).catch(() => {});
+    }
+  }
+
+  function openChartDetail(chart) {
+    const id = cleanText(chart && chart.id).slice(0, 128);
+    if (!id) return;
+    state.chartId = id;
+    if (!isObject(chartDetail.chart) || chartDetail.chart.id !== id) {
+      chartDetail.chart = normalizeChartMeta(chart, activeDiscoverPlatform());
+    }
+    renderActivePanel();
+    void loadChartDetail(id);
+  }
+
+  function closeChartDetail() {
+    state.chartId = '';
+    if (chartDetail.loading) {
+      chartDetail.seq += 1;
+      abortDiscoverTarget(chartDetail);
+      chartDetail.loading = false;
+      chartDetail.pending = null;
+      chartDetail.id = '';
+      chartDetail.loaded = false;
+      chartDetail.error = '';
+    }
+    renderActivePanel();
+  }
+
+  function selectDiscoverTag(tag) {
+    const id = cleanText(tag && tag.id).slice(0, 128);
+    const title = cleanText(tag && tag.title).slice(0, 128);
+    if (!id && !title) return;
+    state.discoverTagId = id;
+    state.discoverTagTitle = title;
+    renderActivePanel();
+    const platform = activeDiscoverPlatform();
+    const sameSelection = recommendSheets.platform === platform && recommendSheets.tagId === id;
+    if (!sameSelection || (!recommendSheets.loaded && !recommendSheets.loading) || recommendSheets.error) {
+      void loadRecommendSheets({ platform, tagId: id, tagTitle: title, page: 1, append: false });
+    }
+  }
+
+  function chartTrackCountLabel(chart) {
+    const count = finiteNumber(chart && chart.trackCount);
+    return count !== null && count >= 0 ? Math.floor(count) + ' 首曲目' : '曲目数未知';
+  }
+
+  function renderDiscoverPlatformTabs() {
+    const active = activeDiscoverPlatform();
+    const nav = h('div', {
+      class: 'music-discover-platforms',
+      role: 'group',
+      'aria-label': '发现平台',
+      'data-music-discover-platforms': '',
+    });
+    for (const option of DISCOVER_PLATFORM_OPTIONS) {
+      const selected = option.value === active;
+      const button = h('button', {
+        type: 'button',
+        class: 'music-discover-platform' + (selected ? ' is-active' : ''),
+        id: 'music-discover-platform-' + option.value,
+        'data-music-discover-platform': option.value,
+        'aria-pressed': selected ? 'true' : 'false',
+        tabindex: selected ? '0' : '-1',
+      }, option.label);
+      bind(button, 'click', () => selectDiscoverPlatform(option.value));
+      discoverPlatformButtons.set(option.value, button);
+      nav.append(button);
+    }
+    bind(nav, 'keydown', onDiscoverPlatformKeyDown);
+    return nav;
+  }
+
+  function renderChartGroups(platform) {
+    const entry = discoveryCache.charts.get(platform);
+    const body = h('div', {
+      class: 'music-discover-body',
+      'data-music-discover-body': 'charts',
+      'data-music-discover-state': 'loading',
+    });
+    if (!entry || (entry.loading && !(entry.data && entry.data.groups.length))) {
+      body.append(renderLoadingBlock('正在加载榜单…'));
+      return body;
+    }
+    if (entry.error) {
+      body.setAttribute('data-music-discover-state', 'error');
+      body.append(renderErrorBlock(entry.error, '榜单加载失败', '重试', 'retry-discover-charts', () => {
+        void loadDiscoveryResource('charts', platform, { force: true });
+      }));
+      return body;
+    }
+    if (!entry.data || !entry.data.groups.length) {
+      body.setAttribute('data-music-discover-state', 'empty');
+      body.append(renderEmptyBlock('暂无榜单', '当前平台暂未返回可用榜单，可以稍后重试或切换平台。', '♫'));
+      return body;
+    }
+    body.setAttribute('data-music-discover-state', 'ready');
+    if (entry.stale) {
+      body.append(h('p', { class: 'music-discover-stale', role: 'status' }, '当前展示最近一次缓存的榜单数据。'));
+    }
+    for (const [groupIndex, group] of entry.data.groups.entries()) {
+      const headingId = 'music-chart-group-' + groupIndex;
+      const grid = h('ul', { class: 'music-chart-grid' });
+      for (const chart of group.charts) {
+        const card = h('button', {
+          type: 'button',
+          class: 'music-chart-card',
+          'data-music-chart': chart.id,
+          'aria-label': '查看榜单 ' + chart.title + '，' + chartTrackCountLabel(chart),
+        },
+          renderArtwork(chart, 'music-chart-cover'),
+          h('span', { class: 'music-chart-copy' },
+            chart.groupTitle ? h('span', { class: 'music-chart-kicker' }, chart.groupTitle) : null,
+            h('strong', { class: 'music-chart-title' }, chart.title),
+            chart.description ? h('span', { class: 'music-chart-desc' }, chart.description) : null,
+            h('span', { class: 'music-chart-meta' }, chartTrackCountLabel(chart)),
+          ),
+        );
+        bind(card, 'click', () => openChartDetail(chart));
+        grid.append(h('li', { class: 'music-chart-item' }, card));
+      }
+      body.append(h('section', {
+        class: 'music-chart-group',
+        'data-music-chart-group': group.title || '未分组',
+        'aria-labelledby': headingId,
+      },
+        h('h3', { class: 'music-chart-group-title', id: headingId }, group.title || '未分组'),
+        grid,
+      ));
+    }
+    return body;
+  }
+
+  function renderChartDetail() {
+    const id = state.chartId;
+    const detail = chartDetail.id === id
+      ? chartDetail
+      : {
+        id,
+        loading: false,
+        loaded: false,
+        error: '',
+        chart: null,
+        tracks: [],
+        hasMore: false,
+        truncated: false,
+      };
+    const chart = detail.chart;
+    const back = h('button', {
+      type: 'button',
+      class: 'music-button music-back-button',
+      'data-music-action': 'discover-chart-back',
+    }, '← 返回榜单');
+    bind(back, 'click', closeChartDetail);
+    const nodes = [h('div', { class: 'music-discover-detail-head' }, back)];
+    const sectionChildren = [];
+    if (chart) {
+      const playAll = h('button', {
+        type: 'button',
+        class: 'music-button music-chart-play-all',
+        'data-music-action': 'play-chart-all',
+        disabled: detail.loading || !detail.tracks.length,
+      }, '播放全部');
+      bind(playAll, 'click', () => {
+        if (!detail.tracks.length) return;
+        playTrack(detail.tracks[0], detail.tracks);
+      });
+      sectionChildren.push(h('div', { class: 'music-chart-banner' },
+        renderArtwork(chart, 'music-chart-banner-cover'),
+        h('div', { class: 'music-chart-banner-copy' },
+          chart.groupTitle ? h('span', { class: 'music-chart-kicker' }, chart.groupTitle) : null,
+          h('h2', { class: 'music-section-title' }, chart.title),
+          chart.description ? h('p', {}, chart.description) : null,
+          h('span', { class: 'music-chart-meta' }, chartTrackCountLabel(chart)),
+        ),
+        h('div', { class: 'music-discover-detail-actions' }, playAll),
+      ));
+    }
+    if (detail.error) {
+      sectionChildren.push(renderErrorBlock(detail.error, '榜单详情加载失败', '重试', 'retry-discover-chart', () => {
+        if (state.chartId) void loadChartDetail(state.chartId, { force: true });
+      }));
+    } else if (detail.loading || !detail.loaded) {
+      sectionChildren.push(renderLoadingBlock('正在加载榜单详情…'));
+    } else if (!detail.tracks.length) {
+      sectionChildren.push(renderEmptyBlock('该榜单暂无可播放曲目', '可以返回榜单列表，稍后重试或切换平台。', '♫'));
+    } else {
+      sectionChildren.push(renderTrackList(detail.tracks));
+      if (detail.truncated) {
+        sectionChildren.push(h('p', {
+          class: 'music-chart-truncated',
+          role: 'status',
+          'data-music-chart-truncated': '',
+        }, '已展示前 ' + detail.tracks.length + ' 首'));
+      }
+    }
+    nodes.push(h('section', {
+      class: 'music-chart-detail',
+      'data-music-chart-detail': id,
+    }, ...sectionChildren));
+    return nodes;
+  }
+
+  function renderDiscoverTagButton(tag) {
+    const selected = cleanText(state.discoverTagId) === tag.id;
+    const button = h('button', {
+      type: 'button',
+      class: 'music-discover-tag' + (selected ? ' is-active' : ''),
+      'data-music-discover-tag-id': tag.id,
+      'data-music-discover-tag-title': tag.title,
+      'aria-pressed': selected ? 'true' : 'false',
+    }, tag.title);
+    bind(button, 'click', () => selectDiscoverTag(tag));
+    return button;
+  }
+
+  function renderRecommendTags(platform) {
+    const entry = discoveryCache.tags.get(platform);
+    const body = h('div', {
+      class: 'music-discover-tags-area',
+      'data-music-recommend-tags-state': 'loading',
+    });
+    if (!entry || (entry.loading && !(entry.data && entry.data.groups.length))) {
+      body.append(renderLoadingBlock('正在加载推荐标签…'));
+      return body;
+    }
+    if (entry.error) {
+      body.setAttribute('data-music-recommend-tags-state', 'error');
+      body.append(renderErrorBlock(entry.error, '推荐标签加载失败', '重试', 'retry-discover-tags', () => {
+        void loadDiscoveryResource('tags', platform, { force: true });
+      }));
+      return body;
+    }
+    const groups = entry.data && Array.isArray(entry.data.groups) ? entry.data.groups : [];
+    if (!groups.some(group => group.tags.length)) {
+      body.setAttribute('data-music-recommend-tags-state', 'empty');
+      body.append(renderEmptyBlock('暂无推荐标签', '当前平台暂未返回推荐歌单标签，可以稍后重试或切换平台。', '♫'));
+      return body;
+    }
+    const pinned = [];
+    const pinnedKeys = new Set();
+    for (const group of groups) {
+      for (const tag of group.tags) {
+        const key = tag.id || tag.title;
+        if (!tag.pinned || pinnedKeys.has(key)) continue;
+        pinnedKeys.add(key);
+        pinned.push(tag);
+      }
+    }
+    const normalGroups = groups
+      .map(group => ({
+        title: group.title,
+        tags: group.tags.filter(tag => !pinnedKeys.has(tag.id || tag.title)),
+      }))
+      .filter(group => group.tags.length);
+    body.setAttribute('data-music-recommend-tags-state', 'ready');
+    if (entry.stale) {
+      body.append(h('p', { class: 'music-discover-stale', role: 'status' }, '当前展示最近一次缓存的推荐标签。'));
+    }
+    if (pinned.length) {
+      body.append(h('section', {
+        class: 'music-recommend-tag-group',
+        'data-music-recommend-tag-group': 'pinned',
+      },
+        h('h3', { class: 'music-recommend-tag-group-title' }, '推荐'),
+        h('div', { class: 'music-recommend-tags' }, ...pinned.map(renderDiscoverTagButton)),
+      ));
+    }
+    for (const group of normalGroups) {
+      body.append(h('section', {
+        class: 'music-recommend-tag-group',
+        'data-music-recommend-tag-group': group.title || '标签',
+      },
+        h('h3', { class: 'music-recommend-tag-group-title' }, group.title || '标签'),
+        h('div', { class: 'music-recommend-tags' }, ...group.tags.map(renderDiscoverTagButton)),
+      ));
+    }
+    return body;
+  }
+
+  function renderRecommendSheets(platform) {
+    const selectedId = cleanText(state.discoverTagId);
+    const selectedTitle = cleanText(state.discoverTagTitle);
+    if (!selectedId && !selectedTitle) {
+      return h('div', {
+        class: 'music-discover-body music-recommend-sheets',
+        'data-music-recommend-sheets-state': 'idle',
+      }, renderEmptyBlock('选择标签查看推荐歌单', '点击上方推荐标签，即可按标签加载对应平台的公开歌单。', '♫'));
+    }
+    const matches = recommendSheets.platform === platform
+      && ((selectedId && recommendSheets.tagId === selectedId)
+        || (!selectedId && selectedTitle && recommendSheets.tagTitle === selectedTitle));
+    const current = matches ? recommendSheets : null;
+    const body = h('div', {
+      class: 'music-discover-body music-recommend-sheets',
+      'data-music-recommend-sheets-state': 'loading',
+    });
+    if (!current || (current.loading && !current.loaded)) {
+      body.append(renderLoadingBlock('正在加载推荐歌单…'));
+      return body;
+    }
+    if (current.error) {
+      body.setAttribute('data-music-recommend-sheets-state', 'error');
+      body.append(renderErrorBlock(current.error, '推荐歌单加载失败', '重试', 'retry-discover-recommend', () => {
+        void loadRecommendSheets({
+          platform,
+          tagId: selectedId,
+          tagTitle: selectedTitle,
+          page: 1,
+          append: false,
+          force: true,
+        });
+      }));
+      return body;
+    }
+    if (!current.loaded) {
+      body.append(renderLoadingBlock('正在加载推荐歌单…'));
+      return body;
+    }
+    if (!current.items.length) {
+      body.setAttribute('data-music-recommend-sheets-state', 'empty');
+      body.append(renderEmptyBlock('该标签下暂无可展示的歌单', '可以切换标签或稍后重试。', '♫'));
+      return body;
+    }
+    body.setAttribute('data-music-recommend-sheets-state', 'ready');
+    const tagLabel = selectedTitle || current.tagTitle || '当前标签';
+    body.append(
+      h('div', { class: 'music-recommend-sheets-head' },
+        h('h3', { class: 'music-recommend-sheets-title' }, '推荐歌单 · ' + tagLabel),
+        h('span', { class: 'music-result-summary' }, '已加载 ' + current.items.length + ' 个'),
+      ),
+      renderEntityList(current.items),
+    );
+    if (current.moreError) {
+      body.append(renderErrorBlock(current.moreError, '加载更多失败', '重试', 'retry-discover-recommend-more', () => {
+        if (!current.hasMore) return;
+        void loadRecommendSheets({
+          platform,
+          tagId: selectedId,
+          tagTitle: selectedTitle,
+          page: current.page + 1,
+          append: true,
+          force: true,
+        });
+      }));
+    }
+    if (current.hasMore && !current.moreError) {
+      const more = h('button', {
+        type: 'button',
+        class: 'music-button',
+        'data-music-action': 'discover-recommend-more',
+        disabled: current.loadingMore,
+      }, current.loadingMore ? '加载中…' : '加载更多');
+      bind(more, 'click', () => {
+        if (current.loadingMore) return;
+        void loadRecommendSheets({
+          platform,
+          tagId: selectedId,
+          tagTitle: selectedTitle,
+          page: current.page + 1,
+          append: true,
+        });
+      });
+      body.append(h('div', { class: 'music-more' }, more));
+    }
+    return body;
+  }
+
+  function renderRecommendSection(platform) {
+    return h('div', {
+      class: 'music-recommend-section',
+      'data-music-discover-recommend': '',
+    },
+      renderRecommendTags(platform),
+      renderRecommendSheets(platform),
+    );
+  }
+
+  function renderDiscoverPanel() {
+    const platform = activeDiscoverPlatform();
+    const section = state.discoverSection;
+    const head = h('div', { class: 'music-section-head music-discover-head' },
+      h('div', { class: 'music-section-heading' },
+        h('h2', { class: 'music-section-title' }, '音乐发现'),
+        h('span', { class: 'music-result-summary' }, '平台榜单与公开推荐歌单'),
+      ),
+      h('span', { class: 'music-discover-current-platform' }, discoverPlatformLabel(platform)),
+    );
+    const sectionTabs = renderSecondaryTabs(
+      'discover',
+      DISCOVER_SECTIONS,
+      DISCOVER_SECTION_LABELS,
+      section,
+      selectDiscoverSection,
+      '发现内容',
+    );
+    const content = section === 'charts'
+      ? (state.chartId ? renderChartDetail() : [renderChartGroups(platform)])
+      : [renderRecommendSection(platform)];
+    const contentPanel = h('div', {
+      class: 'music-subpanel music-discover-panel',
+      id: 'music-discover-panel',
+      role: 'tabpanel',
+      'aria-labelledby': 'music-discover-tab-' + section,
+      'data-music-discover-panel': section,
+    }, ...content);
+    return [h('div', {
+      class: 'music-discover',
+      'data-music-discover': '',
+      'data-music-discover-active-platform': platform,
+      'data-music-discover-section': section,
+    },
+      head,
+      renderDiscoverPlatformTabs(),
+      sectionTabs,
+      contentPanel,
+    )];
+  }
+
+  function renderHotSearchSection() {
+    const platform = activeHotPlatform();
+    const entry = discoveryCache.hot.get(platform);
+    const platformName = discoverPlatformLabel(platform);
+    const body = h('div', { class: 'music-hot-search-body' });
+    if (!entry || (entry.loading && !(entry.data && entry.data.words.length))) {
+      body.append(h('span', {
+        class: 'music-hot-status',
+        role: 'status',
+        'data-music-hot-state': 'loading',
+      }, '正在加载热搜…'));
+    } else if (entry.error) {
+      const retry = h('button', {
+        type: 'button',
+        class: 'music-button music-hot-retry',
+        'data-music-action': 'retry-hot-search',
+      }, '重试');
+      bind(retry, 'click', () => { void loadDiscoveryResource('hot', platform, { force: true }); });
+      body.append(
+        h('span', {
+          class: 'music-hot-status',
+          role: 'status',
+          'data-music-hot-state': 'error',
+        }, entry.error || '热搜暂不可用，请稍后重试。'),
+        retry,
+      );
+    } else if (!entry.data || !entry.data.words.length) {
+      body.append(h('span', {
+        class: 'music-hot-status',
+        role: 'status',
+        'data-music-hot-state': 'empty',
+      }, '暂无热搜词'));
+    } else {
+      body.setAttribute('data-music-hot-state', 'ready');
+      const chips = h('div', { class: 'music-hot-words' });
+      for (const word of entry.data.words) {
+        const chip = h('button', {
+          type: 'button',
+          class: 'music-hot-chip',
+          'data-music-hot-word': word,
+          'aria-label': '搜索热词 ' + word,
+        }, word);
+        bind(chip, 'click', () => {
+          if (refs.searchInput) {
+            refs.searchInput.value = word;
+            updateSearchClear();
+          }
+          onSubmitSearch();
+        });
+        chips.append(chip);
+      }
+      body.append(chips);
+    }
+    return h('section', {
+      class: 'music-hot-search',
+      'aria-label': '平台热搜',
+      'data-music-hot-search': '',
+      'data-music-hot-platform': platform,
+    },
+      h('span', { class: 'music-hot-search-label' }, '热搜'),
+      h('span', { class: 'music-platform-tag music-hot-search-platform', 'data-music-hot-platform-label': '' }, platformName),
+      body,
+    );
+  }
+
   function renderActivePanel() {
     if (!refs.panel) return;
     trackRecords.clear();
     favoriteButtons.clear();
     entityLikeButtons.clear();
     subTabButtons.clear();
+    discoverPlatformButtons.clear();
     let nodes;
     if (state.entityId && state.tab !== 'search') nodes = renderEntityDetail();
     else if (state.tab === 'home') nodes = renderHomePanel();
+    else if (state.tab === 'discover') nodes = renderDiscoverPanel();
     else if (state.tab === 'playlists') nodes = renderPlaylistsPanel();
     else if (state.tab === 'favorites') nodes = renderLibraryPanel('favorites');
     else if (state.tab === 'collections') nodes = renderCollectionsPanel();
@@ -3824,6 +4984,11 @@ export function mountMusic(root, h, api, session, options = {}) {
       const key = pendingSubTabFocus.prefix + ':' + pendingSubTabFocus.value;
       const target = subTabButtons.get(key);
       pendingSubTabFocus = null;
+      target?.focus?.();
+    }
+    if (pendingDiscoverPlatformFocus) {
+      const target = discoverPlatformButtons.get(pendingDiscoverPlatformFocus);
+      pendingDiscoverPlatformFocus = '';
       target?.focus?.();
     }
   }
@@ -4339,6 +5504,11 @@ export function mountMusic(root, h, api, session, options = {}) {
       if (!recommendations.loaded && !recommendations.loading) void loadRecommendations();
       return;
     }
+    if (next === 'discover') {
+      renderActivePanel();
+      void ensureDiscoverSurface();
+      return;
+    }
     if (next === 'playlists') {
       renderActivePanel();
       if (!playlists.loaded && !playlists.loading) void loadPlaylists();
@@ -4367,6 +5537,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       return;
     }
     renderActivePanel();
+    if (next === 'search') void ensureHotSearch();
     if (state.entityId) {
       if (!entityDetail.loaded && !entityDetail.loading) void openEntity(state.entityId, { entityType: state.entityType });
       return;
@@ -4392,6 +5563,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (state.collectionId || collectionState.activeId) clearCollectionSelection();
     updateSearchClear();
     updateTabs();
+    void ensureHotSearch();
     void runSearch({ reset: true });
   }
 
@@ -4432,6 +5604,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   }
 
   function capture() {
+    const restoresEntity = state.tab === 'search' || state.tab === 'discover';
     return {
       v: 1,
       tab: state.tab,
@@ -4439,12 +5612,17 @@ export function mountMusic(root, h, api, session, options = {}) {
       platform: state.platform,
       searchType: state.searchType,
       sort: state.sort,
-      entityId: state.tab === 'search' ? state.entityId : '',
-      entityType: state.tab === 'search' ? state.entityType : '',
+      entityId: restoresEntity ? state.entityId : '',
+      entityType: restoresEntity ? state.entityType : '',
       playlistId: state.playlistId,
       collectionId: state.tab === 'collections' && state.collectionsType === 'folders' ? state.collectionId : '',
       likesType: state.likesType,
       collectionsType: state.collectionsType,
+      discoverSection: state.discoverSection,
+      discoverPlatform: activeDiscoverPlatform(),
+      chartId: state.chartId,
+      discoverTagId: state.discoverTagId,
+      discoverTagTitle: state.discoverTagTitle,
     };
   }
 
@@ -4464,12 +5642,16 @@ export function mountMusic(root, h, api, session, options = {}) {
     state.collectionId = next.collectionId;
     state.likesType = next.likesType;
     state.collectionsType = next.collectionsType;
+    state.discoverSection = next.discoverSection;
+    state.discoverPlatform = next.discoverPlatform;
+    state.chartId = next.chartId;
+    state.discoverTagId = next.discoverTagId;
+    state.discoverTagTitle = next.discoverTagTitle;
     invalidateCollectionAggregate();
-    if (state.tab !== 'search') {
+    const restoresEntity = state.tab === 'search' || state.tab === 'discover';
+    if (!restoresEntity || !state.entityId) {
       state.entityId = '';
       state.entityType = '';
-      clearEntityDetail();
-    } else if (!state.entityId) {
       clearEntityDetail();
     }
     if (state.tab !== 'collections' || state.collectionsType !== 'folders') {
@@ -4494,6 +5676,17 @@ export function mountMusic(root, h, api, session, options = {}) {
     updateSearchTypeControls();
     updateSearchClear();
     updateTabs();
+    if (state.tab === 'discover') {
+      if (state.entityId) {
+        await openEntity(state.entityId, {
+          entityType: state.entityType || 'playlist',
+          originTab: 'discover',
+        });
+        return;
+      }
+      await ensureDiscoverSurface();
+      return;
+    }
     if (state.tab === 'home') {
       readLibrary();
       renderActivePanel();
@@ -4529,6 +5722,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       return;
     }
     if (state.tab === 'search') {
+      void ensureHotSearch();
       if (state.entityId) {
         if (!cleanText(state.query)) clearSearchState();
         const detailTask = openEntity(state.entityId, { entityType: state.entityType });
@@ -4557,6 +5751,26 @@ export function mountMusic(root, h, api, session, options = {}) {
       const playlistsTask = loadPlaylists(true);
       return Promise.all([recommendationsTask, playlistsTask]);
     }
+    if (state.tab === 'discover') {
+      if (state.discoverSection === 'charts') {
+        return state.chartId
+          ? loadChartDetail(state.chartId, { force: true })
+          : loadDiscoveryResource('charts', activeDiscoverPlatform(), { force: true });
+      }
+      const platform = activeDiscoverPlatform();
+      const tasks = [loadDiscoveryResource('tags', platform, { force: true })];
+      if (cleanText(state.discoverTagId) || cleanText(state.discoverTagTitle)) {
+        tasks.push(loadRecommendSheets({
+          platform,
+          tagId: state.discoverTagId,
+          tagTitle: state.discoverTagTitle,
+          page: 1,
+          append: false,
+          force: true,
+        }));
+      }
+      return Promise.all(tasks).then(() => {});
+    }
     if (state.tab === 'playlists') {
       return state.playlistId ? openPlaylist(state.playlistId) : loadPlaylists(true);
     }
@@ -4567,8 +5781,11 @@ export function mountMusic(root, h, api, session, options = {}) {
         : loadCollections({ showLoading: false });
     }
     if (state.tab === 'search') {
-      if (state.entityId) return openEntity(state.entityId, { entityType: state.entityType });
-      return runSearch({ reset: true });
+      const hotTask = loadDiscoveryResource('hot', activeHotPlatform(), { force: true });
+      const searchTask = state.entityId
+        ? openEntity(state.entityId, { entityType: state.entityType })
+        : runSearch({ reset: true });
+      return Promise.all([hotTask, searchTask]).then(() => {});
     }
     readLibrary();
     renderActivePanel();
@@ -4586,6 +5803,23 @@ export function mountMusic(root, h, api, session, options = {}) {
     collectionListSeq += 1;
     collectionDetailSeq += 1;
     collectionAggregate.seq += 1;
+    for (const map of Object.values(discoveryCache)) {
+      for (const entry of map.values()) {
+        entry.seq += 1;
+        abortDiscoverTarget(entry);
+        entry.pending = null;
+        entry.loading = false;
+      }
+    }
+    chartDetail.seq += 1;
+    abortDiscoverTarget(chartDetail);
+    chartDetail.pending = null;
+    chartDetail.loading = false;
+    recommendSheets.seq += 1;
+    abortDiscoverTarget(recommendSheets);
+    recommendSheets.pending = null;
+    recommendSheets.loading = false;
+    recommendSheets.loadingMore = false;
     collectionMutationDepth = 0;
     collectionDialog.open = false;
     collectionDialog.kind = '';
@@ -4639,7 +5873,9 @@ export function mountMusic(root, h, api, session, options = {}) {
     entityLikeButtons.clear();
     subTabButtons.clear();
     tabButtons.clear();
+    discoverPlatformButtons.clear();
     pendingSubTabFocus = null;
+    pendingDiscoverPlatformFocus = '';
     root.replaceChildren();
   }
 
@@ -4735,7 +5971,11 @@ export function mountMusic(root, h, api, session, options = {}) {
   bind(refs.platformSelect, 'change', () => {
     const platform = cleanText(refs.platformSelect.value);
     state.platform = PLATFORM_VALUES.has(platform) ? platform : '';
-    if (state.tab === 'search' && cleanText(state.query)) void runSearch({ reset: true });
+    if (state.tab === 'search') {
+      if (cleanText(state.query)) void runSearch({ reset: true });
+      void ensureHotSearch();
+      renderActivePanel();
+    }
   });
   bind(refs.sortSelect, 'change', () => {
     const sort = cleanText(refs.sortSelect.value);
@@ -4937,7 +6177,25 @@ export function mountMusic(root, h, api, session, options = {}) {
   renderActivePanel();
   mounted = true;
 
-  if (state.tab === 'home') {
+  const prefetchPlatform = activeDiscoverPlatform();
+  void loadDiscoveryResource('charts', prefetchPlatform);
+  void loadDiscoveryResource('tags', prefetchPlatform);
+  void loadDiscoveryResource('hot', prefetchPlatform);
+  if (state.tab === 'search') {
+    const hotPlatform = activeHotPlatform();
+    if (hotPlatform !== prefetchPlatform) void loadDiscoveryResource('hot', hotPlatform);
+  }
+
+  if (state.tab === 'discover') {
+    if (state.entityId) {
+      void openEntity(state.entityId, {
+        entityType: state.entityType || 'playlist',
+        originTab: 'discover',
+      });
+    } else {
+      void ensureDiscoverSurface();
+    }
+  } else if (state.tab === 'home') {
     if (!playlists.loaded && !playlists.loading) void loadPlaylists();
     if (!recommendations.loaded && !recommendations.loading) void loadRecommendations();
   } else if (initial && initial.tab === 'playlists') {

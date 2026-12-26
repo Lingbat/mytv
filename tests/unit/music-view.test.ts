@@ -281,6 +281,117 @@ const ENTITIES = [
   },
 ];
 
+const CHART_ID_1 = "mc_" + "1".repeat(32);
+const CHART_ID_2 = "mc_" + "2".repeat(32);
+const CHART_ID_KW = "mc_" + "3".repeat(32);
+
+const CHART_META_1 = {
+  id: CHART_ID_1,
+  protocol: "lx",
+  platform: "tx",
+  groupTitle: "热门榜",
+  title: "QQ 热歌榜",
+  description: "实时热门歌曲",
+  artwork: "https://img.example/chart-1.jpg",
+  trackCount: 100,
+};
+
+const CHART_META_2 = {
+  id: CHART_ID_2,
+  protocol: "lx",
+  platform: "tx",
+  groupTitle: "风格榜",
+  title: "华语流行榜",
+  description: "华语流行趋势",
+  artwork: "",
+  trackCount: 50,
+};
+
+const CHART_META_KW = {
+  id: CHART_ID_KW,
+  protocol: "lx",
+  platform: "kw",
+  groupTitle: "热门榜",
+  title: "酷我热歌榜",
+  description: "酷我热门",
+  artwork: "",
+  trackCount: 80,
+};
+
+function chartsPayload(platform = "tx") {
+  if (platform === "kw") {
+    return {
+      platforms: [{ platform: "kw", groups: [{ title: "热门榜", charts: [CHART_META_KW] }] }],
+      failures: [],
+    };
+  }
+  return {
+    platforms: [{
+      platform,
+      groups: [
+        { title: "热门榜", charts: [CHART_META_1] },
+        { title: "风格榜", charts: [CHART_META_2] },
+      ],
+    }],
+    failures: [],
+  };
+}
+
+function tagsPayload(platform = "tx") {
+  return {
+    platforms: [{
+      platform,
+      groups: [
+        { title: "推荐", tags: [{ id: "pinned-hot", title: "精选推荐", pinned: true }] },
+        {
+          title: "心情",
+          tags: [
+            { id: "calm", title: "治愈", pinned: false },
+            { id: "night", title: "夜晚", pinned: false },
+          ],
+        },
+      ],
+    }],
+    failures: [],
+  };
+}
+
+const RECOMMEND_SHEET_1 = {
+  id: "me_sheet_1",
+  entityType: "playlist",
+  protocol: "lx",
+  platform: "tx",
+  trackId: "sheet-1",
+  title: "通勤精选",
+  artist: "编辑",
+  artwork: "https://img.example/sheet-1.jpg",
+  description: "适合通勤的 playlist",
+  trackCount: 20,
+};
+
+const RECOMMEND_SHEET_2 = {
+  id: "me_sheet_2",
+  entityType: "playlist",
+  protocol: "lx",
+  platform: "tx",
+  trackId: "sheet-2",
+  title: "夜晚放松",
+  artist: "编辑",
+  artwork: "",
+  description: "夜晚放松歌单",
+  trackCount: 15,
+};
+
+function hotSearchPayload(platform = "tx") {
+  return {
+    platforms: [{
+      platform,
+      words: platform === "kw" ? ["酷我热词", "夜曲"] : ["周杰伦", "起风了", "夜曲"],
+    }],
+    failures: [],
+  };
+}
+
 function requestInfo(path: string, init?: any) {
   const url = new URL(String(path), "https://mytv.test");
   return { path: url.pathname, params: url.searchParams, raw: String(path), init };
@@ -400,6 +511,61 @@ function makeApi(overrides: any = {}) {
       if (overrides.recommendationsError) throw overrides.recommendationsError;
       if (typeof overrides.recommendations === "function") return overrides.recommendations(params, init);
       return overrides.recommendations ?? { forYou: [], discover: [], personalized: false };
+    }
+    if (pathname === "/api/music/charts") {
+      if (overrides.chartsError) throw overrides.chartsError;
+      const platform = params.get("platform") || "tx";
+      if (typeof overrides.charts === "function") return overrides.charts(platform, params, init);
+      if (overrides.chartsByPlatform && platform in overrides.chartsByPlatform) {
+        return overrides.chartsByPlatform[platform];
+      }
+      return overrides.charts ?? { platforms: [{ platform, groups: [] }], failures: [] };
+    }
+    if (pathname.startsWith("/api/music/charts/")) {
+      const chartId = decodeURIComponent(pathname.slice("/api/music/charts/".length));
+      const error = typeof overrides.chartDetailError === "function"
+        ? overrides.chartDetailError(chartId, params)
+        : overrides.chartDetailError;
+      if (error) throw error;
+      if (typeof overrides.chartDetail === "function") return overrides.chartDetail(chartId, params, init);
+      return overrides.chartDetail ?? {
+        chart: {
+          id: chartId,
+          protocol: "lx",
+          platform: "tx",
+          groupTitle: "",
+          title: "榜单",
+          description: "",
+          artwork: "",
+          trackCount: 0,
+        },
+        tracks: [],
+        hasMore: false,
+        truncated: false,
+      };
+    }
+    if (pathname === "/api/music/recommend-tags") {
+      if (overrides.tagsError) throw overrides.tagsError;
+      const platform = params.get("platform") || "tx";
+      if (typeof overrides.tags === "function") return overrides.tags(platform, params, init);
+      if (overrides.tagsByPlatform && platform in overrides.tagsByPlatform) {
+        return overrides.tagsByPlatform[platform];
+      }
+      return overrides.tags ?? { platforms: [{ platform, groups: [] }], failures: [] };
+    }
+    if (pathname === "/api/music/recommend-sheets") {
+      if (overrides.recommendSheetsError) throw overrides.recommendSheetsError;
+      if (typeof overrides.recommendSheets === "function") return overrides.recommendSheets(params, init);
+      return overrides.recommendSheets ?? { items: [], hasMore: false };
+    }
+    if (pathname === "/api/music/hot-search") {
+      if (overrides.hotSearchError) throw overrides.hotSearchError;
+      const platform = params.get("platform") || "tx";
+      if (typeof overrides.hotSearch === "function") return overrides.hotSearch(platform, params, init);
+      if (overrides.hotSearchByPlatform && platform in overrides.hotSearchByPlatform) {
+        return overrides.hotSearchByPlatform[platform];
+      }
+      return overrides.hotSearch ?? { platforms: [{ platform, words: [] }], failures: [] };
     }
     if (pathname.startsWith("/api/music/audio-info/")) {
       const trackId = decodeURIComponent(pathname.slice("/api/music/audio-info/".length));
@@ -603,6 +769,28 @@ function subTabButton(root: FakeNode, prefix: string, value: string) {
   )[0] as FakeNode;
 }
 
+function discoverPlatformButton(root: FakeNode, platform: string) {
+  return findAll(root, node =>
+    node.tagName === "BUTTON" && node.getAttribute("data-music-discover-platform") === platform,
+  )[0] as FakeNode;
+}
+
+function chartCards(root: FakeNode) {
+  return byAttr(root, "data-music-chart");
+}
+
+function chartCard(root: FakeNode, id: string) {
+  return byAttr(root, "data-music-chart", id)[0] as FakeNode;
+}
+
+function discoverTagButton(root: FakeNode, id: string) {
+  return byAttr(root, "data-music-discover-tag-id", id)[0] as FakeNode;
+}
+
+function hotChip(root: FakeNode, word: string) {
+  return byAttr(root, "data-music-hot-word", word)[0] as FakeNode;
+}
+
 function trackRows(root: FakeNode) {
   return byAttr(root, "data-music-id");
 }
@@ -776,6 +964,11 @@ describe("music page wiring", () => {
       expect(musicSource, forbidden).not.toContain(forbidden);
     }
     expect(musicSource).toContain("/api/music/search");
+    expect(musicSource).toContain("/api/music/charts");
+    expect(musicSource).toContain("/api/music/charts/");
+    expect(musicSource).toContain("/api/music/recommend-tags");
+    expect(musicSource).toContain("/api/music/recommend-sheets");
+    expect(musicSource).toContain("/api/music/hot-search");
     expect(musicSource).toContain("/api/music/playlists");
     expect(musicSource).toContain("/api/music/recommendations?limit=");
     expect(musicSource).toContain("/api/music/audio-info/");
@@ -840,6 +1033,12 @@ describe("music page wiring", () => {
     expect(musicCss).toContain('.music-app:not([data-music-tab="home"]) .music-hero');
     expect(musicCss).toContain(".music-subtabs");
     expect(musicCss).toContain(".music-search-view-head");
+    expect(musicCss).toContain(".music-discover-platforms");
+    expect(musicCss).toContain(".music-chart-grid");
+    expect(musicCss).toContain(".music-chart-detail");
+    expect(musicCss).toContain(".music-recommend-tags");
+    expect(musicCss).toContain(".music-hot-search");
+    expect(musicCss).toContain(".music-home-discovery-entry");
     expect(musicCss).toContain(".music-entity-actions");
     expect(musicCss).toContain(".music-entity-like");
     expect(musicCss).toContain(".music-entity-collection-add");
@@ -1241,7 +1440,7 @@ describe("music item helpers", () => {
 /* ================================ 页面行为 ================================ */
 
 describe("music view", () => {
-  it("默认进入音乐首页、显示五个导航栏目并加载共享歌单，不发起搜索请求", async () => {
+  it("默认进入音乐首页、显示六个导航栏目并加载共享歌单，不发起搜索请求", async () => {
     const { root, api, session, library, view } = mountWith();
     await settle();
     expect(root.textContent).toContain("音乐");
@@ -1250,12 +1449,17 @@ describe("music view", () => {
     const navTabs = findAll(root, node => node.classList.contains("music-tab"));
     expect(navTabs.map(node => node.getAttribute("data-music-tab"))).toEqual([
       "home",
+      "discover",
       "playlists",
       "favorites",
       "collections",
       "recent",
     ]);
-    expect(navTabs.map(node => node.textContent)).toEqual(["首页", "歌单", "喜欢", "收藏", "最近"]);
+    expect(navTabs.map(node => node.textContent)).toEqual(["首页", "发现", "歌单", "喜欢", "收藏", "最近"]);
+    expect(byAttr(root, "data-music-home-discover-entry")).toHaveLength(1);
+    expect(requestCalls(api, "/api/music/charts")[0]?.params.get("platform")).toBe("tx");
+    expect(requestCalls(api, "/api/music/recommend-tags")[0]?.params.get("platform")).toBe("tx");
+    expect(requestCalls(api, "/api/music/hot-search")[0]?.params.get("platform")).toBe("tx");
     expect(byAttr(root, "data-music-tab", "search")).toHaveLength(0);
     expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
     expect(tabButton(root, "home").getAttribute("aria-current")).toBe("page");
@@ -2265,17 +2469,24 @@ describe("music view", () => {
     view.destroy();
   });
 
-  it("键盘可操作：方向键切换五个栏目、搜索视图无导航选中、Escape 与清除按钮复位", async () => {
+  it("键盘可操作：方向键切换六个栏目、搜索视图无导航选中、Escape 与清除按钮复位", async () => {
     const { root, view } = mountWith();
     await settle();
     const app = findAll(root, node => node.classList.contains("music-app"))[0];
     expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
     fire(tabButton(root, "home"), "keydown", { key: "ArrowDown" });
     await settle();
+    expect(tabButton(root, "discover").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(root, "discover").getAttribute("aria-current")).toBe("page");
+    expect(tabButton(root, "discover").focused).toBe(true);
+    fire(tabButton(root, "discover"), "keydown", { key: "ArrowRight" });
+    await settle();
     expect(tabButton(root, "playlists").getAttribute("aria-selected")).toBe("true");
-    expect(tabButton(root, "playlists").getAttribute("aria-current")).toBe("page");
     expect(tabButton(root, "playlists").focused).toBe(true);
     fire(tabButton(root, "playlists"), "keydown", { key: "ArrowLeft" });
+    await settle();
+    expect(tabButton(root, "discover").getAttribute("aria-selected")).toBe("true");
+    fire(tabButton(root, "discover"), "keydown", { key: "ArrowLeft" });
     await settle();
     expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
     fire(tabButton(root, "home"), "keydown", { key: "End" });
@@ -2289,7 +2500,7 @@ describe("music view", () => {
     await submitSearch(root, "起风了");
     expect(trackRows(root)).toHaveLength(2);
     expect(app.getAttribute("data-music-tab")).toBe("search");
-    for (const tab of ["home", "playlists", "favorites", "collections", "recent"]) {
+    for (const tab of ["home", "discover", "playlists", "favorites", "collections", "recent"]) {
       expect(tabButton(root, tab).getAttribute("aria-selected")).toBe("false");
       expect(tabButton(root, tab).getAttribute("aria-current")).toBeNull();
     }
@@ -2408,7 +2619,7 @@ describe("music 0.15.6c1b information architecture", () => {
     expect(sortSelect(root)).toBeTruthy();
     expect(byAction(root, "search-clear")).toBeTruthy();
     expect(byAction(root, "search-home")).toBeTruthy();
-    for (const tab of ["home", "playlists", "favorites", "collections", "recent"]) {
+    for (const tab of ["home", "discover", "playlists", "favorites", "collections", "recent"]) {
       expect(tabButton(root, tab).getAttribute("aria-selected")).toBe("false");
       expect(tabButton(root, tab).getAttribute("aria-current")).toBeNull();
     }
@@ -3559,6 +3770,484 @@ describe("music audio info", () => {
     expect(lyricsPanel(root).hidden).toBe(true);
     expect(view.isLyricsOpen()).toBe(false);
     expect(onLyricsFocusReturn).toHaveBeenCalledTimes(1);
+    view.destroy();
+  });
+});
+
+/* ================================ 发现与热搜 0.15.7c ================================ */
+
+describe("music discovery and hot search", () => {
+  it("进入音乐页按当前平台并行预取榜单/推荐标签/热搜，进入发现与切回同平台不重复请求", async () => {
+    const api = makeApi({
+      charts: (platform: string) => chartsPayload(platform),
+      tags: (platform: string) => tagsPayload(platform),
+      hotSearch: (platform: string) => hotSearchPayload(platform),
+    });
+    const { root, view } = mountWith({ api });
+    await settle(20);
+
+    expect(requestCalls(api, "/api/music/charts")).toHaveLength(1);
+    expect(requestCalls(api, "/api/music/recommend-tags")).toHaveLength(1);
+    expect(requestCalls(api, "/api/music/hot-search")).toHaveLength(1);
+    expect(requestCalls(api, "/api/music/charts")[0].params.get("platform")).toBe("tx");
+    expect(requestCalls(api, "/api/music/recommend-tags")[0].params.get("platform")).toBe("tx");
+    expect(requestCalls(api, "/api/music/hot-search")[0].params.get("platform")).toBe("tx");
+
+    await openTab(root, "discover");
+    expect(requestCalls(api, "/api/music/charts")).toHaveLength(1);
+    expect(requestCalls(api, "/api/music/recommend-tags")).toHaveLength(1);
+    expect(requestCalls(api, "/api/music/hot-search")).toHaveLength(1);
+    expect(discoverPlatformButton(root, "tx").getAttribute("aria-pressed")).toBe("true");
+    expect(chartCards(root)).toHaveLength(2);
+
+    fire(discoverPlatformButton(root, "kw"), "click");
+    await settle(20);
+    expect(requestCalls(api, "/api/music/charts")).toHaveLength(2);
+    expect(requestCalls(api, "/api/music/charts").at(-1)!.params.get("platform")).toBe("kw");
+    expect(requestCalls(api, "/api/music/charts").at(-1)!.params.get("refresh")).toBeNull();
+    expect(requestCalls(api, "/api/music/recommend-tags")).toHaveLength(1);
+    expect(chartCards(root)).toHaveLength(1);
+
+    fire(subTabButton(root, "discover", "recommends"), "click");
+    await settle(20);
+    expect(requestCalls(api, "/api/music/recommend-tags")).toHaveLength(2);
+    expect(requestCalls(api, "/api/music/recommend-tags").at(-1)!.params.get("platform")).toBe("kw");
+    expect(discoverTagButton(root, "pinned-hot")).toBeTruthy();
+
+    fire(discoverPlatformButton(root, "tx"), "click");
+    await settle(20);
+    expect(discoverTagButton(root, "pinned-hot")).toBeTruthy();
+    expect(requestCalls(api, "/api/music/recommend-tags")).toHaveLength(2);
+    expect(requestCalls(api, "/api/music/charts")).toHaveLength(2);
+    view.destroy();
+  });
+
+  it("预取平台优先使用 discoverPlatform，旧快照无该字段时回落有效搜索平台", async () => {
+    const oldApi = makeApi({
+      charts: (platform: string) => chartsPayload(platform),
+      tags: (platform: string) => tagsPayload(platform),
+      hotSearch: (platform: string) => hotSearchPayload(platform),
+    });
+    const old = mountWith({
+      api: oldApi,
+      initial: { v: 1, tab: "home", query: "", platform: "kw", playlistId: "" },
+    });
+    await settle(20);
+    expect(requestCalls(oldApi, "/api/music/charts")[0].params.get("platform")).toBe("kw");
+    expect(requestCalls(oldApi, "/api/music/recommend-tags")[0].params.get("platform")).toBe("kw");
+    expect(requestCalls(oldApi, "/api/music/hot-search")[0].params.get("platform")).toBe("kw");
+    old.view.destroy();
+
+    const priorityApi = makeApi({
+      charts: (platform: string) => chartsPayload(platform),
+      tags: (platform: string) => tagsPayload(platform),
+      hotSearch: (platform: string) => hotSearchPayload(platform),
+    });
+    const priority = mountWith({
+      api: priorityApi,
+      initial: { v: 1, tab: "home", query: "", platform: "kw", discoverPlatform: "wy" },
+    });
+    await settle(20);
+    expect(requestCalls(priorityApi, "/api/music/charts")[0].params.get("platform")).toBe("wy");
+    expect(requestCalls(priorityApi, "/api/music/recommend-tags")[0].params.get("platform")).toBe("wy");
+    expect(requestCalls(priorityApi, "/api/music/hot-search")[0].params.get("platform")).toBe("wy");
+    priority.view.destroy();
+  });
+
+  it("发现页展示平台与分组榜单，详情错误可重试，播放全部和单曲复用 AudioSession 队列", async () => {
+    let detailAttempts = 0;
+    const api = makeApi({
+      charts: (platform: string) => chartsPayload(platform),
+      chartDetail: (chartId: string, params: URLSearchParams) => {
+        detailAttempts += 1;
+        if (detailAttempts === 1) {
+          throw Object.assign(new Error("详情服务开小差了"), { status: 500 });
+        }
+        return {
+          chart: chartId === CHART_ID_KW ? CHART_META_KW : CHART_META_1,
+          tracks: TRACKS,
+          hasMore: false,
+          truncated: true,
+        };
+      },
+    });
+    const session = createSession();
+    const { root, session: mountedSession, view } = mountWith({ api, session });
+    await settle(20);
+    await openTab(root, "discover");
+
+    expect(findAll(root, node => node.classList.contains("music-app"))[0].getAttribute("data-music-tab")).toBe("discover");
+    expect(tabButton(root, "discover").getAttribute("aria-current")).toBe("page");
+    const platformButtons = findAll(root, node =>
+      node.tagName === "BUTTON" && node.hasAttribute("data-music-discover-platform"),
+    );
+    expect(platformButtons).toHaveLength(6);
+    expect(platformButtons.map(node => node.textContent)).toEqual([
+      "QQ 音乐",
+      "酷我",
+      "网易云",
+      "酷狗",
+      "咪咕",
+      "汽水音乐",
+    ]);
+    expect(discoverPlatformButton(root, "tx").getAttribute("aria-pressed")).toBe("true");
+    expect(byAttr(root, "data-music-chart-group", "热门榜")).toHaveLength(1);
+    expect(byAttr(root, "data-music-chart-group", "风格榜")).toHaveLength(1);
+    expect(chartCards(root)).toHaveLength(2);
+    expect(chartCard(root, CHART_ID_1).textContent).toContain("QQ 热歌榜");
+    expect(chartCard(root, CHART_ID_2).textContent).toContain("华语流行榜");
+
+    fire(chartCard(root, CHART_ID_1), "click");
+    await settle(20);
+    expect(byAttr(root, "data-music-chart-detail", CHART_ID_1)).toHaveLength(1);
+    expect(byAction(root, "retry-discover-chart").textContent).toBe("重试");
+    expect(root.textContent).toContain("榜单详情加载失败");
+    fire(byAction(root, "retry-discover-chart"), "click");
+    await settle(20);
+    expect(detailAttempts).toBe(2);
+    expect(requestCalls(api, "/api/music/charts/" + CHART_ID_1).at(-1)!.params.get("refresh")).toBe("1");
+    const detail = byAttr(root, "data-music-chart-detail", CHART_ID_1)[0];
+    expect(detail.textContent).toContain("QQ 热歌榜");
+    expect(detail.textContent).toContain("100 首曲目");
+    expect(detail.textContent).toContain("实时热门歌曲");
+    expect(byAttr(root, "data-music-chart-truncated")[0].textContent).toBe("已展示前 2 首");
+    expect(byAction(root, "play-chart-all").disabled).toBe(false);
+
+    fire(byAction(root, "play-chart-all"), "click");
+    await settle(10);
+    expect(mountedSession.setQueue).toHaveBeenCalledTimes(1);
+    const [allItems, allTarget, allOptions] = mountedSession.setQueue.mock.calls[0] as [any[], number, any];
+    expect(allItems.map(item => item.id)).toEqual([TRACKS[0].id, TRACKS[1].id]);
+    expect(allTarget).toBe(0);
+    expect(allOptions).toEqual({ autoplay: true });
+
+    fire(trackButton(root, TRACKS[1].id), "click");
+    await settle(20);
+    expect(mountedSession.setQueue).toHaveBeenCalledTimes(2);
+    const [singleItems, singleTarget, singleOptions] = mountedSession.setQueue.mock.calls[1] as [any[], number, any];
+    expect(singleItems.map(item => item.id)).toEqual([TRACKS[0].id, TRACKS[1].id]);
+    expect(singleTarget).toBe(1);
+    expect(singleOptions).toEqual({ autoplay: true });
+    expect(byAttr(root, "data-music-id", TRACKS[1].id)[0].getAttribute("aria-current")).toBe("true");
+
+    fire(byAction(root, "discover-chart-back"), "click");
+    await settle();
+    expect(byAttr(root, "data-music-chart-detail")).toHaveLength(0);
+    expect(chartCards(root)).toHaveLength(2);
+    view.destroy();
+  });
+
+  it("推荐歌单展示 pinned 与分组标签，支持加载更多并进入歌单详情后恢复发现状态", async () => {
+    const api = makeApi({
+      tags: (platform: string) => tagsPayload(platform),
+      recommendSheets: (params: URLSearchParams) => {
+        const page = Number(params.get("page") || "1");
+        if (params.get("tagId") !== "pinned-hot") return { items: [], hasMore: false };
+        if (page <= 1) return { items: [RECOMMEND_SHEET_1], hasMore: true };
+        return { items: [RECOMMEND_SHEET_2], hasMore: false };
+      },
+      entities: [...ENTITIES, RECOMMEND_SHEET_1, RECOMMEND_SHEET_2],
+    });
+    const { root, view } = mountWith({ api });
+    await settle(20);
+    await openTab(root, "discover");
+    fire(subTabButton(root, "discover", "recommends"), "click");
+    await settle(20);
+
+    expect(byAttr(root, "data-music-recommend-tag-group", "pinned")[0].textContent).toContain("推荐");
+    expect(discoverTagButton(root, "pinned-hot").textContent).toBe("精选推荐");
+    expect(byAttr(root, "data-music-recommend-tag-group", "心情")[0].textContent).toContain("治愈");
+    expect(byAttr(root, "data-music-recommend-tag-group", "心情")[0].textContent).toContain("夜晚");
+    expect(byAttr(root, "data-music-recommend-sheets-state", "idle")).toHaveLength(1);
+
+    fire(discoverTagButton(root, "pinned-hot"), "click");
+    await settle(20);
+    expect(discoverTagButton(root, "pinned-hot").getAttribute("aria-pressed")).toBe("true");
+    let sheetCalls = requestCalls(api, "/api/music/recommend-sheets");
+    expect(sheetCalls).toHaveLength(1);
+    expect(sheetCalls[0].params.get("platform")).toBe("tx");
+    expect(sheetCalls[0].params.get("tagId")).toBe("pinned-hot");
+    expect(sheetCalls[0].params.get("tagTitle")).toBe("精选推荐");
+    expect(sheetCalls[0].params.get("page")).toBe("1");
+    expect(entityCards(root)).toHaveLength(1);
+    expect(entityCard(root, "me_sheet_1").textContent).toContain("通勤精选");
+
+    fire(byAction(root, "discover-recommend-more"), "click");
+    await settle(20);
+    sheetCalls = requestCalls(api, "/api/music/recommend-sheets");
+    expect(sheetCalls).toHaveLength(2);
+    expect(sheetCalls[1].params.get("page")).toBe("2");
+    expect(entityCards(root)).toHaveLength(2);
+    expect(byAction(root, "discover-recommend-more")).toBeFalsy();
+
+    fire(entityCard(root, "me_sheet_1"), "click");
+    await settle(20);
+    expect(byAttr(root, "data-music-entity-detail", "me_sheet_1")).toHaveLength(1);
+    expect(byAction(root, "entity-back").textContent).toContain("返回发现");
+    const beforeBack = requestCalls(api, "/api/music/recommend-sheets").length;
+    fire(byAction(root, "entity-back"), "click");
+    await settle(20);
+    expect(byAttr(root, "data-music-discover")).toHaveLength(1);
+    expect(discoverPlatformButton(root, "tx").getAttribute("aria-pressed")).toBe("true");
+    expect(subTabButton(root, "discover", "recommends").getAttribute("aria-selected")).toBe("true");
+    expect(discoverTagButton(root, "pinned-hot").getAttribute("aria-pressed")).toBe("true");
+    expect(entityCards(root)).toHaveLength(2);
+    expect(requestCalls(api, "/api/music/recommend-sheets")).toHaveLength(beforeBack);
+    view.destroy();
+  });
+
+  it("搜索页热搜展示当前平台词条，点击词条执行现有搜索并按平台变化刷新", async () => {
+    const api = makeApi({
+      hotSearch: (platform: string) => hotSearchPayload(platform),
+      search: { items: TRACKS, hasMore: false, total: 2 },
+    });
+    const { root, view } = mountWith({ api });
+    await settle(20);
+    await openSearchView(root);
+    await settle(20);
+    expect(byAttr(root, "data-music-hot-search")).toHaveLength(1);
+    expect(byAttr(root, "data-music-hot-platform", "tx")).toHaveLength(1);
+    expect(byAttr(root, "data-music-hot-search")[0].textContent).toContain("QQ 音乐");
+    expect(hotChip(root, "周杰伦").tagName).toBe("BUTTON");
+    expect(hotChip(root, "起风了")).toBeTruthy();
+
+    fire(hotChip(root, "周杰伦"), "click");
+    await settle(20);
+    expect(searchInput(root).value).toBe("周杰伦");
+    expect(requestCalls(api, "/api/music/search").at(-1)!.params.get("q")).toBe("周杰伦");
+    expect(trackRows(root)).toHaveLength(2);
+
+    const select = platformSelect(root);
+    select.value = "kw";
+    fire(select, "change");
+    await settle(20);
+    expect(requestCalls(api, "/api/music/hot-search").filter(call => call.params.get("platform") === "kw")).toHaveLength(1);
+    expect(byAttr(root, "data-music-hot-platform", "kw")).toHaveLength(1);
+    expect(hotChip(root, "酷我热词")).toBeTruthy();
+    view.destroy();
+  });
+
+  it("榜单/标签的单平台 failures、空结果和错误重试都有明确状态", async () => {
+    const emptyApi = makeApi({
+      charts: (platform: string) => ({ platforms: [{ platform, groups: [] }], failures: [] }),
+    });
+    const empty = mountWith({ api: emptyApi });
+    await settle(20);
+    await openTab(empty.root, "discover");
+    await settle(20);
+    expect(byAttr(empty.root, "data-music-discover-state", "empty")).toHaveLength(1);
+    expect(empty.root.textContent).toContain("暂无榜单");
+    empty.view.destroy();
+
+    let chartAttempts = 0;
+    let tagAttempts = 0;
+    const recoverApi = makeApi({
+      charts: (platform: string) => {
+        chartAttempts += 1;
+        if (chartAttempts === 1) {
+          return {
+            platforms: [{ platform, groups: [] }],
+            failures: [{ platform, code: "music_charts_failed" }],
+          };
+        }
+        return chartsPayload(platform);
+      },
+      tags: (platform: string) => {
+        tagAttempts += 1;
+        if (tagAttempts === 1) {
+          return {
+            platforms: [{ platform, groups: [] }],
+            failures: [{ platform, code: "music_recommend_tags_failed" }],
+          };
+        }
+        return tagsPayload(platform);
+      },
+    });
+    const recover = mountWith({ api: recoverApi });
+    await settle(20);
+    await openTab(recover.root, "discover");
+    await settle(20);
+    expect(byAttr(recover.root, "data-music-discover-state", "error")).toHaveLength(1);
+    expect(recover.root.textContent).toContain("榜单加载失败");
+    fire(byAction(recover.root, "retry-discover-charts"), "click");
+    await settle(20);
+    expect(byAttr(recover.root, "data-music-discover-state", "ready")).toHaveLength(1);
+    expect(chartCards(recover.root)).toHaveLength(2);
+    expect(requestCalls(recoverApi, "/api/music/charts").at(-1)!.params.get("refresh")).toBe("1");
+
+    fire(subTabButton(recover.root, "discover", "recommends"), "click");
+    await settle(20);
+    expect(byAttr(recover.root, "data-music-recommend-tags-state", "error")).toHaveLength(1);
+    expect(recover.root.textContent).toContain("推荐标签加载失败");
+    fire(byAction(recover.root, "retry-discover-tags"), "click");
+    await settle(20);
+    expect(byAttr(recover.root, "data-music-recommend-tags-state", "ready")).toHaveLength(1);
+    expect(byAttr(recover.root, "data-music-recommend-tag-group", "pinned")).toHaveLength(1);
+    expect(requestCalls(recoverApi, "/api/music/recommend-tags").at(-1)!.params.get("refresh")).toBe("1");
+    recover.view.destroy();
+  });
+
+  it("热搜失败或为空只显示轻量状态，不阻断手动搜索并支持重试", async () => {
+    let attempts = 0;
+    const api = makeApi({
+      hotSearch: (platform: string) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("热搜服务暂时不可用");
+        return hotSearchPayload(platform);
+      },
+      search: { items: TRACKS, hasMore: false, total: 2 },
+    });
+    const { root, view } = mountWith({ api });
+    await settle(20);
+    await openSearchView(root);
+    await settle(20);
+    expect(byAttr(root, "data-music-hot-state", "error")).toHaveLength(1);
+    expect(byAction(root, "retry-hot-search")).toBeTruthy();
+    expect(byAttr(root, "role", "alert").some(node => node.textContent.includes("热搜"))).toBe(false);
+
+    await submitSearch(root, "夜曲");
+    expect(requestCalls(api, "/api/music/search").at(-1)!.params.get("q")).toBe("夜曲");
+    expect(trackRows(root)).toHaveLength(2);
+
+    fire(byAction(root, "retry-hot-search"), "click");
+    await settle(20);
+    expect(hotChip(root, "周杰伦")).toBeTruthy();
+    expect(requestCalls(api, "/api/music/hot-search").at(-1)!.params.get("refresh")).toBe("1");
+    view.destroy();
+
+    const empty = mountWith({
+      api: makeApi({ hotSearch: (platform: string) => ({ platforms: [{ platform, words: [] }], failures: [] }) }),
+    });
+    await settle(20);
+    await openSearchView(empty.root);
+    await settle(20);
+    expect(byAttr(empty.root, "data-music-hot-state", "empty")).toHaveLength(1);
+    expect(empty.root.textContent).toContain("暂无热搜词");
+    empty.view.destroy();
+  });
+
+  it("发现快照捕获/恢复保留平台、二级页、标签与榜单详情，旧快照兼容", async () => {
+    const apiFactory = () => makeApi({
+      charts: (platform: string) => chartsPayload(platform),
+      chartDetail: (chartId: string) => ({
+        chart: chartId === CHART_ID_KW ? CHART_META_KW : CHART_META_1,
+        tracks: TRACKS,
+        hasMore: false,
+        truncated: true,
+      }),
+      tags: (platform: string) => tagsPayload(platform),
+      hotSearch: (platform: string) => hotSearchPayload(platform),
+      recommendSheets: (params: URLSearchParams) => {
+        const page = Number(params.get("page") || "1");
+        return page <= 1
+          ? { items: [RECOMMEND_SHEET_1], hasMore: true }
+          : { items: [RECOMMEND_SHEET_2], hasMore: false };
+      },
+      entities: [...ENTITIES, RECOMMEND_SHEET_1, RECOMMEND_SHEET_2],
+    });
+
+    const first = mountWith({ api: apiFactory() });
+    await settle(20);
+    await openTab(first.root, "discover");
+    fire(discoverPlatformButton(first.root, "kw"), "click");
+    await settle(20);
+    fire(subTabButton(first.root, "discover", "recommends"), "click");
+    await settle(20);
+    fire(discoverTagButton(first.root, "pinned-hot"), "click");
+    await settle(20);
+    const snapshot = first.view.capture();
+    expect(snapshot).toMatchObject({
+      tab: "discover",
+      discoverSection: "recommends",
+      discoverPlatform: "kw",
+      discoverTagId: "pinned-hot",
+      discoverTagTitle: "精选推荐",
+    });
+    first.view.destroy();
+
+    const restored = mountWith({ api: apiFactory(), initial: snapshot });
+    await settle(30);
+    expect(byAttr(restored.root, "data-music-discover")).toHaveLength(1);
+    expect(discoverPlatformButton(restored.root, "kw").getAttribute("aria-pressed")).toBe("true");
+    expect(subTabButton(restored.root, "discover", "recommends").getAttribute("aria-selected")).toBe("true");
+    expect(discoverTagButton(restored.root, "pinned-hot").getAttribute("aria-pressed")).toBe("true");
+    expect(entityCards(restored.root)).toHaveLength(1);
+    restored.view.destroy();
+
+    const chartMount = mountWith({ api: apiFactory() });
+    await settle(20);
+    await openTab(chartMount.root, "discover");
+    fire(chartCard(chartMount.root, CHART_ID_1), "click");
+    await settle(20);
+    const chartSnapshot = chartMount.view.capture();
+    expect(chartSnapshot).toMatchObject({
+      tab: "discover",
+      discoverSection: "charts",
+      discoverPlatform: "tx",
+      chartId: CHART_ID_1,
+    });
+    chartMount.view.destroy();
+
+    const restoredChart = mountWith({ api: apiFactory(), initial: chartSnapshot });
+    await settle(30);
+    expect(byAttr(restoredChart.root, "data-music-chart-detail", CHART_ID_1)).toHaveLength(1);
+    expect(byAttr(restoredChart.root, "data-music-chart-truncated")).toHaveLength(1);
+    restoredChart.view.destroy();
+
+    const old = mountWith({
+      api: apiFactory(),
+      initial: { v: 1, tab: "home", query: "", platform: "kw", playlistId: "" },
+    });
+    await settle(20);
+    expect(old.view.capture()).toMatchObject({
+      tab: "home",
+      discoverSection: "charts",
+      discoverPlatform: "kw",
+      chartId: "",
+      discoverTagId: "",
+    });
+    await openTab(old.root, "discover");
+    await settle(20);
+    expect(discoverPlatformButton(old.root, "kw").getAttribute("aria-pressed")).toBe("true");
+    expect(requestCalls(old.api, "/api/music/charts").some(call => call.params.get("platform") === "kw")).toBe(true);
+    old.view.destroy();
+  });
+
+  it("首页入口、发现平台与二级 Tab 支持键盘切换和 ARIA 状态", async () => {
+    const api = makeApi({
+      charts: (platform: string) => chartsPayload(platform),
+      tags: (platform: string) => tagsPayload(platform),
+      hotSearch: (platform: string) => hotSearchPayload(platform),
+    });
+    const { root, view } = mountWith({ api });
+    await settle(20);
+    const homeEntry = byAction(root, "home-discover");
+    expect(homeEntry).toBeTruthy();
+    expect(homeEntry.textContent).toContain("发现平台榜单 / 推荐歌单");
+    fire(homeEntry, "click");
+    await settle(20);
+    const app = findAll(root, node => node.classList.contains("music-app"))[0];
+    expect(app.getAttribute("data-music-tab")).toBe("discover");
+    expect(tabButton(root, "discover").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(root, "discover").getAttribute("aria-current")).toBe("page");
+    expect(byAttr(root, "data-music-discover-platforms")[0].getAttribute("role")).toBe("group");
+
+    fire(discoverPlatformButton(root, "tx"), "keydown", { key: "ArrowRight" });
+    await settle(20);
+    expect(discoverPlatformButton(root, "kw").getAttribute("aria-pressed")).toBe("true");
+    expect(discoverPlatformButton(root, "kw").focused).toBe(true);
+    fire(discoverPlatformButton(root, "kw"), "keydown", { key: "End" });
+    await settle(20);
+    expect(discoverPlatformButton(root, "qishui").getAttribute("aria-pressed")).toBe("true");
+    expect(discoverPlatformButton(root, "qishui").focused).toBe(true);
+
+    expect(byAttr(root, "data-music-subtabs", "discover")[0].getAttribute("role")).toBe("tablist");
+    expect(subTabButton(root, "discover", "charts").getAttribute("aria-controls")).toBe("music-discover-panel");
+    expect(byAttr(root, "id", "music-discover-panel")[0].getAttribute("role")).toBe("tabpanel");
+    fire(subTabButton(root, "discover", "charts"), "keydown", { key: "ArrowRight" });
+    await settle(20);
+    expect(subTabButton(root, "discover", "recommends").getAttribute("aria-selected")).toBe("true");
+    expect(subTabButton(root, "discover", "recommends").focused).toBe(true);
     view.destroy();
   });
 });
