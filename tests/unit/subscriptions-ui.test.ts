@@ -1123,7 +1123,7 @@ describe("Type 4 MacCMS 与 JS rule 静态 CMS 手动检测", () => {
           results: [{
             name: "静态 CMS 候选 1",
             status: "warning",
-            message: "手动确认后已检测；未执行脚本",
+            verificationLevel: "L6", message: "手动确认后已检测；未执行脚本",
           }],
         };
       },
@@ -1148,6 +1148,7 @@ describe("Type 4 MacCMS 与 JS rule 静态 CMS 手动检测", () => {
     await settle();
 
     expect(checkCalls).toBe(1);
+    expect(findById(ui.card()!, "subscription-check-results")!.textContent).toContain("L6 已提取候选地址");
     expect(findById(ui.card()!, "subscription-check-results")!.textContent).toContain("手动确认后已检测");
   });
 });

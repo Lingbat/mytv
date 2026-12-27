@@ -12,6 +12,7 @@ const RETRY_DELAY_MS = 1000;
 const MAX_RETRIES = 2;
 const LONG_PLAY_MAX_RETRIES = 6;
 const LONG_PLAY_RETRY_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000, 15000, 30000]);
+const PLAYBACK_STALL_TIMEOUT_MS = 15000;
 const LEASE_RENEW_TIMEOUT_MS = 10000;
 const LONG_PLAY_LEASE_RENEW_DEFAULT_MS = 30000;
 const LONG_PLAY_RENEW_RETRY_DELAYS_MS = Object.freeze([2000, 4000, 8000, 15000, 30000]);
@@ -230,6 +231,7 @@ export function createAudioSession(options = {}) {
   let activeAbort = null;
   let retryTimer = null;
   let pauseTimer = null;
+  let stallTimer = null;
   let leaseRenewTimer = null;
   let leaseRenewFailures = 0;
   let renewalRun = null;
@@ -250,7 +252,6 @@ export function createAudioSession(options = {}) {
   let repeat = normalizeRepeat(opts.repeat);
   let shuffle = opts.shuffle === true;
   let longPlay = opts.longPlay === true;
-  let recoveryAttempt = false;
   let wakeLockSentinel = null;
   let wakeLockPending = false;
   let wakeLockGeneration = 0;
@@ -314,6 +315,10 @@ export function createAudioSession(options = {}) {
 
   function isRenewableStatus(value = status) {
     return value === 'playing' || value === 'buffering' || value === 'reconnecting';
+  }
+
+  function isActiveAttempt(gen) {
+    return isCurrent(gen) && failureHandledGeneration !== gen && isRenewableStatus();
   }
 
   function documentIsVisible() {
@@ -542,11 +547,17 @@ export function createAudioSession(options = {}) {
     let wrapper = null;
     const id = scheduleTimer(() => {
       if (kind === 'retry') {
-        if (retryTimer === wrapper) retryTimer = null;
+        if (retryTimer !== wrapper) return;
+        retryTimer = null;
       } else if (kind === 'pause') {
-        if (pauseTimer === wrapper) pauseTimer = null;
+        if (pauseTimer !== wrapper) return;
+        pauseTimer = null;
       } else if (kind === 'renew') {
-        if (leaseRenewTimer === wrapper) leaseRenewTimer = null;
+        if (leaseRenewTimer !== wrapper) return;
+        leaseRenewTimer = null;
+      } else if (kind === 'stall') {
+        if (stallTimer !== wrapper) return;
+        stallTimer = null;
       }
       fn();
     }, delay);
@@ -576,6 +587,25 @@ export function createAudioSession(options = {}) {
   function clearLeaseRenew() {
     clearTimerRecord(leaseRenewTimer, cancelTimer);
     leaseRenewTimer = null;
+  }
+
+  function clearStallTimer() {
+    clearTimerRecord(stallTimer, cancelTimer);
+    stallTimer = null;
+  }
+
+  function watchPlaybackProgress(gen, target) {
+    if (!isActiveAttempt(gen)) return;
+    const position = finiteNumber(target.currentTime);
+    if (stallTimer?.position === position) return;
+    clearStallTimer();
+    stallTimer = trackTimer(() => {
+      if (!isActiveAttempt(gen)) return;
+      // A stalled download can still have buffered audio to play.
+      if (position !== finiteNumber(target.currentTime)) return;
+      handleFailure(gen, new Error('playback_stalled'), 'source_unavailable');
+    }, PLAYBACK_STALL_TIMEOUT_MS, 'stall');
+    stallTimer.position = position;
   }
 
   function abortActive() {
@@ -651,10 +681,16 @@ export function createAudioSession(options = {}) {
     const target = ensureAudio();
     const handlers = {
       playing: () => {
-        if (isCurrent(gen)) reportPlaying(gen);
+        if (isActiveAttempt(gen) && target.paused !== true) reportPlaying(gen);
       },
+      waiting: () => watchPlaybackProgress(gen, target),
+      stalled: () => watchPlaybackProgress(gen, target),
       timeupdate: () => {
-        if (!isCurrent(gen) || !isSeekableMusic()) return;
+        if (!isActiveAttempt(gen)) return;
+        if (stallTimer && finiteNumber(target.currentTime) !== stallTimer.position) {
+          clearStallTimer();
+        }
+        if (!isSeekableMusic()) return;
         readTimeFromAudio();
         updatePositionState();
         emit();
@@ -674,13 +710,12 @@ export function createAudioSession(options = {}) {
         emit();
       },
       error: event => {
-        if (!isCurrent(gen)) return;
-        const error = target.error || (event && event.error) || event || new Error('audio_error');
-        handleFailure(gen, error);
+        if (!isActiveAttempt(gen)) return;
+        const error = target.error || event?.error;
+        if (error) handleFailure(gen, error);
       },
       ended: () => {
-        if (!isCurrent(gen)) return;
-        handleEnded(gen);
+        if (isActiveAttempt(gen) && target.ended !== false) handleEnded(gen);
       },
     };
 
@@ -742,6 +777,7 @@ export function createAudioSession(options = {}) {
   }
 
   function teardownMedia(pauseAudio = true) {
+    clearStallTimer();
     unbindAudio();
     destroyHls();
     if (audio) {
@@ -860,14 +896,12 @@ export function createAudioSession(options = {}) {
         return;
       }
     }
-    setStatus('paused');
-    clearPositionState();
-    emit();
-    schedulePauseRelease();
+    void pause();
   }
 
   function reportPlaying(gen) {
-    if (!isCurrent(gen) || !current) return;
+    if (!isActiveAttempt(gen) || !current) return;
+    clearStallTimer();
     if (reportedGeneration === gen) return;
     reportedGeneration = gen;
     retryCount = 0;
@@ -880,8 +914,9 @@ export function createAudioSession(options = {}) {
       setStatus('playing');
       emit();
     }
+    if (!isActiveAttempt(gen)) return;
     scheduleLeaseRenew(gen);
-    if (!destroyed && typeof opts.onPlaybackStarted === 'function') {
+    if (typeof opts.onPlaybackStarted === 'function') {
       try {
         const result = opts.onPlaybackStarted(kind);
         if (result && typeof result.catch === 'function') result.catch(() => {});
@@ -892,49 +927,28 @@ export function createAudioSession(options = {}) {
   }
 
   async function playAudio(gen) {
-    if (!audio || !isCurrent(gen)) return;
-    let result;
+    if (!audio || !isActiveAttempt(gen)) return;
+    watchPlaybackProgress(gen, audio);
     try {
-      result = typeof audio.play === 'function' ? audio.play() : undefined;
-    } catch (error) {
-      if (isCurrent(gen)) {
-        if (error && error.name === 'NotAllowedError') {
-          clearLeaseRenew();
-          setStatus('paused');
-          clearPositionState();
-          emit();
-          schedulePauseRelease();
-        } else {
-          handleFailure(gen, error);
-        }
-      }
-      return;
-    }
-    if (result && typeof result.then === 'function') {
-      try {
+      const result = typeof audio.play === 'function' ? audio.play() : undefined;
+      if (result && typeof result.then === 'function') {
         await result;
-      } catch (error) {
-        if (isCurrent(gen)) {
-          if (error && error.name === 'NotAllowedError') {
-            clearLeaseRenew();
-            setStatus('paused');
-            clearPositionState();
-            emit();
-            schedulePauseRelease();
-          } else {
-            handleFailure(gen, error);
-          }
-        }
-        return;
-      }
-      if (isCurrent(gen) && (status === 'buffering' || status === 'reconnecting')) {
+        if (reportedGeneration !== gen) reportPlaying(gen);
+      } else if (audio.paused === false || audio.paused === undefined) {
         reportPlaying(gen);
       }
-      return;
-    }
-    if (isCurrent(gen) && (status === 'buffering' || status === 'reconnecting') &&
-        (audio.paused === false || audio.paused === undefined)) {
-      reportPlaying(gen);
+    } catch (error) {
+      if (!isActiveAttempt(gen) || reportedGeneration === gen) return;
+      if (error?.name === 'NotAllowedError') {
+        clearStallTimer();
+        clearLeaseRenew();
+        setStatus('paused');
+        clearPositionState();
+        schedulePauseRelease();
+        emit();
+      } else {
+        handleFailure(gen, error);
+      }
     }
   }
 
@@ -972,7 +986,7 @@ export function createAudioSession(options = {}) {
     }
   }
 
-  function mountHls(gen, url, target) {
+  function mountHls(url, target) {
     const HlsImpl = typeof opts.getHls === 'function' ? opts.getHls() : getDefaultHls();
     let supported = false;
     if (HlsImpl) {
@@ -984,8 +998,8 @@ export function createAudioSession(options = {}) {
     }
     if (!supported) {
       if (nativeHlsSupported(target)) {
-        target.src = url;
         mediaReady = true;
+        target.src = url;
         return true;
       }
       return false;
@@ -996,9 +1010,16 @@ export function createAudioSession(options = {}) {
     const events = (HlsImpl && HlsImpl.Events) || (instance && instance.Events) || {};
     const errorEvent = events.ERROR || 'hlsError';
     const onError = (maybeEvent, maybeData) => {
-      if (!isCurrent(gen)) return;
+      if (hls !== instance) return;
       const data = maybeData !== undefined ? maybeData : maybeEvent;
       if (data && data.fatal === false) return;
+      if (status === 'paused') {
+        readTimeFromAudio();
+        teardownMedia(false);
+        return;
+      }
+      const gen = generation;
+      if (!isActiveAttempt(gen)) return;
       const classification = classifyHlsError(data);
       if (classification.unsupported) {
         markUnsupported(gen, classification.code);
@@ -1012,8 +1033,9 @@ export function createAudioSession(options = {}) {
       hlsBinding = { event: errorEvent, handler: onError };
     }
     if (typeof instance.loadSource === 'function') instance.loadSource(url);
+    if (hls !== instance) return true;
     if (typeof instance.attachMedia === 'function') instance.attachMedia(target);
-    mediaReady = true;
+    if (hls === instance) mediaReady = true;
     return true;
   }
 
@@ -1032,8 +1054,25 @@ export function createAudioSession(options = {}) {
     void releaseLeaseSafe(lease, false);
   }
 
+  function retryCurrentStream() {
+    void beginAttempt({
+      item: current,
+      streamId: currentStreamId,
+      leaseId: heldLeaseId,
+      preserveRetry: true,
+    });
+  }
+
+  function scheduleRetry(gen, delay) {
+    setStatus('reconnecting');
+    retryTimer = trackTimer(() => {
+      if (isCurrent(gen)) retryCurrentStream();
+    }, delay, 'retry');
+    emit();
+  }
+
   function handleFailure(gen, error, failureCode = '') {
-    if (!isCurrent(gen) || failureHandledGeneration === gen) return;
+    if (!isActiveAttempt(gen)) return;
     const code = failureCode || (isMediaSourceError(error) ? 'source_unavailable' : 'playback_error');
     failureHandledGeneration = gen;
     clearLeaseRenew();
@@ -1042,19 +1081,7 @@ export function createAudioSession(options = {}) {
     teardownMedia();
     if (retryCount < retryLimit()) {
       retryCount += 1;
-      errorCode = '';
-      setStatus('reconnecting');
-      emit();
-      retryTimer = trackTimer(() => {
-        if (destroyed || gen !== generation || !current) return;
-        void beginAttempt({
-          item: current,
-          streamId: currentStreamId,
-          leaseId: heldLeaseId,
-          preserveRetry: true,
-          startStatus: 'reconnecting',
-        });
-      }, retryDelayForAttempt(retryCount), 'retry');
+      scheduleRetry(gen, retryDelayForAttempt(retryCount));
       return;
     }
 
@@ -1067,22 +1094,10 @@ export function createAudioSession(options = {}) {
       if (currentStreamId) failedStreams.add(currentStreamId);
       currentStreamId = nextStream.id;
       retryCount = 0;
-      errorCode = '';
       lineIndex = null;
       lineCount = null;
       expiresAt = null;
-      setStatus('reconnecting');
-      emit();
-      retryTimer = trackTimer(() => {
-        if (destroyed || gen !== generation || !current) return;
-        void beginAttempt({
-          item: current,
-          streamId: currentStreamId,
-          leaseId: heldLeaseId,
-          preserveRetry: true,
-          startStatus: 'reconnecting',
-        });
-      }, RETRY_DELAY_MS, 'retry');
+      scheduleRetry(gen, RETRY_DELAY_MS);
       return;
     }
 
@@ -1095,8 +1110,7 @@ export function createAudioSession(options = {}) {
   }
 
   function scheduleLeaseRenew(gen, overrideDelay = null) {
-    if (!renewLease || destroyed || !heldLeaseId || leaseRenewTimer) return;
-    if (!isRenewableStatus()) return;
+    if (!renewLease || !isActiveAttempt(gen) || !heldLeaseId || leaseRenewTimer) return;
     const remaining = expiresAt === null ? null : expiresAt - nowFn();
     let computed;
     if (overrideDelay !== null) {
@@ -1253,6 +1267,7 @@ export function createAudioSession(options = {}) {
     expiresAt = null;
     setStatus(startStatus || (preserveRetry ? 'reconnecting' : 'buffering'));
     emit();
+    if (!isActiveAttempt(gen)) return;
 
     const requestLeaseId = typeof leaseId === 'string' && leaseId ? leaseId : null;
     const controller = createAbortController();
@@ -1297,6 +1312,7 @@ export function createAudioSession(options = {}) {
       const expiry = finiteNumber(resolved.leaseExpiresAt) ?? finiteNumber(resolved.expiresAt);
       expiresAt = expiry !== null ? expiry : null;
       emit();
+      if (!isActiveAttempt(gen)) return;
       scheduleLeaseRenew(gen);
 
       mediaMime = normalizeMime(resolved.mime);
@@ -1310,15 +1326,15 @@ export function createAudioSession(options = {}) {
       }
       const url = resolved.url.trim();
       if (kind === 'hls') {
-        if (!mountHls(gen, url, audio)) {
+        if (!mountHls(url, audio)) {
           markUnsupported(gen, 'hls_unsupported');
           return;
         }
       } else {
-        audio.src = url;
         mediaReady = true;
+        audio.src = url;
       }
-      if (!isCurrent(gen)) return;
+      if (!isActiveAttempt(gen)) return;
       applyPendingSeek(audio);
       updatePositionState();
       await playAudio(gen);
@@ -1358,21 +1374,13 @@ export function createAudioSession(options = {}) {
     }
     if (typeof queueOpts.shuffle === 'boolean') shuffle = queueOpts.shuffle;
     if (normalizedQueue.length === 0) {
-      await stop();
       queue = [];
       index = -1;
       current = null;
       currentStreamId = '';
-      positionItemId = '';
-      currentTime = 0;
-      pendingSeek = null;
       resetShuffleCycle(-1);
-      lineIndex = null;
-      lineCount = null;
-      expiresAt = null;
-      setStatus('idle');
       updateMediaMetadata();
-      emit();
+      await stop();
       return;
     }
 
@@ -1526,6 +1534,7 @@ export function createAudioSession(options = {}) {
       setStatus('buffering');
       if (isSeekableMusic()) updatePositionState();
       emit();
+      if (!isActiveAttempt(gen)) return;
       bindAudio(gen);
       await playAudio(gen);
       return;
@@ -1547,6 +1556,7 @@ export function createAudioSession(options = {}) {
     generation += 1;
     abortActive();
     clearRetryTimer();
+    clearStallTimer();
     clearLeaseRenew();
     leaseRenewFailures = 0;
     renewalRun = null;
@@ -1562,8 +1572,8 @@ export function createAudioSession(options = {}) {
     }
     setStatus('paused');
     clearPositionState();
-    emit();
     schedulePauseRelease();
+    emit();
   }
 
   async function stop(stopOptions = {}) {
@@ -1674,7 +1684,6 @@ export function createAudioSession(options = {}) {
     if (destroyPromise) return destroyPromise;
     const destroyOpts = isObject(destroyOptions) ? destroyOptions : {};
     destroyed = true;
-    recoveryAttempt = false;
     unbindRecoveryListeners();
     releaseWakeLock();
     generation += 1;
@@ -1753,6 +1762,10 @@ export function createAudioSession(options = {}) {
       } catch {
         pendingSeek = next;
       }
+      if (stallTimer) {
+        clearStallTimer();
+        watchPlaybackProgress(generation, audio);
+      }
     } else {
       pendingSeek = next;
     }
@@ -1822,15 +1835,12 @@ export function createAudioSession(options = {}) {
   }
 
   function recoverFromInterruption() {
-    if (destroyed || !longPlay || !current || recoveryAttempt) return;
-    if (status !== 'error' && status !== 'reconnecting') return;
-    recoveryAttempt = true;
-    const pending = retry();
-    Promise.resolve(pending)
-      .catch(() => {})
-      .finally(() => {
-        recoveryAttempt = false;
-      });
+    if (destroyed || !longPlay || !current) return;
+    if (status === 'error') {
+      void retry();
+    } else if (status === 'reconnecting' && retryTimer) {
+      retryCurrentStream();
+    }
   }
 
   function handleOnline() {

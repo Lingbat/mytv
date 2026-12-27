@@ -340,6 +340,10 @@ function placeCardAfterPanel(panel, card, root) {
   return false;
 }
 
+const CHECK_LEVELS = new Map([
+  ['L4', 'L4 搜索通过'], ['L5', 'L5 详情通过'], ['L6', 'L6 已提取候选地址'],
+]);
+
 function renderCheckResults(h, container, results) {
   const rows = Array.isArray(results)
     ? results
@@ -347,8 +351,9 @@ function renderCheckResults(h, container, results) {
       .map(item => {
         const status = typeof item.status === 'string' ? item.status : 'failed';
         const meta = CHECK_STATUS[status] || [status, 'badge-muted'];
+        const level = CHECK_LEVELS.get(item.verificationLevel);
         return h('div', { class: 'inspection-row subscription-check-result' },
-          h('span', { class: 'badge ' + meta[1] }, meta[0]),
+          h('span', { class: 'badge ' + meta[1] }, level ? meta[0] + ' · ' + level : meta[0]),
           h('div', { class: 'inspection-info' },
             h('strong', {}, typeof item.name === 'string' && item.name ? item.name : '未命名条目'),
             h('p', { class: 'field-hint' }, typeof item.message === 'string' ? item.message : '')));

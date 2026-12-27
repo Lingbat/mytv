@@ -480,3 +480,20 @@ it.each(["export default", "module.exports ="])("静态识别 %s 导出的 TVBox
   expect(result.entries[0].capability).toMatchObject({ runtime: "tvbox-js", supported: false });
   expect(result.entries[1]).toMatchObject({ kind: "cms", manualConfirmation: true });
 });
+
+it("distinguishes DRPY sites from a shared JAR without returning private rule parameters", () => {
+  const result = inspect({
+    spider: "https://deps.example/runner.jar",
+    sites: [
+      { name: "A", type: 3, api: "./drpy2.min.js?private-marker", ext: "private-rule" },
+      { name: "B", type: "3", api: "https://deps.example/DRPY3.js;md5;private-marker" },
+      { name: "C", type: 3, api: "csp_Sample", ext: "./drpy2.js" },
+      { name: "D", type: 3, api: "./other.js?name=drpy2.js" },
+    ],
+  });
+  expect(result.entries.slice(1).map(e => e.capability?.label)).toEqual([
+    "DRPY 2 候选", "DRPY 3 候选", "TVBox JAR Spider", "TVBox JS Spider",
+  ]);
+  expect(result.entries.every(e => !e.capability?.supported && !e.url)).toBe(true);
+  expect(JSON.stringify(result)).not.toContain("private-");
+});

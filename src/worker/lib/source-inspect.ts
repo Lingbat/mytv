@@ -340,6 +340,19 @@ function dependencyReason(
     };
   }
 
+  // Only the entry point basename is evidence. Never expose or follow ext,
+  // signed query strings or the parent subscription's fallback JAR.
+  const entryFile = address.split(/[?#;]/, 1)[0].split("/").pop() || "";
+  const drpy = /^drpy([23])?(?:[.-]min)?\.(?:mjs|js|cjs)$/i.exec(entryFile);
+  if (section === "sites" && type3 && drpy) {
+    const engine = drpy[1] ? "DRPY " + drpy[1] : "DRPY";
+    const blocker = "需要独立的 JS 规则宿主，当前未启用。";
+    return {
+      reason: "需要外部运行器：" + engine + " 入口特征。仅识别文件名，未加载规则。",
+      capability: blockedCapability("tvbox-js", engine + " 候选", blocker),
+    };
+  }
+
   if (type3 || cspEntry) {
     let runtime: SourceCapability["runtime"] = "tvbox-spider";
     let label = "TVBox Spider";
