@@ -70,6 +70,7 @@ func callRatedHost(ctx context.Context, binary string, code []byte, id, version,
 	finished := false
 	defer func() {
 		_ = stdin.Close()
+		_ = stdout.Close()
 		if !finished && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
@@ -168,6 +169,24 @@ func readHostLine(ctx context.Context, r *bufio.Reader) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	type lineResult struct {
+		line []byte
+		err  error
+	}
+	done := make(chan lineResult, 1)
+	go func() {
+		line, err := readHostLineBlocking(r)
+		done <- lineResult{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-done:
+		return result.line, result.err
+	}
+}
+
+func readHostLineBlocking(r *bufio.Reader) ([]byte, error) {
 	line := make([]byte, 0, 4096)
 	for {
 		part, err := r.ReadSlice('\n')
