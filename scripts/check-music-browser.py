@@ -13,6 +13,7 @@ root = Path(__file__).resolve().parents[1] / "public"
 events = []
 errors = []
 home_state = {"mode": "data"}
+discovery_retry_state = {"charts_503_remaining": 0}
 
 TRACKS = [
     {
@@ -340,6 +341,14 @@ def intercept(route):
             "platform": platform,
             "refresh": query.get("refresh", ""),
         })
+        if discovery_retry_state["charts_503_remaining"] > 0:
+            discovery_retry_state["charts_503_remaining"] -= 1
+            return route.fulfill(status=503, json={
+                "error": {
+                    "code": "music_discovery_refreshing",
+                    "message": "音乐发现数据正在刷新，请稍后重试",
+                },
+            })
         return route.fulfill(json=charts_response(platform))
     if path.startswith("/api/music/charts/"):
         chart_id = unquote(path.rsplit("/", 1)[-1])
@@ -1403,6 +1412,21 @@ def check_browser(engine):
     assert mobile_chart.bounding_box()["width"] <= 390
     discover_page.close()
     print("PASS discover prefetch, platforms, charts, playback, recommends paging/detail, restore, hot search and mobile")
+
+    discovery_retry_state["charts_503_remaining"] = 1
+    retry_page = fresh_page()
+    retry_start = len(events)
+    retry_page.goto("http://localhost/music")
+    retry_page.locator(".music-app").wait_for()
+    retry_page.locator("[data-music-home-discover-entry]").click()
+    retry_page.locator('[data-music-discover-state="ready"]').wait_for(state="visible")
+    retry_chart_events = [e for e in events[retry_start:] if e["type"] == "charts"]
+    assert len(retry_chart_events) == 2, retry_chart_events
+    assert all(e["refresh"] == "" for e in retry_chart_events), retry_chart_events
+    assert "QQ 热歌榜" in retry_page.locator('[data-music-chart="' + CHART_ID_TX + '"]').inner_text()
+    discovery_retry_state["charts_503_remaining"] = 0
+    retry_page.close()
+    print("PASS discovery 503 refreshing auto-retries without refresh=1 and renders charts")
 
     home_state["mode"] = "empty"
     empty_page = fresh_page()

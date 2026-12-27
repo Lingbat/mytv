@@ -1,4 +1,4 @@
-// Music browser view (0.15.7): multi-type search, entity detail, audio-info,
+// Music browser view (0.15.7.1): multi-type search, entity detail, audio-info,
 // recommendations, playlists, favorites, collections and session-cached lyrics.
 // Playback, leases, queues and account sync remain owned by the global
 // AudioSession / AudioLibrary / AudioDock; this module only renders and calls
@@ -38,6 +38,7 @@ const DISCOVERY_ENDPOINTS = Object.freeze({
   tags: '/api/music/recommend-tags',
   hot: '/api/music/hot-search',
 });
+const DISCOVERY_RETRY_DELAYS_MS = Object.freeze([1000, 2000, 4000]);
 const SEARCH_LIMIT = 20;
 const HOME_ITEM_LIMIT = 6;
 const PLATFORM_OPTIONS = Object.freeze([
@@ -832,6 +833,53 @@ function musicErrorMessage(error, fallback) {
   const message = cleanText(error && error.message);
   if (message && message.length <= 160 && !/https?:\/\//i.test(message)) return message;
   return fallback;
+}
+
+function isDiscoveryRefreshingError(error) {
+  return Boolean(error) && cleanText(error.code).toLowerCase() === 'music_discovery_refreshing';
+}
+
+function withoutDiscoveryRefresh(url) {
+  const raw = String(url || '');
+  const question = raw.indexOf('?');
+  if (question < 0) return raw;
+  const query = raw.slice(question + 1)
+    .split('&')
+    .filter(part => part && part.split('=')[0] !== 'refresh');
+  return raw.slice(0, question) + (query.length ? '?' + query.join('&') : '');
+}
+
+function discoveryAbortError() {
+  const error = new Error('请求已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function waitForDiscoveryRetry(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(discoveryAbortError());
+      return;
+    }
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(discoveryAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    }, Math.max(0, Number(ms) || 0));
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function setClassFlag(node, name, active) {
@@ -4124,14 +4172,26 @@ export function mountMusic(root, h, api, session, options = {}) {
     try { rerenderDiscoverPanel(); } catch { /* background discovery must not break the page */ }
   }
 
-  function loadDiscoveryResource(kind, platform, { force = false } = {}) {
+  async function requestDiscoveryApi(url, init) {
+    const retryUrl = withoutDiscoveryRefresh(url);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await api(attempt === 0 ? url : retryUrl, init);
+      } catch (error) {
+        if (!isDiscoveryRefreshingError(error) || attempt >= DISCOVERY_RETRY_DELAYS_MS.length) throw error;
+        await waitForDiscoveryRetry(DISCOVERY_RETRY_DELAYS_MS[attempt], init && init.signal);
+      }
+    }
+  }
+
+  function loadDiscoveryResource(kind, platform, { force = false, retry = false } = {}) {
     if (destroyed) return Promise.resolve();
     const normalizedPlatform = normalizeDiscoverPlatform(platform, DISCOVER_DEFAULT_PLATFORM);
     const entry = discoveryEntry(kind, normalizedPlatform);
     if (!entry) return Promise.resolve();
     if (!force) {
       if (entry.loading && entry.pending) return entry.pending;
-      if (entry.loaded) return Promise.resolve();
+      if (!retry && entry.loaded) return Promise.resolve();
     }
     const seq = ++entry.seq;
     abortDiscoverTarget(entry);
@@ -4146,7 +4206,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (force) url += '&refresh=1';
     const pending = (async () => {
       try {
-        const payload = await api(url, controller ? { signal: controller.signal } : undefined);
+        const payload = await requestDiscoveryApi(url, controller ? { signal: controller.signal } : undefined);
         if (destroyed || seq !== entry.seq) return;
         if (kind === 'charts') {
           const data = normalizeChartsPayload(payload, normalizedPlatform);
@@ -4268,7 +4328,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     const url = '/api/music/recommend-sheets' + query;
     const pending = (async () => {
       try {
-        const payload = await api(url, controller ? { signal: controller.signal } : undefined);
+        const payload = await requestDiscoveryApi(url, controller ? { signal: controller.signal } : undefined);
         if (destroyed || seq !== recommendSheets.seq
             || recommendSheets.platform !== normalizedPlatform
             || recommendSheets.tagId !== id) return;
@@ -4344,7 +4404,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     const url = '/api/music/charts/' + encodeURIComponent(id) + (force ? '?refresh=1' : '');
     const pending = (async () => {
       try {
-        const payload = await api(url, controller ? { signal: controller.signal } : undefined);
+        const payload = await requestDiscoveryApi(url, controller ? { signal: controller.signal } : undefined);
         if (destroyed || seq !== chartDetail.seq || chartDetail.id !== id) return;
         const normalized = normalizeChartDetailPayload(payload, id);
         if (normalized.chart) chartDetail.chart = normalized.chart;
@@ -4564,7 +4624,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (entry.error) {
       body.setAttribute('data-music-discover-state', 'error');
       body.append(renderErrorBlock(entry.error, '榜单加载失败', '重试', 'retry-discover-charts', () => {
-        void loadDiscoveryResource('charts', platform, { force: true });
+        void loadDiscoveryResource('charts', platform, { retry: true });
       }));
       return body;
     }
@@ -4657,7 +4717,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     }
     if (detail.error) {
       sectionChildren.push(renderErrorBlock(detail.error, '榜单详情加载失败', '重试', 'retry-discover-chart', () => {
-        if (state.chartId) void loadChartDetail(state.chartId, { force: true });
+        if (state.chartId) void loadChartDetail(state.chartId);
       }));
     } else if (detail.loading || !detail.loaded) {
       sectionChildren.push(renderLoadingBlock('正在加载榜单详情…'));
@@ -4706,7 +4766,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (entry.error) {
       body.setAttribute('data-music-recommend-tags-state', 'error');
       body.append(renderErrorBlock(entry.error, '推荐标签加载失败', '重试', 'retry-discover-tags', () => {
-        void loadDiscoveryResource('tags', platform, { force: true });
+        void loadDiscoveryResource('tags', platform, { retry: true });
       }));
       return body;
     }
@@ -4787,7 +4847,6 @@ export function mountMusic(root, h, api, session, options = {}) {
           tagTitle: selectedTitle,
           page: 1,
           append: false,
-          force: true,
         });
       }));
       return body;
@@ -4819,7 +4878,6 @@ export function mountMusic(root, h, api, session, options = {}) {
           tagTitle: selectedTitle,
           page: current.page + 1,
           append: true,
-          force: true,
         });
       }));
     }
@@ -4913,7 +4971,7 @@ export function mountMusic(root, h, api, session, options = {}) {
         class: 'music-button music-hot-retry',
         'data-music-action': 'retry-hot-search',
       }, '重试');
-      bind(retry, 'click', () => { void loadDiscoveryResource('hot', platform, { force: true }); });
+      bind(retry, 'click', () => { void loadDiscoveryResource('hot', platform, { retry: true }); });
       body.append(
         h('span', {
           class: 'music-hot-status',

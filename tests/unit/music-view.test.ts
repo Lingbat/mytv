@@ -3822,6 +3822,76 @@ describe("music discovery and hot search", () => {
     view.destroy();
   });
 
+  it("遇到 music_discovery_refreshing 时按 1s/2s/4s 自动重试且重试不带 refresh=1", async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const api = makeApi({
+      charts: (platform: string) => {
+        attempts += 1;
+        if (attempts <= 3) {
+          const error = new Error("音乐发现数据正在刷新，请稍后重试");
+          (error as any).status = 503;
+          (error as any).code = "music_discovery_refreshing";
+          throw error;
+        }
+        return chartsPayload(platform);
+      },
+      tags: (platform: string) => tagsPayload(platform),
+      hotSearch: (platform: string) => hotSearchPayload(platform),
+    });
+    const { root, view } = mountWith({ api });
+    await settle(20);
+    const calls = () => requestCalls(api, "/api/music/charts");
+    expect(calls()).toHaveLength(1);
+    expect(calls()[0].params.get("refresh")).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(999);
+    await settle(5);
+    expect(calls()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle(20);
+    expect(calls()).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(1_999);
+    await settle(5);
+    expect(calls()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle(20);
+    expect(calls()).toHaveLength(3);
+
+    await vi.advanceTimersByTimeAsync(3_999);
+    await settle(5);
+    expect(calls()).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle(30);
+    expect(calls()).toHaveLength(4);
+    expect(calls().every(call => call.params.get("refresh") === null)).toBe(true);
+    await openTab(root, "discover");
+    await settle(20);
+    expect(chartCards(root)).toHaveLength(2);
+    expect(byAttr(root, "data-music-discover-state", "ready")).toHaveLength(1);
+    view.destroy();
+  });
+
+  it("销毁视图时取消 discovery 自动重试且不再发起新请求", async () => {
+    vi.useFakeTimers();
+    const api = makeApi({
+      charts: () => {
+        const error = new Error("音乐发现数据正在刷新，请稍后重试");
+        (error as any).status = 503;
+        (error as any).code = "music_discovery_refreshing";
+        throw error;
+      },
+    });
+    const { view } = mountWith({ api });
+    await settle(20);
+    expect(requestCalls(api, "/api/music/charts")).toHaveLength(1);
+    view.destroy();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle(20);
+    expect(requestCalls(api, "/api/music/charts")).toHaveLength(1);
+  });
+
   it("预取平台优先使用 discoverPlatform，旧快照无该字段时回落有效搜索平台", async () => {
     const oldApi = makeApi({
       charts: (platform: string) => chartsPayload(platform),
@@ -3905,7 +3975,7 @@ describe("music discovery and hot search", () => {
     fire(byAction(root, "retry-discover-chart"), "click");
     await settle(20);
     expect(detailAttempts).toBe(2);
-    expect(requestCalls(api, "/api/music/charts/" + CHART_ID_1).at(-1)!.params.get("refresh")).toBe("1");
+    expect(requestCalls(api, "/api/music/charts/" + CHART_ID_1).at(-1)!.params.get("refresh")).toBeNull();
     const detail = byAttr(root, "data-music-chart-detail", CHART_ID_1)[0];
     expect(detail.textContent).toContain("QQ 热歌榜");
     expect(detail.textContent).toContain("100 首曲目");
@@ -4073,6 +4143,8 @@ describe("music discovery and hot search", () => {
     await settle(20);
     expect(byAttr(recover.root, "data-music-discover-state", "ready")).toHaveLength(1);
     expect(chartCards(recover.root)).toHaveLength(2);
+    expect(requestCalls(recoverApi, "/api/music/charts").at(-1)!.params.get("refresh")).toBeNull();
+    await recover.view.refresh();
     expect(requestCalls(recoverApi, "/api/music/charts").at(-1)!.params.get("refresh")).toBe("1");
 
     fire(subTabButton(recover.root, "discover", "recommends"), "click");
@@ -4083,7 +4155,7 @@ describe("music discovery and hot search", () => {
     await settle(20);
     expect(byAttr(recover.root, "data-music-recommend-tags-state", "ready")).toHaveLength(1);
     expect(byAttr(recover.root, "data-music-recommend-tag-group", "pinned")).toHaveLength(1);
-    expect(requestCalls(recoverApi, "/api/music/recommend-tags").at(-1)!.params.get("refresh")).toBe("1");
+    expect(requestCalls(recoverApi, "/api/music/recommend-tags").at(-1)!.params.get("refresh")).toBeNull();
     recover.view.destroy();
   });
 
@@ -4112,7 +4184,7 @@ describe("music discovery and hot search", () => {
     fire(byAction(root, "retry-hot-search"), "click");
     await settle(20);
     expect(hotChip(root, "周杰伦")).toBeTruthy();
-    expect(requestCalls(api, "/api/music/hot-search").at(-1)!.params.get("refresh")).toBe("1");
+    expect(requestCalls(api, "/api/music/hot-search").at(-1)!.params.get("refresh")).toBeNull();
     view.destroy();
 
     const empty = mountWith({

@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Env } from "../../src/worker/env";
 import { sha256Hex } from "../../src/worker/lib/crypto";
-import { MUSIC_AUDIO_INFO_CACHE_TTL_MS } from "../../src/worker/lib/music-store";
+import {
+  MUSIC_AUDIO_INFO_CACHE_TTL_MS,
+  MUSIC_DISCOVERY_LEASE_MS,
+  MUSIC_DISCOVERY_WAIT_MS,
+} from "../../src/worker/lib/music-store";
 import worker from "../../src/worker/index";
 
 type SqliteStatement = {
@@ -3741,6 +3745,13 @@ describe("music discovery bridge integration and daily snapshots", () => {
     ).get(kind, platform, discoveryCacheKey(platform)) as Record<string, any>;
   }
 
+  async function flushDiscoveryMicrotasks(rounds = 120): Promise<void> {
+    for (let i = 0; i < rounds; i += 1) {
+      await Promise.resolve();
+      if (i % 20 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
   async function seedMusicChart(input: {
     platform?: string;
     platformId?: string;
@@ -4171,6 +4182,47 @@ describe("music discovery bridge integration and daily snapshots", () => {
     expect(resolverFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps discovery wait and lease budgets above QQ cold-refresh latency and the bridge timeout", () => {
+    expect(MUSIC_DISCOVERY_WAIT_MS).toBeGreaterThanOrEqual(6_000);
+    expect(MUSIC_DISCOVERY_LEASE_MS).toBeGreaterThan(20_000);
+    expect(MUSIC_DISCOVERY_LEASE_MS).toBeGreaterThan(MUSIC_DISCOVERY_WAIT_MS);
+  });
+
+  it("lets a concurrent no-cache request wait through a 2.5s cold refresh and read the same snapshot", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let releaseUpstream: ((response: Response) => void) | null = null;
+    mockResolver(() => new Promise<Response>((resolve) => {
+      releaseUpstream = resolve;
+    }));
+
+    const firstPromise = api("/api/music/charts?platform=tx");
+    await flushDiscoveryMicrotasks(240);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect(releaseUpstream).not.toBeNull();
+
+    const secondPromise = api("/api/music/charts?platform=tx");
+    await flushDiscoveryMicrotasks(240);
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    releaseUpstream!(resolverJson({
+      ok: true,
+      platforms: [{
+        platform: "tx",
+        groups: [{ title: "热门榜", charts: [makeChartMeta("tx", "chart-qq-slow", "QQ 冷启动榜")] }],
+      }],
+      failures: [],
+    }));
+    await flushDiscoveryMicrotasks(240);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect((await first.json() as any).platforms[0].groups[0].charts[0].title).toBe("QQ 冷启动榜");
+    expect((await second.json() as any).platforms[0].groups[0].charts[0].title).toBe("QQ 冷启动榜");
+  });
+
   it("single-flights an expired snapshot refresh and lets a concurrent no-cache request wait then read the new snapshot", async () => {
     let releaseUpstream: ((response: Response) => void) | null = null;
     mockResolver(() => new Promise<Response>((resolve) => {
@@ -4204,6 +4256,7 @@ describe("music discovery bridge integration and daily snapshots", () => {
   });
 
   it("returns music_discovery_refreshing after waiting for a no-cache lease that does not complete", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const now = Date.now();
     seedDiscoveryCacheRow({
       kind: "charts",
@@ -4218,10 +4271,37 @@ describe("music discovery bridge integration and daily snapshots", () => {
     });
 
     const pending = api("/api/music/charts?platform=tx");
+    await flushDiscoveryMicrotasks(240);
+    await vi.advanceTimersByTimeAsync(MUSIC_DISCOVERY_WAIT_MS);
     const response = await pending;
     expect(response.status).toBe(503);
     expect((await response.json() as any).error.code).toBe("music_discovery_refreshing");
     expect(resolverFetch).not.toHaveBeenCalled();
+  });
+
+  it("recovers a cold snapshot when a previous lease expired after an interrupted request", async () => {
+    seedDiscoveryCacheRow({
+      kind: "charts",
+      platform: "tx",
+      payload: null,
+      expiresAt: 0,
+      leaseUntil: Date.now() - 1_000,
+      lastStatus: "refreshing",
+    });
+    mockResolver(() => resolverJson({
+      ok: true,
+      platforms: [{
+        platform: "tx",
+        groups: [{ title: "热门榜", charts: [makeChartMeta("tx", "chart-lease-recovered", "租约恢复榜")] }],
+      }],
+      failures: [],
+    }));
+
+    const response = await api("/api/music/charts?platform=tx");
+    expect(response.status).toBe(200);
+    expect((await response.json() as any).platforms[0].groups[0].charts[0].title).toBe("租约恢复榜");
+    expect(resolverFetch).toHaveBeenCalledTimes(1);
+    expect(readDiscoveryCacheRow("charts", "tx").last_status).toBe("ready");
   });
 
   it("keeps the old snapshot and applies a five-minute retry backoff when refresh fails", async () => {
