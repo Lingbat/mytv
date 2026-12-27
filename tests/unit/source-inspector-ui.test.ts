@@ -368,6 +368,7 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
     const apiRequest = vi.fn().mockResolvedValue({
       format: "tvbox",
       name: "TVBox JS Spider",
+      verificationLevel: "L2",
       entries: [
         {
           kind: "unsupported",
@@ -411,6 +412,7 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
     expect(findAll(ui.result, node =>
       node.tagName === "BUTTON" && node.textContent === "填入点播表单")).toHaveLength(0);
     expect(ui.result.textContent).toContain("待核验候选 1");
+    expect(ui.result.textContent).toContain("L2 配置已解析");
     expect(ui.result.textContent).toContain("HTTP 可达都不代表可播放");
     expect(ui.result.textContent).toContain("JS 1、JAR 1");
     expect(ui.result.textContent).not.toContain("private-fixture");

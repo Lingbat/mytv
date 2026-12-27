@@ -1,7 +1,18 @@
-// Snapshot network hints for each new HLS instance. No cross-session state.
-export function hlsPolicy({ live = false, target = 24, warm = false } = {}, device = globalThis.navigator) {
+export const VIDEO_PRELOAD_MODE_KEY = 'mytv.videoPreloadMode';
+
+/** The browser preference is optional and storage can be unavailable. */
+export function videoPreloadMode(mode) {
+  if (mode === undefined) {
+    try { mode = globalThis.localStorage?.getItem(VIDEO_PRELOAD_MODE_KEY); } catch { /* storage disabled */ }
+  }
+  return mode === 'save-data' || mode === 'smooth' ? mode : 'balanced';
+}
+
+// Snapshot preferences and network hints for each new HLS instance.
+export function hlsPolicy({ live = false, target = 24, warm = false, preloadMode } = {}, device = globalThis.navigator) {
   const connection = device?.connection;
-  const limited = Boolean(connection?.saveData || ['slow-2g', '2g'].includes(connection?.effectiveType)
+  const limited = Boolean(videoPreloadMode(preloadMode) === 'save-data' ||
+    connection?.saveData || ['slow-2g', '2g'].includes(connection?.effectiveType)
     || (device?.deviceMemory > 0 && device.deviceMemory <= 2));
   const mobile = connection?.type === 'cellular' || connection?.effectiveType === '3g';
   const requested = live ? 30 : Number.isFinite(target) ? Math.round(target) : 24;

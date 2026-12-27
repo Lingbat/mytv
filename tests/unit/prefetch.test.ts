@@ -358,6 +358,22 @@ describe("prefetchNextEpisode through same-origin /p URLs", () => {
     expect(ready.cache.getByKey(SEG_URLS[1])).toBeNull();
   });
 
+  it("skips the grant when speculative preloading is disabled and clamps cellular preloads", async () => {
+    const requestGrant = vi.fn();
+    for (const options of [{ preloadMode: "save-data" }, { live: true }, { connection: { saveData: true } }]) {
+      expect(await prefetchNextEpisode({ ...options, requestGrant })).toMatchObject({
+        ok: false, reason: "preload_disabled",
+      });
+    }
+    expect(requestGrant).not.toHaveBeenCalled();
+
+    const { result } = runPrefetch({
+      preloadMode: "smooth", connection: { effectiveType: "3g" },
+      maxSegments: 10, maxBytes: 20 * 1024 * 1024,
+    });
+    expect(await result).toMatchObject({ ok: true, segments: [SEG_URLS[0]] });
+  });
+
   it("honours maxSegments and byte-range segment requests", async () => {
     const rangedMedia = [
       "#EXTM3U",
@@ -494,11 +510,56 @@ describe("prefetchNextEpisode through same-origin /p URLs", () => {
       maxMillis: 5_000,
     });
     controller.abort();
-    resolveGrant({ url: "/p/top", leaseId: "other-lease", expiresAt: 1_000_000 });
     const result = await pending;
-    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ ok: false, reason: "aborted" });
+    expect(releaseLease).not.toHaveBeenCalled();
+    resolveGrant({ url: "/p/top", leaseId: "other-lease", expiresAt: 1_000_000 });
+    await Promise.resolve();
     expect(releaseLease).toHaveBeenCalledWith("other-lease");
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("times out while waiting for a grant", async () => {
+    const result = await prefetchNextEpisode({
+      baseUrl: BASE, leaseId: "lease-1", requestGrant: () => new Promise(() => {}),
+      fetchImpl: vi.fn(), maxMillis: 20,
+    });
+    expect(result).toMatchObject({ ok: false, reason: "timeout", cache: null });
+  });
+
+  it.each(["aborted", "timeout"])("clears partial cache when reading the second body is %s", async (reason) => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const cache = new PrefetchCache();
+      const { fetchImpl } = makeFetch();
+      let bodyStarted!: () => void;
+      const enteredBody = new Promise<void>((resolve) => { bodyStarted = resolve; });
+      const { result } = runPrefetch({
+        signal: controller.signal, cache, maxMillis: 1000,
+        fetchImpl: async (url: string, init: any) => {
+          if (url !== SEG_URLS[1]) return fetchImpl(url, init);
+          const body = new ReadableStream({
+            pull(stream) {
+              init.signal.addEventListener("abort", () => {
+                stream.error(new DOMException("The operation was aborted", "AbortError"));
+              }, { once: true });
+              bodyStarted();
+            },
+          });
+          return new Response(body);
+        },
+      });
+      await enteredBody;
+      expect(cache.getByKey(SEG_URLS[0])).toBeTruthy();
+      if (reason === "aborted") controller.abort();
+      else await vi.advanceTimersByTimeAsync(1000);
+      expect(await result).toMatchObject({ ok: false, reason, cache: null });
+      expect(cache.size).toBe(0);
+      expect(cache.cleared).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

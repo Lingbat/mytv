@@ -8,6 +8,8 @@ import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAuth, requireCsrf } from "../lib/session";
 import { requirePrivateGrant } from "../lib/privacy";
 import { getSettings } from "../lib/settings";
+import { projectPlaybackPlan, type PlaybackPlan } from "../lib/media-contract";
+import type { AuthContext } from "../types";
 import {
   assertDailyBudget,
   getDailyUsage,
@@ -54,12 +56,6 @@ interface ChannelLookupRow {
   source_type: string;
   source_enabled: number;
   active_version_id: string | null;
-}
-
-interface ResolvedLine {
-  url: string;
-  headers: Record<string, string>;
-  kind: PlaybackResourceKind;
 }
 
 export const PLAY_BODY_LIMIT = 16_384;
@@ -145,7 +141,7 @@ export async function claimPlaybackLease(
 }
 
 /** Parse and validate one line from the server-side lines_json column. */
-function resolveLine(raw: unknown): ResolvedLine | null {
+function resolveLine(raw: unknown): PlaybackResource | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const line = raw as Record<string, unknown>;
   if (typeof line.url !== "string" || line.url.length > MAX_LINE_URL_LENGTH) return null;
@@ -165,6 +161,38 @@ function resolveLine(raw: unknown): ResolvedLine | null {
     headers: sanitizeUpstreamHeaders(line.headers),
     kind,
   };
+}
+
+async function issuePlayback(
+  env: Env,
+  auth: AuthContext,
+  plan: PlaybackPlan,
+  suppliedLeaseId: string | null,
+  maxConcurrent: number,
+  now: number,
+): Promise<Response> {
+  const selection = {
+    userId: auth.user.id,
+    sessionHash: auth.sessionHash,
+    versionId: plan.versionId,
+    channelIndex: plan.channelIndex,
+    lineIndex: plan.lineIndex,
+    sessionExpiresAt: auth.session.expires_at,
+    now,
+  };
+  const leaseId = await claimPlaybackLease(env, { ...selection, suppliedLeaseId, maxConcurrent });
+  const grantId = plan.provider === "maccms" ? plan.grantId : undefined;
+  const signed = await createPlaybackToken(env, {
+    ...selection,
+    leaseId,
+    ttlMs: plan.provider === "maccms" ? 6 * TOP_TOKEN_TTL_MS : TOP_TOKEN_TTL_MS,
+    kind: "top",
+    resource: plan.resource,
+    ...(grantId ? { grantId } : {}),
+  });
+  // The client renews the lease before its idle TTL, which is shorter than the token TTL.
+  const leaseExpiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
+  return json(projectPlaybackPlan(plan, leaseId, signed, leaseExpiresAt));
 }
 
 async function handlePlay(request: Request, env: Env): Promise<Response> {
@@ -243,42 +271,7 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
       }
       assertDailyBudget(usage, settings);
       const lookup = await resolveMusicPlayback(env, itemId, streamId, auth.user.id);
-
-      const leaseId = await claimPlaybackLease(env, {
-        userId: auth.user.id,
-        sessionHash: auth.sessionHash,
-        versionId: lookup.versionId,
-        channelIndex: lookup.channelIndex,
-        lineIndex: lookup.lineIndex,
-        suppliedLeaseId,
-        sessionExpiresAt: auth.session.expires_at,
-        maxConcurrent: settings.maxConcurrent,
-        now,
-      });
-      const signed = await createPlaybackToken(env, {
-        userId: auth.user.id,
-        sessionHash: auth.sessionHash,
-        leaseId,
-        versionId: lookup.versionId,
-        channelIndex: lookup.channelIndex,
-        lineIndex: lookup.lineIndex,
-        sessionExpiresAt: auth.session.expires_at,
-        ttlMs: TOP_TOKEN_TTL_MS,
-        kind: "top",
-        resource: lookup.resource,
-        now,
-      });
-      return json({
-        leaseId,
-        streamId: lookup.streamId,
-        lineCount: lookup.lineCount,
-        kind: lookup.resource.kind,
-        ...(lookup.mime ? { mime: lookup.mime } : {}),
-        ...(lookup.codec ? { codec: lookup.codec } : {}),
-        url: `/p/${signed.token}`,
-        expiresAt: signed.expiresAt,
-        leaseExpiresAt: Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at),
-      });
+      return issuePlayback(env, auth, { ...lookup, provider: "music" }, suppliedLeaseId, settings.maxConcurrent, now);
     }
 
     const [settings, usage, lookup] = await Promise.all([
@@ -290,43 +283,7 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
       throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
     }
     assertDailyBudget(usage, settings);
-
-    const leaseId = await claimPlaybackLease(env, {
-      userId: auth.user.id,
-      sessionHash: auth.sessionHash,
-      versionId: lookup.versionId,
-      channelIndex: lookup.channelIndex,
-      lineIndex: lookup.lineIndex,
-      suppliedLeaseId,
-      sessionExpiresAt: auth.session.expires_at,
-      maxConcurrent: settings.maxConcurrent,
-      now,
-    });
-    const signed = await createPlaybackToken(env, {
-      userId: auth.user.id,
-      sessionHash: auth.sessionHash,
-      leaseId,
-      versionId: lookup.versionId,
-      channelIndex: lookup.channelIndex,
-      lineIndex: lookup.lineIndex,
-      sessionExpiresAt: auth.session.expires_at,
-      ttlMs: TOP_TOKEN_TTL_MS,
-      kind: "top",
-      resource: lookup.resource,
-      now,
-    });
-    return json({
-      leaseId,
-      lineIndex: lookup.lineIndex,
-      lineCount: lookup.lineCount,
-      streamId: lookup.streamId,
-      kind: lookup.resource.kind,
-      url: `/p/${signed.token}`,
-      expiresAt: signed.expiresAt,
-      // Lease idle TTL is shorter than the token TTL; clients schedule renewal
-      // from this value so a long-running stream never loses its lease.
-      leaseExpiresAt: Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at),
-    });
+    return issuePlayback(env, auth, { ...lookup, provider: "radio" }, suppliedLeaseId, settings.maxConcurrent, now);
   }
 
   // The channel id is the opaque source_channels.id; never trust a URL here.
@@ -390,47 +347,16 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
   // Signing checks the daily budgets read-only; proxy counts real requests.
   assertDailyBudget(usage, settings);
 
-  const leaseId = await claimPlaybackLease(env, {
-    userId: auth.user.id,
-    sessionHash: auth.sessionHash,
+  const plan: PlaybackPlan = {
+    provider: vod ? "maccms" : "live",
     versionId: row.version_id,
     channelIndex: row.channel_index,
-    lineIndex,
-    suppliedLeaseId,
-    sessionExpiresAt: auth.session.expires_at,
-    maxConcurrent: settings.maxConcurrent,
-    now,
-  });
-
-  const resource: PlaybackResource = {
-    url: line.url,
-    headers: line.headers,
-    kind: line.kind,
-  };
-  const signed = await createPlaybackToken(env, {
-    userId: auth.user.id,
-    sessionHash: auth.sessionHash,
-    leaseId,
-    versionId: row.version_id,
-    channelIndex: row.channel_index,
-    lineIndex,
-    sessionExpiresAt: auth.session.expires_at,
-    ttlMs: vod ? 6*TOP_TOKEN_TTL_MS : TOP_TOKEN_TTL_MS,
-    kind: "top",
-    resource,
-    ...(grantId ? { grantId } : {}),
-    now,
-  });
-
-  return json({
-    leaseId,
     lineIndex,
     lineCount: parsedLines.length,
-    kind: line.kind,
-    url: `/p/${signed.token}`,
-    expiresAt: signed.expiresAt,
-    leaseExpiresAt: Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at),
-  });
+    resource: line,
+    ...(grantId ? { grantId } : {}),
+  };
+  return issuePlayback(env, auth, plan, suppliedLeaseId, settings.maxConcurrent, now);
 }
 
 async function handleRenew(request: Request, env: Env): Promise<Response> {
