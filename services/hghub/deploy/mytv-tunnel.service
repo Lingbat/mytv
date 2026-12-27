@@ -1,0 +1,29 @@
+[Unit]
+Description=Private Cloudflare connector for MyTV HGhub
+Wants=network-online.target
+After=network-online.target mytv-hghub.service
+
+[Service]
+DynamicUser=yes
+User=mytvhghubtunnel
+EnvironmentFile=/etc/mytv-hghub-tunnel/run.env
+ExecStart=/opt/mytv-hghub-tunnel/cloudflared tunnel --no-autoupdate --protocol http2 run
+Restart=always
+RestartSec=10
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+IPAddressDeny=169.254.0.0/16
+IPAddressDeny=100.100.100.200/32
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

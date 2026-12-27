@@ -1,0 +1,10 @@
+.env*
+*.env
+registry.json
+plugins/
+hghub
+dist/
+.wrangler/
+__pycache__/
+bridge/wrangler.beta.jsonc
+bridge/wrangler.live.jsonc
