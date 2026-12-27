@@ -45,7 +45,7 @@ chmod 0640 "$registry" "$unit"
 chmod 0600 "$env_file"
 
 run_preflight() {
-	PREFLIGHT_UNIT=$unit PREFLIGHT_SERVICE=$service PREFLIGHT_HOST=$host \
+	PREFLIGHT_TEST_MODE=1 PREFLIGHT_UNIT=$unit PREFLIGHT_SERVICE=$service PREFLIGHT_HOST=$host \
 	PREFLIGHT_REGISTRY=$registry PREFLIGHT_ENV=$env_file "$preflight"
 }
 
@@ -53,6 +53,15 @@ output=$(run_preflight)
 case "$output" in *"$secret"*) echo 'FAIL: token leaked in success output' >&2; exit 1 ;; esac
 case "$output" in *'preflight: token configured (value hidden)'*) ;; *) echo 'FAIL: missing token success check' >&2; exit 1 ;; esac
 printf '%s\n' 'PASS: valid unit, files, registry check, loopback marker, and hidden token'
+
+if [ "$(uname -s)" = Linux ]; then
+	if PREFLIGHT_UNIT=$unit PREFLIGHT_SERVICE=$service PREFLIGHT_HOST=$host \
+		PREFLIGHT_REGISTRY=$registry PREFLIGHT_ENV=$env_file "$preflight" >/dev/null 2>&1; then
+		echo 'FAIL: production preflight accepted a non-root-owned token file on Linux' >&2
+		exit 1
+	fi
+	echo 'PASS: Linux production preflight rejects non-root-owned token file'
+fi
 
 chmod 0644 "$env_file"
 if output=$(run_preflight 2>&1); then
