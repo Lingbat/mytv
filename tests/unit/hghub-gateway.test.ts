@@ -29,7 +29,11 @@ describe("HGhub gateway", () => {
 
   it("requires POST, an authenticated session and CSRF", async () => {
     await expect(hghubRoutes(request("providers", {}, { method: "GET" }), env, "/api/hghub/providers")).rejects.toMatchObject({ status: 405 });
-    await hghubRoutes(request("providers", {}, { csrf: null }), env, "/api/hghub/providers").catch(() => {});
+    const fetcher = vi.fn();
+    session.requireCsrf.mockRejectedValueOnce({ status: 403 });
+    await expect(hghubRoutes(request("providers", {}, { csrf: null }), env, "/api/hghub/providers", fetcher))
+      .rejects.toMatchObject({ status: 403 });
+    expect(fetcher).not.toHaveBeenCalled();
     expect(session.requireAuth).toHaveBeenCalled();
     expect(session.requireCsrf).toHaveBeenCalled();
   });

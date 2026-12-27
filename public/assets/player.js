@@ -1,3 +1,4 @@
+import {videoPreloadMode, VIDEO_PRELOAD_MODE_KEY} from './hls-policy.js';
 // Add capabilities around the native video controls. No third-party cast SDK,
 // uploaded subtitles or media URL exposed to an outside service.
 const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
@@ -232,6 +233,20 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
   const timerText=element('span','','mp-time');
   bar.append(timerText);
   select('画面比例',[['contain','原比例'],['cover','裁切铺满'],['fill','拉伸铺满']],v=>video.style.objectFit=v);
+  const preloadMode=select('视频预加载',[
+    ['save-data','节省流量'],['balanced','均衡'],['smooth','流畅优先']
+  ],value=>{
+    try{
+      localStorage.setItem(VIDEO_PRELOAD_MODE_KEY,value);
+    }catch{
+      preloadMode.value=videoPreloadMode();
+      warn('未能保存预加载设置，请检查浏览器存储权限。');
+      return;
+    }
+    hint(live?'下次加载 HLS 时应用缓冲设置':value==='save-data'?'已关闭下一集预取':'网络良好时提前准备下一集');
+  });
+  preloadMode.value=videoPreloadMode();
+  preloadMode.title='本机视频通用设置。新缓冲预算在下次加载 HLS 时生效，直播不会预取其他频道。';
   const sleep=select('定时暂停',[
     ['0','关闭'],...(!live?[['end','本集结束']]:[]),
     ...[10,15,30,45,60,90,120].map(n=>[n,n+' 分钟'])

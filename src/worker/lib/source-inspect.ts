@@ -1,5 +1,6 @@
 import { readHppMeta } from "./hpp-meta";
 import { HttpError } from "./http";
+import { providerOperations, type Provider, type ProviderCapability, type ProviderHost } from "./media-contract";
 import { MAX_PLAYLIST_BYTES, parsePlaylist } from "./playlist";
 import { validateSourceUrl } from "./safe-fetch";
 
@@ -18,17 +19,13 @@ export type SourceCapabilityRuntime =
   | "tvbox-proxy"
   | "tvbox-spider"
   | "unknown";
-export type SourceCapabilityHost = "mytv" | "hpp-worker" | "external" | "none";
-export interface SourceCapability {
-  runtime: SourceCapabilityRuntime;
-  label: string;
-  supported: boolean;
-  host: SourceCapabilityHost;
-  blocker?: string;
-}
+export type SourceCapabilityHost = ProviderHost;
+export type SourceCapability = ProviderCapability<SourceCapabilityRuntime>;
 export interface SourceInspection {
   format: "cms" | "multi" | "tvbox" | "hpp" | "m3u" | "txt";
   name: string;
+  /** This document was parsed. Its referenced sources were not checked. */
+  verificationLevel?: "L2";
   entries: Array<{
     kind: Kind; name: string; url: string; reason: string;
     id?: string; enabled?: boolean; mature?: boolean;
@@ -69,6 +66,7 @@ export function normalizeSourceCapability(value: unknown): SourceCapability | un
     label,
     supported: raw.supported,
     host: host as SourceCapabilityHost,
+    operations: raw.supported ? providerOperations(runtime) : [],
   };
   if (typeof raw.blocker === "string") {
     const blocker = raw.blocker.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 500);
@@ -78,11 +76,11 @@ export function normalizeSourceCapability(value: unknown): SourceCapability | un
 }
 
 function supportedCapability(
-  runtime: Extract<SourceCapabilityRuntime, "maccms" | "hpp" | "live" | "subscription">,
+  runtime: Extract<SourceCapabilityRuntime, Provider>,
   label: string,
   host: Extract<SourceCapabilityHost, "mytv" | "hpp-worker">,
 ): SourceCapability {
-  return { runtime, label, supported: true, host };
+  return { runtime, label, supported: true, host, operations: providerOperations(runtime) };
 }
 
 function blockedCapability(
@@ -90,7 +88,7 @@ function blockedCapability(
   label: string,
   blocker: string,
 ): SourceCapability {
-  return { runtime, label, supported: false, host: "external", blocker };
+  return { runtime, label, supported: false, host: "external", operations: [], blocker };
 }
 
 const MAX_ENTRIES = 500;
@@ -559,6 +557,7 @@ function inspectJson(text: string, base?: URL): SourceInspection {
         return {
           format: "tvbox",
           name: label(data.name, "TVBox / 影视仓"),
+          verificationLevel: "L2",
           entries: [spiderEntry],
           warnings: [],
         };
@@ -566,7 +565,7 @@ function inspectJson(text: string, base?: URL): SourceInspection {
       throw invalid("没有识别到支持的订阅结构");
     }
     const entry = inspectEntry("sites", data, base, true);
-    return { format: "cms", name: entry.name, entries: [entry], warnings: [] };
+    return { format: "cms", name: entry.name, verificationLevel: "L2", entries: [entry], warnings: [] };
   }
 
   const format = sections.includes("urls") || sections.includes("storeHouse") ? "multi"
@@ -596,7 +595,7 @@ function inspectJson(text: string, base?: URL): SourceInspection {
   }
   if (!entries.length) throw invalid("订阅没有任何条目");
   const warnings = duplicates ? [`已忽略 ${duplicates} 个重复地址`] : [];
-  return { format, name, entries, warnings };
+  return { format, name, verificationLevel: "L2", entries, warnings };
 }
 
 const TVBOX_JS_RULE_ASSIGNMENT = /(?:^|[;\r\n}])\s*(?:(?:var|let|const)\s+)?(?:(?:globalThis|window|self)\.)?rule\s*=\s*\{|(?:^|[;\r\n}])\s*(?:export\s+default|module\.exports\s*=)\s*\{/;
@@ -885,6 +884,7 @@ function inspectTvBoxJsDocument(input: string): SourceInspection | null {
   return {
     format: "tvbox",
     name: "TVBox JS Spider",
+    verificationLevel: "L2",
     entries: [{
       kind: "unsupported",
       name,
@@ -939,7 +939,7 @@ export function inspectSource(text: string, baseUrl?: string): SourceInspection 
   if (meta) {
     const name = label(meta.name, "HGhub 插件");
     return {
-      format: "hpp", singlePlugin: true, name, warnings: [],
+      format: "hpp", singlePlugin: true, name, verificationLevel: "L2", warnings: [],
       entries: [{
         kind: "hpp", name, url: base?.href ?? "", ...flags(meta),
         reason: `插件版本 ${label(meta.version, "未知")}，仅读取声明，未执行插件`,
@@ -970,6 +970,7 @@ export function inspectSource(text: string, baseUrl?: string): SourceInspection 
   return {
     format,
     name,
+    verificationLevel: "L2",
     entries: [{
       kind: "live", name, url: base?.href ?? "", reason,
       capability: supportedCapability("live", "M3U/TXT 直播", "mytv"),

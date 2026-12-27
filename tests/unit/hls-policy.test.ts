@@ -1,9 +1,9 @@
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-const {hlsPolicy} = await import(pathToFileURL(resolve('public/assets/hls-policy.js')).href);
+const {hlsPolicy, videoPreloadMode, VIDEO_PRELOAD_MODE_KEY} = await import(pathToFileURL(resolve('public/assets/hls-policy.js')).href);
 
 describe("shared HLS playback policy", () => {
   it("keeps health-based targets inside the VOD range", () => {
@@ -28,6 +28,23 @@ describe("shared HLS playback policy", () => {
       });
     }
     expect(hlsPolicy({target:36},{connection:{type:"cellular"}}).maxBufferLength).toBe(18);
+  });
+
+  it("reads the optional preference when a player is created", () => {
+    const storage = new Map();
+    vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) });
+    try {
+      expect(videoPreloadMode()).toBe("balanced");
+      storage.set(VIDEO_PRELOAD_MODE_KEY, "save-data");
+      expect(hlsPolicy({}, {})).toMatchObject({ maxBufferLength: 12, startFragPrefetch: false });
+      expect(hlsPolicy({ preloadMode: "smooth" }, {})).toMatchObject({
+        maxBufferLength: 24, startFragPrefetch: true,
+      });
+      storage.set(VIDEO_PRELOAD_MODE_KEY, "invalid");
+      expect(videoPreloadMode()).toBe("balanced");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -10,7 +10,7 @@ import {createStepHistory} from './navigation.js';
 import {enhancePlayer,consumeSleepPause} from './player.js';
 import {recordHealth} from './health.js';
 import {loadSourceMemory, preferredVodSource, rememberSource} from './source-memory.js';
-import {shouldPrefetchNext, canSchedulePrefetch, forwardBufferedSeconds, prefetchNextEpisode, createPrefetchLoaders, isPrefetchUsable, findLevelIndex, PREFETCH_MAX_SEGMENTS, PREFETCH_MAX_BYTES, PREFETCH_MAX_MILLIS} from './prefetch.js';
+import {shouldPrefetchNext, canSchedulePrefetch, forwardBufferedSeconds, nextEpisodePrefetchPolicy, prefetchNextEpisode, createPrefetchLoaders, isPrefetchUsable, findLevelIndex, PREFETCH_MAX_SEGMENTS, PREFETCH_MAX_BYTES, PREFETCH_MAX_MILLIS} from './prefetch.js';
 import {createPeopleView} from './people.js';
 import {createVodLibrary,sameWork,workIdFor,vodSourceRef} from './vod-library.js';
 import {createPinEntry} from './pin-entry.js';
@@ -4693,7 +4693,18 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         if(document.hidden){interruptPrefetchScheduling();return}
         if(!video.paused&&video.readyState>=3)prefetchStableSince=Date.now();
       };
+      const connection=window.navigator?.connection;
+      let preloadBudget=nextEpisodePrefetchPolicy({connection});
+      const onPrefetchConnectionChange=()=>{
+        const policy=nextEpisodePrefetchPolicy({connection});
+        if(!policy.enabled||policy.maxBytes<preloadBudget.maxBytes){
+          interruptPrefetchScheduling();
+          onPrefetchVisibility();
+        }
+        preloadBudget=policy;
+      };
       document.addEventListener('visibilitychange',onPrefetchVisibility);
+      connection?.addEventListener?.('change',onPrefetchConnectionChange);
       let probe=null,probeTimer=null,probeCount=0;
       let failedSegment=null;
       let restricted=false;
@@ -4748,6 +4759,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       cleanupPlayback=()=>{
         interruptPrefetchScheduling();
         document.removeEventListener('visibilitychange',onPrefetchVisibility);
+        connection?.removeEventListener?.('change',onPrefetchConnectionChange);
         discardProbe();auto.onchange=null;video.onseeking=null;video.onseeked=null;
         clearTimers();clearHandlers();if(activeAttempt===attempt)activeAttempt=null;
       };
@@ -5074,9 +5086,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       const expectedLease=lease;
       prefetchNextEpisode({
         baseUrl:location.href,
-        requestGrant:()=>api('/api/play',{method:'POST',signal:controller.signal,body:{channelId:'vod:'+v.id,lineIndex:episode,leaseId:expectedLease}}),
+        // Keep the response available to release any replacement lease even if this prefetch is cancelled.
+        requestGrant:()=>api('/api/play',{method:'POST',redirectOn401:false,body:{channelId:'vod:'+v.id,lineIndex:episode,leaseId:expectedLease}}),
         leaseId:expectedLease,
-        releaseLease:id=>api('/api/play/stop',{method:'POST',body:{leaseId:id}}).catch(()=>{}),
+        releaseLease:id=>api('/api/play/stop',{method:'POST',redirectOn401:false,body:{leaseId:id}}).catch(()=>{}),
         signal:controller.signal,
         fetchImpl:(url,init)=>fetch(url,init),
         maxSegments:PREFETCH_MAX_SEGMENTS,

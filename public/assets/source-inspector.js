@@ -228,7 +228,7 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
       + (hasBlocked ? ' 运行受阻条目仅展示能力与阻塞原因，主页面不会执行外部代码。' : '');
     result.replaceChildren(
       h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, data.name),
-        h('span', { class: 'badge badge-muted' }, FORMATS[data.format])),
+        h('span', { class: 'badge badge-muted' }, FORMATS[data.format] + (data.verificationLevel === 'L2' ? ' · L2 配置已解析' : ''))),
       h('p', { class: 'field-hint' }, tips),
       filters, ...data.warnings.map(warning => h('p', { class: 'field-hint' }, warning)), rows,
       h('p', { class: 'field-hint' }, note));
