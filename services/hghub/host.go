@@ -63,7 +63,12 @@ func callRatedHost(ctx context.Context, binary string, code []byte, id, version,
 	if err != nil {
 		return nil, errors.New("HGhub host unavailable")
 	}
-	cmd.Stderr = io.Discard
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, errors.New("HGhub host unavailable")
+	}
+	defer devNull.Close()
+	cmd.Stderr = devNull
 	if err := cmd.Start(); err != nil {
 		return nil, errors.New("HGhub host unavailable")
 	}
