@@ -119,11 +119,22 @@ export function mediaSessionInfo({live=false,title='',episode='',pageTitle='',ar
 // this at module scope lets an older/disposed player avoid clearing newer state.
 let mediaSessionOwner=null;
 
+// A deadline may pass while there is no video element, or while HLS loads.
+export function consumeSleepPause(state,now=Date.now()){
+  if(state.sleepPaused)return true;
+  if(!state.pausePending&&!(state.deadline>0&&state.deadline<=now))return false;
+  state.sleepPaused=true;
+  state.pausePending=false;
+  state.deadline=0;
+  state.value='0';
+  return true;
+}
+
 export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},mediaSession:mediaSessionEnabled=true}={}){
   // Private-space playback is an explicit system-media exclusion boundary.
   // Both the caller option and the DOM marker disable Media Session ownership.
   const allowMediaSession=mediaSessionEnabled!==false&&video?.dataset?.privateMedia!=='1';
-  let disposed=false, deadline=0, objectURL, track, loading=0, hintTimer, sleepTimer, gesture;
+  let disposed=false, objectURL, track, loading=0, hintTimer, sleepTimer, gesture;
   let subtitleText='',subtitleOffset=readSubtitleOffset();
   const sessionOwner={};
   let mediaOwner=false,mediaMetadataKey='';
@@ -225,25 +236,27 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
     ['0','关闭'],...(!live?[['end','本集结束']]:[]),
     ...[10,15,30,45,60,90,120].map(n=>[n,n+' 分钟'])
   ],value=>{
-    clearTimeout(sleepTimer);deadline=0;delete video.dataset.stopAtEnd;
+    clearTimeout(sleepTimer);timerState.deadline=0;timerState.pausePending=false;delete video.dataset.stopAtEnd;
     if(value==='end')video.dataset.stopAtEnd='1';
     else if(Number(value)){
-      deadline=Date.now()+Number(value)*60000;
+      timerState.deadline=Date.now()+Number(value)*60000;
       sleepTimer=setTimeout(expire,Number(value)*60000);
     }
     update();
   });
   function expire(){
-    if(!deadline||Date.now()<deadline)return;
-    deadline=0;sleep.value='0';timerText.textContent='';
+    if(!timerState.deadline||Date.now()<timerState.deadline)return;
+    timerState.deadline=0;sleep.value='0';timerText.textContent='';
+    timerState.pausePending=true;
     video.pause();hint('已定时暂停');
   }
   // A provider switch creates a new element. Preserve an active sleep timer
   // without extending its deadline by the time spent finding another source.
-  if(timerState.deadline>Date.now()){
-    deadline=timerState.deadline;
+  on(video,'play',()=>{timerState.pausePending=false;timerState.sleepPaused=false});
+  if(timerState.deadline>0){
     sleep.value=timerState.value;
-    sleepTimer=setTimeout(expire,deadline-Date.now());
+    if(timerState.deadline<=Date.now())expire();
+    else sleepTimer=setTimeout(expire,timerState.deadline-Date.now());
   }else if(!live&&timerState.end){
     video.dataset.stopAtEnd='1';
     sleep.value='end';
@@ -363,8 +376,9 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
     if(disposed)return;
     expire();
     if(mediaOwner)syncMediaMetadata();
+    if(!timerState.deadline&&sleep.value!=='end')sleep.value='0';
     if(sleep.value==='end'&&!video.dataset.stopAtEnd)sleep.value='0';
-    timerText.textContent=deadline?formatTime(Math.ceil((deadline-Date.now())/1000))+' 后暂停':
+    timerText.textContent=timerState.deadline?formatTime(Math.ceil((timerState.deadline-Date.now())/1000))+' 后暂停':
       video.dataset.stopAtEnd?'本集结束暂停':'';
     if(settings.hidden)return;
     const h=getHls();
@@ -628,7 +642,6 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
     listen.forEach(remove=>remove());
     clearInterval(poll);clearTimeout(hintTimer);clearTimeout(sleepTimer);
     timerState.value=sleep.value;
-    timerState.deadline=deadline;
     timerState.end=video.dataset.stopAtEnd==='1';
     wakeWanted=false;releaseWakeLock();releaseMediaSession();
     finish();clearTrack();delete video.dataset.stopAtEnd;

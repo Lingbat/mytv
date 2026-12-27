@@ -7,7 +7,7 @@ import {createAggregateView} from './aggregate-view.js';
 import {FAVORITE_SOURCES} from './aggregate-settings.js';
 import {createVodPicker,createCategoryPicker} from './vod-picker.js';
 import {createStepHistory} from './navigation.js';
-import {enhancePlayer} from './player.js';
+import {enhancePlayer,consumeSleepPause} from './player.js';
 import {recordHealth} from './health.js';
 import {loadSourceMemory, preferredVodSource, rememberSource} from './source-memory.js';
 import {shouldPrefetchNext, canSchedulePrefetch, forwardBufferedSeconds, prefetchNextEpisode, createPrefetchLoaders, isPrefetchUsable, findLevelIndex, PREFETCH_MAX_SEGMENTS, PREFETCH_MAX_BYTES, PREFETCH_MAX_MILLIS} from './prefetch.js';
@@ -4257,6 +4257,12 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   async function detail(item,resume=false,offset=window.scrollY,fallback=null,tried=new Set(),forced='',restorePlay=null,handoff=null){
     listingController.abort();listingController=new AbortController();
     stop({keepLease:!!handoff});inDetail=true;const id=++seq;
+    // An explicit new title starts independently of an expired sleep timer.
+    if(!fallback&&!handoff&&!restorePlay&&!tried.size){
+      timerState.sleepPaused=false;
+      timerState.pausePending=false;
+      if(timerState.deadline<=Date.now())timerState.deadline=0;
+    }
     detailContext={
       mode:restorePlay?'play':'detail',
       item:snapshotItem(item),
@@ -4981,6 +4987,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         const run=()=>{
           if(!current())return;
           let attempt;
+          if(consumeSleepPause(timerState)){
+            pausedByUser=true;startupSince=null;clearTimers();
+            status.textContent='已定时暂停，点击播放器继续播放';
+            return;
+          }
           try{attempt=video.play()}catch(e){failure(0,'error',text(e?.message)?e.message:'');return}
           if(attempt&&typeof attempt.catch==='function')attempt.catch(e=>{
             if(!current())return;

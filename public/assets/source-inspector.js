@@ -72,6 +72,20 @@ function capabilityOf(entry) {
   return capability;
 }
 
+const RUNNERS = new Map([
+  ['tvbox-js', 'JS'], ['tvbox-jar', 'JAR'], ['tvbox-python', 'Python'],
+  ['tvbox-type4', 'Type 4'], ['tvbox-proxy', 'Proxy'], ['tvbox-spider', 'Spider'],
+]);
+
+function previewKind(entry) {
+  const capability = capabilityOf(entry);
+  if (entry.kind === 'unsupported' || capability?.supported === false) {
+    if (capability?.host === 'external' || String(entry.reason).includes('需要外部运行器')) return 'external';
+    return 'unsupported';
+  }
+  return Object.hasOwn(LABELS, entry.kind) ? entry.kind : 'unsupported';
+}
+
 function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
   const el = id => root.querySelector('#inspect-' + id);
   const form = el('form'), input = el('input'), submit = el('submit');
@@ -109,9 +123,20 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
     const rows = h('div', { class: 'inspection-rows' });
     const buttons = new Map();
 
+    const counts = new Map();
+    const runners = new Map();
+    for (const entry of data.entries) {
+      const kind = previewKind(entry);
+      counts.set(kind, (counts.get(kind) || 0) + 1);
+      if (kind === 'external') {
+        const name = RUNNERS.get(capabilityOf(entry)?.runtime) || '未细分';
+        runners.set(name, (runners.get(name) || 0) + 1);
+      }
+    }
+
     function show(kind) {
       for (const [key, button] of buttons) button.setAttribute('aria-pressed', String(key === kind));
-      const visible = data.entries.filter(entry => !kind || entry.kind === kind);
+      const visible = data.entries.filter(entry => !kind || previewKind(entry) === kind);
       rows.replaceChildren(...visible.map(entry => {
         const capability = capabilityOf(entry);
         const details = [entry.id, hostOf(entry.url), entry.reason].filter(Boolean).join(' · ');
@@ -142,17 +167,14 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
         }
         if (flags.length) info.append(h('div', { class: 'preview-chips' }, ...flags));
 
-        const externalBlocked = entry.kind === 'unsupported'
-          && ((typeof entry.reason === 'string' && entry.reason.includes('需要外部运行器'))
-            || (capability && capability.supported === false && capability.host === 'external'));
-        const chipLabel = externalBlocked
-          ? '需要外部运行器'
-          : (LABELS[entry.kind] || LABELS.unsupported);
+        const category = previewKind(entry);
+        const chipLabel = category === 'external' ? '需要外部运行器' : LABELS[category];
         const row = h('div', { class: 'inspection-row' },
           h('span', { class: 'chip' }, chipLabel), info);
         const action = (title, click) => row.append(h('button', {
           class: 'btn btn-soft btn-sm', type: 'button', on: { click },
         }, title));
+        if (category === 'external' || category === 'unsupported') return row;
         if (entry.kind === 'subscription') {
           action('分析此仓', () => inspect(entry.url, true));
         } else if (entry.kind === 'hpp') {
@@ -178,8 +200,8 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
       rows.scrollTop = 0;
     }
 
-    for (const [kind, label] of Object.entries({ '': '全部', ...LABELS })) {
-      const count = data.entries.filter(entry => !kind || entry.kind === kind).length;
+    for (const [kind, label] of Object.entries({ '': '全部', ...LABELS, external: '需要外部运行器', unsupported: '其他不支持' })) {
+      const count = kind ? counts.get(kind) : data.entries.length;
       if (!count) continue;
       const button = h('button', { type: 'button', class: 'chip inspection-filter',
         on: { click: () => show(kind) } }, label + ' ' + count);
@@ -187,14 +209,19 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
       filters.append(button);
     }
     show('');
-    const hasLive = data.entries.some(entry => entry.kind === 'live');
-    const hasCms = data.entries.some(entry => entry.kind === 'cms');
-    const hasBlocked = data.entries.some(entry => {
-      const capability = capabilityOf(entry);
-      return (capability && capability.supported === false)
-        || (entry.kind === 'unsupported' && typeof entry.reason === 'string'
-          && entry.reason.includes('需要外部运行器'));
-    });
+    const hasLive = counts.has('live');
+    const hasCms = counts.has('cms');
+    const hasBlocked = runners.size > 0;
+    const candidates = ['cms', 'live', 'hpp'].reduce((n, key) => n + (counts.get(key) || 0), 0);
+    const tips = [
+      '待核验候选 ' + candidates + '。识别成功或 HTTP 可达都不代表可播放。',
+      hasCms && '先核对点播接口，再检测已添加的来源。',
+      hasLive && '直播列表请先预览频道。',
+      counts.has('hpp') && '先核对 HPP 声明和版本。',
+      counts.has('subscription') && '子订阅需逐仓分析。',
+      hasBlocked && '需要外部运行器（' + Array.from(runners, ([key, n]) => key + ' ' + n).join('、') + '），请改用兼容的直连接口。',
+      counts.has('unsupported') && '其他不支持项请按原因检查格式和地址。',
+    ].filter(Boolean).join(' ');
     const note = '只读预览：不执行插件脚本，不安装或保存。仅检查格式，未测试播放'
       + (hasLive ? '；直播源填入后仍需预览并确认保存。' : '。')
       + (hasCms ? ' MacCMS 候选仅展示识别结果；新增点播源入口已关闭，已添加来源仍可管理。' : '')
@@ -202,6 +229,7 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
     result.replaceChildren(
       h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, data.name),
         h('span', { class: 'badge badge-muted' }, FORMATS[data.format])),
+      h('p', { class: 'field-hint' }, tips),
       filters, ...data.warnings.map(warning => h('p', { class: 'field-hint' }, warning)), rows,
       h('p', { class: 'field-hint' }, note));
     result.hidden = false;

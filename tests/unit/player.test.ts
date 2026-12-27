@@ -1,6 +1,6 @@
 import {it,expect} from 'vitest';
 // @ts-expect-error Player is a browser-native ES module outside the Worker TS build.
-import {asWebVTT,shiftWebVTT,clampSubtitleOffset,mediaSessionInfo,SUBTITLE_OFFSET_KEY} from '../../public/assets/player.js';
+import {consumeSleepPause,asWebVTT,shiftWebVTT,clampSubtitleOffset,mediaSessionInfo,SUBTITLE_OFFSET_KEY} from '../../public/assets/player.js';
 
 it('local SRT captions keep UTF-8 and multiline cues while converting timestamps',()=>{
   const srt='\uFEFF1\r\n00:02:03,401 --> 00:02:04,991\r\n第一行\r\n第二行\r\n\r\n2\r\n00:02:05,108 --> 00:02:07,020\r\n结尾';
@@ -72,4 +72,24 @@ it('media session artwork rejects non-http URLs instead of handing them to Media
     .toEqual({title:'片',artist:'MyTV 点播'});
   expect(mediaSessionInfo({live:false,title:'片',artwork:'/relative.jpg'}))
     .toEqual({title:'片',artist:'MyTV 点播'});
+});
+
+it('a sleep deadline crossed during a provider switch holds autoplay until manual resume',()=>{
+  const state={deadline:2000,value:'10',sleepPaused:false};
+  expect(consumeSleepPause(state,1999)).toBe(false);
+  expect(state.deadline).toBe(2000);
+  expect(consumeSleepPause(state,2000)).toBe(true);
+  expect(state.deadline).toBe(0);
+  expect(state.value).toBe('0');
+  expect(consumeSleepPause(state,2001)).toBe(true);
+  state.sleepPaused=false;
+  expect(consumeSleepPause(state,2002)).toBe(false);
+});
+
+it('expiry before manifest readiness survives timer cleanup until autoplay',()=>{
+  const state={deadline:0,pausePending:true};
+  expect(consumeSleepPause(state)).toBe(true);
+  expect(state.pausePending).toBe(false);
+  expect(consumeSleepPause(state)).toBe(true);
+  expect(consumeSleepPause({end:true})).toBe(false);
 });

@@ -383,6 +383,18 @@ describe("POST /api/play for music", () => {
       line_index: 0,
     });
 
+    const otherToken = "music-play-second-session";
+    const otherCsrf = "music-play-second-csrf";
+    db.prepare(
+      `INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at)
+       VALUES (?, 'member', ?, ?, ?)`,
+    ).run(await sha256Hex(otherToken), otherCsrf, Date.now() - 1000, Date.now() + 600_000);
+    const otherStop = await api("/api/play/stop", {
+      token: otherToken, csrf: otherCsrf, body: { leaseId: issued.leaseId },
+    });
+    expect(otherStop.status).toBe(200);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM playback_leases").get()).toEqual({ c: 1 });
+
     const renewed = await api("/api/play/renew", { body: { leaseId: issued.leaseId } });
     expect(renewed.status).toBe(200);
     expect(await renewed.json()).toEqual({
@@ -398,6 +410,7 @@ describe("POST /api/play for music", () => {
 
     const stopped = await api("/api/play/stop", { body: { leaseId: issued.leaseId } });
     expect(stopped.status).toBe(200);
+    expect((await api("/api/play/stop", { body: { leaseId: issued.leaseId } })).status).toBe(200);
     expect(db.prepare("SELECT COUNT(*) AS c FROM playback_leases").get()).toEqual({ c: 0 });
   });
 

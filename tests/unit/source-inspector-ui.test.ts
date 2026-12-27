@@ -382,6 +382,12 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
             blocker: "当前 MyTV 的隔离代码宿主只支持 HPP 1 单文件插件。",
           },
         },
+        { kind: "unsupported", name: "未知格式", reason: "格式错误" },
+        {
+          kind: "unsupported", name: "模拟依赖",
+          capability: { runtime: "tvbox-jar", label: "JAR", supported: false, host: "external" },
+          ext: "private-fixture",
+        },
         {
           kind: "cms",
           name: "静态 CMS 候选 1",
@@ -404,6 +410,18 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
     expect(ui.result.textContent).toContain("MacCMS 候选仅展示识别结果");
     expect(findAll(ui.result, node =>
       node.tagName === "BUTTON" && node.textContent === "填入点播表单")).toHaveLength(0);
+    expect(ui.result.textContent).toContain("待核验候选 1");
+    expect(ui.result.textContent).toContain("HTTP 可达都不代表可播放");
+    expect(ui.result.textContent).toContain("JS 1、JAR 1");
+    expect(ui.result.textContent).not.toContain("private-fixture");
+    const filter = (label: string) => findAll(ui.result, node =>
+      node.tagName === "BUTTON" && node.textContent === label)[0].dispatchEvent(new Event("click"));
+    filter("需要外部运行器 2");
+    expect(ui.result.textContent).toContain("模拟依赖");
+    expect(ui.result.textContent).not.toContain("未知格式");
+    filter("其他不支持 1");
+    expect(ui.result.textContent).toContain("未知格式");
+    expect(ui.result.textContent).not.toContain("模拟依赖");
     expect(apiRequest).toHaveBeenCalledTimes(1);
   });
 });

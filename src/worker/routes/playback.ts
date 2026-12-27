@@ -477,9 +477,9 @@ async function handleStop(request: Request, env: Env): Promise<Response> {
   ) {
     throw new HttpError(400, "invalid_lease", "播放会话标识无效");
   }
-  // Only the current user's lease can be removed; unknown ids are a no-op.
-  await env.DB.prepare("DELETE FROM playback_leases WHERE id = ? AND user_id = ?")
-    .bind(leaseId, auth.user.id)
+  // Match renewal ownership. Unknown or other-session IDs are a no-op.
+  await env.DB.prepare("DELETE FROM playback_leases WHERE id = ? AND user_id = ? AND session_hash = ?")
+    .bind(leaseId, auth.user.id, auth.sessionHash)
     .run();
   return json({ ok: true });
 }
