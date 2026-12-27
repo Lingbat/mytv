@@ -10,6 +10,8 @@ import {
 } from "../../src/worker/lib/music-store";
 import worker from "../../src/worker/index";
 
+const nativeSetImmediate = globalThis.setImmediate.bind(globalThis);
+
 type SqliteStatement = {
   readonly sql: string;
   bind: (...values: unknown[]) => SqliteStatement;
@@ -3745,11 +3747,15 @@ describe("music discovery bridge integration and daily snapshots", () => {
     ).get(kind, platform, discoveryCacheKey(platform)) as Record<string, any>;
   }
 
-  async function flushDiscoveryMicrotasks(rounds = 120): Promise<void> {
-    for (let i = 0; i < rounds; i += 1) {
-      await Promise.resolve();
-      if (i % 20 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+  async function yieldRealEventLoop(): Promise<void> {
+    await new Promise<void>((resolve) => nativeSetImmediate(resolve));
+  }
+
+  async function waitForFakeTimer(): Promise<void> {
+    for (let i = 0; i < 80 && vi.getTimerCount() === 0; i += 1) {
+      await yieldRealEventLoop();
     }
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
   }
 
   async function seedMusicChart(input: {
@@ -4196,12 +4202,12 @@ describe("music discovery bridge integration and daily snapshots", () => {
     }));
 
     const firstPromise = api("/api/music/charts?platform=tx");
-    await flushDiscoveryMicrotasks(240);
+    for (let i = 0; i < 80 && releaseUpstream === null; i += 1) await yieldRealEventLoop();
     expect(resolverFetch).toHaveBeenCalledTimes(1);
     expect(releaseUpstream).not.toBeNull();
 
     const secondPromise = api("/api/music/charts?platform=tx");
-    await flushDiscoveryMicrotasks(240);
+    await waitForFakeTimer();
     await vi.advanceTimersByTimeAsync(2_500);
 
     releaseUpstream!(resolverJson({
@@ -4212,10 +4218,15 @@ describe("music discovery bridge integration and daily snapshots", () => {
       }],
       failures: [],
     }));
-    await flushDiscoveryMicrotasks(240);
-    await vi.advanceTimersByTimeAsync(1_000);
-
-    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    const both = Promise.all([firstPromise, secondPromise]);
+    let settled = false;
+    void both.then(() => { settled = true; }, () => { settled = true; });
+    for (let i = 0; i < 20 && !settled; i += 1) {
+      await yieldRealEventLoop();
+      await vi.advanceTimersByTimeAsync(200);
+    }
+    expect(settled).toBe(true);
+    const [first, second] = await both;
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
     expect(resolverFetch).toHaveBeenCalledTimes(1);
@@ -4271,9 +4282,18 @@ describe("music discovery bridge integration and daily snapshots", () => {
     });
 
     const pending = api("/api/music/charts?platform=tx");
-    await flushDiscoveryMicrotasks(240);
-    await vi.advanceTimersByTimeAsync(MUSIC_DISCOVERY_WAIT_MS);
-    const response = await pending;
+    await waitForFakeTimer();
+    let settled = false;
+    const tracked = pending.then((response) => {
+      settled = true;
+      return response;
+    });
+    for (let i = 0; i < 40 && !settled; i += 1) {
+      await yieldRealEventLoop();
+      await vi.advanceTimersByTimeAsync(200);
+    }
+    expect(settled).toBe(true);
+    const response = await tracked;
     expect(response.status).toBe(503);
     expect((await response.json() as any).error.code).toBe("music_discovery_refreshing");
     expect(resolverFetch).not.toHaveBeenCalled();
