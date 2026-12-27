@@ -1,6 +1,6 @@
 # MyTV 仓库重组计划（2026-12-26）
 
-状态：**方案与脱敏审计进行中；尚未迁入 `services/hghub/`，尚未推送或发布。**
+状态：**Phase A–D 已在本地 `reorg/monorepo` 工作树完成并通过验证；尚未推送、合并或发布。**
 工作分支：`reorg/monorepo`（本地分支，基线 `6e494be`）
 目标仓库：`git@github-dayedaqing:Lingbat/mytv.git`（GitHub 仓库为 **public**）
 
@@ -94,7 +94,7 @@ mytv/
 3. 将 `0.15.7.1` 隔离到本地 `fix/music-0.15.7.1` 分支并提交 `cd26cf2`。
 4. 从 `dev` 创建 `reorg/monorepo`，把项目总览与重组方案/审计放在独立文档提交中。
 
-### Phase B：脱敏与导入前确认（当前阶段）
+### Phase B：脱敏与导入前确认（已完成）
 
 1. 对 `mytv-hghub-service` 当前树和全部 15 个历史提交做审计。
 2. 确认公开/私有文件边界，决定采用：
@@ -102,7 +102,7 @@ mytv/
    - 仅当完整历史审计确认无运维/环境敏感信息时，才考虑 `git subtree` 保留 15 个提交。
 3. 用户确认审计结果和拟迁入白名单后，才实际创建 `services/hghub/`。
 
-### Phase C：在 `reorg/monorepo` 执行导入与适配
+### Phase C：在 `reorg/monorepo` 执行导入与适配（已在工作树完成）
 
 1. 从清洁的本地 `mytv-hghub-service` 当前树复制 allowlist 文件到 `services/hghub/`，不复制 `.git`。
 2. 生成脱敏配置：
@@ -118,7 +118,7 @@ mytv/
    - `services/hghub/README.md`：与主仓库 CI/部署关系。
 5. 保留原 `mytv-hghub-service` 仓库作为本地对照，验证完成并确认无回滚需求前不删除。
 
-### Phase D：CI 与全量本地验证
+### Phase D：CI 与全量本地验证（本地通过）
 
 建议 CI 拆成两个 job：
 
@@ -168,11 +168,11 @@ git status --short --branch
 - 导入后若发现敏感内容：从 `dev` revert 对应提交；不要重写已公开历史，先移除文件、轮换任何暴露凭据，再评估历史清理。
 - HGhub 原目录和原 Git 历史在确认前保留，不删除。
 
-## 7. 当前等待用户确认的事项
+## 7. 用户确认与下一步
 
-在真正执行 Phase C 之前，需要用户确认以下两项：
+用户已确认：
 
-1. 接受 **HGhub 仅导入当前脱敏快照、不带 15 个旧提交历史**（推荐），还是要求进一步确认历史安全后使用 subtree。
-2. 是否接受在公开仓库放入**脱敏后的 systemd/部署模板**；真实 VPC/service ID 与生产运维信息仍只留在私有运维位置。
+1. 接受 **HGhub 仅导入当前脱敏快照、不带 15 个旧提交历史**。
+2. 接受在公开仓库放入**脱敏后的 systemd/部署模板**；真实 VPC/service ID 与生产运维信息仍只留在私有运维位置。
 
-确认后再移动文件；未确认前只保留计划和审计文档。
+已按确认完成 Phase C/D；下一步等待用户确认后再执行 Phase E（本地 commit 推送/分支合并/是否人工部署 B），在此之前不触碰远程或线上。

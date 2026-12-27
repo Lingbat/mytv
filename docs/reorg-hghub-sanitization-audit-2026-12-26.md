@@ -2,7 +2,7 @@
 
 对象：`/Users/bigcat/Documents/DeepSeekDSH/mytv-hghub-service`
 目标：`Lingbat/mytv`（**public** 仓库）的 `services/hghub/`
-状态：**只读审计完成，尚未复制/移动任何源文件。**
+状态：**审计完成，已按快照导入方案迁移到 `services/hghub/`；尚未推送或部署。**
 
 ## 1. 仓库事实
 

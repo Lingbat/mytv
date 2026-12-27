@@ -1,0 +1,47 @@
+[Unit]
+Description=MyTV live HGhub source service
+After=network.target
+Wants=network.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mytv-hghub-live
+Group=mytv-hghub-live
+UMask=0077
+StateDirectory=mytv-hghub-live
+StateDirectoryMode=0700
+Environment=HGHUB_INSTANCE=live
+Environment=HGHUB_STATE_DIR=/var/lib/mytv-hghub-live
+EnvironmentFile=/etc/mytv-hghub-live/service.env
+WorkingDirectory=/opt/mytv-hghub-live
+ExecStart=/opt/mytv-hghub-live/hghub /opt/mytv-hghub-live/dev_host /etc/mytv-hghub-live/registry.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=15s
+TimeoutStopSec=10s
+KillMode=control-group
+
+# Keep service data read-only; the Go host uses its private temporary directory.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=512M
+TasksMax=96
+CPUQuota=150%
+IPAddressDeny=169.254.0.0/16
+IPAddressDeny=100.100.100.200/32
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
