@@ -16,10 +16,11 @@ describe("直播源增量分析与跨来源去重接线", () => {
     expect(app).toContain("sourceRefresh: byId('live-refresh-btn', root)");
     expect(app).toContain("els.sourceRefresh.addEventListener('click'");
     expect(app).toContain('const snapshot = selectedSourceId ? captureLiveState() : null;');
+    expect(app).toContain('loadLiveSources(snapshot, undefined, true)');
     expect(app).toContain('playback.adoptChannel?.(active)');
     expect(app).toContain('channelKeyOf(current) === channelKeyOf(active)');
-    expect(app).toContain('sourceCatalogCache');
-    expect(app).toContain('{fallback:id=>sourceCatalogCache.get(id)}');
+    expect(app).toContain('const cached = liveCatalogCache.getCatalog(source)');
+    expect(app).toContain('{fallback: id => fallbacks.get(id)}');
     expect(app).toContain('reconcileSecondaryViews()');
     expect(app).toContain('mappingVersion');
     expect(app).toContain('function isCanonicalLine');

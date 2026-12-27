@@ -67,6 +67,7 @@ export interface SubscriptionPage {
 }
 
 export interface SubscriptionCheckResult {
+  verificationLevel?: "L4" | "L5" | "L6";
   name: string;
   status: SubscriptionCheckStatus;
   message: string;
@@ -738,7 +739,13 @@ async function checkCmsEntry(
 ): Promise<SubscriptionCheckResult> {
   try {
     const result = await checkVod({ url, mediaHost: "", keyword });
-    return summarizeVodCheck(name, result);
+    const summary = summarizeVodCheck(name, result);
+    // The API-only check never confirms a browser decode, even on HTTP 206.
+    const [search, detail, address] = result.steps;
+    if (search?.ok) {
+      summary.verificationLevel = !detail?.ok ? "L4" : address?.ok ? "L6" : "L5";
+    }
+    return summary;
   } catch (error) {
     return { name, status: "failed", message: safeErrorMessage(error) };
   }

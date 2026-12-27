@@ -10,7 +10,7 @@ import {
 } from "../../src/worker/lib/music-store";
 import worker from "../../src/worker/index";
 
-const nativeSetImmediate = globalThis.setImmediate.bind(globalThis);
+const realTimeout = globalThis.setTimeout.bind(globalThis);
 
 type SqliteStatement = {
   readonly sql: string;
@@ -3748,7 +3748,8 @@ describe("music discovery bridge integration and daily snapshots", () => {
   }
 
   async function yieldRealEventLoop(): Promise<void> {
-    await new Promise<void>((resolve) => nativeSetImmediate(resolve));
+    // Allow native async work to finish under CI contention without advancing the fake lease clock.
+    await new Promise<void>((resolve) => realTimeout(resolve, 2));
   }
 
   async function waitForFakeTimer(): Promise<void> {

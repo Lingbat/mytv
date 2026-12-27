@@ -576,6 +576,163 @@ describe("createAudioSession", () => {
     expect(session.getState().status).toBe("paused");
   });
 
+  it("recovers a fatal HLS error after resuming the same instance and ignores a replaced instance", async () => {
+    vi.useFakeTimers();
+    const { session, createAudio, resolveStream } = createHarness();
+    await session.playItem(radio(), { streamId: "str_2" });
+    const first = FakeHls.instances[0];
+    const [lateError] = first.listeners.get(FakeHls.Events.ERROR)!;
+    const fatalError = { fatal: true, type: "networkError", details: "fragLoadError" };
+
+    await session.pause();
+    await session.play();
+    expect(FakeHls.instances).toEqual([first]);
+    first.emitError(fatalError);
+    expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(first.destroy).toHaveBeenCalledOnce();
+    expect(FakeHls.instances).toHaveLength(2);
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(createAudio).toHaveBeenCalledOnce();
+
+    lateError(FakeHls.Events.ERROR, fatalError);
+    expect(session.getState().status).toBe("playing");
+    await session.destroy();
+  });
+
+  it("defers recovery from a paused HLS failure until the user presses play", async () => {
+    vi.useFakeTimers();
+    const { session, resolveStream } = createHarness({ longPlay: true });
+    await session.playItem(radio(), { streamId: "str_2" });
+    const first = FakeHls.instances[0];
+
+    await session.pause();
+    first.emitError({ fatal: true, details: "fragLoadError" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(first.destroy).toHaveBeenCalledOnce();
+    expect(resolveStream).toHaveBeenCalledOnce();
+    expect(session.getState().status).toBe("paused");
+
+    await session.play();
+    expect(FakeHls.instances).toHaveLength(2);
+    expect(resolveStream.mock.calls[1][1].leaseId).toBe("lease-rst_1-str_2");
+    expect(session.getState().status).toBe("playing");
+    await session.destroy();
+  });
+
+  it("ignores a late play rejection after a media error has already scheduled recovery", async () => {
+    vi.useFakeTimers();
+    const { session, audio, resolveStream } = createHarness();
+    const pendingPlay = deferred<void>();
+    audio.play.mockImplementationOnce(() => pendingPlay.promise);
+    const starting = session.playItem(radio());
+    await flush();
+    expect(audio.play).toHaveBeenCalledOnce();
+
+    audio.fire("error", { error: { code: 2 } });
+    pendingPlay.reject(new DOMException("play interrupted", "NotAllowedError"));
+    await starting;
+    expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(session.getState().status).toBe("playing");
+    await session.destroy();
+  });
+
+  it("keeps an autoplay permission rejection paused with no stall retry", async () => {
+    vi.useFakeTimers();
+    const { session, audio, resolveStream } = createHarness({ longPlay: true });
+    audio.play.mockRejectedValueOnce(new DOMException("gesture required", "NotAllowedError"));
+    await session.playItem(radio());
+    expect(session.getState().status).toBe("paused");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(resolveStream).toHaveBeenCalledOnce();
+    expect(session.getState().status).toBe("paused");
+    await session.destroy();
+  });
+
+  it("bounds retries when HLS playback never starts or reports a fatal error", async () => {
+    vi.useFakeTimers();
+    const { session, audio, resolveStream, releaseLease } = createHarness();
+    const pendingPlays = Array.from({ length: 3 }, () => deferred<void>());
+    for (const pending of pendingPlays) audio.play.mockImplementationOnce(() => pending.promise);
+    const starting = session.playItem(radio({ streams: [radio().streams[1]] }));
+
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(resolveStream).toHaveBeenCalledOnce();
+    expect(session.getState().status).toBe("buffering");
+    await vi.advanceTimersByTimeAsync(32_001);
+    expect(resolveStream).toHaveBeenCalledTimes(3);
+    expect(session.getState()).toMatchObject({ status: "error", errorCode: "source_unavailable" });
+    expect(releaseLease).toHaveBeenCalledOnce();
+    for (const pending of pendingPlays) pending.resolve();
+    await starting;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(resolveStream).toHaveBeenCalledTimes(3);
+    expect(session.getState().status).toBe("error");
+    await session.destroy();
+  });
+
+  it("allows buffered progress and resumes music from its position after a sustained stall", async () => {
+    vi.useFakeTimers();
+    const { session, audio, resolveStream } = createHarness();
+    audio.load.mockImplementation(() => { audio.currentTime = 0; });
+    await session.playItem(music());
+    audio.fire("stalled");
+    await vi.advanceTimersByTimeAsync(4000);
+    audio.currentTime = 4;
+    audio.fire("timeupdate");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(resolveStream).toHaveBeenCalledOnce();
+
+    audio.fire("waiting");
+    expect(session.seek(40)).toBe(true);
+    audio.fire("playing");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(resolveStream).toHaveBeenCalledOnce();
+
+    audio.fire("waiting");
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(session.getState()).toMatchObject({ status: "playing", currentTime: 40 });
+    await session.destroy();
+  });
+
+  it("cancels old stall timers when switching tracks or pausing", async () => {
+    vi.useFakeTimers();
+    const { session, audio, resolveStream } = createHarness({ longPlay: true });
+    const second = music({ id: "mu_2", title: "Second track" });
+    await session.setQueue([music(), second], 0, { autoplay: true });
+    audio.fire("waiting");
+    await session.next();
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(session.getState()).toMatchObject({ status: "playing", current: { id: "mu_2" } });
+
+    audio.fire("stalled");
+    await session.pause();
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(session.getState().status).toBe("paused");
+    await session.destroy();
+  });
+
+  it("keeps a new station selected while clearing the old queue waits for lease release", async () => {
+    const stopped = deferred<void>();
+    const releaseLease = vi.fn(() => stopped.promise);
+    const { session, audio } = createHarness({ releaseLease });
+    await session.playItem(radio());
+    const clearing = session.setQueue([]);
+    expect(session.getState()).toMatchObject({ status: "idle", current: null, queue: [] });
+
+    await session.playItem(radio({ id: "rst_2" }));
+    stopped.resolve();
+    await clearing;
+    expect(session.getState()).toMatchObject({ status: "playing", current: { id: "rst_2" } });
+    expect(audio.src).toContain("rst_2");
+    await session.destroy();
+  });
+
   it("supports next/previous with queue switching and wraps", async () => {
     const harness = createHarness();
     const { session, resolveStream } = harness;
@@ -1545,6 +1702,40 @@ describe("0.15.6d long play recovery", () => {
     expect(harness.session.getState().status).toBe("paused");
     expect(harness.resolveStream).toHaveBeenCalledTimes(callsBeforePause);
     await harness.session.destroy();
+  });
+
+  it("uses the current station's retry budget after an old online recovery is superseded", async () => {
+    vi.useFakeTimers();
+    const { win, doc } = lifecycleTargets();
+    const { session, resolveStream, releaseLease } = createHarness({ longPlay: true, window: win, document: doc });
+    const late = deferred();
+    const singleStream = [radio().streams[0]];
+    resolveStream
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(() => late.promise)
+      .mockRejectedValueOnce(new Error("new station offline"));
+
+    await session.playItem(radio({ streams: singleStream }));
+    win.dispatchEvent(new Event("online"));
+    await settleAsync();
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    win.dispatchEvent(new Event("pageshow"));
+    await settleAsync();
+    expect(resolveStream).toHaveBeenCalledTimes(2);
+    expect(session.getState()).toMatchObject({ status: "reconnecting", retryCount: 1 });
+
+    await session.playItem(radio({ id: "rst_2", streams: singleStream }));
+    expect(resolveStream.mock.calls[1][1].signal.aborted).toBe(true);
+    win.dispatchEvent(new Event("online"));
+    await settleAsync();
+    expect(resolveStream).toHaveBeenCalledTimes(4);
+    expect(session.getState()).toMatchObject({ status: "playing", current: { id: "rst_2" } });
+
+    late.resolve({ url: "/p/late", leaseId: "late-lease" });
+    await settleAsync();
+    expect(releaseLease).toHaveBeenCalledWith("late-lease", { keepalive: false });
+    expect(session.getState()).toMatchObject({ status: "playing", current: { id: "rst_2" } });
+    await session.destroy();
   });
 
   it("checks the lease immediately when a playing long-play page becomes visible", async () => {

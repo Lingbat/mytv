@@ -503,6 +503,20 @@ describe("批量健康检测与删除", () => {
     return (await response.json() as { subscription: { id: string } }).subscription.id;
   }
 
+  it.each([[0, undefined], [1, "L4"], [2, "L5"], [3, "L6"]] as const)(
+    "CMS 检测仅按已连续通过的前 %i 步展示级别", async (count, expected) => {
+      const id = await createMixedSubscription();
+      checkVodMock.mockResolvedValue({ steps: ["搜索", "详情", "地址"].map((name, i) =>
+        ({ name, ok: i < count, message: "测试" })) });
+      const response = await call(`/api/admin/subscriptions/${id}/check`, {
+        method: "POST", body: { indices: [0], keyword: "样本" },
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json() as { results: { verificationLevel?: string }[] };
+      expect(body.results[0].verificationLevel).toBe(expected);
+    },
+  );
+
   it("最多检测 5 个明确勾选的 CMS/HPP 条目，CMS 仅测 API，HPP 只做静态读取", async () => {
     const id = await createMixedSubscription();
     checkVodMock.mockResolvedValue({
@@ -529,6 +543,7 @@ describe("批量健康检测与删除", () => {
       results: [
         {
           name: "CMS 主站",
+          verificationLevel: "L6",
           status: "warning",
           message: expect.stringMatching(/建议媒体主机 cdn\.example.*尚未验证播放/),
         },
