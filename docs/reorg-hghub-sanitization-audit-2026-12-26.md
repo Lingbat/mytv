@@ -2,7 +2,7 @@
 
 对象：`/Users/bigcat/Documents/DeepSeekDSH/mytv-hghub-service`
 目标：`Lingbat/mytv`（**public** 仓库）的 `services/hghub/`
-状态：**审计完成，已按快照导入方案迁移到 `services/hghub/`；尚未推送或部署。**
+状态：**审计完成，已按快照导入方案迁移到 `services/hghub/` 并合入 `dev`；B 最终部署见 `docs/deploy-beta-runbook.md`。**
 
 ## 1. 仓库事实
 

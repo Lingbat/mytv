@@ -6,16 +6,16 @@
 
 ## 1. 一句话结论
 
-MyTV 是一个运行在 Cloudflare Pages + D1 上的私人直播、点播、电台和音乐 Web/PWA 应用。0.14 系列完成了统一音频会话与电台模块，0.15 系列在 B 站完成音乐插件解析、播放器、收藏/歌单、元信息、歌词、长播与六平台发现能力。A 站稳定在 `0.14.4.1`，B 站为 `0.15.7`；`0.15.7.1` 冷启动修复已单独保存在本地 `fix/music-0.15.7.1` 分支，尚未推送/部署。当前仓库重组工作分支为 `reorg/monorepo`。
+MyTV 是一个运行在 Cloudflare Pages + D1 上的私人直播、点播、电台和音乐 Web/PWA 应用。0.14 系列完成了统一音频会话与电台模块，0.15 系列在 B 站完成音乐插件解析、播放器、收藏/歌单、元信息、歌词、长播与六平台发现能力。A 站稳定在 `0.14.4.1`，B 站为 `0.15.7`；`0.15.7.1` 冷启动修复已合入 `dev` 并部署 B；仓库重组与 HGhub 快照也已合入 `dev`。当前线上 B 为 `0.15.7.1`，A 仍为 `0.14.4.1`。
 
 ## 2. 当前工作树与发布状态
 
 | 项 | 当前事实 |
 |---|---|
 | 主开发工作树 | `/Users/bigcat/Documents/DeepSeekDSH/tv-source-task` |
-| 当前分支 / HEAD | `reorg/monorepo` / `6e494be`（从 `dev` 创建；`dev` 与 `origin/dev` 保持 `6e494be`） |
-| 本地版本号 | `dev` 仍为 `0.15.7`；本地分支 `fix/music-0.15.7.1` 提交 `cd26cf2` 为 `0.15.7.1` / `r32` |
-| 未提交改动 | `0.15.7.1` 已隔离提交到 `fix/music-0.15.7.1`；`reorg/monorepo` 当前只包含复盘/重组方案/脱敏审计文档 |
+| 当前分支 / HEAD | `dev`（已合入 `reorg/monorepo`、HGhub 修复和 `0.15.7.1`；最新提交以 `git log` 为准） |
+| 本地版本号 | `dev` 为 `0.15.7.1` / PWA `r32`；`fix/music-0.15.7.1` 已合并 |
+| 未提交改动 | 无（以最终 `git status` 为准） |
 | `main` 工作树 | `/Users/bigcat/Documents/DeepSeekDSH/mytv-main-live`，`main` / `c280874` |
 | HGhub 服务源码 | `/Users/bigcat/Documents/DeepSeekDSH/mytv-hghub-service`，独立 Git 仓库，`dev` / `7b3454a` |
 | 历史归档 | `/Users/bigcat/Documents/DeepSeekDSH/MyTV-Archive` |
@@ -26,9 +26,9 @@ MyTV 是一个运行在 Cloudflare Pages + D1 上的私人直播、点播、电�
 | 站点 | URL | 当前 PWA | Pages 部署 | 说明 |
 |---|---|---|---|---|
 | A 正式站 | `https://mytv-live.pages.dev` | `0.14.4.1` / `r20` | `7fe49492-bd36-446b-bed7-1f36c72a47e6`，源 `c280874` | 无音乐 0.15 模块、无 HGhub B 私有绑定；对应 main |
-| B 测试/验收站 | `https://mytv-beta.pages.dev` | `0.15.7` / `r31` | `624fea59-202a-488d-b5d9-59a4011012a2`，源 `0ef867d` | 未上线本地 `0.15.7.1` |
+| B 测试/验收站 | `https://mytv-beta.pages.dev` | `0.15.7.1` / `r32` | `1e8f8c24-414d-4fec-964a-ea8269d15dda`，源 `aaac6e9` | 手动部署；自动生产/预览部署保持关闭 |
 
-> B 的 Pages 项目当前显示 Git Provider，但历史上曾出现 Git 构建遗漏 `_worker.js`、临时关闭自动部署并使用 Direct Upload 的事故。本轮核验 `deployments_enabled=false`、`production_deployments_enabled=false`、`preview_deployment_setting=none`，自动部署已冻结且最新生产部署成功。**不要假设 push 等于 B 已更新**；恢复发布前仍须核对部署源提交、`/sw.js` 版本、`_worker.js` 路由、Pages 绑定与 ECS Resolver。
+> B 的 Pages 项目当前显示 Git Provider，但历史上曾出现 Git 构建遗漏 `_worker.js`、自动部署不可靠和一次手动部署误读根 A 配置导致短暂错绑的事故。当前 `deployments_enabled=false`、`production_deployments_enabled=false`、`preview_deployment_setting=none`，采用经核验的手动部署流程，详见 `docs/deploy-beta-runbook.md`。**不要假设 push 等于 B 已更新**；不要从仓库根直接执行 B 的 `wrangler pages deploy`。
 
 ### 2.2 配置与资源隔离
 

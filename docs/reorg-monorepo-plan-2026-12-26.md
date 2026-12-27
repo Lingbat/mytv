@@ -1,7 +1,7 @@
 # MyTV 仓库重组计划（2026-12-26）
 
-状态：**Phase A–D 已在本地 `reorg/monorepo` 工作树完成并通过验证；尚未推送、合并或发布。**
-工作分支：`reorg/monorepo`（本地分支，基线 `6e494be`）
+状态：**已完成并合入 `dev`；B 站已按正确配置手动部署；A/main 未动，B 自动部署仍关闭。部署与错绑事件见 `docs/deploy-beta-runbook.md`。**
+工作分支：`reorg/monorepo`（已合入 `dev`，基线 `6e494be`）
 目标仓库：`git@github-dayedaqing:Lingbat/mytv.git`（GitHub 仓库为 **public**）
 
 ## 1. 冻结状态核实
@@ -14,7 +14,7 @@
 - `source.config.deployments_enabled = false`
 - `source.config.production_deployments_enabled = false`
 - `preview_deployment_setting = none`
-- 最新生产部署：`624fea59-202a-488d-b5d9-59a4011012a2`，源提交 `0ef867d`，状态 `deploy/success`
+- 冻结时最新生产部署：`624fea59-202a-488d-b5d9-59a4011012a2`，源提交 `0ef867d`，状态 `deploy/success`（最终部署见 runbook）
 - 没有修改 D1、绑定、Tunnel、VPC、环境变量或当前生产部署。
 
 结论：**B 的自动生产/预览部署当前已冻结，线上版本保持不变。** 发布时如需更新 B，必须显式人工部署；恢复自动部署另行确认。

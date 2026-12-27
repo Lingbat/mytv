@@ -16,6 +16,7 @@
 - 未经用户明确授权，不推送或合并 `main`，不改 A 站/A D1，不部署 B 站。
 - 发布前核对实际部署源、`/sw.js`、`_worker.js`、Pages 绑定和 ECS 服务状态；不要把 `git push` 成功当成上线成功。
 - B 的 Pages 自动部署可能处于关闭状态；恢复自动部署前必须明确确认。
+- **不要从仓库根目录直接执行 `wrangler pages deploy` 部署 B**：Wrangler Pages 会读取根目录 `wrangler.jsonc`（A 配置）。B 必须使用 [docs/deploy-beta-runbook.md](docs/deploy-beta-runbook.md) 的临时目录流程，并在部署后核对 D1 绑定为 beta、服务绑定为 `HGHUB_BRIDGE`/`LX_RESOLVER`。
 
 ## 验证
 
