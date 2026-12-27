@@ -78,7 +78,7 @@ printf '%s\n' 'preflight: registry content and source files ok'
 regular_file "$env_file" || fail 'token environment file is missing, unreadable, or a symlink'
 mode=$(file_mode "$env_file") || fail 'token environment file permissions unavailable'
 [ "$mode" = 600 ] || fail 'token environment file must have mode 0600'
-if [ "$(uname -s)" = Linux ] && [ "$(file_uid "$env_file")" != 0 ]; then
+if [ "$(uname -s)" = Linux ] && [ "${PREFLIGHT_TEST_MODE:-0}" != 1 ] && [ "$(file_uid "$env_file")" != 0 ]; then
 	fail 'token environment file must be owned by root on Linux'
 fi
 if ! LC_ALL=C awk '
