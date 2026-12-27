@@ -4,7 +4,7 @@
 
 `wrangler pages deploy` **不支持自定义 Wrangler 配置文件路径**（`--config` 会报错），它会从当前工作目录自动查找 `wrangler.jsonc`。本仓库根目录的 `wrangler.jsonc` 是 A 站配置，**不能直接在仓库根目录执行 B 站 Pages 上传**。
 
-当前 B 站的自动生产部署、自动预览部署均关闭；恢复自动部署前需要先修复 Cloudflare Pages 项目中的构建配置（当前 `destination_dir` 仍是旧的本地绝对路径），不要直接打开开关。
+当前 B 站的自动生产部署、自动预览部署仍关闭。Cloudflare Pages 项目的构建配置已核对为 `build_command=npm run build:pages:beta`、`destination_dir=dist/pages`、`root_dir=/`；旧的本地绝对路径已修正，并已用 `CF_PAGES=1 CF_PAGES_BRANCH=dev npm run build:pages:beta` 模拟 Cloudflare Git 构建，确认生成 `dist/pages/_worker.js` 且使用 beta D1/服务绑定。恢复自动部署仍需单独授权并做一次真实构建验收。
 
 ## 正确部署步骤
 

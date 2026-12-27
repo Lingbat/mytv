@@ -28,7 +28,7 @@ MyTV 是一个运行在 Cloudflare Pages + D1 上的私人直播、点播、电�
 | A 正式站 | `https://mytv-live.pages.dev` | `0.14.4.1` / `r20` | `7fe49492-bd36-446b-bed7-1f36c72a47e6`，源 `c280874` | 无音乐 0.15 模块、无 HGhub B 私有绑定；对应 main |
 | B 测试/验收站 | `https://mytv-beta.pages.dev` | `0.15.7.1` / `r32` | `1e8f8c24-414d-4fec-964a-ea8269d15dda`，源 `aaac6e9` | 手动部署；自动生产/预览部署保持关闭 |
 
-> B 的 Pages 项目当前显示 Git Provider，但历史上曾出现 Git 构建遗漏 `_worker.js`、自动部署不可靠和一次手动部署误读根 A 配置导致短暂错绑的事故。当前 `deployments_enabled=false`、`production_deployments_enabled=false`、`preview_deployment_setting=none`，采用经核验的手动部署流程，详见 `docs/deploy-beta-runbook.md`。**不要假设 push 等于 B 已更新**；不要从仓库根直接执行 B 的 `wrangler pages deploy`。
+> B 的 Pages 项目当前显示 Git Provider，但历史上曾出现 Git 构建遗漏 `_worker.js`、自动部署不可靠和一次手动部署误读根 A 配置导致短暂错绑的事故。当前 `deployments_enabled=false`、`production_deployments_enabled=false`、`preview_deployment_setting=none`；`destination_dir` 已修正为 `dist/pages`，`npm run build:pages:beta` 已在模拟 Cloudflare 环境中验证生成 `_worker.js`。目前仍采用经核验的手动部署流程，详见 `docs/deploy-beta-runbook.md`。**不要假设 push 等于 B 已更新**；不要从仓库根直接执行 B 的 `wrangler pages deploy`。
 
 ### 2.2 配置与资源隔离
 
