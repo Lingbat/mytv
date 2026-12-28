@@ -6,8 +6,12 @@ import { pathToFileURL } from "node:url";
 const { mountRadio } = await import(
   pathToFileURL(resolve("public/assets/radio.js")).href
 );
+const { resetSessionCatalogScope, setSessionCatalogScope } = await import(
+  pathToFileURL(resolve("public/assets/catalog-cache.js")).href
+);
 
 afterEach(() => {
+  resetSessionCatalogScope();
   vi.useRealTimers();
 });
 
@@ -486,6 +490,45 @@ async function typeQuery(root: FakeNode, value: string) {
 }
 
 describe("radio view", () => {
+  it("isolates catalog and search reuse by session and search criteria", async () => {
+    vi.useFakeTimers();
+    const until = Date.now() + 120_000;
+    setSessionCatalogScope("radio-listener", until);
+    const catalog = makeCatalog();
+    catalog.stations[0].artwork = "/api/radio/art/rst_cn";
+    const first = mountWith(catalog, createSession(), { search: makeSearchResponse([catalog.stations[0]]) });
+    await settle(20);
+    await typeQuery(first.root, "first");
+    await vi.advanceTimersByTimeAsync(350);
+    first.view.destroy();
+
+    const { api } = first;
+    const second = mountWith(catalog, createSession(), { api });
+    await settle(20);
+    await typeQuery(second.root, "first");
+    await vi.advanceTimersByTimeAsync(350);
+    expect(requestCalls(api, "/api/radio/catalog")).toHaveLength(1);
+    expect(requestCalls(api, "/api/radio/facets")).toHaveLength(1);
+    expect(searchCalls(api)).toHaveLength(1);
+    await typeQuery(second.root, "second");
+    await vi.advanceTimersByTimeAsync(350);
+    expect(searchCalls(api)).toHaveLength(2);
+
+    await second.view.refresh();
+    await vi.advanceTimersByTimeAsync(350);
+    expect(requestCalls(api, "/api/radio/catalog")).toHaveLength(2);
+    expect(requestCalls(api, "/api/radio/facets")).toHaveLength(2);
+    expect(searchCalls(api)).toHaveLength(3);
+    second.view.destroy();
+
+    setSessionCatalogScope("another-listener", until);
+    const next = mountWith(catalog, createSession(), { api });
+    await settle(20);
+    expect(requestCalls(api, "/api/radio/catalog")).toHaveLength(3);
+    expect(requestCalls(api, "/api/radio/facets")).toHaveLength(3);
+    next.view.destroy();
+  });
+
   it("loads catalog and facets in parallel, renders metadata, and refreshes both", async () => {
     let catalogRequests = 0;
     let facetsRequests = 0;

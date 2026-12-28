@@ -9,6 +9,9 @@ const { mountMusic, buildMusicItem, formatMusicDuration } = await import(
 const { createMusicCollections, createMusicEntityLikes } = await import(
   pathToFileURL(resolve("public/assets/music-collections.js")).href
 );
+const { resetSessionCatalogScope, setSessionCatalogScope } = await import(
+  pathToFileURL(resolve("public/assets/catalog-cache.js")).href
+);
 
 const read = (path: string) => readFileSync(resolve(path), "utf8");
 const index = read("public/index.html");
@@ -19,6 +22,7 @@ const musicCss = read("public/assets/music.css");
 const radioIntegration = read("tests/unit/radio-integration.test.ts");
 
 afterEach(() => {
+  resetSessionCatalogScope();
   vi.useRealTimers();
 });
 
@@ -1440,6 +1444,47 @@ describe("music item helpers", () => {
 /* ================================ 页面行为 ================================ */
 
 describe("music view", () => {
+  it("reuses shared playlists within a session and refreshes recommendations on return", async () => {
+    const until = Date.now() + 120_000;
+    setSessionCatalogScope("catalog-listener", until);
+    const api = makeApi({
+      playlists: { playlists: [{ id: "pl_public", title: "公开歌单", description: "公开介绍" }] },
+    });
+
+    const first = mountWith({ api });
+    await settle();
+    first.view.destroy();
+    const second = mountWith({ api });
+    await settle();
+    expect(second.root.textContent).toContain("公开歌单");
+    expect(requestCalls(api, "/api/music/playlists")).toHaveLength(1);
+    expect(requestCalls(api, "/api/music/recommendations")).toHaveLength(2);
+
+    await second.view.refresh();
+    expect(requestCalls(api, "/api/music/playlists")).toHaveLength(2);
+    second.view.destroy();
+    setSessionCatalogScope("another-listener", until);
+    const next = mountWith({ api });
+    await settle();
+    expect(requestCalls(api, "/api/music/playlists")).toHaveLength(3);
+    next.view.destroy();
+  });
+
+  it("fetches music metadata again when artwork uses a signed URL", async () => {
+    setSessionCatalogScope("catalog-listener", Date.now() + 120_000);
+    const api = makeApi({
+      search: { items: [{ ...TRACKS[0], artwork: "https://img.example/cover.jpg?signature=fixture" }] },
+    });
+    const initial = { tab: "search", query: "example" };
+    const first = mountWith({ api, initial });
+    await settle();
+    first.view.destroy();
+    const second = mountWith({ api, initial });
+    await settle();
+    expect(requestCalls(api, "/api/music/search")).toHaveLength(2);
+    second.view.destroy();
+  });
+
   it("默认进入音乐首页、显示六个导航栏目并加载共享歌单，不发起搜索请求", async () => {
     const { root, api, session, library, view } = mountWith();
     await settle();

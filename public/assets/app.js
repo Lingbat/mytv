@@ -1,6 +1,7 @@
 import {hlsPolicy} from './hls-policy.js';
 import {loadMerged} from './live-merge.js';
 import {createLiveCatalogCache} from './live-catalog-cache.js';
+import {clearSessionCatalogCaches, resetSessionCatalogScope, setSessionCatalogScope} from './catalog-cache.js';
 import {observePlayback,resetPlaybackBaseline} from './playback-baseline.js';
 import {enhancePlayer} from './player.js';
 import {mountEpg} from './epg.js';
@@ -549,6 +550,7 @@ function ensureAudioDock() {
 
 function clearAuth({preserveLiveCatalog = false} = {}) {
   if (!preserveLiveCatalog) liveCatalogCache.clear();
+  resetSessionCatalogScope();
   resetPlaybackBaseline();
   resetSourceMemory();
   if (stepHistory) stepHistory.reset();
@@ -576,6 +578,8 @@ async function applyAuthPayload(data, {freshSession = false} = {}) {
   };
   if (freshSession) liveCatalogCache.clear();
   liveCatalogCache.setSession(authState.user.id, authState.expiresAt);
+  if (freshSession) resetSessionCatalogScope();
+  setSessionCatalogScope(authState.user.id, authState.expiresAt);
   initHealth(apiRequest);
   const session=authState;
   accountSync=null;
@@ -748,8 +752,12 @@ async function apiRequest(path, options = {}) {
     );
   }
 
-  if (authState === session && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) &&
-      /^\/api\/admin\/sources(?:$|\/(?!preview$))/.test(path)) liveCatalogCache.invalidate();
+  if (authState === session && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) {
+    if (/^\/api\/admin\/sources(?:$|\/(?!preview$))/.test(path)) liveCatalogCache.invalidate();
+    if (/^\/api\/(?:admin\/(?:vod-sources|radio\/sources|integrations\/tmdb|source-config\/import)|music\/playlists)(?:\/|$)/.test(path)) {
+      clearSessionCatalogCaches();
+    }
+  }
   return data === null ? {} : data;
 }
 

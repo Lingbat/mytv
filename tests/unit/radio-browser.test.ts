@@ -691,6 +691,7 @@ describe("radio directory routes", () => {
     );
     expect(artResponse?.status).toBe(200);
     expect(artResponse?.headers.get("cache-control")).toBe("private, max-age=604800");
+    expect(artResponse?.headers.get("vary")?.split(",").map(value => value.trim().toLowerCase())).toContain("cookie");
     expect(artResponse?.headers.get("content-type")).toBe("image/png");
 
     const facetsResponse = await radioRoutes(

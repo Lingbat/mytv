@@ -1,6 +1,9 @@
 // Lightweight radio browser view. Catalog metadata is rendered with text nodes
 // only; playback, leases and media elements remain owned by AudioSession.
 
+import { createSessionCatalogCache } from './catalog-cache.js';
+
+const radioCatalogCache = createSessionCatalogCache({ maxEntries: 24, maxEntryChars: 600_000 });
 const SCOPES = new Set(['recommended', 'category', 'region', 'favorites', 'recent']);
 const DOMESTIC_GEO_RE = /(北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆|香港|澳门|台湾)/;
 const ONLINE_SEARCH_DEBOUNCE_MS = 350;
@@ -257,6 +260,75 @@ function safeArtworkUrl(value) {
   if (!raw.startsWith('/')) return '';
   if (/^(?:javascript|data|vbscript|file|blob):/i.test(raw)) return '';
   return raw;
+}
+
+const stationText = value => typeof value === 'string' && !/\b(?:https?|ftp|rtmp|magnet|data|blob):|(?:^|\s)\/\/\S|\/p\/media\//i.test(value)
+  ? value : '';
+const stationTexts = values => Array.isArray(values) ? values.map(stationText).filter(Boolean) : [];
+const stationId = value => typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value) ? value : '';
+
+function projectRadioFacets(payload) {
+  if (!Array.isArray(payload?.countries) || !Array.isArray(payload.languages) || !Array.isArray(payload.genres) ||
+      payload.stale === true) return undefined;
+  return {
+    countries: payload.countries.map(value => isObject(value)
+      ? { code: stationText(value.code), name: stationText(value.name) }
+      : stationText(value)),
+    languages: stationTexts(payload.languages),
+    genres: stationTexts(payload.genres),
+  };
+}
+
+function projectRadioStation(station) {
+  const id = stationId(station?.id);
+  const title = stationText(station?.title);
+  if (!id || !title || station.type !== 'radio' || !Array.isArray(station.streams)) return undefined;
+  const artwork = station.artwork === '/api/radio/art/' + encodeURIComponent(id) ? station.artwork : '';
+  if (station.artwork && !artwork) return undefined;
+  const streams = station.streams.map(stream => ({
+    id: stationId(stream?.id),
+    codec: stationText(stream?.codec),
+    bitrateKbps: Number.isFinite(stream?.bitrateKbps) ? stream.bitrateKbps : null,
+    protocol: stationText(stream?.protocol),
+    hls: stream?.hls === true,
+  }));
+  if (streams.some(stream => !stream.id)) return undefined;
+  return {
+    id, title, type: 'radio', streams, artwork,
+    sourceId: stationText(station.sourceId),
+    sourceItemId: stationText(station.sourceItemId),
+    isLive: station.isLive === true,
+    countryCode: stationText(station.countryCode),
+    countryName: stationText(station.countryName),
+    region: stationText(station.region),
+    city: stationText(station.city),
+    languages: stationTexts(station.languages),
+    genres: stationTexts(station.genres),
+    frequency: stationText(station.frequency),
+    description: stationText(station.description),
+    capabilities: {
+      seekable: false,
+      hasLyrics: false,
+      hasQualityOptions: false,
+      hasAlternativeStreams: station.capabilities?.hasAlternativeStreams === true,
+    },
+  };
+}
+
+function projectRadioDirectory(payload, search = false) {
+  if (!Array.isArray(payload?.stations) || payload.stale === true) return undefined;
+  const stations = payload.stations.map(projectRadioStation);
+  if (stations.some(station => !station)) return undefined;
+  if (search) {
+    return {
+      stations,
+      unsupportedCount: Number.isFinite(payload.unsupportedCount) ? payload.unsupportedCount : 0,
+      hasMore: payload.hasMore === true,
+      source: stationText(payload.source),
+    };
+  }
+  const facets = projectRadioFacets(payload.facets);
+  if (stations.length && facets) return { stations, facets };
 }
 
 function formatFrequency(value) {
@@ -712,7 +784,6 @@ export function mountRadio(root, h, api, session, options = {}) {
   let facetsLoad = null;
   let onlineSeq = 0;
   let onlineTimer = 0;
-  let onlineTimeoutTimer = 0;
   let onlineController = null;
   let onlineRequest = null;
   const onlineTimeoutMs = Number.isFinite(Number(options.onlineSearchTimeoutMs)) && Number(options.onlineSearchTimeoutMs) > 0
@@ -2057,10 +2128,6 @@ export function mountRadio(root, h, api, session, options = {}) {
       clearTimeout(onlineTimer);
       onlineTimer = 0;
     }
-    if (onlineTimeoutTimer) {
-      clearTimeout(onlineTimeoutTimer);
-      onlineTimeoutTimer = 0;
-    }
     if (onlineController) {
       try { onlineController.abort(); } catch { /* ignore aborts */ }
       onlineController = null;
@@ -2079,7 +2146,29 @@ export function mountRadio(root, h, api, session, options = {}) {
     return `/api/radio/search?${params.toString()}`;
   }
 
-  async function runOnlineSearch(seq) {
+  async function requestOnlineDirectory(url, signal) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const abort = () => controller?.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('在线目录搜索超时，请稍后重试。');
+        error.name = 'TimeoutError';
+        reject(error);
+        abort();
+      }, onlineTimeoutMs);
+    });
+    try {
+      if (signal?.aborted) abort();
+      return await Promise.race([api(url, { signal: controller?.signal }), deadline]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    }
+  }
+
+  async function runOnlineSearch(seq, force = false) {
     if (destroyed || seq !== onlineSeq) return;
     const criteria = onlineCriteria();
     if (!criteria.active) {
@@ -2089,23 +2178,13 @@ export function mountRadio(root, h, api, session, options = {}) {
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     onlineController = controller;
-    let timedOut = false;
     const url = onlineSearchUrl(criteria);
     const request = (async () => {
       try {
         if (typeof api !== 'function') throw new Error('当前环境无法请求在线目录。');
-        const fetchRequest = api(url, controller ? { signal: controller.signal } : {});
-        const timeoutRequest = new Promise((_, reject) => {
-          onlineTimeoutTimer = setTimeout(() => {
-            onlineTimeoutTimer = 0;
-            timedOut = true;
-            try { controller?.abort(); } catch { /* ignore aborts */ }
-            const timeoutError = new Error('在线目录搜索超时，请稍后重试。');
-            timeoutError.name = 'TimeoutError';
-            reject(timeoutError);
-          }, onlineTimeoutMs);
+        const payload = await radioCatalogCache.load(url, signal => requestOnlineDirectory(url, signal ?? controller?.signal), {
+          force, project: data => projectRadioDirectory(data, true),
         });
-        const payload = await Promise.race([Promise.resolve(fetchRequest), timeoutRequest]);
         if (destroyed || seq !== onlineSeq || onlineController !== controller) return;
         const roots = [payload, payload?.data, payload?.result].filter(isObject);
         const pickField = key => {
@@ -2126,7 +2205,7 @@ export function mountRadio(root, h, api, session, options = {}) {
         renderOnline();
       } catch (err) {
         if (destroyed || seq !== onlineSeq || onlineController !== controller) return;
-        const timeout = timedOut || err?.name === 'TimeoutError' || /timeout|超时/i.test(firstText(err?.message));
+        const timeout = err?.name === 'TimeoutError' || /timeout|超时/i.test(firstText(err?.message));
         if (!timeout && (controller?.signal?.aborted || err?.name === 'AbortError')) return;
         online.loading = false;
         online.entries = [];
@@ -2141,10 +2220,6 @@ export function mountRadio(root, h, api, session, options = {}) {
         renderOnline();
       } finally {
         if (seq === onlineSeq && onlineController === controller) {
-          if (onlineTimeoutTimer) {
-            clearTimeout(onlineTimeoutTimer);
-            onlineTimeoutTimer = 0;
-          }
           onlineController = null;
         }
         if (onlineRequest === request) onlineRequest = null;
@@ -2154,7 +2229,7 @@ export function mountRadio(root, h, api, session, options = {}) {
     await request;
   }
 
-  function scheduleOnlineSearch(immediate = false) {
+  function scheduleOnlineSearch(immediate = false, force = false) {
     if (destroyed) return;
     cancelOnlineWork();
     const criteria = onlineCriteria();
@@ -2175,18 +2250,20 @@ export function mountRadio(root, h, api, session, options = {}) {
     const seq = onlineSeq;
     renderOnline();
     if (immediate) {
-      void runOnlineSearch(seq);
+      void runOnlineSearch(seq, force);
       return;
     }
     onlineTimer = setTimeout(() => {
       onlineTimer = 0;
-      if (!destroyed && seq === onlineSeq) void runOnlineSearch(seq);
+      if (!destroyed && seq === onlineSeq) void runOnlineSearch(seq, force);
     }, ONLINE_SEARCH_DEBOUNCE_MS);
   }
 
-  async function loadCatalog() {
+  async function loadCatalog(force = false) {
     if (destroyed) return;
     const seq = ++requestSeq;
+    autoRefreshSeq += 1;
+    autoRefreshController?.abort();
     if (activeController) {
       try { activeController.abort(); } catch { /* ignore aborts */ }
     }
@@ -2198,7 +2275,10 @@ export function mountRadio(root, h, api, session, options = {}) {
     const request = (async () => {
       try {
         if (typeof api !== 'function') throw new Error('当前环境无法请求电台目录。');
-        const payload = await api('/api/radio/catalog', controller ? { signal: controller.signal } : {});
+        const url = '/api/radio/catalog';
+        const payload = await radioCatalogCache.load(url, signal => api(url, {
+          signal: signal ?? controller?.signal,
+        }), { force, project: projectRadioDirectory });
         if (destroyed || seq !== requestSeq) return;
         catalog = normalizeCatalog(payload);
         rememberCatalogEntries(catalog.entries);
@@ -2209,7 +2289,7 @@ export function mountRadio(root, h, api, session, options = {}) {
         rebuildFilterOptions();
         renderDirectory();
         renderResults();
-        scheduleOnlineSearch();
+        if (!force) scheduleOnlineSearch();
         applyPendingScroll();
       } catch (err) {
         if (destroyed || seq !== requestSeq) return;
@@ -2226,7 +2306,7 @@ export function mountRadio(root, h, api, session, options = {}) {
     await request;
   }
 
-  async function loadFacets() {
+  async function loadFacets(force = false) {
     if (destroyed) return;
     const seq = ++facetsSeq;
     if (facetsController) {
@@ -2237,7 +2317,10 @@ export function mountRadio(root, h, api, session, options = {}) {
     const request = (async () => {
       try {
         if (typeof api !== 'function') return;
-        const payload = await api('/api/radio/facets', controller ? { signal: controller.signal } : {});
+        const url = '/api/radio/facets';
+        const payload = await radioCatalogCache.load(url, signal => api(url, {
+          signal: signal ?? controller?.signal,
+        }), { force, project: projectRadioFacets });
         if (destroyed || seq !== facetsSeq) return;
         remoteFacets = normalizeFacetsPayload(payload);
         rebuildFilterOptions();
@@ -2256,7 +2339,8 @@ export function mountRadio(root, h, api, session, options = {}) {
 
   async function refresh() {
     if (destroyed) return;
-    await Promise.all([loadCatalog(), loadFacets()]);
+    await Promise.all([loadCatalog(true), loadFacets(true)]);
+    if (!destroyed) scheduleOnlineSearch(true, true);
   }
 
   function pageHidden() {
@@ -2301,7 +2385,10 @@ export function mountRadio(root, h, api, session, options = {}) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     autoRefreshController = controller;
     try {
-      const payload = await api('/api/radio/catalog', controller ? { signal: controller.signal } : {});
+      const url = '/api/radio/catalog';
+      const payload = await radioCatalogCache.load(url, signal => api(url, {
+        signal: signal ?? controller?.signal,
+      }), { force: true, project: projectRadioDirectory });
       if (destroyed || seq !== autoRefreshSeq) return;
       const next = normalizeCatalog(payload);
       // Never replace a loaded catalog with an unexpected empty payload.

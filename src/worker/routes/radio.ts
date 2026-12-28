@@ -101,5 +101,7 @@ export async function radioRoutes(
   } catch {
     throw new HttpError(404, "radio_art_not_found", "电台台标不存在");
   }
-  return fetchRadioArtwork(env, stationId);
+  const artwork = await fetchRadioArtwork(env, stationId);
+  artwork.headers.append("vary", "Cookie");
+  return artwork;
 }
