@@ -4145,7 +4145,8 @@ function renderLivePage(initialSnapshot = null) {
     try {
       if (!fromHistory && typeof window.matchMedia === 'function' &&
           window.matchMedia('(max-width: 900px)').matches) {
-        els.playerPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        els.playerPanel.scrollIntoView({ behavior: reduceMotion ? 'instant' : 'smooth', block: 'start' });
       }
     } catch { /* ignore */ }
     if (!fromHistory && stepHistory) stepHistory.push();

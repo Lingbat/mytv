@@ -373,6 +373,19 @@
 .aggregate-choice-row span{color:var(--text-muted);font-size:13px}
 .aggregate-grid .vcard:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
 
+.cinema :is(.vtabs,.vsubs) button:focus-visible{outline-offset:-2px}
+@media (pointer:coarse){
+  .cinema :is(.vtabs,.vsubs,.vsearch,.vepisodes,.vactions,.vpager) :is(button,select,input){
+    min-height:var(--media-touch-target,44px);
+  }
+  .cinema :is(.vsearch input,.vactions select,.vstage .vactions input){font-size:16px}
+}
+@media (hover:none){
+  .cinema :is(.vtabs,.vsubs,.vepisodes,.vactions) button:active:not(:disabled){
+    border-color:var(--accent-border);background:var(--accent-soft);
+  }
+}
+
 .vrecovery{display:grid;gap:.55rem;padding:.65rem 0;font-size:.875rem}
 .vrecovery-head{display:flex;align-items:center;gap:.35rem .9rem;flex-wrap:wrap}
 .vrecovery label,.vrecovery summary{cursor:pointer}

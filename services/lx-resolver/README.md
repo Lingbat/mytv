@@ -96,6 +96,7 @@ node services/lx-resolver/server.mjs
 - 成功：`200 { ok:true, protocol, platform, scriptId, quality, url, kind, headers, ms }`（缓存命中额外 `cached:true`、`ms:0`）。
 - 失败：`4xx/5xx { ok:false, code, message }`，`code` 为 `invalid_request` / `no_source` / `resolve_failed` / `timeout` / `upstream_unreachable` 等；错误信息与日志会脱敏，不包含完整直链或查询串。
 - 正缓存 TTL 10 分钟，负缓存 TTL 30 秒；注册表重载会清空缓存与健康统计。
+- `musicfree` / `mg` 的 `mf-migu` 在单首解析时为缺少 `copyrightId` 的曲目按需补全。使用同一插件的歌曲搜索，只接受 `id`、`contentId`、`songId` 中至少一项同字段精确匹配且无冲突的结果。曲名与歌手仅用于搜索候选。版权字段取自匹配结果或曲目已有的咪咕 `_src` 元数据。补全后仍由插件执行 `getMediaSource` 及其播放权限检查。详见 [0.16.5 来源矩阵与 B Resolver 交接](../../docs/music-0.16.5-resolver.md)。
 
 ### `POST /audio-info`
 

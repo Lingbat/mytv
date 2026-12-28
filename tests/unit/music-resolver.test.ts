@@ -195,7 +195,156 @@ function headerValue(headers: any, name: string) {
   return "";
 }
 
+async function makeMiguService(
+  searchRows: (keyword: string) => unknown[],
+  options: { now?: () => number; artists?: unknown[]; canListen?: (params: URLSearchParams) => boolean } = {},
+) {
+  const source = `
+const axios = require("axios");
+module.exports = {
+  platform: "migu",
+  supportedSearchType: ["music"],
+  async search(keyword, page, type) {
+    return (await axios.get("https://catalog.example.test/search", { params: { keyword, page, type } })).data;
+  },
+  async getArtistWorks() {
+    return (await axios.get("https://catalog.example.test/artist")).data;
+  },
+  async getMediaSource(info, quality) {
+    const { data } = await axios.get("https://catalog.example.test/can-listen", { params: {
+      id: info.id, copyrightId: info.copyrightId, primaryKey: info.primaryKey, quality,
+    } });
+    return data.allowed ? { url: "https://cdn.example.test/sample.mp3" } : null;
+  },
+};
+`;
+  const stateDir = await makeState([{
+    id: "mf-migu", name: "合成咪咕", version: "1.0.0", protocol: "musicfree", platform: "mg",
+    allowHosts: ["catalog.example.test", "cdn.example.test"], source,
+  }]);
+  const calls: URL[] = [];
+  const fixture = await makeService(stateDir, {
+    now: options.now,
+    fetchImpl: async (input: string) => {
+      const url = new URL(input);
+      calls.push(url);
+      switch (url.pathname) {
+        case "/search": return jsonResponse({ data: searchRows(url.searchParams.get("keyword") || ""), isEnd: true });
+        case "/artist": return jsonResponse({ data: options.artists ?? [], isEnd: true });
+        case "/can-listen": return jsonResponse({ allowed: options.canListen?.(url.searchParams) ?? true });
+        case "/sample.mp3": return audioResponse();
+        default: throw new Error("unexpected test request");
+      }
+    },
+  });
+  const request = (url: string, body: Record<string, unknown>) => runRequest(fixture.handler, {
+    method: "POST", url, headers: auth(), body: { protocol: "musicfree", platform: "mg", scriptId: "mf-migu", ...body },
+  });
+  return { request, calls };
+}
+
 describe("music resolver service", () => {
+  it("repairs only selected sparse artist tracks, retaining the plugin can-listen check", async () => {
+    const artists = Array.from({ length: 48 }, (_, index) => ({
+      id: `track-${index}`, contentId: `content-${index}`, title: `Fixture ${index}`, artist: "Fixture Artist",
+    }));
+    const { request, calls } = await makeMiguService((keyword) => {
+      const artistTrack = artists.find((track) => track.title === keyword)!;
+      return [
+        { id: "other-edition", title: keyword, copyrightId: "different-rights" },
+        {
+          ...artistTrack,
+          primaryKey: `pk-${artistTrack.id}`,
+          _src: { migu: { copyrightId: `rights-${artistTrack.id}` } },
+        },
+      ];
+    }, {
+      artists,
+      canListen: (params) => params.get("id") !== "track-5"
+        && params.get("copyrightId") === `rights-${params.get("id")}`
+        && params.get("primaryKey") === `pk-${params.get("id")}`,
+    });
+    const page = await request("/entity", { entityType: "artist", entityId: "fixture-artist" });
+    expect(page.status).toBe(200);
+    expect(page.body.items).toHaveLength(48);
+    expect(page.body.items[0].meta).not.toHaveProperty("copyrightId");
+    expect(calls.map((call) => call.pathname)).toEqual(["/artist"]);
+
+    const selected = [0, 17, 47];
+    for (const index of selected) {
+      const response = await request("/resolve", { musicInfo: page.body.items[index].meta });
+      expect(response.status).toBe(200);
+    }
+    const denied = await request("/resolve", { musicInfo: page.body.items[5].meta });
+    expect(denied.status).toBe(502);
+    expect(calls.filter((call) => call.pathname === "/search").map((call) => call.searchParams.get("keyword")))
+      .toEqual([...selected, 5].map((index) => artists[index].title));
+    expect(calls.filter((call) => call.pathname === "/can-listen" && call.searchParams.get("id") === "track-5").length)
+      .toBeGreaterThan(0);
+    expect(calls.filter((call) => call.pathname === "/sample.mp3")).toHaveLength(selected.length);
+  });
+
+  it("keeps complete and copyright-only records on the existing resolve path", async () => {
+    const { request, calls } = await makeMiguService(() => [], {
+      canListen: (params) => params.get("copyrightId") === "fixture-rights",
+    });
+    for (const musicInfo of [
+      { id: "search-track", copyrightId: "fixture-rights", primaryKey: "fixture-key" },
+      { id: "album-track", copyrightId: "fixture-rights" },
+      { id: "sheet-track", _src: { migu: { copyrightId: "fixture-rights" } } },
+    ]) {
+      expect((await request("/resolve", { musicInfo, verify: false })).status).toBe(200);
+    }
+    expect(calls.map((call) => call.pathname)).toEqual(Array(3).fill("/can-listen"));
+    expect(calls.map((call) => call.searchParams.get("primaryKey"))).toEqual(["fixture-key", null, null]);
+  });
+
+  it.each([
+    [[{ contentId: "fixture-id", copyrightId: "wrong-namespace" }]],
+    [[{ id: "fixture-id", songId: "other-song", copyrightId: "conflicting-identity" }]],
+    [[{ id: "fixture-id", copyrightId: "right-one" }, { id: "fixture-id", copyrightId: "right-two" }]],
+    [[{ id: "fixture-id", copyrightId: "right-one", _src: { migu: { copyrightId: "right-two" } } }]],
+    [[{ id: "fixture-id", copyrightId: "right-one", primaryKey: "other-key" }]],
+    [[{ id: "fixture-id", meta: { id: "other-track", copyrightId: "other-rights" } }]],
+    [[{ id: "fixture-id", copyrightId: Number.MAX_SAFE_INTEGER + 1 }]],
+  ])("rejects mismatched or conflicting copyright metadata (%j)", async (rows) => {
+    const { request, calls } = await makeMiguService(() => rows);
+    const response = await request("/resolve", {
+      musicInfo: { id: "fixture-id", songId: "fixture-song", title: "Fixture", primaryKey: "stored-key" },
+    });
+    expect(response.status).toBe(502);
+    expect(calls.map((call) => call.pathname)).toEqual(["/search"]);
+  });
+
+  it("shares bounded lookups across quality and retries old records after a metadata miss", async () => {
+    const track = { id: "legacy-id", title: "Legacy Fixture", artist: "Fixture Artist" };
+    let available = false;
+    let currentTime = 1_000;
+    const { request, calls } = await makeMiguService((keyword) => (
+      available && keyword === "Legacy Fixture Fixture Artist"
+        ? [{ ...track, copyrightId: "legacy-rights", primaryKey: "legacy-key" }]
+        : [{ id: "lookalike-track", title: track.title, copyrightId: "lookalike-rights" }]
+    ), { now: () => currentTime });
+    const resolve = (quality: string, musicInfo = track) => request("/resolve", { musicInfo, quality, verify: false });
+    const metadataCalls = () => calls.filter((call) => call.pathname === "/search");
+
+    const misses = await Promise.all([resolve("standard"), resolve("high")]);
+    expect(misses.map((result) => result.status)).toEqual([502, 502]);
+    expect(metadataCalls()).toHaveLength(2);
+    available = true;
+    currentTime += NEGATIVE_CACHE_TTL_MS - 1;
+    expect((await resolve("low")).status).toBe(502);
+    expect(metadataCalls()).toHaveLength(2);
+    const rich = { ...track, copyrightId: "legacy-rights" };
+    expect((await resolve("standard", rich)).status).toBe(200);
+    expect(metadataCalls()).toHaveLength(2);
+    currentTime += 1;
+    expect((await resolve("low")).status).toBe(200);
+    expect(metadataCalls()).toHaveLength(4);
+    expect((await resolve("high")).status).toBe(200);
+    expect(metadataCalls()).toHaveLength(4);
+  });
+
   it("serves /health without auth and protects /scripts with Bearer auth", async () => {
     const stateDir = await makeState([{
       id: "lx-main",

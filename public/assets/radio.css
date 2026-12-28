@@ -1285,6 +1285,31 @@
   }
 }
 
+@media (pointer: coarse) {
+  .radio-page .radio-app :is(.radio-drawer-toggle, .radio-nav-item, .radio-select, .radio-refresh-button, .radio-clear-filters, .radio-card-actions button) {
+    min-height: var(--media-touch-target, 44px);
+  }
+
+  .radio-page .radio-card-actions button {
+    min-width: var(--media-touch-target, 44px);
+  }
+
+  .radio-page .radio-station-shell .radio-station-card {
+    padding-right: calc(var(--media-touch-target, 44px) + 18px);
+  }
+
+  .radio-page .radio-app :is(.radio-select, .radio-search input) {
+    font-size: 16px;
+  }
+}
+
+@media (hover: none) {
+  .radio-page :is(.radio-drawer-toggle, .radio-nav-item, .radio-station-card, .radio-card-actions button):active:not(:disabled) {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .radio-page .radio-nav-item,
   .radio-page .radio-nav-toggle,

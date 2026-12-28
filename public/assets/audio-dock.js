@@ -1880,6 +1880,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     sendSeek(raw, 'change');
   });
   function handleDockKeydown(event) {
+    if (event?.defaultPrevented) return;
     if (event && event.key === 'Escape' && queueOpen) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       if (typeof event.stopPropagation === 'function') event.stopPropagation();
@@ -1965,7 +1966,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     });
   }
   listen(dock, 'keydown', event => {
-    if (!event || event.key !== 'Escape') return;
+    if (!event || event.defaultPrevented || event.key !== 'Escape') return;
     if (queueOpen) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       if (typeof event.stopPropagation === 'function') event.stopPropagation();
@@ -1973,10 +1974,12 @@ export function mountAudioDock(root, h, session, options = {}) {
       return;
     }
     if (isStoppedSurface() && (stoppedPinned || hoveringDock)) {
+      event.preventDefault?.();
       closeStoppedSurface({ restoreFocus: true });
       return;
     }
     if (expanded) {
+      event.preventDefault?.();
       expanded = false;
       applyExpanded();
       if (typeof expandButton.focus === 'function') expandButton.focus();
@@ -1985,6 +1988,21 @@ export function mountAudioDock(root, h, session, options = {}) {
 
   appendNode(root, dock);
   appendNode(root, spacer);
+  if (typeof win?.ResizeObserver === 'function' && doc?.documentElement?.style) {
+    const pageStyle = doc.documentElement.style;
+    const reservedSize = '--audio-dock-reserved-size';
+    const observer = new win.ResizeObserver(() => {
+      const height = dock.getBoundingClientRect().height;
+      const bottom = Number.parseFloat(win.getComputedStyle(dock).bottom) || 0;
+      if (height > 0) pageStyle.setProperty(reservedSize, Math.ceil(height + bottom + 8) + 'px');
+      else pageStyle.removeProperty(reservedSize);
+    });
+    observer.observe(dock);
+    disposers.push(() => {
+      observer.disconnect();
+      pageStyle.removeProperty(reservedSize);
+    });
+  }
   applyExpanded();
 
   if (session && typeof session.subscribe === 'function') {

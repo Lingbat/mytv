@@ -2794,3 +2794,24 @@
     animation-duration: 1.6s;
   }
 }
+
+@media (pointer: coarse) {
+  .music-page .music-app :is(.music-tab, .music-subtab, .music-search-input, .music-search-submit, .music-search-type, .music-sort-select, .music-track-actions button) {
+    min-height: var(--media-touch-target, 44px);
+  }
+
+  .music-page .music-app .music-track-actions button {
+    min-width: var(--media-touch-target, 44px);
+  }
+
+  .music-page .music-app :is(.music-search-input, .music-sort-select) {
+    font-size: 16px;
+  }
+}
+
+@media (hover: none) {
+  .music-page :is(.music-tab, .music-subtab, .music-search-type, .music-track-actions button):active:not(:disabled) {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+}

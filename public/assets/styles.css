@@ -122,6 +122,11 @@ pre {
   outline-offset: 2px;
 }
 
+:root {
+  --media-touch-target: 44px;
+  scroll-padding-top: 76px;
+}
+
 * {
   scrollbar-width: thin;
 }
@@ -320,6 +325,11 @@ pre {
 .nav-link:hover {
   color: var(--text);
   background: rgba(255, 255, 255, 0.045);
+}
+
+.nav-link:focus-visible,
+.group-btn:focus-visible {
+  outline-offset: -2px;
 }
 
 .nav-link.is-active {
@@ -3380,6 +3390,10 @@ input[type="range"]::-moz-range-thumb {
 }
 
 @media (max-width: 760px) {
+  :root {
+    scroll-padding-top: 120px;
+  }
+
   .topbar-inner {
     flex-wrap: wrap;
     gap: 8px 12px;
@@ -3397,6 +3411,13 @@ input[type="range"]::-moz-range-thumb {
     width: 100%;
     padding-bottom: 2px;
     overflow-x: auto;
+  }
+
+  .nav-link {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding-inline: 8px;
+    min-height: var(--media-touch-target);
   }
 
   .topbar-right {
@@ -3453,6 +3474,27 @@ input[type="range"]::-moz-range-thumb {
 
   .state-page {
     margin-top: 28px;
+  }
+}
+
+@media (pointer: coarse) {
+  .nav-link,
+  .group-btn,
+  .channel-main,
+  .player-controls .btn,
+  .volume-control input[type="range"] {
+    min-height: var(--media-touch-target);
+  }
+
+  .fav-btn {
+    width: var(--media-touch-target);
+    min-height: var(--media-touch-target);
+  }
+}
+
+@media (hover: none) {
+  :is(.nav-link, .group-btn, .channel-main, .fav-btn):active:not(:disabled) {
+    background: var(--accent-soft);
   }
 }
 
