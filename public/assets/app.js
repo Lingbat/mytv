@@ -2065,7 +2065,10 @@ function createPlaybackController(options) {
   let renewTimer = null;
   let watchdogTimer = null;
   let lastError = '';
-  let renewing = false;
+  let grantTail = Promise.resolve();
+  let leaseEpoch = 0;
+  let holdingMedia = false;
+  let switching = false;
   let unsupportedFailures = 0;
   let otherFailures = 0;
   let linePass = 0;
@@ -2205,6 +2208,7 @@ function createPlaybackController(options) {
   }
 
   function destroyMedia() {
+    holdingMedia = false;
     mediaActive = false;
     clearWatchdog();
     const instance = hls;
@@ -2252,10 +2256,14 @@ function createPlaybackController(options) {
 
   async function releaseLeaseById(id) {
     if (!id) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1200);
     try {
-      await apiRequest('/api/play/stop', { method: 'POST', body: { leaseId: id } });
+      await apiRequest('/api/play/stop', { method: 'POST', body: { leaseId: id }, signal: controller.signal });
     } catch {
       // 401 已由 apiRequest 统一处理；其余错误在清理场景下忽略。
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 
@@ -2269,7 +2277,42 @@ function createPlaybackController(options) {
   function requestPlay(channelId, index, reuseLease) {
     const body = { channelId, lineIndex: index };
     if (reuseLease) body.leaseId = reuseLease;
-    return apiRequest('/api/play', { method: 'POST', body });
+    let timer;
+    let timedOut = false;
+    const request = apiRequest('/api/play', { method: 'POST', body }).then(resp => {
+      const granted = resp?.leaseId;
+      if (timedOut && typeof granted === 'string' && granted && granted !== reuseLease && granted !== leaseId) {
+        sendStopKeepalive(granted);
+      }
+      return resp;
+    });
+    const deadline = new Promise((_, reject) => {
+      timer = window.setTimeout(() => {
+        timedOut = true;
+        reject(new ApiError(504, 'live_grant_timeout', '请求播放地址超时'));
+      }, 5000);
+    });
+    return Promise.race([request, deadline]).finally(() => window.clearTimeout(timer));
+  }
+
+  // /api/play can create or update a lease even after a client aborts. Wait
+  // up to the deadline for lease reuse, then reclaim any late new lease.
+  function queueGrant(work) {
+    const pending = grantTail.then(work);
+    grantTail = pending.catch(() => {});
+    return pending;
+  }
+
+  function keepGrantLease(resp, epoch, reusedLease) {
+    const granted = resp?.leaseId;
+    if (typeof granted !== 'string' || !granted || granted === leaseId) return;
+    if (epoch !== leaseEpoch || disposed) {
+      if (granted !== reusedLease) sendStopKeepalive(granted);
+      return;
+    }
+    const previous = leaseId;
+    leaseId = granted;
+    if (previous) sendStopKeepalive(previous);
   }
 
   function applyGrant(resp) {
@@ -2307,7 +2350,9 @@ function createPlaybackController(options) {
   function finishFailure(g, message) {
     if (g !== gen || disposed) return;
     attempt += 1;
+    leaseEpoch += 1;
     finished = true;
+    switching = false;
     mediaActive = false;
     wantPlaying = false;
     clearRenewTimer();
@@ -2321,28 +2366,21 @@ function createPlaybackController(options) {
     setStatus(message, 'error');
   }
 
-  function finishUnsupported(g, message) {
-    if (g !== gen || disposed) return;
-    attempt += 1;
-    finished = true;
-    mediaActive = false;
-    wantPlaying = false;
-    clearRenewTimer();
-    clearWatchdog();
-    destroyMedia();
-    const id = leaseId;
-    leaseId = null;
-    if (id) void releaseLeaseById(id);
-    elements.eyebrow.textContent = '无法播放';
-    if (channel) paintHeader();
-    setStatus(message, 'error');
+  function fetchAndStart(g, token) {
+    return queueGrant(() => resolveAndStart(g, token));
   }
 
-  async function fetchAndStart(g, targetLine, reuseLease, token) {
+  async function resolveAndStart(g, token) {
     if (g !== gen || disposed || token !== attempt || !channel) return;
+    if (lineCount <= 0) {
+      finishFailure(g, '该频道暂不支持播放（目录中没有可用线路）。');
+      return;
+    }
+    const targetLine = lineIndex;
     startedAt = performance.now();
     const mapping = mappingVersion;
-    let effectiveLease = reuseLease || null;
+    const epoch = leaseEpoch;
+    let effectiveLease = leaseId;
     let resp;
     try {
       try {
@@ -2352,10 +2390,11 @@ function createPlaybackController(options) {
         if (err instanceof ApiError && effectiveLease &&
             !['line_unavailable','line_not_found'].includes(err.code) &&
             (err.status === 404 || err.status === 409) &&
-            g === gen && !disposed && token === attempt) {
+            g === gen && !disposed && token === attempt && mapping === mappingVersion) {
           if (leaseId === effectiveLease) leaseId = null;
           await releaseLeaseById(effectiveLease);
           if (g !== gen || disposed || token !== attempt) return;
+          if (mapping !== mappingVersion) return resolveAndStart(g, token);
           effectiveLease = null;
           resp = await requestPlay(physical().id, targetLine, null);
         } else {
@@ -2365,6 +2404,7 @@ function createPlaybackController(options) {
     } catch (err) {
       if (g !== gen || disposed || token !== attempt) return;
       if (err instanceof ApiError && err.status === 401) return;
+      if (mapping !== mappingVersion) return resolveAndStart(g, token);
       if (err instanceof ApiError && (['line_unavailable','line_not_found'].includes(err.code) || [502, 504].includes(err.status))) {
         lastError = readablePlayRequestError(err, targetLine);
         failCurrentLine(g, token, 'network');
@@ -2372,22 +2412,17 @@ function createPlaybackController(options) {
       }
       await dropLeaseSilently();
       if (g !== gen || disposed || token !== attempt) return;
+      if (mapping !== mappingVersion) return resolveAndStart(g, token);
       finishFailure(g, readablePlayRequestError(err, targetLine));
       return;
     }
-    if (g !== gen || disposed || token !== attempt) {
-      // Closing a split view can race with the very first lease grant.
-      if (resp?.leaseId && resp.leaseId !== leaseId && resp.leaseId !== effectiveLease)
-        sendStopKeepalive(resp.leaseId);
-      return;
-    }
+    keepGrantLease(resp, epoch, effectiveLease);
+    if (g !== gen || disposed || token !== attempt) return;
     if (mapping !== mappingVersion) {
       // The catalog was refreshed while /api/play was in flight. The response
       // refers to the old variant/lineIndex; discard it and resolve against
       // the remapped channel instead of writing a mismatched grant.
-      if (resp?.leaseId && resp.leaseId !== leaseId && resp.leaseId !== effectiveLease)
-        sendStopKeepalive(resp.leaseId);
-      return fetchAndStart(g, lineIndex, leaseId, token);
+      return resolveAndStart(g, token);
     }
     if (!applyGrant(resp)) {
       finishFailure(g, '播放地址无效：服务端返回了无法识别的播放信息，请稍后重试。');
@@ -2431,7 +2466,6 @@ function createPlaybackController(options) {
   function startMedia(g, a) {
     if (g !== gen || a !== attempt || disposed || !channel) return;
     lastError = '';
-    mediaActive = true;
     finished = false;
     elements.eyebrow.textContent = '正在连接';
     elements.empty.hidden = true;
@@ -2443,6 +2477,9 @@ function createPlaybackController(options) {
       failCurrentLine(g, a, 'unsupported');
       return;
     }
+    if (holdingMedia) destroyMedia();
+    switching = false;
+    mediaActive = true;
     strategy = chosen;
     setStatus('正在加载 · ' + lineLabel() + '…', 'loading');
     startWatchdog(g, a);
@@ -2536,7 +2573,7 @@ function createPlaybackController(options) {
     if (reason === 'unsupported') unsupportedFailures += 1;
     else otherFailures += 1;
     clearRenewTimer();
-    destroyMedia();
+    if (!holdingMedia) destroyMedia();
     attemptedLines.add(lineIndex);
     attemptedLineKeys.add(lineKeyFor(variant, lineIndex));
     noteLine(false);
@@ -2547,7 +2584,7 @@ function createPlaybackController(options) {
       if(!routeChange.startsWith('已自动换源'))routeChange='已自动切线';
       setStatus(failedLabel+' 失败，正在尝试 '+lineLabel()+'…','loading');
       const token = attempt;
-      void fetchAndStart(g, lineIndex, leaseId, token);
+      void fetchAndStart(g, token);
       return;
     }
     const alternate=channel.variants?.findIndex((v,i)=>!triedSources.has(i)&&hasUntriedLine(i))??-1;
@@ -2556,7 +2593,7 @@ function createPlaybackController(options) {
       selectVariant(alternate);
       paintHeader();
       setStatus('正在切换至 '+lineLabel(),'loading');
-      void fetchAndStart(g,lineIndex,leaseId,attempt);
+      void fetchAndStart(g,attempt);
       return;
     }
     // Retry at most once, in current health order, for transient network failures.
@@ -2572,7 +2609,7 @@ function createPlaybackController(options) {
       const token = attempt;
       window.setTimeout(() => {
         if (g !== gen || token !== attempt || disposed || finished) return;
-        void fetchAndStart(g, lineIndex, leaseId, token);
+        void fetchAndStart(g, token);
       }, 800);
       return;
     }
@@ -2638,18 +2675,22 @@ function createPlaybackController(options) {
     finishFailure(g, '播放授权续期失败：' + ((err && err.message) || '请重新点击频道重试') + '。');
   }
 
-  async function renewLease(g) {
-    if (g !== gen || disposed || finished || !leaseId || !channel) return;
-    if (renewing) return;
-    renewing = true;
+  function renewLease(g) {
+    const token = attempt;
+    return queueGrant(() => renewCurrentLease(g, token));
+  }
+
+  async function renewCurrentLease(g, renewalAttempt) {
+    if (g !== gen || renewalAttempt !== attempt || disposed || finished || !leaseId || !channel) return;
     const chId = physical().id;
-    const renewalAttempt = attempt;
     const li = lineIndex;
     const mapping = mappingVersion;
+    const epoch = leaseEpoch;
+    let reusedLease = leaseId;
     try {
       let resp;
       try {
-        resp = await requestPlay(chId, li, leaseId);
+        resp = await requestPlay(chId, li, reusedLease);
       } catch (err) {
         if (err instanceof ApiError && (err.status === 404 || err.status === 409) &&
             g === gen && renewalAttempt === attempt && !disposed && !finished) {
@@ -2657,14 +2698,15 @@ function createPlaybackController(options) {
           leaseId = null;
           await releaseLeaseById(oldLease);
           if (g !== gen || renewalAttempt !== attempt || disposed || finished) return;
+          reusedLease = null;
           resp = await requestPlay(chId, li, null);
         } else {
           throw err;
         }
       }
+      keepGrantLease(resp, epoch, reusedLease);
       if (g !== gen || renewalAttempt !== attempt || disposed || finished) return;
       if (mapping !== mappingVersion) {
-        if (resp?.leaseId && resp.leaseId !== leaseId) sendStopKeepalive(resp.leaseId);
         clearRenewTimer();
         renewTimer = window.setTimeout(() => {
           renewTimer = null;
@@ -2697,8 +2739,6 @@ function createPlaybackController(options) {
       if (g !== gen || renewalAttempt !== attempt || disposed) return;
       if (err instanceof ApiError && err.status === 401) return;
       handleRenewalError(g, err);
-    } finally {
-      renewing = false;
     }
   }
 
@@ -2709,13 +2749,13 @@ function createPlaybackController(options) {
   }
 
   function onPlay() {
-    wantPlaying = true;
+    if (mediaActive || holdingMedia) wantPlaying = true;
   }
 
   function onPlaying() {
+    if (disposed || finished || !mediaActive || !channel || video.paused) return;
     clearWatchdog();
     wantPlaying = true;
-    if (disposed || finished || !mediaActive || !channel) return;
     if (lastSuccess !== attempt) {
       lastSuccess = attempt;
       reportPlaybackStart('live');
@@ -2740,8 +2780,12 @@ function createPlaybackController(options) {
   }
 
   function onPause() {
-    if (disposed || finished || !mediaActive || !channel) return;
-    if (video.ended) return;
+    if (video.ended || !video.paused) return;
+    if (holdingMedia) {
+      wantPlaying = false;
+      return;
+    }
+    if (disposed || finished || !mediaActive || !channel || video.readyState < 2) return;
     clearWatchdog();
     wantPlaying = false;
     setStatus('已暂停 · ' + lineLabel(), 'paused');
@@ -2782,7 +2826,12 @@ function createPlaybackController(options) {
     attempt += 1;
     clearRenewTimer();
     clearWatchdog();
-    destroyMedia();
+    holdingMedia = holdingMedia || (mediaActive && !video.paused && !video.ended && video.readyState >= 2);
+    if (!holdingMedia) destroyMedia();
+    // The outgoing stream keeps playing while the replacement is authorized.
+    // Its media events no longer belong to the channel now selected in the UI.
+    mediaActive = false;
+    switching = true;
     routeChange=manualLine===null?'':'已手动切换';
     channel = nextChannel;
     lineIndex = 0;
@@ -2815,15 +2864,25 @@ function createPlaybackController(options) {
     setStatus('正在请求播放地址 · ' + lineLabel() + '…', 'loading');
     if (onActiveChannel) onActiveChannel(channel.id);
     if (lineCount <= 0) {
-      finishUnsupported(g, '该频道暂不支持播放（目录中没有可用线路）。');
+      finishFailure(g, '该频道暂不支持播放（目录中没有可用线路）。');
       return;
     }
     const token = attempt;
-    await fetchAndStart(g, lineIndex, leaseId, token);
+    await fetchAndStart(g, token);
   }
 
   function togglePlay() {
     if (!channel) return 'no-channel';
+    if (switching) {
+      if (!holdingMedia || video.ended) return 'pending';
+      wantPlaying = video.paused;
+      if (wantPlaying) {
+        try { video.play()?.catch(() => {}); } catch { /* ignore */ }
+        return 'played';
+      }
+      try { video.pause(); } catch { /* ignore */ }
+      return 'paused';
+    }
     if (finished || !mediaActive) {
       void playChannel(channel);
       return 'restarted';
@@ -2846,6 +2905,8 @@ function createPlaybackController(options) {
   function reset(resetOptions = {}) {
     gen += 1;
     attempt += 1;
+    leaseEpoch += 1;
+    switching = false;
     clearRenewTimer();
     clearWatchdog();
     finished = false;
@@ -2875,6 +2936,8 @@ function createPlaybackController(options) {
     disposed = true;
     gen += 1;
     attempt += 1;
+    leaseEpoch += 1;
+    switching = false;
     clearRenewTimer();
     clearWatchdog();
     finished = true;

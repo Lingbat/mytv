@@ -497,3 +497,24 @@ it("distinguishes DRPY sites from a shared JAR without returning private rule pa
   expect(result.entries.every(e => !e.capability?.supported && !e.url)).toBe(true);
   expect(JSON.stringify(result)).not.toContain("private-");
 });
+
+describe("合成 TVBox 逐站兼容矩阵", () => {
+  it("区分标准接口候选、运行器依赖和未知格式，且不回显扩展参数", () => {
+    const result = inspectSource(JSON.stringify({
+      spider: "https://fixture.invalid/spider.jar;md5;fake",
+      sites: [
+        { name: "标准", type: 1, api: "https://fixture.invalid/api.php/provide/vod/" },
+        { name: "类入口", type: 3, api: "csp_Synthetic", ext: "fixture-secret" },
+        { name: "规则", type: 3, api: "https://fixture.invalid/drpy2.min.js", ext: "fixture-secret" },
+        { name: "远程", type: 4, api: "https://fixture.invalid/remote" },
+        { name: "未知", api: "https://fixture.invalid/unknown" },
+      ],
+    }));
+    const sites = result.entries.slice(1);
+    expect(sites.map(entry => entry.kind)).toEqual(["cms", "unsupported", "unsupported", "unsupported", "unsupported"]);
+    expect(sites.map(entry => entry.capability?.runtime)).toEqual(["maccms", "tvbox-jar", "tvbox-js", "tvbox-type4", undefined]);
+    expect(sites[0].reason).toContain("尚未验证");
+    expect(sites.slice(1).every(entry => entry.url === "")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("fixture-secret");
+  });
+});
