@@ -2,6 +2,7 @@
 // only; playback, leases and media elements remain owned by AudioSession.
 
 import { createSessionCatalogCache } from './catalog-cache.js';
+import { createListPosition } from './navigation.js';
 
 const radioCatalogCache = createSessionCatalogCache({ maxEntries: 24, maxEntryChars: 600_000 });
 const SCOPES = new Set(['recommended', 'category', 'region', 'favorites', 'recent']);
@@ -728,6 +729,8 @@ function normalizeSnapshot(value) {
     scrollY: number(value.scrollY),
     scrollTop: number(value.scrollTop),
     navScrollLeft: number(value.navScrollLeft),
+    ...(isObject(value.anchor) ? {anchor: value.anchor} : {}),
+    ...(isObject(value.focus) ? {focus: value.focus} : {}),
   };
 }
 
@@ -746,6 +749,11 @@ export function mountRadio(root, h, api, session, options = {}) {
 
   const refs = {};
   const initial = normalizeSnapshot(options.initial);
+  const listPosition = createListPosition(root, {
+    anchorSelector: '.radio-station-card[data-radio-id]',
+    anchorKey: node => node.getAttribute('data-radio-origin') + '|' + node.getAttribute('data-radio-id'),
+    focusAttributes: ['data-radio-focus'],
+  });
   const state = {
     scope: initial?.scope || 'recommended',
     query: initial?.query || '',
@@ -800,11 +808,8 @@ export function mountRadio(root, h, api, session, options = {}) {
     hasMore: false,
     source: '',
   };
-  let pendingScroll = initial ? {
-    scrollY: initial.scrollY,
-    scrollTop: initial.scrollTop,
-    navScrollLeft: initial.navScrollLeft,
-  } : null;
+  let pendingPosition = listPosition.prepare(initial);
+  let facetsReady = false;
   let currentId = '';
   let unsubscribeSession = null;
   let playbackNoticeTimer = 0;
@@ -848,37 +853,18 @@ export function mountRadio(root, h, api, session, options = {}) {
     }
   }
 
-  function applyPendingScroll() {
-    if (!pendingScroll) return;
-    const scroll = pendingScroll;
-    pendingScroll = null;
-    try {
-      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-        window.scrollTo({ top: scroll.scrollY, left: 0, behavior: 'auto' });
-      }
-    } catch { /* scroll restoration is best effort */ }
-    try {
-      if (Number.isFinite(scroll.scrollTop)) root.scrollTop = scroll.scrollTop;
-      if (Number.isFinite(scroll.navScrollLeft) && refs.nav) refs.nav.scrollLeft = scroll.navScrollLeft;
-    } catch { /* ignore read-only scroll containers */ }
-  }
-
-  function readScroll() {
-    let scrollY = 0;
-    try {
-      if (typeof window !== 'undefined' && Number.isFinite(Number(window.scrollY))) {
-        scrollY = Math.max(0, Number(window.scrollY));
-      }
-    } catch { /* ignore unavailable window scroll */ }
-    const scrollTop = Number.isFinite(Number(root.scrollTop)) ? Math.max(0, Number(root.scrollTop)) : 0;
-    const navScrollLeft = refs.nav && Number.isFinite(Number(refs.nav.scrollLeft))
-      ? Math.max(0, Number(refs.nav.scrollLeft))
-      : 0;
-    return { scrollY, scrollTop, navScrollLeft };
+  function applyPendingPosition() {
+    if (!pendingPosition || loading || !facetsReady) return;
+    const {position} = pendingPosition;
+    const needsOnline = position.anchor?.key?.startsWith?.('online|') ||
+      position.focus?.key?.startsWith?.('online|');
+    if (needsOnline && online.loading) return;
+    if (listPosition.apply(pendingPosition) && refs.nav) refs.nav.scrollLeft = position.navScrollLeft;
+    pendingPosition = null;
   }
 
   function capture() {
-    const scroll = readScroll();
+    const position = listPosition.capture();
     return {
       v: 2,
       scope: state.scope,
@@ -888,7 +874,11 @@ export function mountRadio(root, h, api, session, options = {}) {
       subcategory: state.subcategory,
       regionGroup: state.regionGroup,
       regionKey: state.regionKey,
-      ...scroll,
+      scrollY: position.scrollY,
+      scrollTop: position.scrollTop,
+      ...(position.anchor ? {anchor: position.anchor} : {}),
+      ...(position.focus ? {focus: position.focus} : {}),
+      navScrollLeft: position.navScrollLeft ?? (Math.max(0, Number(refs.nav?.scrollLeft) || 0)),
     };
   }
 
@@ -1138,7 +1128,10 @@ export function mountRadio(root, h, api, session, options = {}) {
   }
 
   function showPlaybackNotice(error) {
-    const message = sanitizePublicMessage(error?.message, '暂时无法播放这个电台，请稍后重试。');
+    setPlaybackNotice(sanitizePublicMessage(error?.message, '暂时无法播放这个电台，请稍后重试。'));
+  }
+
+  function setPlaybackNotice(message) {
     if (refs.playbackNotice) {
       refs.playbackNotice.textContent = message;
       refs.playbackNotice.hidden = false;
@@ -1251,7 +1244,7 @@ export function mountRadio(root, h, api, session, options = {}) {
       languages: mergeTextOptions(remoteFacets.languages, catalog.languages),
     };
     rebuildSelect(refs.languageSelect, '全部语言', filterOptions.languages);
-    if (loaded && state.language) {
+    if (loaded && facetsReady && state.language) {
       const matched = filterOptions.languages.find(option => normKey(option.key) === normKey(state.language) || normKey(option.label) === normKey(state.language));
       if (matched) state.language = matched.key;
       else if (filterOptions.languages.length) state.language = '';
@@ -1497,6 +1490,7 @@ export function mountRadio(root, h, api, session, options = {}) {
       const button = h('button', {
         type: 'button',
         class: 'radio-nav-item',
+        'data-radio-focus': 'directory|' + id,
         'aria-pressed': 'false',
         ...attrs,
       }, ...children);
@@ -1856,6 +1850,7 @@ export function mountRadio(root, h, api, session, options = {}) {
       class: 'radio-station-card',
       'data-radio-id': entry.id,
       'data-radio-origin': origin,
+      'data-radio-focus': origin + '|' + entry.id,
     },
       artwork,
       h('span', { class: 'radio-card-body' },
@@ -1912,9 +1907,25 @@ export function mountRadio(root, h, api, session, options = {}) {
         hidden: true,
       })
       : null;
-    const actions = [favoriteButton, healthButton].filter(Boolean);
+    let queueButton = null;
+    if (typeof session?.appendToQueue === 'function') {
+      queueButton = h('button', {
+        type: 'button',
+        class: 'radio-queue-btn',
+        'data-radio-action': 'queue-add',
+        'data-radio-focus': origin + '|queue|' + entry.id,
+        'aria-label': '加入播放队列：' + entry.title,
+        title: '加入播放队列',
+      }, '≡+');
+      bind(queueButton, 'click', () => {
+        const added = session.appendToQueue(entry.item || entry);
+        setPlaybackNotice(added ? '已加入播放队列' : '已在播放队列中');
+      }, offs);
+    }
+    const actions = [favoriteButton, healthButton, queueButton].filter(Boolean);
     const shell = actions.length
-      ? h('div', { class: 'radio-station-shell' }, card, ...actions, ...(healthStatus ? [healthStatus] : []))
+      ? h('div', { class: 'radio-station-shell' }, card,
+        h('div', { class: 'radio-card-actions' }, ...actions), healthStatus)
       : card;
     const record = { card, badge, favoriteButton, healthButton, healthStatus, shell };
     recordMap.set(entry.id, record);
@@ -2024,6 +2035,11 @@ export function mountRadio(root, h, api, session, options = {}) {
   }
 
   function renderOnline() {
+    renderOnlineContent();
+    applyPendingPosition();
+  }
+
+  function renderOnlineContent() {
     if (!refs.onlineSection) return;
     releaseScoped(onlineOffs);
     releaseScoped(onlineFeedbackOffs);
@@ -2290,7 +2306,7 @@ export function mountRadio(root, h, api, session, options = {}) {
         renderDirectory();
         renderResults();
         if (!force) scheduleOnlineSearch();
-        applyPendingScroll();
+        applyPendingPosition();
       } catch (err) {
         if (destroyed || seq !== requestSeq) return;
         if (controller?.signal?.aborted || err?.name === 'AbortError') return;
@@ -2298,6 +2314,7 @@ export function mountRadio(root, h, api, session, options = {}) {
         loaded = false;
         errorMessage = sanitizePublicMessage(err?.message, '暂时无法读取电台目录，请稍后重试。');
         renderResults();
+        applyPendingPosition();
       } finally {
         if (activeController === controller) activeController = null;
       }
@@ -2323,14 +2340,20 @@ export function mountRadio(root, h, api, session, options = {}) {
         }), { force, project: projectRadioFacets });
         if (destroyed || seq !== facetsSeq) return;
         remoteFacets = normalizeFacetsPayload(payload);
-        rebuildFilterOptions();
-        renderResults();
       } catch (err) {
         if (destroyed || seq !== facetsSeq) return;
         if (controller?.signal?.aborted || err?.name === 'AbortError') return;
         // Facets are optional: keep catalog-derived filters and the local directory.
       } finally {
-        if (facetsController === controller) facetsController = null;
+        if (!destroyed && seq === facetsSeq) {
+          facetsController = null;
+          facetsReady = true;
+          const previousLanguage = state.language;
+          rebuildFilterOptions();
+          renderResults();
+          if (state.language !== previousLanguage) scheduleOnlineSearch();
+          applyPendingPosition();
+        }
       }
     })();
     facetsLoad = request;
@@ -2404,7 +2427,6 @@ export function mountRadio(root, h, api, session, options = {}) {
       renderDirectory();
       renderResults();
       if (pendingRegionBefore) scheduleOnlineSearch();
-      applyPendingScroll();
     } catch (err) {
       if (destroyed || seq !== autoRefreshSeq) return;
       if (controller?.signal?.aborted || err?.name === 'AbortError') return;
@@ -2431,23 +2453,19 @@ export function mountRadio(root, h, api, session, options = {}) {
     state.regionKey = next.regionKey;
     state.pendingRegion = next.pendingRegion;
     if (refs.search) refs.search.value = state.query;
-    pendingScroll = {
-      scrollY: next.scrollY,
-      scrollTop: next.scrollTop,
-      navScrollLeft: next.navScrollLeft,
-    };
+    pendingPosition = listPosition.prepare(next);
     rebuildFilterOptions();
     renderDirectory();
     renderResults();
     scheduleOnlineSearch();
-    if (loaded && !loading) applyPendingScroll();
+    applyPendingPosition();
     if (activeLoad) {
       try { await activeLoad; } catch { /* loadCatalog handles visible errors */ }
     }
     if (facetsLoad) {
       try { await facetsLoad; } catch { /* facets are optional */ }
     }
-    if (!destroyed && loaded && !loading && pendingScroll) applyPendingScroll();
+    if (!destroyed) applyPendingPosition();
   }
 
   // ---------------------------------------------------------------------------
@@ -2478,6 +2496,7 @@ export function mountRadio(root, h, api, session, options = {}) {
     class: 'radio-search-input',
     placeholder: '搜索电台、地区、分类或标签',
     'aria-label': '搜索电台',
+    'data-radio-focus': 'search',
     autocomplete: 'off',
     spellcheck: 'false',
   });
@@ -2542,7 +2561,9 @@ export function mountRadio(root, h, api, session, options = {}) {
     refs.recentGrid,
   );
 
-  refs.languageSelect = h('select', { class: 'radio-select', 'aria-label': '按语言筛选' },
+  refs.languageSelect = h('select', {
+    class: 'radio-select', 'aria-label': '按语言筛选', 'data-radio-focus': 'language',
+  },
     h('option', { value: '' }, '全部语言'));
   refs.activeFilters = h('div', {
     class: 'radio-active-filters',
@@ -2719,6 +2740,7 @@ export function mountRadio(root, h, api, session, options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    listPosition.destroy();
     requestSeq += 1;
     facetsSeq += 1;
     autoRefreshSeq += 1;

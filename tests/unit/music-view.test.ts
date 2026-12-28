@@ -4142,6 +4142,27 @@ describe("music discovery and hot search", () => {
     view.destroy();
   });
 
+  it("恢复搜索结果后收到热搜响应时保留列表节点及焦点", async () => {
+    let finishHotSearch!: (data: ReturnType<typeof hotSearchPayload>) => void;
+    const hotSearch = new Promise<ReturnType<typeof hotSearchPayload>>(resolve => { finishHotSearch = resolve; });
+    const api = makeApi({
+      hotSearch: () => hotSearch,
+      search: { items: TRACKS, hasMore: false, total: 2 },
+    });
+    const { root, view } = mountWith({ api, initial: { tab: "search", query: "夜曲", platform: "tx" } });
+    await settle(20);
+
+    const track = byAttr(root, "data-music-track")[0];
+    track.focus();
+    expect(byAttr(root, "data-music-hot-state", "loading")).toHaveLength(1);
+    finishHotSearch(hotSearchPayload("tx"));
+    await settle(20);
+
+    expect(hotChip(root, "周杰伦")).toBeTruthy();
+    expect(byAttr(root, "data-music-track")[0]).toBe(track);
+    view.destroy();
+  });
+
   it("榜单/标签的单平台 failures、空结果和错误重试都有明确状态", async () => {
     const emptyApi = makeApi({
       charts: (platform: string) => ({ platforms: [{ platform, groups: [] }], failures: [] }),

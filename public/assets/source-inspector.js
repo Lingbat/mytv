@@ -10,17 +10,12 @@ import {
   unlockPrivacyPin,
 } from './vod.js';
 import { createPinEntry } from './pin-entry.js';
-import { mountSubscriptions } from './subscriptions.js';
+import {
+  formatLabel, hostOf, mountSubscriptions, normalizeCapability, safeSourceText,
+  sourceCategory, SOURCE_KIND_LABELS, sourceNextStep, sourceState,
+} from './subscriptions.js';
 
 // Only keep the current tab's short navigation history. No browser storage.
-const LABELS = {
-  cms: '点播候选', live: '直播列表', subscription: '子订阅',
-  hpp: 'HPP 清单项', unsupported: '暂不支持',
-};
-const FORMATS = {
-  multi: '多仓', tvbox: 'TVBox / 影视仓', cms: 'MacCMS',
-  hpp: 'HGhub', m3u: 'M3U', txt: 'TXT',
-};
 const RATINGS = {
   general: '普通',
   mixed: '混合分级',
@@ -39,15 +34,6 @@ export function inspectionInput(value) {
   return { inputKind: 'text', text };
 }
 
-function hostOf(value) {
-  if (!value) return '';
-  try {
-    return new URL(value).hostname;
-  } catch {
-    return '';
-  }
-}
-
 function ratingOf(value) {
   return Object.prototype.hasOwnProperty.call(RATINGS, value) ? value : 'unknown';
 }
@@ -56,49 +42,10 @@ function ratingLabel(value) {
   return RATINGS[ratingOf(value)];
 }
 
-function capabilityOf(entry) {
-  const value = entry && entry.capability;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  if (typeof value.label !== 'string' || !value.label.trim() || typeof value.supported !== 'boolean') return null;
-  const capability = {
-    runtime: typeof value.runtime === 'string' ? value.runtime : 'unknown',
-    label: value.label.trim().slice(0, 80),
-    supported: value.supported,
-    host: typeof value.host === 'string' ? value.host : 'none',
-  };
-  if (typeof value.blocker === 'string' && value.blocker.trim()) {
-    capability.blocker = value.blocker.trim().slice(0, 500);
-  }
-  return capability;
-}
-
 const RUNNERS = new Map([
   ['tvbox-js', 'JS'], ['tvbox-jar', 'JAR'], ['tvbox-python', 'Python'],
   ['tvbox-type4', 'Type 4'], ['tvbox-proxy', 'Proxy'], ['tvbox-spider', 'Spider'],
 ]);
-
-// Guidance is selected from fixed strings; never echo a source's ext or script.
-function nextStep(entry, capability) {
-  if (entry.kind === 'cms') return '下一步：确认接口后检测搜索、详情和播放；识别不代表可播。';
-  switch (capability?.runtime) {
-    case 'tvbox-js': return '下一步：需要兼容的 JS 规则宿主；或向来源提供方索取标准接口。';
-    case 'tvbox-jar': return '下一步：需确认 JAR 的 JVM 或 Android 依赖并适配；或索取标准接口。';
-    case 'tvbox-python': return '下一步：需要兼容的 Python 运行器；或索取标准接口。';
-    case 'tvbox-type4': return '下一步：需适配 Type 4 协议；或索取标准接口。';
-    case 'tvbox-proxy': return '下一步：需适配代理协议；或索取直连直播列表。';
-    case 'tvbox-spider': return '下一步：运行时未知，需确认依赖及宿主接口；或索取标准接口。';
-    default: return entry.kind === 'unsupported' ? '下一步：请向来源提供方确认格式或索取标准接口。' : '';
-  }
-}
-
-function previewKind(entry) {
-  const capability = capabilityOf(entry);
-  if (entry.kind === 'unsupported' || capability?.supported === false) {
-    if (capability?.host === 'external' || String(entry.reason).includes('需要外部运行器')) return 'external';
-    return 'unsupported';
-  }
-  return Object.hasOwn(LABELS, entry.kind) ? entry.kind : 'unsupported';
-}
 
 function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
   const el = id => root.querySelector('#inspect-' + id);
@@ -140,36 +87,32 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
     const counts = new Map();
     const runners = new Map();
     for (const entry of data.entries) {
-      const kind = previewKind(entry);
+      const kind = sourceCategory(entry);
       counts.set(kind, (counts.get(kind) || 0) + 1);
       if (kind === 'external') {
-        const name = RUNNERS.get(capabilityOf(entry)?.runtime) || '未细分';
+        const name = RUNNERS.get(entry.capability?.runtime) || '未细分';
         runners.set(name, (runners.get(name) || 0) + 1);
       }
     }
 
     function show(kind) {
       for (const [key, button] of buttons) button.setAttribute('aria-pressed', String(key === kind));
-      const visible = data.entries.filter(entry => !kind || previewKind(entry) === kind);
+      const visible = data.entries.filter(entry => !kind || sourceCategory(entry) === kind);
       rows.replaceChildren(...visible.map(entry => {
-        const capability = capabilityOf(entry);
-        const details = [entry.id, hostOf(entry.url), entry.reason].filter(Boolean).join(' · ');
+        const category = sourceCategory(entry);
+        const capability = entry.capability;
+        const details = [safeSourceText(entry.id), hostOf(entry.url), safeSourceText(entry.reason)].filter(Boolean).join(' · ');
         const info = h('div', { class: 'inspection-info' },
-          h('strong', {}, entry.name),
-          h('p', { class: 'field-hint' }, details));
+          h('strong', {}, safeSourceText(entry.name)),
+          details ? h('p', { class: 'field-hint' }, details) : null);
         if (capability && capability.supported === false && capability.blocker
           && !details.includes(capability.blocker)) {
           info.append(h('p', { class: 'field-hint' }, '阻塞原因：' + capability.blocker));
         }
-        const guidance = nextStep(entry, capability);
-        if (guidance) info.append(h('p', { class: 'field-hint' }, guidance));
-        const flags = [];
+        info.append(h('p', { class: 'field-hint' }, sourceNextStep(entry)));
+        const flags = [h('span', { class: 'badge ' + (['external', 'unsupported'].includes(category) ? 'is-off' : 'badge-muted') }, sourceState(entry))];
         if (capability) {
           flags.push(h('span', { class: 'badge badge-muted' }, capability.label));
-          if (!capability.supported) {
-            flags.push(h('span', { class: 'badge is-off' },
-              capability.host === 'external' ? '当前宿主不可运行' : '当前不可用'));
-          }
         }
         if (entry.manualConfirmation === true) {
           flags.push(h('span', { class: 'badge badge-muted' }, '静态提取候选'));
@@ -183,10 +126,8 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
         }
         if (flags.length) info.append(h('div', { class: 'preview-chips' }, ...flags));
 
-        const category = previewKind(entry);
-        const chipLabel = category === 'external' ? '需要外部运行器' : LABELS[category];
         const row = h('div', { class: 'inspection-row' },
-          h('span', { class: 'chip' }, chipLabel), info);
+          h('span', { class: 'chip' }, SOURCE_KIND_LABELS[category]), info);
         const action = (title, click) => row.append(h('button', {
           class: 'btn btn-soft btn-sm', type: 'button', on: { click },
         }, title));
@@ -216,7 +157,7 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
       rows.scrollTop = 0;
     }
 
-    for (const [kind, label] of Object.entries({ '': '全部', ...LABELS, external: '需要外部运行器', unsupported: '其他不支持' })) {
+    for (const [kind, label] of Object.entries({ '': '全部', ...SOURCE_KIND_LABELS, unsupported: '其他不支持' })) {
       const count = kind ? counts.get(kind) : data.entries.length;
       if (!count) continue;
       const button = h('button', { type: 'button', class: 'chip inspection-filter',
@@ -243,10 +184,10 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
       + (hasCms ? ' MacCMS 候选仅展示识别结果；新增点播源入口已关闭，已添加来源仍可管理。' : '')
       + (hasBlocked ? ' 运行受阻条目仅展示能力与阻塞原因，主页面不会执行外部代码。' : '');
     result.replaceChildren(
-      h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, data.name),
-        h('span', { class: 'badge badge-muted' }, FORMATS[data.format] + (data.verificationLevel === 'L2' ? ' · L2 配置已解析' : ''))),
+      h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, safeSourceText(data.name)),
+        h('span', { class: 'badge badge-muted' }, formatLabel(data.format) + (data.verificationLevel === 'L2' ? ' · L2 配置已解析' : ''))),
       h('p', { class: 'field-hint' }, tips),
-      filters, ...data.warnings.map(warning => h('p', { class: 'field-hint' }, warning)), rows,
+      filters, ...data.warnings.map(warning => h('p', { class: 'field-hint' }, safeSourceText(warning))), rows,
       h('p', { class: 'field-hint' }, note));
     result.hidden = false;
   }
@@ -263,10 +204,13 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
         method: 'POST', body: inspectionInput(value),
       });
       if (!root.isConnected || current !== revision) return;
-      trail.push({ value, data });
+      if (!Array.isArray(data?.entries) || !Array.isArray(data.warnings)) throw new Error('无法读取分析结果，请重试。');
+      const entries = data.entries.filter(entry => entry && typeof entry === 'object')
+        .map(entry => ({ ...entry, capability: normalizeCapability(entry.capability) }));
+      trail.push({ value, data: { ...data, entries } });
       render();
     } catch (err) {
-      if (root.isConnected && current === revision) message(err.message || '无法分析，请检查输入。');
+      if (root.isConnected && current === revision) message(safeSourceText(err?.message) || '无法分析，请检查输入。');
     } finally {
       if (current === revision) busy(false);
     }
@@ -297,7 +241,7 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
 }
 
 /** Manage existing dynamic VOD sources without mounting source creation or checks. */
-export function mountVodSources(root, { h, apiRequest }) {
+export function mountVodSources(root, { h, apiRequest, onSummary }) {
   const find = id => root && typeof root.querySelector === 'function' ? root.querySelector('#' + id) : null;
   const list = find('vod-source-list');
   const refreshBtn = find('vod-source-refresh');
@@ -611,6 +555,10 @@ export function mountVodSources(root, { h, apiRequest }) {
   }
 
   function renderSources() {
+    const enabled = sources.filter(source => source.rating === 'general' && source.enabled).length;
+    const restricted = sources.filter(source => ['adult', 'mixed'].includes(source.rating) && source.privateEnabled).length;
+    onSummary?.('普通已启用 ' + enabled + ' · 隐私已开启 ' + restricted
+      + ' · 停用 ' + (sources.length - enabled - restricted));
     if (!sources.length) {
       list.replaceChildren(h('p', { class: 'field-hint' },
         '当前没有已添加的自定义点播源。'));
@@ -632,6 +580,7 @@ export function mountVodSources(root, { h, apiRequest }) {
       renderSources();
     } catch (err) {
       if (seq !== listSeq || !root.isConnected) return;
+      onSummary?.('读取失败，可在列表重试');
       if (err && err.status === 401) return;
       list.replaceChildren(
         h('p', { class: 'field-hint' }, '无法加载点播源：' + ((err && err.message) || '请稍后重试。')),
@@ -656,10 +605,14 @@ export function mountVodSources(root, { h, apiRequest }) {
 }
 
 export function mountSourceInspector(root, options = {}) {
-  const { h, apiRequest, fillLive } = options;
-  const {fillPlugin} = options;
+  const { h, apiRequest, fillLive, fillPlugin, showOverviewStatus } = options;
   const inspectSaved = mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin });
-  const dispose = mountVodSources(root, { h, apiRequest });
-  const subscriptions = mountSubscriptions(root, { h, apiRequest, fillLive, fillPlugin, inspectSaved });
+  const dispose = mountVodSources(root, {
+    h, apiRequest, onSummary: message => showOverviewStatus?.('vod', message),
+  });
+  const subscriptions = mountSubscriptions(root, {
+    h, apiRequest, fillLive, fillPlugin, inspectSaved,
+    onSummary: message => showOverviewStatus?.('subscriptions', message),
+  });
   return () => { dispose?.(); if (typeof subscriptions === 'function') subscriptions(); };
 }

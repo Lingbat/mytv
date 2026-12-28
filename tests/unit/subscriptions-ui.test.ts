@@ -1065,6 +1065,8 @@ describe("订阅快照中的 TVBox 能力与阻塞提示", () => {
     expect(text).toContain("另有 2 个条目运行受阻");
     expect(text).toContain("不执行外部代码");
     expect(text).toContain("HPP 1 隔离 Worker");
+    expect(text).toContain("需要兼容的 JS 规则宿主");
+    expect(text).toContain("需适配 Type 4 协议");
     expect(checkboxesIn(ui.card()!).map(box => box.getAttribute("data-entry-index"))).toEqual(["0"]);
     expect(buttonByText(ui.card()!, "填入点播表单")).toBeUndefined();
     expect(buttonByText(ui.card()!, "填入插件表单")).toBeUndefined();

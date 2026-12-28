@@ -121,13 +121,14 @@ const routeLists = new Map();
 function rememberRouteList(target) {
   if (target === renderedRoute || !authState.user) return;
   const snapshot = renderedRoute === '/live' ? liveNavigation?.captureList()
-    : renderedRoute === '/vod' ? vodNavigation?.captureList() : null;
+    : renderedRoute === '/vod' ? vodNavigation?.captureList()
+    : renderedRoute === '/music' ? musicNavigation?.capture()
+    : renderedRoute === '/radio' ? radioNavigation?.capture() : null;
   if (snapshot) routeLists.set(renderedRoute, snapshot);
 }
 
-function captureAppStep() {
-  const route = normalizePath(location.pathname);
-  const href = currentStepHref();
+function captureAppStep(href = currentStepHref()) {
+  const route = normalizePath(href.split(/[?#]/, 1)[0]);
   if (route === '/vod' && renderedRoute === route && vodNavigation) {
     return {v:1, route, href, vod:vodNavigation.capture()};
   }
@@ -236,6 +237,12 @@ function ensureStepHistory() {
   if (!stepHistory) {
     stepHistory = createStepHistory({
       capture: captureAppStep,
+      captureDeparture: href => {
+        const route = normalizePath(href.split(/[?#]/, 1)[0]);
+        return route === renderedRoute && (route === '/music' || route === '/radio')
+          ? captureAppStep(href)
+          : null;
+      },
       restore: restoreAppStep,
       backOverlay: backAppOverlay,
     });
@@ -578,7 +585,10 @@ async function applyAuthPayload(data, {freshSession = false} = {}) {
   }
   const previousUserId = authState.user?.id || null;
   if (previousUserId && previousUserId !== data.user.id) disposeAudio();
-  if (freshSession || previousUserId !== data.user.id) routeLists.clear();
+  if (freshSession || previousUserId !== data.user.id) {
+    routeLists.clear();
+    resetStepHistory();
+  }
   accountSync?.close();
   disposeAudioLibrary();
   if (authState.user?.id !== data.user.id) resetSourceMemory();
@@ -859,7 +869,7 @@ function navigate(path, options = {}) {
   const current = currentStepHref();
   if (current === target) {
     if (options.replace && stepHistory) stepHistory.replace();
-    if (!options.replace && (renderedRoute === '/live' || renderedRoute === '/vod')) return;
+    if (!options.replace && ['/live', '/vod', '/music', '/radio'].includes(renderedRoute)) return;
     renderRoute();
     return;
   }
@@ -927,7 +937,7 @@ function renderRoute(options = {}) {
     const session = ensureAudioSession();
     const mount = mountMusic(main, h, apiRequest, session, {
       steps: ensureStepHistory(),
-      initial: options.musicSnapshot || null,
+      initial: options.musicSnapshot || routeLists.get('/music') || null,
       library: ensureMusicLibrary(),
       collections: ensureMusicCollections(),
       entityLikes: ensureMusicEntityLikes(),
@@ -955,7 +965,7 @@ function renderRoute(options = {}) {
     const session = ensureAudioSession();
     const mount = mountRadio(main, h, apiRequest, session, {
       steps: ensureStepHistory(),
-      initial: options.radioSnapshot || null,
+      initial: options.radioSnapshot || routeLists.get('/radio') || null,
       library: ensureAudioLibrary(),
     });
     radioNavigation = mount;
@@ -5025,6 +5035,24 @@ function renderSourcesTab(panel) {
   const listEl = byId('sources-list', root);
   const syncRoot = byId('source-config-sync', root);
   const refreshBtn = byId('sources-refresh-btn', root);
+  const overview = byId('source-overview', root);
+  const showOverviewStatus = (section, message) => {
+    const node = byId('source-overview-' + section, root);
+    if (node) node.textContent = message;
+  };
+  const enableOverviewLink = section => {
+    const button = overview?.querySelector('[data-source-section="' + section + '"]');
+    if (button && byId(section, root)) button.disabled = false;
+  };
+  overview?.addEventListener('click', event => {
+    const button = event.target instanceof Element && event.target.closest('[data-source-section]');
+    if (!button) return;
+    const destination = byId(button.dataset.sourceSection, root);
+    if (!destination) return;
+    destination.tabIndex = -1;
+    destination.focus({ preventScroll: true });
+    destination.scrollIntoView({ block: 'start' });
+  });
   const form = byId('source-add-form', root);
   const nameInput = byId('source-name', root);
   const priorityInput = byId('source-priority', root);
@@ -5464,11 +5492,16 @@ function renderSourcesTab(panel) {
     card.append(stats);
 
     if (source.lastError) {
-      card.append(h('p', { class: 'source-error', role: 'note' }, '最近错误：' + textOf(source.lastError)));
+      card.append(h('p', { class: 'source-error', role: 'note' }, '最近错误：' + textOf(source.lastError)),
+        h('p', { class: 'field-hint' }, source.inputKind === 'url'
+          ? '请检查远程主机和来源格式，再手动刷新。'
+          : '请检查频道列表格式后更新内容。'));
     }
     if (source.remoteUrl) {
-      card.append(h('p', { class: 'source-note' }, '远程地址：',
-        h('code', { class: 'inline-code', title: String(source.remoteUrl) }, String(source.remoteUrl))));
+      let host = '未知';
+      try { host = new URL(source.remoteUrl).hostname || host; } catch { /* malformed legacy address */ }
+      card.append(h('p', { class: 'source-note' }, '远程主机：',
+        h('code', { class: 'inline-code' }, host)));
     }
 
     if (versions.length) {
@@ -5544,6 +5577,10 @@ function renderSourcesTab(panel) {
   }
 
   function renderSourcesList() {
+    const enabled = sources.filter(source => source.enabled).length;
+    const errors = sources.filter(source => source.lastError).length;
+    showOverviewStatus('live', '启用 ' + enabled + ' · 停用 ' + (sources.length - enabled)
+      + (errors ? ' · 最近有错误 ' + errors : ''));
     if (!sources.length) {
       listEl.replaceChildren(makeStatePanel({
         kind: 'empty',
@@ -5573,6 +5610,7 @@ function renderSourcesTab(panel) {
       refreshContributions();
     } catch (err) {
       if (seq !== listSeq || !listEl.isConnected) return;
+      showOverviewStatus('live', '读取失败，可在列表重试');
       if (err instanceof ApiError && err.status === 401) return;
       listEl.replaceChildren(makeStatePanel({
         kind: 'error',
@@ -5847,10 +5885,20 @@ function renderSourcesTab(panel) {
   const inspection = byId('inspect-panel', root);
   if (inspection) {
     import('./source-inspector.js').then(({ mountSourceInspector }) => {
-      if (root.isConnected) inspectorCleanup = mountSourceInspector(root, { h, apiRequest, fillLive, fillPlugin });
+      if (!root.isConnected) return;
+      inspectorCleanup = mountSourceInspector(root, { h, apiRequest, fillLive, fillPlugin, showOverviewStatus });
+      if (!inspection.hidden) enableOverviewLink('inspect-title');
+      enableOverviewLink('subscription-title');
     }).catch(() => {
-      if (root.isConnected) inspection.replaceWith(h('p', { class: 'field-hint' },
-        '订阅分析暂时无法加载，请刷新重试。直播源管理仍可使用。'));
+      if (root.isConnected) {
+        showOverviewStatus('subscriptions', '模块读取失败，请刷新页面');
+        showOverviewStatus('vod', '模块读取失败，请刷新页面');
+        inspection.hidden = false;
+        inspection.replaceChildren(
+          h('h3', { id: 'inspect-title', class: 'card-title' }, '订阅分析'),
+          h('p', { class: 'field-hint' }, '订阅分析暂时无法加载，请刷新重试。直播源管理仍可使用。'));
+        enableOverviewLink('inspect-title');
+      }
     });
   }
 
@@ -5873,11 +5921,16 @@ function renderSourcesTab(panel) {
   if (hppAdminRoot) {
     void loadHppCenterModule().then(({ mountHppAdmin }) => {
       if (hppAdminDisposed || !hppAdminRoot.isConnected) return;
-      hppAdminCleanup = mountHppAdmin(hppAdminRoot, { h, apiRequest });
+      hppAdminCleanup = mountHppAdmin(hppAdminRoot, {
+        h, apiRequest, onSummary: message => showOverviewStatus('hpp', message),
+      });
+      enableOverviewLink('hpp-admin-panel');
     }).catch(() => {
       if (!hppAdminDisposed && hppAdminRoot.isConnected) {
+        showOverviewStatus('hpp', '模块读取失败，请刷新页面');
         hppAdminRoot.replaceChildren(h('p', { class: 'form-error', role: 'alert' },
           'HPP 插件中心暂时无法加载，请刷新页面后重试。'));
+        enableOverviewLink('hpp-admin-panel');
       }
     });
   }
@@ -7207,6 +7260,9 @@ document.addEventListener('click', (event) => {
 
 window.addEventListener('popstate', (event) => {
   if (stepHistory && stepHistory.handlePopState(event)) return;
+  if (renderedRoute === '/music' || renderedRoute === '/radio') {
+    rememberRouteList(normalizePath(location.pathname));
+  }
   if (setupRequired !== null) renderRoute({fromHistory: true});
 });
 window.addEventListener('pagehide', () => {

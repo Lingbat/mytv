@@ -213,7 +213,17 @@ def check_browser(engine):
     assert dock_favorite.inner_text() == "♥"
     assert "取消收藏电台" in (dock_favorite.get_attribute("aria-label") or "")
     assert page.locator('[data-audio-dock="true"] [data-audio-action="play-mode"]').is_hidden()
-    assert page.locator('[data-audio-dock="true"] [data-audio-action="queue"]').is_hidden()
+    queue_button = page.locator('[data-audio-dock="true"] [data-audio-action="queue"]')
+    assert queue_button.is_visible()
+    queue_button.click()
+    queue_panel = page.locator('.audio-dock-queue-panel')
+    assert queue_panel.is_visible()
+    assert queue_panel.locator('[data-audio-queue-id]').count() == 2
+    assert queue_panel.locator('[data-audio-queue-id="rst_local_1"]').get_attribute("aria-current") == "true"
+    assert "本地 HLS 对照台" in queue_panel.inner_text()
+    assert "本地对照二台" in queue_panel.inner_text()
+    queue_panel.locator('[data-audio-action="queue-close"]').click()
+    assert queue_panel.is_hidden()
     assert page.locator('[data-audio-dock="true"] [data-audio-action="lyrics"]').is_hidden()
     long_play = page.locator('[data-audio-dock="true"] [data-audio-action="long-play"]')
     assert long_play.is_visible()
@@ -226,7 +236,7 @@ def check_browser(engine):
         "&& document.querySelector('[data-audio-dock=true] [data-audio-action=long-play]').getAttribute('aria-pressed') === 'true'"
     )
     assert "已开启" in (long_play.get_attribute("aria-label") or "")
-    print("PASS dock radio favorite reflects radioFav and radio hides music-only controls")
+    print("PASS dock radio favorite and queue reflect radio state; music-only controls stay hidden")
 
     next_button = page.locator('[data-audio-action="next"]')
     next_button.wait_for(state="visible")
@@ -317,7 +327,10 @@ def check_browser(engine):
     dock2 = page2.locator('[data-audio-dock="true"]')
     dock2.locator(".audio-dock-launcher").wait_for(state="visible")
     assert not dock2.locator(".audio-dock-bar").is_visible()
-    dock2.locator(".audio-dock-launcher").hover()
+    page2.mouse.move(1, 1)
+    pill = dock2.locator(".audio-dock-launcher").bounding_box()
+    assert pill is not None
+    page2.mouse.move(pill["x"] + pill["width"] / 2, pill["y"] + pill["height"] / 2)
     dock2.locator(".audio-dock-bar").wait_for(state="visible")
     page2.locator('[data-audio-action="next"]').wait_for(state="visible")
     assert page2.locator('[data-audio-action="toggle-play"]').is_visible()

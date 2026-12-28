@@ -23,16 +23,21 @@ for index in range(60):
 playlist += "#EXT-X-ENDLIST\n"
 
 sources_v1 = [
-    {"id": "src_a", "name": "甲源", "channelCount": 2},
-    {"id": "src_b", "name": "乙源", "channelCount": 1},
+    {"id": "src_a", "name": "甲源", "channelCount": 2, "versionId": "va1"},
+    {"id": "src_b", "name": "乙源", "channelCount": 1, "versionId": "vb1"},
 ]
-sources_v2 = sources_v1 + [{"id": "src_c", "name": "丙源", "channelCount": 1}]
+sources_v2 = [
+    {**sources_v1[0], "versionId": "va2"},
+    {**sources_v1[1], "versionId": "vb2"},
+    {"id": "src_c", "name": "丙源", "channelCount": 1, "versionId": "vc1"},
+]
 
 
 def catalog(source_id: str, phase: int):
+    sources = sources_v1 if phase == 0 else sources_v2
     if source_id == "src_a":
         return {
-            "source": {"id": "src_a", "name": "甲源", "channelCount": 2},
+            "source": sources[0],
             "groups": [{"name": "央视频道", "count": 1}, {"name": "地方频道", "count": 1}],
             "channels": [
                 {
@@ -59,7 +64,7 @@ def catalog(source_id: str, phase: int):
         }
     if source_id == "src_b":
         return {
-            "source": {"id": "src_b", "name": "乙源", "channelCount": 1},
+            "source": sources[1],
             "groups": [{"name": "央视频道", "count": 1}],
             "channels": [{
                 "id": "b-cctv" if phase == 0 else "b-cctv-v2",
@@ -382,6 +387,12 @@ def check_live_races(engine):
         "refresh_phase": 0, "fail_source_a": False, "hold_next_play": False,
         "pending_play_route": None, "old_grant_media_requested": False, "force_all_play_fail": True,
     })
+    # The all-lines-fail scenario starts with a fresh session catalog.
+    page.close()
+    page = browser.new_page(service_workers="block")
+    page.route("**/*", intercept)
+    page.on("pageerror", lambda error: errors.append(error.stack))
+    page.set_default_timeout(15000)
     page.goto("http://localhost/live")
     page.locator('[data-action="play-channel"]').first.wait_for()
     page.locator('[data-action="play-channel"]').first.click()

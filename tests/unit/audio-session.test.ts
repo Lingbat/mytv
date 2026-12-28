@@ -274,6 +274,45 @@ describe("normalizeAudioItem", () => {
 });
 
 describe("createAudioSession", () => {
+  it("edits a mixed queue while loading and playing without changing the current grant", async () => {
+    const harness = createHarness();
+    const { session, audio, resolveStream, releaseLease } = harness;
+    const opening = deferred();
+    resolveStream.mockImplementationOnce(() => opening.promise);
+    const track = music();
+    const station = radio();
+    const other = radio({ id: "rst_2" });
+
+    expect(session.appendToQueue(track)).toBe(true);
+    expect(session.appendToQueue(station)).toBe(true);
+    expect(session.appendToQueue(station)).toBe(false);
+    expect(session.getState()).toMatchObject({ status: "idle", index: 0, current: { id: track.id } });
+    expect(resolveStream).not.toHaveBeenCalled();
+
+    const playing = session.play();
+    await flush();
+    expect(session.getState()).toMatchObject({ status: "buffering", resolvingStream: true });
+    expect(session.appendToQueue(other)).toBe(true);
+    expect(session.moveQueueItemNext(other.id)).toBe(true);
+    expect(session.removeQueueItem(track.id)).toBe(false);
+    expect(session.removeQueueItem(station.id)).toBe(true);
+    expect(session.getState().queue.map((item: any) => item.id)).toEqual([track.id, other.id]);
+
+    opening.resolve({ url: "/p/test", kind: "progressive", leaseId: "lease-1" });
+    await playing;
+    expect(session.getState()).toMatchObject({ status: "playing", index: 0, current: { id: track.id } });
+    expect(session.getState().resolvingStream).toBeUndefined();
+    expect(resolveStream).toHaveBeenCalledTimes(1);
+    expect(releaseLease).not.toHaveBeenCalled();
+    expect(audio.play).toHaveBeenCalledTimes(1);
+
+    await session.setQueue([station], 0);
+    expect(session.removeQueueItem(station.id)).toBe(true);
+    expect(session.getState()).toMatchObject({ status: "playing", queue: [], index: -1, current: { id: track.id } });
+    expect(releaseLease).not.toHaveBeenCalled();
+    await session.destroy();
+  });
+
   it("plays successfully with one Audio, ordered pre-play, safe public state, and Media Session metadata", async () => {
     const harness = createHarness();
     const { session, audio, mediaSession, resolveStream, onBeforePlay, onPlaybackStarted, createAudio } = harness;

@@ -1812,10 +1812,13 @@ export function mountHppAdmin(root, options = {}) {
         revision: normalizeRevision(plugin.revision),
         reviewedRating: plugin.reviewedRating,
       })).filter((plugin) => plugin.id);
+      const enabled = plugins.filter(plugin => plugin.enabled).length;
+      options.onSummary?.('启用 ' + enabled + ' · 停用 ' + (plugins.length - enabled));
       renderAdminList();
       return true;
     } catch (error) {
       if (alive() && seq === listSeq) {
+        options.onSummary?.('读取失败，可在列表重试');
         setMessageNode(listError, errorMessage(error, '无法加载 HPP 插件列表，请稍后重试。'));
         renderAdminList();
       }

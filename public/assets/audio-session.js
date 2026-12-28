@@ -229,6 +229,7 @@ export function createAudioSession(options = {}) {
   let failureHandledGeneration = -1;
   let heldLeaseId = null;
   let activeAbort = null;
+  let resolvingStream = false;
   let retryTimer = null;
   let pauseTimer = null;
   let stallTimer = null;
@@ -286,6 +287,7 @@ export function createAudioSession(options = {}) {
       lineCount,
       expiresAt,
       retryCount,
+      ...(resolvingStream ? { resolvingStream: true } : {}),
       ...(errorCode ? { errorCode } : {}),
       duration: snapshotDuration,
       currentTime: snapshotTime,
@@ -295,12 +297,12 @@ export function createAudioSession(options = {}) {
     };
   }
 
-  function emit() {
+  function emit(event) {
     if (destroyed || listeners.size === 0) return;
     for (const listener of [...listeners]) {
       if (destroyed) break;
       try {
-        listener(makeSnapshot());
+        listener(makeSnapshot(), event);
       } catch {
         /* subscriber errors must not break playback */
       }
@@ -609,6 +611,7 @@ export function createAudioSession(options = {}) {
   }
 
   function abortActive() {
+    resolvingStream = false;
     const controller = activeAbort;
     activeAbort = null;
     if (!controller) return;
@@ -1265,6 +1268,7 @@ export function createAudioSession(options = {}) {
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
+    resolvingStream = true;
     setStatus(startStatus || (preserveRetry ? 'reconnecting' : 'buffering'));
     emit();
     if (!isActiveAttempt(gen)) return;
@@ -1291,6 +1295,7 @@ export function createAudioSession(options = {}) {
         if (staleLease && staleLease !== heldLeaseId) void releaseLeaseSafe(staleLease, false);
         return;
       }
+      resolvingStream = false;
       if (!resolved || typeof resolved.url !== 'string' || !resolved.url.trim()) {
         throw new Error('invalid_stream_response');
       }
@@ -1340,6 +1345,7 @@ export function createAudioSession(options = {}) {
       await playAudio(gen);
     } catch (error) {
       if (!isCurrent(gen)) return;
+      resolvingStream = false;
       handleFailure(gen, error);
     }
   }
@@ -1423,7 +1429,7 @@ export function createAudioSession(options = {}) {
     if (hadActive && previousCurrent) {
       index = foundPrevious;
       resetShuffleCycle(index);
-      emit();
+      emit(queueOpts.queueEdited ? 'queue-edit' : undefined);
       return;
     }
 
@@ -1439,7 +1445,51 @@ export function createAudioSession(options = {}) {
     expiresAt = null;
     setStatus('idle');
     updateMediaMetadata();
-    emit();
+    emit(queueOpts.queueEdited ? 'queue-edit' : undefined);
+  }
+
+  function appendToQueue(input) {
+    const item = normalizeAudioItem(input);
+    if (destroyed || !item || queue.some(entry => entry.id === item.id)) return false;
+    if (!current) {
+      void setQueue([item], 0, { queueEdited: true });
+    } else {
+      queue = [...queue, item];
+      emit('queue-edit');
+    }
+    return true;
+  }
+
+  function updateQueueOrder(items) {
+    const visitedIds = new Set([...shuffleVisited].map(position => queue[position]?.id));
+    queue = items;
+    index = queue.findIndex(item => item.id === current?.id);
+    shuffleVisited = new Set(queue.flatMap((item, position) => visitedIds.has(item.id) ? [position] : []));
+    emit('queue-edit');
+  }
+
+  function removeQueueItem(id) {
+    const target = queue.findIndex(item => item.id === id);
+    if (destroyed || target < 0 || (current?.id === id && status !== 'idle')) return false;
+    const remaining = queue.filter(item => item.id !== id);
+    if (current?.id === id) {
+      void setQueue(remaining, target, { queueEdited: true });
+    } else {
+      updateQueueOrder(remaining);
+    }
+    return true;
+  }
+
+  function moveQueueItemNext(id) {
+    const target = queue.findIndex(item => item.id === id);
+    const currentIndex = queue.findIndex(item => item.id === current?.id);
+    if (destroyed || target < 0 || currentIndex === target || currentIndex + 1 === target) return false;
+    const reordered = queue.slice();
+    const [item] = reordered.splice(target, 1);
+    const insertion = reordered.findIndex(entry => entry.id === current?.id) + 1;
+    reordered.splice(insertion, 0, item);
+    updateQueueOrder(reordered);
+    return true;
   }
 
   async function playItem(input, itemOptions = {}) {
@@ -1878,6 +1928,9 @@ export function createAudioSession(options = {}) {
     subscribe,
     getState,
     setQueue,
+    appendToQueue,
+    removeQueueItem,
+    moveQueueItemNext,
     playItem,
     play,
     pause,

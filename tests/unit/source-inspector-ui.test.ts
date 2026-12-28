@@ -388,7 +388,11 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
         { kind: "unsupported", name: "未知格式", reason: "格式错误" },
         {
           kind: "unsupported", name: "模拟依赖",
-          capability: { runtime: "tvbox-jar", label: "JAR", supported: false, host: "external" },
+          url: "https://spider.example.invalid/download/jar?token=dashboard-url-secret",
+          capability: {
+            runtime: "tvbox-jar", label: "JAR", supported: false, host: "external",
+            blocker: 'JVM 宿主缺失，"access_token": "dashboard-blocker-secret"',
+          },
           ext: "private-fixture",
         },
         {
@@ -400,7 +404,10 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
           manualConfirmation: true,
         },
       ],
-      warnings: ["静态提取到 1 个 MacCMS 候选；主页面不会执行外部代码"],
+      warnings: [
+        "静态提取到 1 个 MacCMS 候选；主页面不会执行外部代码",
+        "无法读取 https://spider.example.invalid/path-to-hide?token=dashboard-warning-secret",
+      ],
     });
     const ui = createInspector(apiRequest);
     ui.input.value = "var rule = { host: 'https://cms.example', url: '/api.php/provide/vod/' };";
@@ -420,7 +427,9 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
     expect(ui.result.textContent).toContain("L2 配置已解析");
     expect(ui.result.textContent).toContain("HTTP 可达都不代表可播放");
     expect(ui.result.textContent).toContain("JS 1、JAR 1");
-    expect(ui.result.textContent).not.toContain("private-fixture");
+    expect(ui.result.textContent).toContain("JVM 宿主缺失");
+    expect(ui.result.textContent).toContain("待核验");
+    expect(ui.result.textContent).not.toMatch(/private-fixture|dashboard-\w+-secret|path-to-hide/);
     const filter = (label: string) => findAll(ui.result, node =>
       node.tagName === "BUTTON" && node.textContent === label)[0].dispatchEvent(new Event("click"));
     filter("需要外部运行器 2");

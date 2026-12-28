@@ -349,7 +349,10 @@ def check_browser(engine):
     assert dock.locator(".audio-dock-launcher").is_visible()
     assert not dock.locator(".audio-dock-bar").is_visible()
     # Hovering the floating pill expands the compact control surface.
-    dock.locator(".audio-dock-launcher").hover()
+    page.mouse.move(1, 1)
+    pill = dock.locator(".audio-dock-launcher").bounding_box()
+    assert pill is not None
+    page.mouse.move(pill["x"] + pill["width"] / 2, pill["y"] + pill["height"] / 2)
     dock.locator(".audio-dock-bar").wait_for(state="visible")
     assert "本地 HLS 对照台" in dock.inner_text()
     page.locator('[data-audio-action="toggle-play"]').click()
