@@ -77,6 +77,20 @@ const RUNNERS = new Map([
   ['tvbox-type4', 'Type 4'], ['tvbox-proxy', 'Proxy'], ['tvbox-spider', 'Spider'],
 ]);
 
+// Guidance is selected from fixed strings; never echo a source's ext or script.
+function nextStep(entry, capability) {
+  if (entry.kind === 'cms') return '下一步：确认接口后检测搜索、详情和播放；识别不代表可播。';
+  switch (capability?.runtime) {
+    case 'tvbox-js': return '下一步：需要兼容的 JS 规则宿主；或向来源提供方索取标准接口。';
+    case 'tvbox-jar': return '下一步：需确认 JAR 的 JVM 或 Android 依赖并适配；或索取标准接口。';
+    case 'tvbox-python': return '下一步：需要兼容的 Python 运行器；或索取标准接口。';
+    case 'tvbox-type4': return '下一步：需适配 Type 4 协议；或索取标准接口。';
+    case 'tvbox-proxy': return '下一步：需适配代理协议；或索取直连直播列表。';
+    case 'tvbox-spider': return '下一步：运行时未知，需确认依赖及宿主接口；或索取标准接口。';
+    default: return entry.kind === 'unsupported' ? '下一步：请向来源提供方确认格式或索取标准接口。' : '';
+  }
+}
+
 function previewKind(entry) {
   const capability = capabilityOf(entry);
   if (entry.kind === 'unsupported' || capability?.supported === false) {
@@ -147,6 +161,8 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
           && !details.includes(capability.blocker)) {
           info.append(h('p', { class: 'field-hint' }, '阻塞原因：' + capability.blocker));
         }
+        const guidance = nextStep(entry, capability);
+        if (guidance) info.append(h('p', { class: 'field-hint' }, guidance));
         const flags = [];
         if (capability) {
           flags.push(h('span', { class: 'badge badge-muted' }, capability.label));

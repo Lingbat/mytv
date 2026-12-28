@@ -347,6 +347,8 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
     expect(ui.result.textContent).toContain("TVBox JS Spider");
     expect(ui.result.textContent).toContain("TVBox Type 4");
     expect(ui.result.textContent).toContain("当前宿主不可运行");
+    expect(ui.result.textContent).toContain("需要兼容的 JS 规则宿主");
+    expect(ui.result.textContent).toContain("需适配 Type 4 协议");
     expect(ui.result.textContent).toContain("HPP 1 单文件插件");
     expect(ui.result.textContent).toContain("主页面不会执行外部代码");
     expect(findAll(ui.result, node => node.className.split(/\s+/).includes("chip"))
@@ -407,6 +409,9 @@ describe("TVBox JS Spider 与 Type 4 管理页能力提示", () => {
 
     expect(apiRequest).toHaveBeenCalledTimes(1);
     expect(ui.result.textContent).toContain("静态 CMS 候选 1");
+    expect(ui.result.textContent).toContain("识别不代表可播");
+    expect(ui.result.textContent).toContain("JAR 的 JVM 或 Android 依赖");
+    expect(ui.result.textContent).toContain("确认格式或索取标准接口");
     expect(ui.result.textContent).toContain("静态提取候选");
     expect(ui.result.textContent).toContain("MacCMS 候选仅展示识别结果");
     expect(findAll(ui.result, node =>
