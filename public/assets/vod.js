@@ -6,7 +6,7 @@ import {observePlayback} from './playback-baseline.js';
 import {createAggregateView} from './aggregate-view.js';
 import {FAVORITE_SOURCES} from './aggregate-settings.js';
 import {createVodPicker,createCategoryPicker} from './vod-picker.js';
-import {createStepHistory} from './navigation.js';
+import {captureScrollAnchor,createStepHistory,scrollAnchorDelta,trackViewportInteraction} from './navigation.js';
 import {enhancePlayer,consumeSleepPause} from './player.js';
 import {recordHealth} from './health.js';
 import {loadSourceMemory, preferredVodSource, rememberSource} from './source-memory.js';
@@ -3087,6 +3087,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   let filter={},rankKey='hits',followView='all',detachPlayer=null,changeEpisode=null;
   let privateView=null,detailContext=null,catalogSource='',stepHistory=null,hubActive=false,hubUiState=null;
   let restoreEpoch=0,restoringNavigation=false,hubLibraryReturn=null;
+  let lastListSnapshot=null,lastListFocus=null,pendingListSnapshot=null;
+  const viewportController=new AbortController();
+  const viewportRevision=trackViewportInteraction(window,viewportController.signal);
   const chosen=new Set(),checked=new Set();
   let hgLibraryItems=[],hgLibraryLoaded=false,hgLibraryLoading=false,hgLibraryError='',hgLibraryTask=null,hgLibraryController=null;
   const box=(cls,...kids)=>h('div',{class:cls},kids);
@@ -3241,6 +3244,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   }
   function openCandidate({source,item},entries=null){
     if(closed||privateView?.isActive())return;
+    rememberList();
     aggregate.stop();
     const aggregateGroup=Array.isArray(entries)&&entries.length>0;
     let key='';
@@ -3336,6 +3340,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   function interruptRestore(){
     restoreEpoch++;
     restoringNavigation=false;
+    pendingListSnapshot=null;
   }
 
   function scrollSnapshot(){
@@ -3346,7 +3351,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   function activeFocusSnapshot(){
     try{
       const doc=root.ownerDocument||(typeof document!=='undefined'?document:null);
-      return captureFocus(doc?.activeElement||null);
+      return root.contains(doc?.activeElement) ? captureFocus(doc.activeElement) : null;
     }catch{return null;}
   }
 
@@ -3368,7 +3373,21 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       filter:snapshotFilter(filter),rankKey,followView,group,sort,
       catalogActive:Boolean(catalog.active),catalogSource,plugin,detail,
       scrollY:scrollSnapshot(),focus:activeFocusSnapshot(),
+      anchor:view==='list' ? captureScrollAnchor(vodRows(),vodRowKey,0,window.innerHeight) : null,
     };
+  }
+
+  const vodRows=()=>body.querySelectorAll('button[data-vod-id],button[data-vod-key]');
+  const vodRowKey=row=>row.dataset.vodId||row.dataset.vodKey;
+  function captureList(){
+    if(privateView?.isActive())return null;
+    if(pendingListSnapshot)return pendingListSnapshot;
+    if(inDetail||catalog.active||hubActive)return lastListSnapshot;
+    const snapshot=currentSnapshot();
+    return {...snapshot,focus:snapshot.focus||lastListFocus};
+  }
+  function rememberList(){
+    if(!inDetail&&!catalog.active&&!hubActive)lastListSnapshot=captureList();
   }
 
   function syncCurrentSnapshot(){
@@ -3432,6 +3451,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   }
   function changeSource(next,libraryRecord=null,resume=false,candidate=null){
     if(privateView?.isActive())return Promise.resolve();
+    rememberList();
     hubLibraryReturn=null;
     showHub(false);
     const target=text(next)?next:'';
@@ -3506,6 +3526,9 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   };
   root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
+  root.addEventListener('focusin',e=>{
+    if(!inDetail&&!catalog.active&&!privateView?.isActive())lastListFocus=captureFocus(e.target);
+  },{signal:viewportController.signal});
   const privacyHost=box('vprivate-host');
   root.append(box('vhead',h('h1',{},'点播'),form),recent,picker.element,nav,privacyHost,body);
   // 演员检索是独立面板：只接管 .vhead/.vtabs/.vbody 的显隐，不调用 render()，
@@ -3578,6 +3601,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     },
   });
   catalog.capture=()=>privateView?.isActive()?null:currentSnapshot();
+  catalog.captureList=captureList;
   catalog.restore=restoreNavigation;
   catalog.backOverlay=backOverlay;
   stepHistory=catalog.steps||createStepHistory({capture:catalog.capture,restore:restoreNavigation,backOverlay});
@@ -3661,6 +3685,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   }
   function openDetailFromList(item,resume=false){
     if(privateView?.isActive())return Promise.resolve();
+    rememberList();
     interruptRestore();
     stepHistory?.replace();
     const pending=detail(item,resume);
@@ -4137,8 +4162,10 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   }
   function applyViewport(snapshot){
     try{
+      const delta=scrollAnchorDelta(vodRows(),vodRowKey,snapshot?.anchor);
       const y=Number(snapshot?.scrollY);
-      if(Number.isFinite(y)&&y>=0&&typeof window.scrollTo==='function')window.scrollTo(0,y);
+      const targetY=delta===null ? y : window.scrollY+delta;
+      if(Number.isFinite(targetY)&&typeof window.scrollTo==='function')window.scrollTo(0,Math.max(0,targetY));
       const target=findFocusTarget(root,snapshot?.focus);
       if(target&&typeof target.focus==='function'){
         try{target.focus({preventScroll:true});}catch{target.focus();}
@@ -4149,8 +4176,13 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   async function restoreNavigation(snapshot){
     if(closed||privateView?.isActive()||!snapshot||typeof snapshot!=='object')return;
     const token=++restoreEpoch;
+    const viewport=viewportRevision();
     restoringNavigation=true;
+    pendingListSnapshot=snapshot.view==='list' ? snapshot : null;
     const stale=()=>closed||token!==restoreEpoch||privateView?.isActive();
+    const restoreViewport=()=>{
+      if(!stale()&&viewport===viewportRevision())applyViewport(snapshot);
+    };
     try{
       listingController.abort();
       listingController=new AbortController();
@@ -4197,23 +4229,27 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         }else if(typeof catalog.choose==='function'){
           catalog.choose(catalogSource.slice(4));
         }
-        if(stale())return;
-        applyViewport(snapshot);
+        restoreViewport();
         return;
       }
 
       catalog.active=false;catalogSource='';
       body.hidden=false;
       if(peopleView.elements?.entry)peopleView.elements.entry.hidden=false;
-      if(typeof picker.restoreSelection==='function')picker.restoreSelection(scope||aggregateMode);
+      if(typeof picker.restoreSelection==='function'){
+        if(!picker.restoreSelection(scope||aggregateMode)&&scope){
+          scope='';category='';
+          if(active==='片源首页')active='推荐';
+          picker.restoreSelection(aggregateMode);
+        }
+      }
       else if(!scope)picker.reset();
       catalog.update?.();
       if(wasCatalog&&typeof catalog.choose==='function')catalog.choose('');
-      paintNav();
-
       const detailSnapshot=snapshot.detail;
       if((snapshot.view==='detail'||snapshot.view==='play')&&detailSnapshot&&detailSnapshot.item&&
           text(detailSnapshot.item.id)&&text(detailSnapshot.item.name)){
+        paintNav();
         const restorePlay=snapshot.view==='play'?{
           episodeIndex:Number.isInteger(detailSnapshot.episodeIndex)?detailSnapshot.episodeIndex:-1,
           episodeLabel:text(detailSnapshot.episodeLabel)?detailSnapshot.episodeLabel:'',
@@ -4225,8 +4261,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           restorePlay,
         );
         await pending;
-        if(stale())return;
-        applyViewport(snapshot);
+        restoreViewport();
         return;
       }
 
@@ -4234,12 +4269,25 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         checked.clear();
         void refreshHgLibrary({paint:false});
       }
+      const restoredScope=scope;
+      let sourceRemoved=false;
+      if(restoredScope){
+        void picker.ready.then(()=>{
+          if(stale()||scope!==restoredScope||picker.element.dataset.state!=='ready'||picker.getSelection()===restoredScope)return;
+          sourceRemoved=true;
+          scope='';category='';page=1;sub=0;filter={};
+          active=query?'搜索':'推荐';
+          void render();
+        });
+      }
       const pending=render();
       await pending;
-      if(stale())return;
-      applyViewport(snapshot);
+      if(!sourceRemoved)restoreViewport();
     }finally{
-      if(token===restoreEpoch)restoringNavigation=false;
+      if(token===restoreEpoch){
+        restoringNavigation=false;
+        pendingListSnapshot=null;
+      }
     }
   }
   const scopeParam=()=>scope?'&source='+encodeURIComponent(scope):'';
@@ -4361,24 +4409,16 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       time:restorePlay&&Number.isFinite(restorePlay.time)?Math.max(0,restorePlay.time):0,
     };
     window.scrollTo(0,0);
-    // Preferences and backend health usually arrived long before the user
-    // opened a film. Wait only briefly on the first open; the detail page must
-    // never stay blank because of a slow or failed side request.
-    if(!forced&&tried.size===0){
-      await Promise.race([
-        Promise.all([loadSourceMemory(api),loadSourceDirectory()]),
-        new Promise(resolve=>setTimeout(resolve,350)),
-      ]);
-      if(id!==seq||closed)return;
-    }else{
-      void loadSourceDirectory();
-    }
     const back=button('‹ 返回'+active,()=>{
       if(stepHistory?.back())return;
       const pending=render();
-      if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>window.scrollTo(0,offset));
-      else window.scrollTo(0,offset);
-      void Promise.resolve(pending).then(()=>stepHistory?.replace());
+      const token=seq;
+      const viewport=viewportRevision();
+      void Promise.resolve(pending).then(()=>{
+        if(closed||token!==seq||viewport!==viewportRevision())return;
+        applyViewport(lastListSnapshot||{scrollY:offset});
+        stepHistory?.replace();
+      });
     },'vback',{vodAction:'back'});
     let prev=history().find(x=>same(item,x));
     let fav=favorites().find(x=>same(item,x));
@@ -4396,6 +4436,16 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     const pluginSnapshotList=pluginSnapshots(pluginEntries);
     const storedOptions=merge(item.options||[],groupVodOptions,fav?.options||[],prev?.options||[]);
     let options=scope ? storedOptions.filter(o=>o.id.startsWith(scope+'-')) : storedOptions;
+    const directory=loadSourceDirectory();
+    body.replaceChildren(back,note('正在获取选集…'));
+    // A single candidate has no source ranking to wait for.
+    if(!forced&&tried.size===0&&options.length>1){
+      await Promise.race([
+        Promise.all([loadSourceMemory(api),directory]),
+        new Promise(resolve=>setTimeout(resolve,350)),
+      ]);
+      if(id!==seq||closed)return;
+    }
     const pref=sync.list(L);
     const memoryKey=titleKey(item);
     const remembered=preferredVodSource(memoryKey);
@@ -4453,7 +4503,6 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       go('搜索',0,1,{}, {record:false});
       stepHistory?.push();
     };
-    body.replaceChildren(back,note('正在获取选集…'));
     async function alternate(position){
       if(id!==seq)return;
       if(scope){
@@ -5214,6 +5263,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     if(command.action!=='vod'||!text(command.id)||!/^[a-z0-9_]+-\d{1,10}$/i.test(command.id))return;
     if(scope&&!command.id.startsWith(scope+'-'))return;
     if(dialog){dialog.close();dialog.remove();dialog=null}
+    rememberList();
     interruptRestore();
     stepHistory?.replace();
     stop();const id=++seq;inDetail=true;detailContext=null;
@@ -5236,18 +5286,19 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     stop({keepalive:true});
   };
   const unsubscribe=sync.subscribe(kinds=>{
-    if(privateView?.isActive())return;
-    if(active!=='搜索'&&!inDetail&&!batch&&!dialog&&[H,F,G].some(k=>kinds.has(k)))render();
+    if(privateView?.isActive()||catalog.active||scope||inDetail||batch||dialog||restoringNavigation)return;
+    if(['推荐','收藏','追剧','历史'].includes(active)&&[H,F,G].some(k=>kinds.has(k)))render();
   });
   const visibility=()=>{if(document.hidden)onHide()};
   document.addEventListener('visibilitychange',visibility);
   window.addEventListener('mytv:save',onHide);
   window.addEventListener('pagehide',onPageHide);
-  render();
+  if(!catalog.deferInitialRender)render();
   return ()=>{
     if(closed)return;
     if(hubActive)showHub(false);
     closed=true;
+    viewportController.abort();
     window.removeEventListener('mytv:remote',remote);
     document.removeEventListener('visibilitychange',visibility);
     window.removeEventListener('mytv:save',onHide);

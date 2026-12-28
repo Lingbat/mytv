@@ -10,6 +10,7 @@ const { mountVodSources } = await import(pathToFileURL(resolve("public/assets/so
 const { createRemote } = await import(pathToFileURL(resolve("public/assets/remote.js")).href);
 
 class FakeNode extends EventTarget {
+  getBoundingClientRect() { return {top: 0, bottom: 0, height: 0}; }
   tagName: string;
   children: Array<FakeNode | string> = [];
   attributes = new Map<string, string>();

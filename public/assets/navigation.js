@@ -1,6 +1,37 @@
 // In-memory step history for browser navigation inside the SPA.
 // Browser entries only carry an opaque token; snapshots never leave memory.
 
+export function trackViewportInteraction(view, signal) {
+  let revision = 0;
+  const mark = () => { revision++; };
+  for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+    view.addEventListener(type, mark, {capture:true, passive:true, signal});
+  }
+  return () => revision;
+}
+
+export function captureScrollAnchor(items, keyOf, top = 0, bottom = Infinity) {
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!key) continue;
+    const rect = item.getBoundingClientRect();
+    if (rect.height > 0 && rect.bottom > top && rect.top < bottom) {
+      return {key, offset: rect.top - top};
+    }
+  }
+  return null;
+}
+
+export function scrollAnchorDelta(items, keyOf, anchor, top = 0) {
+  if (!anchor || typeof anchor.key !== 'string' || !Number.isFinite(anchor.offset)) return null;
+  for (const item of items) {
+    if (keyOf(item) !== anchor.key) continue;
+    const rect = item.getBoundingClientRect();
+    if (rect.height > 0) return rect.top - top - anchor.offset;
+  }
+  return null;
+}
+
 const MARKER_KEY = '__mytvStep';
 
 let tokenSequence = 0;

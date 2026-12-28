@@ -15,6 +15,13 @@ function emptyBucket() {
       maxMs: null,
       samples: [],
     },
+    firstFrame: {
+      count: 0,
+      totalMs: 0,
+      minMs: null,
+      maxMs: null,
+      samples: [],
+    },
     stalls: {
       count: 0,
       recovered: 0,
@@ -124,6 +131,11 @@ function summarizeBucket(bucket) {
       successRate: attempts ? roundFour(bucket.startup.successes / attempts) : null,
       ...startupTiming,
     },
+    firstFrame: {
+      count: bucket.firstFrame.count,
+      ...summarizeTiming(bucket.firstFrame.samples, bucket.firstFrame.totalMs,
+        bucket.firstFrame.count, bucket.firstFrame.minMs, bucket.firstFrame.maxMs),
+    },
     stalls: {
       count: bucket.stalls.count,
       recovered: bucket.stalls.recovered,
@@ -227,6 +239,17 @@ function recordStartupFailure(kind) {
   });
 }
 
+function recordFirstFrame(kind, elapsedMs) {
+  updateBoth(kind, bucket => {
+    const frame = bucket.firstFrame;
+    frame.count += 1;
+    frame.totalMs += elapsedMs;
+    frame.minMs = frame.minMs === null ? elapsedMs : Math.min(frame.minMs, elapsedMs);
+    frame.maxMs = frame.maxMs === null ? elapsedMs : Math.max(frame.maxMs, elapsedMs);
+    pushSample(frame.samples, elapsedMs);
+  });
+}
+
 function recordStallStart(kind) {
   updateBoth(kind, bucket => {
     bucket.stalls.count += 1;
@@ -299,8 +322,36 @@ export function observePlayback(video, kind) {
   let failureActive = false;
   let stallStartedAt = null;
   let disposed = false;
+  let frameHandle = null;
+  let frameGeneration = 0;
+  let frameObserved = false;
+
+  function clearFrameRequest() {
+    frameGeneration += 1;
+    if (frameHandle === null) return;
+    try { video.cancelVideoFrameCallback?.(frameHandle); } catch { /* Best-effort cleanup. */ }
+    frameHandle = null;
+  }
+
+  function requestFirstFrame() {
+    if (frameHandle !== null || frameObserved || typeof video.requestVideoFrameCallback !== 'function') return;
+    const frameEpoch = epoch;
+    const generation = frameGeneration;
+    try {
+      frameHandle = video.requestVideoFrameCallback((now, metadata) => {
+        if (disposed || frameEpoch !== baselineEpoch || generation !== frameGeneration) return;
+        frameHandle = null;
+        if (isPaused(video)) return;
+        frameObserved = true;
+        const presented = Number.isFinite(metadata?.presentationTime) ? metadata.presentationTime : now;
+        recordFirstFrame(kind, durationMs(attemptStartedAt, presented));
+      });
+    } catch { /* Some media implementations cannot register frame callbacks. */ }
+  }
 
   function beginAttempt(startedAt) {
+    clearFrameRequest();
+    frameObserved = false;
     phase = 'starting';
     attemptStartedAt = startedAt;
     loadStarted = false;
@@ -315,6 +366,7 @@ export function observePlayback(video, kind) {
     // A reset starts a new measurement window. Drop cross-window fragments so
     // the new baseline never receives an orphaned recovery or duration.
     epoch = baselineEpoch;
+    clearFrameRequest();
     stallStartedAt = null;
     failureActive = false;
     failureReportedThisAttempt = false;
@@ -363,6 +415,12 @@ export function observePlayback(video, kind) {
     if (phase === 'idle' || (phase === 'playing' && isEnded(video))) {
       beginAttempt(at);
       playRequested = true;
+      requestFirstFrame();
+      return;
+    }
+    if (phase === 'playing' && !frameObserved) {
+      attemptStartedAt = at;
+      requestFirstFrame();
       return;
     }
     if (phase !== 'starting') return;
@@ -372,6 +430,7 @@ export function observePlayback(video, kind) {
       pausedDuringStartup = false;
     }
     playRequested = true;
+    requestFirstFrame();
   }
 
   function onPlaying() {
@@ -421,6 +480,7 @@ export function observePlayback(video, kind) {
   function onPause() {
     if (disposed) return;
     syncEpoch();
+    clearFrameRequest();
     if (stallStartedAt !== null) finishActiveStall(clockMs(), false);
     if (phase === 'starting') pausedDuringStartup = true;
   }
@@ -434,6 +494,7 @@ export function observePlayback(video, kind) {
   function onEnded() {
     if (disposed) return;
     syncEpoch();
+    clearFrameRequest();
     if (stallStartedAt !== null) finishActiveStall(clockMs(), false);
     phase = 'idle';
     attemptHadPlayback = false;
@@ -443,6 +504,7 @@ export function observePlayback(video, kind) {
   function onError() {
     if (disposed) return;
     syncEpoch();
+    clearFrameRequest();
     const at = clockMs();
     if (stallStartedAt !== null) finishActiveStall(at, false);
     if (!failureReportedThisAttempt) {
@@ -475,6 +537,7 @@ export function observePlayback(video, kind) {
   return function cleanupPlaybackBaseline() {
     if (disposed) return;
     disposed = true;
+    clearFrameRequest();
     for (const [type, listener] of listeners) video.removeEventListener(type, listener);
     if (stallStartedAt !== null && epoch === baselineEpoch) {
       finishActiveStall(clockMs(), false);

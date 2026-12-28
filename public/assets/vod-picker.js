@@ -1177,7 +1177,7 @@ export function createVodPicker(h, api, onChange, options = {}) {
     showStatus('');
   }
 
-  void load();
+  const ready = load();
   if (hasSettings) {
     unsubscribeSettings = subscribeAggregateSettings(uid, () => {
       if (destroyed) return;
@@ -1189,7 +1189,7 @@ export function createVodPicker(h, api, onChange, options = {}) {
     });
   }
   return {
-    element, reset, closeOverlay, destroy, setPlugins, setHubProviders, restoreSelection,
+    element, ready, reset, closeOverlay, destroy, setPlugins, setHubProviders, restoreSelection,
     getSelection: () => destroyed ? ALL_SOURCES : selected,
   };
 }
