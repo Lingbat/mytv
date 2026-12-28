@@ -6,6 +6,9 @@
 
 import { activeLyricIndex, alignLyricLines, parseLrc } from './music-lyrics.js';
 import { normalizeCollectionName } from './music-collections.js';
+import { createSessionCatalogCache } from './catalog-cache.js';
+
+const musicCatalogCache = createSessionCatalogCache();
 
 const TABS = Object.freeze(['home', 'discover', 'playlists', 'favorites', 'collections', 'recent']);
 const SNAPSHOT_TABS = Object.freeze(['home', 'discover', 'search', 'playlists', 'favorites', 'collections', 'recent']);
@@ -800,6 +803,67 @@ function normalizeChartDetailPayload(payload, chartId) {
     hasMore: raw.hasMore === true,
     truncated: raw.truncated === true,
   };
+}
+
+const publicCatalogText = value => !/\b(?:https?|ftp|rtmp|magnet|data|blob):|(?:^|\s)\/\/\S|\/p\/media\//i.test(value);
+
+function reusableMusicItem(item) {
+  if (!item) return false;
+  const picture = item.artwork || item.cover;
+  if (picture) {
+    try {
+      const origin = globalThis.location?.origin || 'https://mytv.invalid';
+      const url = new URL(picture, origin);
+      if ((url.protocol !== 'https:' && url.origin !== origin) || url.username || url.password ||
+          /[?#\\]/.test(picture) || !/\.(?:avif|gif|jpe?g|png|svg|webp)$/i.test(url.pathname)) return false;
+      if (url.origin === origin && !/^\/(?:assets|icons)\//.test(url.pathname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return !Object.entries(item).some(([key, value]) => key !== 'artwork' && key !== 'cover' &&
+    typeof value === 'string' && !publicCatalogText(value));
+}
+
+function projectMusicList(items, normalize) {
+  if (!Array.isArray(items)) return undefined;
+  const data = items.map(normalize);
+  return data.every(reusableMusicItem) ? data : undefined;
+}
+
+function projectMusicSearch(payload, type) {
+  if (payload?.stale || payload?.failures?.length) return undefined;
+  const items = projectMusicList(payload?.items, type === 'music' ? normalizeTrack : item => normalizeEntity(item, type));
+  if (!items) return undefined;
+  return { items, total: finiteNumber(payload.total), hasMore: payload.hasMore === true };
+}
+
+function projectMusicEntity(payload, type) {
+  const entity = normalizeEntity(payload?.entity, type);
+  const tracks = projectMusicList(payload?.tracks, normalizeTrack);
+  if (!reusableMusicItem(entity) || !tracks) return undefined;
+  return { entity, tracks, hasMore: payload.hasMore === true };
+}
+
+function projectMusicPlaylists(payload) {
+  const playlists = projectMusicList(payload?.playlists, normalizePlaylist);
+  if (playlists) return { playlists };
+}
+
+function projectMusicPlaylist(payload) {
+  const playlist = normalizePlaylist(payload?.playlist);
+  const tracks = projectMusicList(payload?.playlist?.tracks, normalizeTrack);
+  if (!reusableMusicItem(playlist) || !tracks) return undefined;
+  return { playlist: { ...playlist, tracks } };
+}
+
+function projectMusicDiscovery(payload, kind, platform) {
+  if (!Array.isArray(payload?.platforms) || !findDiscoveryPlatformEntry(payload, platform) ||
+      payload.stale || payload.failures?.length) return undefined;
+  const normalized = kind === 'charts' ? normalizeChartsPayload(payload, platform) : normalizeRecommendTagsPayload(payload, platform);
+  if (normalized.groups.some(group => !publicCatalogText(group.title) ||
+    !(group.charts || group.tags).every(reusableMusicItem))) return undefined;
+  return { platforms: [{ platform, groups: normalized.groups }] };
 }
 
 function extractCurrentId(value) {
@@ -4206,7 +4270,13 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (force) url += '&refresh=1';
     const pending = (async () => {
       try {
-        const payload = await requestDiscoveryApi(url, controller ? { signal: controller.signal } : undefined);
+        const request = signal => requestDiscoveryApi(url, { signal: signal ?? controller?.signal });
+        const payload = kind === 'hot'
+          ? await request()
+          : await musicCatalogCache.load(withoutDiscoveryRefresh(url), request, {
+            force: force || retry,
+            project: data => projectMusicDiscovery(data, kind, normalizedPlatform),
+          });
         if (destroyed || seq !== entry.seq) return;
         if (kind === 'charts') {
           const data = normalizeChartsPayload(payload, normalizedPlatform);
@@ -5146,7 +5216,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     refs.searchTypeButtons?.get(nextType)?.focus?.();
   }
 
-  async function runSearch({ reset = false, page = 0 } = {}) {
+  async function runSearch({ reset = false, page = 0, force = false } = {}) {
     const query = cleanText(state.query);
     const requestType = state.searchType;
     if (!query) {
@@ -5196,7 +5266,11 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (state.platform) params.set('platform', state.platform);
     let payload;
     try {
-      payload = await api('/api/music/search?' + params.toString(), controller ? { signal: controller.signal } : undefined);
+      const url = '/api/music/search?' + params.toString();
+      payload = await musicCatalogCache.load(url, signal => api(url, { signal: signal ?? controller?.signal }), {
+        force,
+        project: data => projectMusicSearch(data, requestType),
+      });
     } catch (error) {
       if (destroyed || seq !== searchSeq || requestType !== state.searchType || query !== cleanText(state.query)) return;
       search.loading = false;
@@ -5316,10 +5390,10 @@ export function mountMusic(root, h, api, session, options = {}) {
       || normalizeEntityType(state.entityType);
     if (nextType) state.entityType = nextType;
     updateTabs();
-    await loadEntityPage(1, { append: false, known });
+    await loadEntityPage(1, { known, force: options.force });
   }
 
-  async function loadEntityPage(pageNumber, { append = false, known = null } = {}) {
+  async function loadEntityPage(pageNumber, { append = false, known = null, force = false } = {}) {
     if (destroyed || !state.entityId) return;
     const id = state.entityId;
     const requestPage = append ? Math.max(1, Math.floor(Number(pageNumber) || 1)) : 1;
@@ -5349,10 +5423,11 @@ export function mountMusic(root, h, api, session, options = {}) {
     renderActivePanel();
     let payload;
     try {
-      payload = await api(
-        '/api/music/entity/' + encodeURIComponent(id) + '?page=' + requestPage,
-        controller ? { signal: controller.signal } : undefined,
-      );
+      const url = '/api/music/entity/' + encodeURIComponent(id) + '?page=' + requestPage;
+      const type = state.entityType || 'playlist';
+      payload = await musicCatalogCache.load(JSON.stringify([url, type]), signal => api(url, {
+        signal: signal ?? controller?.signal,
+      }), { force, project: data => projectMusicEntity(data, type) });
     } catch (error) {
       if (destroyed || seq !== entitySeq || state.entityId !== id) return;
       if (entityController === controller) entityController = null;
@@ -5434,7 +5509,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   }
 
   function loadPlaylists(force = false) {
-    if (playlists.loading && playlistsPending) return playlistsPending;
+    if (!force && playlists.loading && playlistsPending) return playlistsPending;
     if (playlists.loaded && !force) return Promise.resolve();
     const seq = ++playlistsSeq;
     playlists.loading = true;
@@ -5443,7 +5518,10 @@ export function mountMusic(root, h, api, session, options = {}) {
     playlistsPending = (async () => {
       let payload;
       try {
-        payload = await api('/api/music/playlists');
+        const url = '/api/music/playlists';
+        payload = await musicCatalogCache.load(url, signal => api(url, { signal }), {
+          force, project: projectMusicPlaylists,
+        });
       } catch (error) {
         if (destroyed || seq !== playlistsSeq) return;
         playlists.loading = false;
@@ -5474,7 +5552,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     return playlistsPending;
   }
 
-  async function openPlaylist(id) {
+  async function openPlaylist(id, { force = false } = {}) {
     const playlistId = cleanText(id);
     if (!playlistId) return;
     if (state.tab !== 'playlists') {
@@ -5493,7 +5571,10 @@ export function mountMusic(root, h, api, session, options = {}) {
     renderActivePanel();
     let payload;
     try {
-      payload = await api('/api/music/playlists/' + encodeURIComponent(playlistId));
+      const url = '/api/music/playlists/' + encodeURIComponent(playlistId);
+      payload = await musicCatalogCache.load(url, signal => api(url, { signal }), {
+        force, project: projectMusicPlaylist,
+      });
     } catch (error) {
       if (destroyed || seq !== playlistSeq) return;
       playlistDetail.loading = false;
@@ -5800,7 +5881,7 @@ export function mountMusic(root, h, api, session, options = {}) {
 
   function refresh() {
     if (state.entityId && state.tab !== 'search') {
-      return openEntity(state.entityId, { entityType: state.entityType, originTab: state.tab });
+      return openEntity(state.entityId, { entityType: state.entityType, originTab: state.tab, force: true });
     }
     if (state.tab === 'home') {
       readLibrary();
@@ -5830,7 +5911,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       return Promise.all(tasks).then(() => {});
     }
     if (state.tab === 'playlists') {
-      return state.playlistId ? openPlaylist(state.playlistId) : loadPlaylists(true);
+      return state.playlistId ? openPlaylist(state.playlistId, { force: true }) : loadPlaylists(true);
     }
     if (state.tab === 'collections') {
       if (state.collectionsType !== 'folders') return loadCollectionAggregate();
@@ -5841,8 +5922,8 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (state.tab === 'search') {
       const hotTask = loadDiscoveryResource('hot', activeHotPlatform(), { force: true });
       const searchTask = state.entityId
-        ? openEntity(state.entityId, { entityType: state.entityType })
-        : runSearch({ reset: true });
+        ? openEntity(state.entityId, { entityType: state.entityType, force: true })
+        : runSearch({ reset: true, force: true });
       return Promise.all([hotTask, searchTask]).then(() => {});
     }
     readLibrary();
