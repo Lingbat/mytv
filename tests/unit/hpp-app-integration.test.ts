@@ -397,7 +397,7 @@ describe("HPP app.js 接线与同源播放契约", () => {
   it("app.js 在 /vod 与管理视频源页动态挂载，且不把上游 URL 写入 DOM", () => {
     expect(appSource).toContain("import('./hpp-center.js')");
     expect(appSource).toContain("mountHppCatalog(hppRoot, {");
-    expect(appSource).toContain("mountHppAdmin(hppAdminRoot, { h, apiRequest })");
+    expect(appSource).toMatch(/mountHppAdmin\(hppAdminRoot, \{\s*h, apiRequest, onSummary:/);
     expect(appSource).toContain("onPlay: (selected, context) => { catalog.stopHub?.(); return hppPlayer.play(selected, context); }");
     expect(appSource).toContain("onSessionReset: () => hppPlayer.destroy()");
     expect(appSource).toContain("'/api/hpp/' + encodeURIComponent(currentPluginId) + '/play'");
@@ -416,7 +416,7 @@ describe("HPP app.js 接线与同源播放契约", () => {
     ]) {
       expect(swSource, asset).toContain(`'${asset}'`);
     }
-    expect(swSource).toContain("SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r38'");
+    expect(swSource).toContain("SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r39'");
   });
 
   it("HPP 播放器恢复续播时间并把进度回调交给 app 片库接线", async () => {

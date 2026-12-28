@@ -194,7 +194,7 @@ describe("0.12.4 admin legacy MacCMS cleanup", () => {
     expect(styles).not.toContain("#vod-source-form");
     expect(sourceInspector).not.toContain("/api/admin/vod-sources/check");
     expect(sourceInspector).not.toContain("fillVod");
-    expect(sourceInspector).toContain("mountVodSources(root, { h, apiRequest })");
+    expect(sourceInspector).toMatch(/mountVodSources\(root,\s*\{\s*h,\s*apiRequest\b/);
     expect(sourceInspector).toContain("apiRequest('/api/admin/vod-sources')");
     expect(sourceInspector).toContain("updateSource(source");
   });

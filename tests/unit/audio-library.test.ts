@@ -129,9 +129,9 @@ function createFakeSession(initial: Record<string, any> = {}) {
     muted: false,
     ...initial,
   };
-  const listeners = new Set<(state: any) => void>();
-  const emit = () => {
-    for (const listener of [...listeners]) listener(clone(state));
+  const listeners = new Set<(state: any, change?: string) => void>();
+  const emit = (change?: string) => {
+    for (const listener of [...listeners]) listener(clone(state), change);
   };
   const api: any = {
     listeners,
@@ -149,9 +149,9 @@ function createFakeSession(initial: Record<string, any> = {}) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     }),
-    emit(patch: Record<string, any> = {}) {
+    emit(patch: Record<string, any> = {}, change?: string) {
       state = { ...state, ...patch };
-      emit();
+      emit(change);
     },
     close() {
       state = { ...state, status: "idle", current: null, queue: [], index: -1 };
@@ -687,6 +687,23 @@ describe("audio-library", () => {
     session.emit({ status: "idle", queue: [], index: -1, current: null });
     expect(radioLibrary.getQueue()).toEqual([]);
     expect(musicLibrary.getQueue().map((item: any) => item.id)).toEqual(["mu_shared_a", "mu_shared_b"]);
+  });
+
+  it("仅从混合队列移除最后一个电台时清空该队列的电台记录", () => {
+    const sync = createFakeSync();
+    const session = createFakeSession();
+    const radioLibrary = createAudioLibrary({ sync, session });
+    const musicLibrary = createAudioLibrary({ sync, session, kinds: MUSIC_AUDIO_LIBRARY_KINDS, types: ["music"] });
+    const station = radio("rst_edit");
+    const track = music("mu_edit");
+
+    session.emit({ current: track, queue: [track, station], index: 0 }, "queue-edit");
+    expect(radioLibrary.getQueue().map((item: any) => item.id)).toEqual([station.id]);
+    session.emit({ current: track, queue: [track], index: 0 }, "queue-edit");
+    expect(radioLibrary.getQueue()).toEqual([]);
+    expect(musicLibrary.getQueue().map((item: any) => item.id)).toEqual([track.id]);
+    radioLibrary.destroy();
+    musicLibrary.destroy();
   });
 
   it("手动写入拒绝错误 type，types 支持 string/数组且未知值回退 radio", () => {

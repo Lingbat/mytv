@@ -884,54 +884,28 @@
 }
 
 .radio-page .radio-station-shell {
-  position: relative;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
 
 .radio-page .radio-station-shell .radio-station-card {
-  flex: 1 1 auto;
+  grid-area: 1 / 1;
   height: auto;
-  padding-right: 42px;
+  padding-right: 46px;
 }
 
-.radio-page .radio-favorite-btn {
-  position: absolute;
-  top: 10px;
-  right: 10px;
+.radio-page .radio-card-actions {
+  grid-area: 1 / 1;
+  align-self: start;
+  justify-self: end;
   z-index: 2;
   display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border: 1px solid var(--border, rgba(148, 176, 204, .16));
-  border-radius: 50%;
-  background: rgba(8, 14, 22, .72);
-  color: var(--text-muted, #9eb0c5);
-  font-size: 17px;
-  line-height: 1;
-  cursor: pointer;
+  gap: 6px;
+  margin: 10px;
 }
 
-.radio-page .radio-favorite-btn:hover,
-.radio-page .radio-favorite-btn[aria-pressed="true"] {
-  border-color: var(--accent, #5eead4);
-  color: var(--accent, #5eead4);
-  background: rgba(11, 29, 33, .9);
-}
-
-.radio-page .radio-favorite-btn:focus-visible {
-  outline: 2px solid var(--accent, #5eead4);
-  outline-offset: 2px;
-}
-
-.radio-page .radio-health-btn {
-  position: absolute;
-  top: 46px;
-  right: 10px;
-  z-index: 2;
+.radio-page :is(.radio-favorite-btn, .radio-health-btn, .radio-queue-btn) {
   display: grid;
   place-items: center;
   width: 30px;
@@ -942,19 +916,22 @@
   background: rgba(8, 14, 22, .72);
   color: var(--text-muted, #9eb0c5);
   font-size: 12px;
-  font-weight: 700;
   line-height: 1;
   cursor: pointer;
 }
 
-.radio-page .radio-health-btn:hover,
-.radio-page .radio-health-btn:focus-visible {
+.radio-page .radio-favorite-btn {
+  font-size: 17px;
+}
+
+.radio-page :is(.radio-favorite-btn, .radio-health-btn, .radio-queue-btn):hover,
+.radio-page .radio-favorite-btn[aria-pressed="true"] {
   border-color: var(--accent, #5eead4);
   color: var(--accent, #5eead4);
   background: rgba(11, 29, 33, .9);
 }
 
-.radio-page .radio-health-btn:focus-visible {
+.radio-page :is(.radio-favorite-btn, .radio-health-btn, .radio-queue-btn):focus-visible {
   outline: 2px solid var(--accent, #5eead4);
   outline-offset: 2px;
 }

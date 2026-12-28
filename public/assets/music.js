@@ -7,6 +7,7 @@
 import { activeLyricIndex, alignLyricLines, parseLrc } from './music-lyrics.js';
 import { normalizeCollectionName } from './music-collections.js';
 import { createSessionCatalogCache } from './catalog-cache.js';
+import { createListPosition } from './navigation.js';
 
 const musicCatalogCache = createSessionCatalogCache();
 
@@ -653,6 +654,8 @@ function normalizeSnapshot(value) {
     chartId: discoverSection === 'charts' ? limitText(value.chartId, 128) : '',
     discoverTagId,
     discoverTagTitle,
+    searchPage: Number.isSafeInteger(value.searchPage) && value.searchPage > 1 ? value.searchPage : 1,
+    position: isObject(value.position) ? value.position : null,
   };
 }
 
@@ -961,6 +964,18 @@ export function mountMusic(root, h, api, session, options = {}) {
 
   const refs = {};
   const initial = normalizeSnapshot(options.initial);
+  const listPosition = createListPosition(root, {
+    anchorSelector: '[data-music-track], [data-music-entity], [data-music-playlist], [data-music-collection-open], [data-music-chart]',
+    anchorKey: node => ['track', 'entity', 'playlist', 'collection-open', 'chart'].map(key =>
+      node.getAttribute('data-music-' + key),
+    ).join('|'),
+    focusAttributes: [
+      'data-music-search-focus', 'data-music-search-type', 'data-music-sort',
+      'data-music-tab', 'data-music-track', 'data-music-entity',
+      'data-music-playlist', 'data-music-collection-open', 'data-music-chart', 'data-music-queue-add',
+    ],
+  });
+  const initialPosition = listPosition.prepare(initial?.position);
   const state = {
     tab: initial?.tab || 'home',
     query: initial?.query || '',
@@ -2154,6 +2169,21 @@ export function mountMusic(root, h, api, session, options = {}) {
       bind(audioInfoButton, 'click', () => openAudioInfo(track, audioInfoButton));
 
       const actionButtons = [favButton, collectionButton, audioInfoButton];
+      if (typeof session?.appendToQueue === 'function') {
+        const queueButton = h('button', {
+          type: 'button',
+          class: 'music-queue-add',
+          'data-music-queue-add': track.id,
+          'aria-label': '加入播放队列：' + track.title,
+          title: '加入播放队列',
+        }, '≡+');
+        bind(queueButton, 'click', () => {
+          const item = buildMusicItem(track);
+          if (!item) return;
+          showNotice(session.appendToQueue(item) ? '已加入播放队列' : '已在播放队列中');
+        });
+        actionButtons.push(queueButton);
+      }
       if (collectionId) {
         const removeButton = h('button', {
           type: 'button',
@@ -4214,17 +4244,17 @@ export function mountMusic(root, h, api, session, options = {}) {
     return entry;
   }
 
-  function rerenderDiscoveryUi(kind) {
+  function rerenderDiscoveryUi(kind, platform) {
     if (destroyed || !mounted) return;
     if (kind === 'hot') {
-      if (state.tab === 'search' && !state.entityId) renderActivePanel();
+      if (state.tab === 'search' && !state.entityId && activeHotPlatform() === platform) renderHotSearchSection();
       return;
     }
     if (state.tab === 'discover' && !state.entityId) renderActivePanel();
   }
 
-  function notifyDiscoveryUi(kind) {
-    try { rerenderDiscoveryUi(kind); } catch { /* background discovery must not break the page */ }
+  function notifyDiscoveryUi(kind, platform) {
+    try { rerenderDiscoveryUi(kind, platform); } catch { /* background discovery must not break the page */ }
   }
 
   function rerenderDiscoverPanel() {
@@ -4296,13 +4326,13 @@ export function mountMusic(root, h, api, session, options = {}) {
         }
         entry.loading = false;
         entry.loaded = true;
-        notifyDiscoveryUi(kind);
+        notifyDiscoveryUi(kind, normalizedPlatform);
       } catch (error) {
         if (destroyed || seq !== entry.seq) return;
         entry.loading = false;
         entry.loaded = true;
         if (error && error.name === 'AbortError') {
-          notifyDiscoveryUi(kind);
+          notifyDiscoveryUi(kind, normalizedPlatform);
           return;
         }
         const fallback = kind === 'charts'
@@ -4311,13 +4341,13 @@ export function mountMusic(root, h, api, session, options = {}) {
             ? '推荐标签加载失败，请稍后重试。'
             : '热搜暂不可用，请稍后重试。';
         entry.error = musicErrorMessage(error, fallback);
-        notifyDiscoveryUi(kind);
+        notifyDiscoveryUi(kind, normalizedPlatform);
       } finally {
         if (entry.controller === controller) entry.controller = null;
       }
     })();
     entry.pending = pending;
-    notifyDiscoveryUi(kind);
+    notifyDiscoveryUi(kind, normalizedPlatform);
     return pending;
   }
 
@@ -5077,16 +5107,20 @@ export function mountMusic(root, h, api, session, options = {}) {
       }
       body.append(chips);
     }
-    return h('section', {
-      class: 'music-hot-search',
-      'aria-label': '平台热搜',
-      'data-music-hot-search': '',
-      'data-music-hot-platform': platform,
-    },
+    if (!refs.hotSearch) {
+      refs.hotSearch = h('section', {
+        class: 'music-hot-search',
+        'aria-label': '平台热搜',
+        'data-music-hot-search': '',
+      });
+    }
+    refs.hotSearch.setAttribute('data-music-hot-platform', platform);
+    refs.hotSearch.replaceChildren(
       h('span', { class: 'music-hot-search-label' }, '热搜'),
       h('span', { class: 'music-platform-tag music-hot-search-platform', 'data-music-hot-platform-label': '' }, platformName),
       body,
     );
+    return refs.hotSearch;
   }
 
   function renderActivePanel() {
@@ -5762,13 +5796,32 @@ export function mountMusic(root, h, api, session, options = {}) {
       chartId: state.chartId,
       discoverTagId: state.discoverTagId,
       discoverTagTitle: state.discoverTagTitle,
+      ...(state.tab === 'search' && search.page > 1 ? {searchPage: search.page} : {}),
+      position: listPosition.capture(),
     };
+  }
+
+  async function restoreSearchPages(next, position) {
+    await runSearch({ reset: true });
+    while (listPosition.isCurrent(position) && state.tab === 'search' &&
+        state.query === next.query && state.searchType === next.searchType &&
+        state.platform === next.platform && search.hasMore && search.page < next.searchPage) {
+      const previous = search.page;
+      await loadMoreSearch();
+      if (search.page <= previous) break;
+    }
   }
 
   async function restore(snapshot) {
     if (destroyed) return;
     const next = normalizeSnapshot(snapshot);
     if (!next) return;
+    const position = listPosition.prepare(next.position);
+    await restoreView(next, position);
+    listPosition.apply(position);
+  }
+
+  async function restoreView(next, position) {
     if (collectionDialog.open) closeCollectionDialog({ restoreFocus: false });
     state.tab = next.tab;
     state.query = next.query;
@@ -5829,13 +5882,12 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (state.tab === 'home') {
       readLibrary();
       renderActivePanel();
-      if (!recommendations.loaded && !recommendations.loading) void loadRecommendations();
-      await loadPlaylists();
+      await Promise.all([loadPlaylists(), loadRecommendations()]);
       return;
     }
     if (state.tab === 'playlists') {
       await loadPlaylists();
-      if (destroyed) return;
+      if (destroyed || state.tab !== 'playlists' || state.playlistId !== next.playlistId) return;
       if (state.playlistId) {
         await openPlaylist(state.playlistId);
         return;
@@ -5865,12 +5917,12 @@ export function mountMusic(root, h, api, session, options = {}) {
       if (state.entityId) {
         if (!cleanText(state.query)) clearSearchState();
         const detailTask = openEntity(state.entityId, { entityType: state.entityType });
-        const searchTask = cleanText(state.query) ? runSearch({ reset: true }) : Promise.resolve();
+        const searchTask = cleanText(state.query) ? restoreSearchPages(next, position) : Promise.resolve();
         await Promise.all([detailTask, searchTask]);
         return;
       }
       if (cleanText(state.query)) {
-        await runSearch({ reset: true });
+        await restoreSearchPages(next, position);
         return;
       }
       clearSearchState();
@@ -5934,6 +5986,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    listPosition.destroy();
     searchSeq += 1;
     entitySeq += 1;
     playlistsSeq += 1;
@@ -6027,6 +6080,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     class: 'music-search-input',
     placeholder: '搜索歌曲、歌手、专辑或歌单',
     'aria-label': '搜索音乐',
+    'data-music-search-focus': 'query',
     autocomplete: 'off',
     spellcheck: 'false',
   });
@@ -6041,6 +6095,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   refs.platformSelect = h('select', {
     class: 'music-platform-select',
     'aria-label': '音乐平台',
+    'data-music-search-focus': 'platform',
   }, ...PLATFORM_OPTIONS.map(option => h('option', { value: option.value }, option.label)));
   refs.platformSelect.value = state.platform;
   const platformField = h('label', { class: 'music-platform-field' },
@@ -6325,42 +6380,47 @@ export function mountMusic(root, h, api, session, options = {}) {
     if (hotPlatform !== prefetchPlatform) void loadDiscoveryResource('hot', hotPlatform);
   }
 
+  let initialTask;
   if (state.tab === 'discover') {
     if (state.entityId) {
-      void openEntity(state.entityId, {
+      initialTask = openEntity(state.entityId, {
         entityType: state.entityType || 'playlist',
         originTab: 'discover',
       });
     } else {
-      void ensureDiscoverSurface();
+      initialTask = ensureDiscoverSurface();
     }
   } else if (state.tab === 'home') {
-    if (!playlists.loaded && !playlists.loading) void loadPlaylists();
-    if (!recommendations.loaded && !recommendations.loading) void loadRecommendations();
+    initialTask = Promise.all([loadPlaylists(), loadRecommendations()]);
   } else if (initial && initial.tab === 'playlists') {
-    void loadPlaylists().then(() => {
-      if (destroyed || !state.playlistId) return;
+    initialTask = loadPlaylists().then(() => {
+      if (destroyed || state.tab !== 'playlists' || !initial.playlistId || state.playlistId !== initial.playlistId) return;
       return openPlaylist(state.playlistId);
     });
   } else if (initial && initial.tab === 'collections') {
     if (state.collectionsType !== 'folders') {
       readCollectionSummariesSync();
-      void loadCollectionAggregate();
+      initialTask = loadCollectionAggregate();
     } else if (state.collectionId) {
       collectionState.activeId = state.collectionId;
       readCollectionSummariesSync();
-      void loadCollections({ showLoading: false }).then(() => {
-        if (destroyed || !state.collectionId) return;
+      initialTask = loadCollections({ showLoading: false }).then(() => {
+        if (destroyed || state.tab !== 'collections' || state.collectionId !== initial.collectionId) return;
         return openCollection(state.collectionId);
       });
     } else {
-      void loadCollections();
+      initialTask = loadCollections();
     }
   } else if (state.tab === 'search' && state.entityId) {
-    void openEntity(state.entityId, { entityType: state.entityType });
-    if (cleanText(state.query)) void runSearch({ reset: true });
+    initialTask = Promise.all([
+      openEntity(state.entityId, { entityType: state.entityType }),
+      cleanText(state.query) ? restoreSearchPages(initial, initialPosition) : null,
+    ]);
   } else if (state.tab === 'search' && cleanText(state.query)) {
-    void runSearch({ reset: true });
+    initialTask = restoreSearchPages(initial, initialPosition);
+  }
+  if (initialPosition) {
+    void Promise.resolve(initialTask).then(() => listPosition.apply(initialPosition));
   }
 
   return { destroy, refresh, capture, restore, openLyrics, closeLyrics, toggleLyrics, isLyricsOpen };

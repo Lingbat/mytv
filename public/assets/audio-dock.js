@@ -43,6 +43,10 @@ function normalizeStatus(value) {
   return Object.prototype.hasOwnProperty.call(STATUS_LABELS, status) ? status : 'idle';
 }
 
+function playbackStatusLabel(state, status) {
+  return status === 'buffering' && state.resolvingStream === true ? '正在连接…' : STATUS_LABELS[status];
+}
+
 function clampVolume(value) {
   const number = Number(value);
   if (!Number.isFinite(number)) return 1;
@@ -435,6 +439,8 @@ export function mountAudioDock(root, h, session, options = {}) {
   let surfaceGuard = false;
   let queueOpen = false;
   let lastQueueRenderKey = '';
+  let queueRowButtons = [];
+  let focusBeforeDock = null;
   let lastRenderedStatus = '';
   let lyricsOpen = false;
   const miniLyricsCache = new Map();
@@ -497,6 +503,21 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-keyshortcuts': 'Space',
     title: '播放（空格）',
   }, '▶');
+  const retryButton = h('button', {
+    type: 'button',
+    class: 'audio-dock-btn',
+    'data-audio-action': 'retry',
+    'aria-label': '重试播放',
+    title: '重试播放',
+    hidden: true,
+  }, '↻');
+  const switchButton = h('button', {
+    type: 'button',
+    class: 'audio-dock-btn',
+    'data-audio-action': 'switch',
+    'aria-controls': detailsId,
+    hidden: true,
+  }, '⇄');
   const stopButton = h('button', {
     type: 'button',
     class: 'audio-dock-btn',
@@ -578,6 +599,8 @@ export function mountAudioDock(root, h, session, options = {}) {
   const actions = h('div', { class: 'audio-dock-actions' },
     previousButton,
     togglePlayButton,
+    retryButton,
+    switchButton,
     stopButton,
     nextButton,
     favoriteButton,
@@ -761,7 +784,7 @@ export function mountAudioDock(root, h, session, options = {}) {
       setAttr(launcher, 'aria-expanded', 'false');
       return;
     }
-    const open = stoppedPinned || hoveringDock;
+    const open = stoppedPinned || hoveringDock || queueOpen;
     setAttr(dock, 'data-surface', 'stopped');
     setAttr(dock, 'data-stopped-open', open ? 'true' : 'false');
     setHidden(launcher, open);
@@ -976,10 +999,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     setClassFlag(dock, 'is-music', musicMode);
     setHidden(stopButton, musicMode);
     setHidden(playModeButton, !musicMode);
-    setHidden(queueButton, !musicMode);
     setHidden(lyricsButton, !musicMode);
     if (!musicMode) {
-      closeQueuePanel();
       updateLyricsButton(false);
     }
     const previousLabel = musicMode ? '上一首' : '上一台';
@@ -1168,7 +1189,7 @@ export function mountAudioDock(root, h, session, options = {}) {
       setAttr(root, 'data-status', status);
       setText(titleNode, title);
       setAttr(titleNode, 'title', title);
-      setText(statusNode, STATUS_LABELS[status]);
+      setText(statusNode, playbackStatusLabel(currentState, status));
       const lyricText = currentMiniLyricLine(currentState);
       setText(lyricNode, lyricText);
       setHidden(lyricNode, !lyricText);
@@ -1299,6 +1320,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     latestState = isObject(state) ? state : {};
     const current = latestState.current;
     if (!isObject(current)) {
+      closeQueuePanel();
       resetStoppedSurface();
       lastRenderedStatus = '';
       seekDraft = null;
@@ -1324,8 +1346,10 @@ export function mountAudioDock(root, h, session, options = {}) {
     const status = normalizeStatus(latestState.status);
     updateTogglePlayButton(status);
     if (status === 'idle') {
-      if (lastRenderedStatus !== 'idle') resetStoppedSurface();
-      closeQueuePanel();
+      if (lastRenderedStatus !== 'idle') {
+        resetStoppedSurface();
+        closeQueuePanel();
+      }
     } else {
       resetStoppedSurface();
     }
@@ -1345,7 +1369,12 @@ export function mountAudioDock(root, h, session, options = {}) {
       setAttr(info, 'aria-label', openLabel);
       setAttr(info, 'title', openLabel);
     }
-    setText(statusNode, STATUS_LABELS[status]);
+    setText(statusNode, playbackStatusLabel(latestState, status));
+    const showRetry = status === 'error' && typeof session?.retry === 'function';
+    const retryFocused = doc?.activeElement === retryButton;
+    setHidden(retryButton, !showRetry);
+    setHidden(togglePlayButton, showRetry || status === 'unsupported');
+    if (!showRetry && retryFocused && status !== 'unsupported') togglePlayButton.focus?.();
 
     const artworkUrl = safeArtworkUrl(current.artwork);
     const artworkKey = artworkUrl + '\n' + title;
@@ -1372,6 +1401,14 @@ export function mountAudioDock(root, h, session, options = {}) {
 
     const queue = Array.isArray(latestState.queue) ? latestState.queue : [];
     const canNavigateQueue = queue.length > 1;
+    setHidden(queueButton, !queue.length || (audioKind !== 'music' && !canNavigateQueue &&
+      typeof session?.removeQueueItem !== 'function'));
+    if (queue.some(item => audioKindOf(item) !== audioKind)) {
+      setAttr(previousButton, 'aria-label', '上一项');
+      setAttr(previousButton, 'title', '上一项');
+      setAttr(nextButton, 'aria-label', '下一项');
+      setAttr(nextButton, 'title', '下一项');
+    }
     setHidden(previousButton, !canNavigateQueue);
     setHidden(nextButton, !canNavigateQueue);
     setDisabled(previousButton, !canNavigateQueue);
@@ -1411,6 +1448,10 @@ export function mountAudioDock(root, h, session, options = {}) {
     const canSwitch = streams.length > 1;
     const activeStreamId = canSwitch ? selectedStreamId(latestState, current, streams) : '';
     setHidden(streamWrap, !canSwitch);
+    setHidden(switchButton, !canSwitch || (status !== 'error' && status !== 'unsupported'));
+    const switchLabel = audioKind === 'music' ? '切换音质' : '切换线路';
+    setAttr(switchButton, 'aria-label', switchLabel);
+    setAttr(switchButton, 'title', switchLabel);
 
     if (canSwitch) {
       const signature = streams.map((stream, index) =>
@@ -1433,6 +1474,10 @@ export function mountAudioDock(root, h, session, options = {}) {
       }
       if (activeStreamId) setControlValue(streamSelect, activeStreamId);
     } else {
+      if (doc?.activeElement === streamSelect) {
+        const target = showRetry ? retryButton : status === 'unsupported' ? expandButton : togglePlayButton;
+        target.focus?.({preventScroll: true});
+      }
       if (lastStreamSignature) {
         lastStreamSignature = '';
         streamOptionNodes = new Map();
@@ -1461,9 +1506,13 @@ export function mountAudioDock(root, h, session, options = {}) {
     setHidden(summaryMeta, !summary);
     const detailParts = [];
     if (summary) detailParts.push(summary);
-    if (status === 'unsupported') detailParts.push('请切换到受支持的音频格式');
+    if (status === 'unsupported') {
+      detailParts.push(canSwitch ? '请切换到受支持的音频格式' : '当前没有其他可选格式');
+    }
     else if (status === 'error') {
-      detailParts.push(audioKind === 'music' ? '可重试播放或切换音质' : '可重试播放或切换线路');
+      detailParts.push(canSwitch
+        ? '可重试播放或' + switchLabel
+        : audioKind === 'music' ? '当前没有其他可选音质' : '当前没有其他可选线路');
     }
     const detailText = detailParts.join(' · ');
     setText(detailMeta, detailText);
@@ -1532,18 +1581,26 @@ export function mountAudioDock(root, h, session, options = {}) {
       }
     }
     const currentId = current ? asText(current.id) : '';
-    const renderKey = queue.length + '|' + currentId + '|' + currentIndex + '|' +
-      queue.map(item => asText(item && item.id)).join('\u0001');
+    const status = normalizeStatus(state?.status);
+    const renderKey = JSON.stringify([currentId, currentIndex, status === 'idle', queue.map(item =>
+      [item?.id, item?.type, item?.title, item?.artist, item?.duration],
+    )]);
     if (renderKey === lastQueueRenderKey) return;
     lastQueueRenderKey = renderKey;
-    setText(queueCount, queue.length ? queue.length + ' 首' : '');
+    const unit = queue.every(item => item?.type === 'music') ? '首'
+      : queue.every(item => item?.type === 'radio') ? '台' : '项';
+    setText(queueCount, queue.length ? queue.length + ' ' + unit : '');
     setHidden(queueEmpty, queue.length > 0);
     setHidden(queueList, queue.length === 0);
+    queueRowButtons = [];
     const items = queue.map((item, index) => {
-      const title = asText(item && (item.title ?? item.name), '未命名歌曲');
+      const id = asText(item?.id);
+      const radio = item?.type === 'radio';
+      const title = asText(item && (item.title ?? item.name), radio ? '未命名电台' : '未命名歌曲');
       const artist = asText(item && item.artist);
       const durationValue = finiteNumber(item && item.duration);
       const metaParts = [];
+      if (radio) metaParts.push('电台');
       if (artist) metaParts.push(artist);
       if (durationValue !== null && durationValue > 0) metaParts.push(formatClock(durationValue));
       const active = Boolean(current && isObject(item) && item.id === current.id) || index === currentIndex;
@@ -1551,9 +1608,9 @@ export function mountAudioDock(root, h, session, options = {}) {
         type: 'button',
         class: 'audio-dock-queue-item' + (active ? ' is-current' : ''),
         'data-audio-queue-index': String(index),
-        'data-audio-queue-id': asText(item && item.id),
+        'data-audio-queue-id': id,
         'aria-current': active ? 'true' : null,
-        'aria-label': (active ? '正在播放 ' : '播放 ') + title,
+        'aria-label': (active ? '当前项，播放 ' : '播放 ') + title,
         title: title,
       },
         h('span', { class: 'audio-dock-queue-index', 'aria-hidden': 'true' }, String(index + 1)),
@@ -1571,19 +1628,62 @@ export function mountAudioDock(root, h, session, options = {}) {
           closeQueuePanel({ restoreFocus: true });
         });
       }
-      return h('div', { class: 'audio-dock-queue-row', role: 'listitem' }, button);
+      const controls = [];
+      if (!active && index !== currentIndex + 1 && typeof session?.moveQueueItemNext === 'function') {
+        const label = '移到当前项之后：' + title;
+        const move = h('button', {
+          type: 'button',
+          class: 'audio-dock-btn audio-dock-queue-edit',
+          'data-audio-queue-next': id,
+          'aria-label': label,
+          title: label,
+        }, '↑');
+        move.addEventListener('click', () => {
+          invokeSession(session, 'moveQueueItemNext', id);
+          queueRowButtons.find(row => row.id === id)?.button.focus?.({preventScroll: true});
+        });
+        controls.push(move);
+      }
+      if ((!active || status === 'idle') && typeof session?.removeQueueItem === 'function') {
+        const label = '移出播放队列：' + title;
+        const remove = h('button', {
+          type: 'button',
+          class: 'audio-dock-btn audio-dock-queue-edit',
+          'data-audio-queue-remove': id,
+          'aria-label': label,
+          title: label,
+        }, '×');
+        remove.addEventListener('click', () => {
+          invokeSession(session, 'removeQueueItem', id);
+          const target = queueRowButtons[Math.min(index, queueRowButtons.length - 1)]?.button;
+          if (queueOpen) (target ?? queueCloseButton).focus?.({preventScroll: true});
+          else if (!latestState.current) {
+            if (focusBeforeDock?.isConnected) {
+              focusBeforeDock.focus?.({preventScroll: true});
+            } else {
+              const main = doc?.getElementById?.('main-content');
+              if (main && !main.hasAttribute('tabindex')) main.setAttribute('tabindex', '-1');
+              main?.focus?.({preventScroll: true});
+            }
+          }
+        });
+        controls.push(remove);
+      }
+      queueRowButtons.push({id, button});
+      return h('div', { class: 'audio-dock-queue-row', role: 'listitem' }, button, ...controls);
     });
     replaceChildrenSafe(queueList, items);
   }
 
   function openQueuePanel() {
     if (disposed) return;
-    if (!isObject(latestState.current) || audioKindOf(latestState.current) !== 'music') return;
+    if (queueButton.hidden) return;
     if (queueOpen) return;
     queueOpen = true;
     renderQueuePanel(latestState);
     setHidden(queuePanel, false);
     setAttr(queueButton, 'aria-expanded', 'true');
+    applySurfaceState();
     if (typeof queueCloseButton.focus === 'function') queueCloseButton.focus();
   }
 
@@ -1597,6 +1697,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     queueOpen = false;
     setHidden(queuePanel, true);
     setAttr(queueButton, 'aria-expanded', 'false');
+    if (isStoppedSurface() && restoreFocus) stoppedPinned = true;
+    applySurfaceState();
     if (restoreFocus && typeof queueButton.focus === 'function') queueButton.focus();
   }
 
@@ -1631,6 +1733,13 @@ export function mountAudioDock(root, h, session, options = {}) {
     const status = normalizeStatus(state.status !== undefined ? state.status : latestState.status);
     if (isActivePlaybackStatus(status)) invokeSession(session, 'pause');
     else invokeSession(session, 'play');
+  });
+  listen(retryButton, 'click', () => invokeSession(session, 'retry'));
+  listen(switchButton, 'click', () => {
+    if (switchButton.hidden) return;
+    expanded = true;
+    applyExpanded();
+    streamSelect.focus?.();
   });
   listen(stopButton, 'click', () => invokeSession(session, 'stop'));
   listen(previousButton, 'click', () => invokeSession(session, 'previous'));
@@ -1789,6 +1898,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (!isStoppedSurface()) return;
     surfaceGuard = true;
     try {
+      closeQueuePanel();
       stoppedPinned = false;
       stoppedKeyboard = false;
       hoveringDock = false;
@@ -1837,6 +1947,10 @@ export function mountAudioDock(root, h, session, options = {}) {
     const next = event && event.relatedTarget;
     if (next && isNodeWithin(dock, next)) return;
     closeStoppedSurface();
+  });
+  listen(dock, 'focusin', event => {
+    const previous = event.relatedTarget;
+    if (previous && !isNodeWithin(dock, previous)) focusBeforeDock = previous;
   });
   if (doc && typeof doc.addEventListener === 'function') {
     const handleOutsidePointer = event => {

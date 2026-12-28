@@ -574,7 +574,7 @@ export function createAudioLibrary(options = {}) {
     return true;
   }
 
-  function onSessionState(value) {
+  function onSessionState(value, change) {
     if (destroyed) return;
     const state = readSessionState(value);
     if (!state) return;
@@ -608,6 +608,7 @@ export function createAudioLibrary(options = {}) {
 
     const prepared = prepareQueueForTypes(queue, index);
     if (!prepared.items.length) {
+      if (lastSessionQueueOwned && change === 'queue-edit') clearSavedQueue();
       lastSessionQueueOwned = false;
       return;
     }

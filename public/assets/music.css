@@ -1481,6 +1481,7 @@
 .music-page .music-entity-like,
 .music-page .music-entity-collection-add,
 .music-page .music-entity-remove,
+.music-page .music-queue-add,
 .music-page .music-audio-info-trigger {
   display: grid;
   place-items: center;
@@ -1498,13 +1499,15 @@
 
 .music-page .music-collection-add:hover:not(:disabled),
 .music-page .music-entity-collection-add:hover:not(:disabled),
+.music-page .music-queue-add:hover,
 .music-page .music-audio-info-trigger:hover {
   border-color: var(--accent-border, rgba(94, 234, 212, .28));
   background: var(--accent-soft, rgba(94, 234, 212, .1));
   color: var(--accent, #5eead4);
 }
 
-.music-page .music-audio-info-trigger {
+.music-page .music-audio-info-trigger,
+.music-page .music-queue-add {
   font-size: .98rem;
 }
 
@@ -2772,6 +2775,7 @@
   .music-page .music-entity-remove,
   .music-page .music-collection-card,
   .music-page .music-collection-add,
+  .music-page .music-queue-add,
   .music-page .music-collection-remove,
   .music-page .music-audio-info-trigger,
   .music-page .music-audio-info-close,

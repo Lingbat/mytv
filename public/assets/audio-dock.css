@@ -555,7 +555,16 @@
 }
 
 .audio-dock-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
+}
+
+.audio-dock-queue-edit {
+  flex: none;
+  width: 30px;
+  height: 30px;
 }
 
 .audio-dock-queue-item {
@@ -974,7 +983,6 @@ body:has(.audio-dock[data-surface="full"]:not([hidden])) {
 /* Action buttons that make no sense once playback has stopped. */
 .audio-dock[data-surface="stopped"] .audio-dock-btn[data-audio-action="stop"],
 .audio-dock[data-surface="stopped"] .audio-dock-btn[data-audio-action="play-mode"],
-.audio-dock[data-surface="stopped"] .audio-dock-btn[data-audio-action="queue"],
 .audio-dock[data-surface="stopped"] .audio-dock-btn[data-audio-action="expand"] {
   display: none !important;
 }

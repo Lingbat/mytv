@@ -420,11 +420,11 @@ function addSourceReference(map: Map<string, Set<string>>, key: string, sourceId
   sources.add(sourceId);
 }
 
-function redactSourceError(value: string | null): string | null {
+export function redactSourceError(value: string | null): string | null {
   if (!value) return value;
   const cleaned = value
     .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, "[地址已隐藏]")
-    .replace(/(["']?[a-z0-9_-]*(?:authorization|cookie|token|password|secret|api[_-]?key)[a-z0-9_-]*["']?)\s*[:=]\s*["']?[^\s"',;&}]+/gi, "[敏感信息已隐藏]")
+    .replace(/(["']?[a-z0-9_-]*(?:authorization|cookie|token|password|secret|api[_-]?key|signature)[a-z0-9_-]*["']?)\s*[:=]\s*[^\r\n，；]+/gi, "[敏感信息已隐藏]")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .trim()
     .slice(0, 240);

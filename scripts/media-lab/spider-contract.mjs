@@ -1,9 +1,16 @@
 // Fixed synthetic QuickJS rule only; no source input, host functions or network.
-import { readFileSync } from 'node:fs';
+import { readSync } from 'node:fs';
 import variant from '@jitl/quickjs-singlefile-browser-release-sync';
 import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
 
-const request = readFileSync(0, 'utf8').replace(/\r?\n$/, '');
+const requestBuffer = Buffer.alloc(256);
+let requestLength = 0;
+while (requestLength < requestBuffer.length) {
+  const bytes = readSync(0, requestBuffer, requestLength, requestBuffer.length - requestLength);
+  if (!bytes) break;
+  requestLength += bytes;
+}
+const request = requestBuffer.toString('utf8', 0, requestLength).replace(/\r?\n$/, '');
 const cases = new Map([
   ['{"op":"list"}', 'list'],
   ['{"op":"detail","id":"item-1"}', 'detail'],
@@ -27,8 +34,13 @@ if (!op) {
       if (typeof fetch !== 'undefined' || typeof process !== 'undefined') throw Error('host access');
       const rule = {
         list: () => ({items:[{id:'item-1',title:'Sample'}]}),
-        detail: () => ({id:'item-1',episodes:[{id:'episode-1',title:'Episode'}]}),
-        play: () => ({candidate:'fixture:synthetic'}),
+        detail: () => ({id:'item-1',title:'Sample',episodes:[
+          {id:'episode-1',title:'Episode 1'}, {id:'episode-2',title:'Episode 2'},
+        ]}),
+        play: () => ({itemId:'item-1',episodeId:'episode-1',lines:[
+          {id:'line-1',title:'Primary',target:'fixture:synthetic'},
+          {id:'line-2',title:'Backup',target:'fixture:backup'},
+        ]}),
         timeout: () => { while (true) {} },
       };
       JSON.stringify({ok:true,data:rule.${op}()});

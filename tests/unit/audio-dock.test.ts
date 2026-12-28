@@ -1364,6 +1364,40 @@ describe("mountAudioDock", () => {
     }
   });
 
+  it("shows connection and buffering separately, offers retry and focuses only an available alternate line", () => {
+    const fake = createSession(state(radio(), { status: "buffering", resolvingStream: true }));
+    fake.api.retry = vi.fn();
+    const root = new FakeNode("div");
+    const mounted = mountAudioDock(root, h, fake.api);
+    const dock = one(root, node => node.getAttribute("data-audio-dock") === "true");
+    try {
+      expect(dock.textContent).toContain("正在连接");
+      fake.emit({ resolvingStream: false });
+      expect(dock.textContent).toContain("正在缓冲");
+      fake.emit({ status: "error" });
+      const retry = byAction(dock, "retry");
+      const switchLine = byAction(dock, "switch");
+      expect(retry.hidden).toBe(false);
+      retry.click();
+      expect(fake.api.retry).toHaveBeenCalledOnce();
+      expect(switchLine.hidden).toBe(false);
+      const select = byAction(dock, "stream");
+      const focused = vi.fn();
+      select.addEventListener("focus", focused);
+      switchLine.click();
+      expect(focused).toHaveBeenCalledOnce();
+      select.value = "str_2";
+      select.fire("change");
+      expect(fake.api.selectStream).toHaveBeenCalledWith("str_2");
+      const item = radio({ streams: [radio().streams[0]] });
+      fake.emit({ current: item, queue: [item] });
+      expect(switchLine.hidden).toBe(true);
+      expect(dock.textContent).toContain("当前没有其他可选线路");
+    } finally {
+      mounted.destroy();
+    }
+  });
+
   it("starts as a mini bar on small viewports and expands with keyboard-accessible aria state", async () => {
     vi.stubGlobal("matchMedia", vi.fn((query: string) => ({ matches: query.includes("max-width: 720px") })));
     const { dock, mounted } = mount(state(), {}, { immediate: true });

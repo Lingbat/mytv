@@ -3588,6 +3588,22 @@ input[type="range"]::-moz-range-thumb {
 }
 .vod-source-list-head h4 { margin: 0; font-size: 0.88rem; }
 .vod-source-list { display: grid; gap: 8px; min-width: 0; }
+.source-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 8px;
+}
+.source-overview-grid .btn {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  text-align: start;
+  white-space: normal;
+}
+.source-overview-grid .btn span { font-size: 0.78rem; font-weight: 400; }
 .vod-source-item {
   display: flex;
   flex-wrap: wrap;

@@ -1,5 +1,5 @@
 import { extraLiveLines } from "./extra-live";
-import { liveLineFingerprint } from "./live-source-analysis";
+import { liveLineFingerprint, redactSourceError } from "./live-source-analysis";
 import type { Env } from "../env";
 import type { ParsedPlaylist, SourceRow } from "../types";
 import { DEFAULT_SOURCE_M3U } from "../../data/default-source";
@@ -141,7 +141,7 @@ function toAdminSourceDto(row: SourceJoinedRow, versions: VersionRow[]): AdminSo
     channelCount: row.active_channel_count ?? 0,
     urlCount: row.active_url_count ?? 0,
     lastStatus: row.last_status,
-    lastError: row.last_error,
+    lastError: redactSourceError(row.last_error),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     versions: versions.map(toVersionDto),
@@ -792,7 +792,7 @@ export async function markSourceRefreshError(
   sourceId: string,
   safeMessage: string,
 ): Promise<void> {
-  const message = (safeMessage || "刷新失败，请稍后重试").slice(0, 500);
+  const message = redactSourceError(safeMessage) || "刷新失败，请稍后重试";
   await env.DB.prepare(
     `UPDATE sources SET last_status = 'error', last_error = ?, updated_at = ? WHERE id = ?`,
   )
