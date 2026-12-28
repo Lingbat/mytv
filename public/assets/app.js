@@ -20,7 +20,7 @@ import {mountVod} from "./vod.js";
 import {initPwa} from './pwa.js';
 import {initAi, syncAiAuth} from './ai.js';
 import {loadSourceMemory, preferredLiveLine, rememberSource, resetSourceMemory} from './source-memory.js';
-import {createStepHistory} from './navigation.js';
+import {captureScrollAnchor,createStepHistory,scrollAnchorDelta,trackViewportInteraction} from './navigation.js';
 import {createAudioSession} from './audio-session.js';
 import {createAudioLibrary} from './audio-library.js';
 import {mountAudioDock} from './audio-dock.js';
@@ -117,6 +117,14 @@ function currentStepHref() {
   return location.pathname + location.search + location.hash;
 }
 
+const routeLists = new Map();
+function rememberRouteList(target) {
+  if (target === renderedRoute || !authState.user) return;
+  const snapshot = renderedRoute === '/live' ? liveNavigation?.captureList()
+    : renderedRoute === '/vod' ? vodNavigation?.captureList() : null;
+  if (snapshot) routeLists.set(renderedRoute, snapshot);
+}
+
 function captureAppStep() {
   const route = normalizePath(location.pathname);
   const href = currentStepHref();
@@ -172,9 +180,10 @@ async function restoreAppStep(snapshot) {
   if (setupRequired === null) return;
   const route = normalizePath(typeof snapshot.route === 'string' ? snapshot.route : '');
   if (!route || normalizePath(location.pathname) !== route) return;
+  rememberRouteList(route);
   const seq = ++navigationRestoreSeq;
   if (route === '/vod') {
-    if(renderedRoute !== route) renderRoute({fromHistory:true});
+    if(renderedRoute !== route) renderRoute({fromHistory:true, vodSnapshot:snapshot.vod});
     const target=vodNavigation;
     if(!target || !snapshot.vod)return;
     if(snapshot.vod.catalogActive)await target.ready;
@@ -553,6 +562,7 @@ function clearAuth({preserveLiveCatalog = false} = {}) {
   resetSessionCatalogScope();
   resetPlaybackBaseline();
   resetSourceMemory();
+  routeLists.clear();
   if (stepHistory) stepHistory.reset();
   remoteControl?.dispose(); remoteControl=null; startReminders(null);
   disposeAudio();
@@ -568,6 +578,7 @@ async function applyAuthPayload(data, {freshSession = false} = {}) {
   }
   const previousUserId = authState.user?.id || null;
   if (previousUserId && previousUserId !== data.user.id) disposeAudio();
+  if (freshSession || previousUserId !== data.user.id) routeLists.clear();
   accountSync?.close();
   disposeAudioLibrary();
   if (authState.user?.id !== data.user.id) resetSourceMemory();
@@ -848,9 +859,11 @@ function navigate(path, options = {}) {
   const current = currentStepHref();
   if (current === target) {
     if (options.replace && stepHistory) stepHistory.replace();
+    if (!options.replace && (renderedRoute === '/live' || renderedRoute === '/vod')) return;
     renderRoute();
     return;
   }
+  rememberRouteList(normalizePath(target.split(/[?#]/, 1)[0]));
   const steps = ensureStepHistory();
   if (options.replace) {
     history.replaceState(null, '', target);
@@ -956,7 +969,9 @@ function renderRoute(options = {}) {
     document.title = '点播 · MyTV';
     const main = h('main', {class:'cinema',id:'main-content'});
     appRoot.replaceChildren(renderTopbar('vod'), main);
-    const catalog = {steps:ensureStepHistory(), isAdmin:authState.user.role === 'admin'};
+    const rememberedList = options.fromHistory ? null : routeLists.get('/vod');
+    const catalog = {steps:ensureStepHistory(), isAdmin:authState.user.role === 'admin',
+      deferInitialRender:Boolean(options.vodSnapshot || rememberedList)};
     let hubVisible = false;
     let syncHubVisibility = () => {};
     catalog.showHub = visible => {
@@ -1055,6 +1070,9 @@ function renderRoute(options = {}) {
       hppPlayer.destroy();
       try { vodCleanup?.(); } catch { /* ignore */ }
     };
+    if (rememberedList) void catalog.restore(rememberedList).then(() => {
+      if (vodNavigation === catalog) recordCurrentStep();
+    }).catch(() => {});
     return;
   }
   if (path !== '/live') {
@@ -1062,7 +1080,7 @@ function renderRoute(options = {}) {
     resetStepHistory();
   }
   renderedRoute = '/live';
-  renderLivePage(options.liveSnapshot || null);
+  renderLivePage(options.liveSnapshot || (!options.fromHistory && routeLists.get('/live')) || null);
 }
 
 /* ------------------------------- 顶栏 / 退出 ------------------------------- */
@@ -3026,6 +3044,7 @@ function renderLivePage(initialSnapshot = null) {
   let disposed = false;
   const abort = new AbortController();
   const signal = abort.signal;
+  const viewportRevision = trackViewportInteraction(window, signal);
 
   let sources = [];
   let channels = [];
@@ -3066,8 +3085,12 @@ function renderLivePage(initialSnapshot = null) {
     if (typeof selectedGroup === 'string' && selectedGroup.startsWith(customPrefix)
         && !customGroups.some(g => customPrefix + g.id === selectedGroup)) selectedGroup = FAVORITES_FILTER;
   }
-  function refreshLibrary() {
+  const pendingLibraryChanges = new Set();
+  let libraryRefreshQueued = false;
+  function refreshLibrary(changed = null) {
+    pendingLibraryChanges.clear();
     if (disposed) return;
+    const lastBefore = lastChannelKey;
     loadLibrary();
     if (catalogLoaded) {
       restoredChannel = channels.find(ch => channelKeyOf(ch) === lastChannelKey) || null;
@@ -3075,8 +3098,15 @@ function renderLivePage(initialSnapshot = null) {
         if (restoredChannel) playback.showRestored(restoredChannel);
         else playback.showIdle();
       }
-      renderGroupNav();
-      renderChannelList();
+      if (!changed || ['liveFav','liveGroup','liveHistory'].some(kind => changed.has(kind))) renderGroupNav();
+      if (!changed || changed.has('liveFav') || changed.has('liveGroup') || changed.has('liveOrder') ||
+          (changed.has('liveHistory') && selectedGroup === historyFilter)) {
+        renderChannelList();
+      } else if (lastBefore !== lastChannelKey) {
+        for (const row of channelRows()) {
+          row.classList.toggle('is-last', rowKey(row) === lastChannelKey && !row.classList.contains('is-active'));
+        }
+      }
     }
   }
   loadLibrary();
@@ -3090,8 +3120,18 @@ function renderLivePage(initialSnapshot = null) {
   let catalogLoaded = false;
   let listRenderQueued = false;
   const unsubscribe = sync.subscribe(changed => {
-    if (changed.has('liveOrder') && catalogLoaded) applyOrder();
-    if (['liveFav','liveGroup','liveHistory','livePrefs','liveOrder'].some(k => changed.has(k))) refreshLibrary();
+    for (const kind of ['liveFav','liveGroup','liveHistory','livePrefs','liveOrder']) {
+      if (changed.has(kind)) pendingLibraryChanges.add(kind);
+    }
+    if (libraryRefreshQueued || !pendingLibraryChanges.size) return;
+    libraryRefreshQueued = true;
+    queueMicrotask(() => {
+      libraryRefreshQueued = false;
+      if (disposed || !pendingLibraryChanges.size) return;
+      const kinds = new Set(pendingLibraryChanges);
+      if (catalogLoaded && kinds.has('liveOrder')) applyOrder();
+      refreshLibrary(kinds);
+    });
   });
 
   const playback = createPlaybackController({
@@ -3102,9 +3142,6 @@ function renderLivePage(initialSnapshot = null) {
       sync.put('livePrefs', {id:'selection', lastSourceId:selectedSourceId, lastChannelKey});
       sync.put('liveHistory', {id:lastChannelKey, at:Date.now()});
       for (const old of sync.list('liveHistory').slice(60)) sync.remove('liveHistory', old.id);
-      loadLibrary();
-      renderGroupNav();
-      if (selectedGroup === historyFilter) renderChannelList();
     },
     elements: {
       title: els.nowTitle,
@@ -3130,7 +3167,7 @@ function renderLivePage(initialSnapshot = null) {
     }
   };
   activeVideoStop = stopLiveForAudio;
-  const liveController = {capture: captureLiveState, restore: restoreLiveState};
+  const liveController = {capture: captureLiveState, captureList: captureLiveList, restore: restoreLiveState};
   liveNavigation = liveController;
   viewCleanup = () => {
     if (activeVideoStop === stopLiveForAudio) activeVideoStop = null;
@@ -3345,8 +3382,15 @@ function renderLivePage(initialSnapshot = null) {
     if (!groups.some(group => String(group.name) === selectedGroup)) selectedGroup = null;
   }
 
-  function captureLiveFocus() {
-    const active = document.activeElement;
+  const channelRows = () => els.channelList.querySelectorAll('.channel-item');
+  const rowKey = row => row.dataset.channelKey;
+  let listFocus = null;
+  root.addEventListener('focusin', event => {
+    const focus = captureLiveFocus(event.target);
+    if (focus && focus.type !== 'id') listFocus = focus;
+  }, {signal});
+
+  function captureLiveFocus(active = document.activeElement) {
     if (!active || typeof active.closest !== 'function' || !root.contains(active)) return null;
     if (active === els.search) return {type: 'search'};
     if (active === els.sourceSelect) return {type: 'source'};
@@ -3355,6 +3399,7 @@ function renderLivePage(initialSnapshot = null) {
       return {
         type: 'channel',
         id: channel.dataset.channelId || '',
+        key: rowKey(channel),
         action: active.dataset?.action === 'favorite' ? 'favorite' : 'play',
       };
     }
@@ -3374,6 +3419,7 @@ function renderLivePage(initialSnapshot = null) {
       return {
         type: 'channel',
         id: typeof value.id === 'string' ? value.id : '',
+        key: typeof value.key === 'string' ? value.key : '',
         action: value.action === 'favorite' ? 'favorite' : 'play',
       };
     }
@@ -3396,13 +3442,10 @@ function renderLivePage(initialSnapshot = null) {
     if (value.type === 'source') return els.sourceSelect;
     if (value.type === 'channel-list') return els.channelList;
     if (value.type === 'channel') {
-      const items = els.channelList.querySelectorAll('.channel-item');
-      for (const item of items) {
-        if (item.dataset.channelId !== value.id) continue;
-        if (value.action === 'favorite') return item.querySelector('[data-action="favorite"]');
-        return item.querySelector('.channel-main');
-      }
-      return null;
+      const rows = Array.from(channelRows());
+      const item = rows.find(row => row.dataset.channelId === value.id)
+        || (value.key && rows.find(row => rowKey(row) === value.key));
+      return item?.querySelector(value.action === 'favorite' ? '[data-action="favorite"]' : '.channel-main') || null;
     }
     if (value.type === 'group') {
       const buttons = els.groupNav.querySelectorAll('button[data-group-kind]');
@@ -3429,6 +3472,7 @@ function renderLivePage(initialSnapshot = null) {
       group: readLiveGroup(value.group),
       query: typeof value.query === 'string' ? value.query.slice(0, 200) : '',
       channelListScrollTop: Math.round(nonNegative(value.channelListScrollTop)),
+      anchor: value.anchor,
       pageScrollX: Math.round(nonNegative(value.pageScrollX)),
       pageScrollY: Math.round(nonNegative(value.pageScrollY)),
       focus: readLiveFocus(value.focus),
@@ -3436,17 +3480,20 @@ function renderLivePage(initialSnapshot = null) {
       activeChannelKey: stringOrNull(value.activeChannelKey),
       restoredChannelKey: stringOrNull(value.restoredChannelKey),
       previousChannelKey: stringOrNull(value.previousChannelKey),
+      viewportRevision: viewportRevision(),
     };
   }
 
   function captureLiveState() {
     const active = playback.getChannel();
+    const bounds = els.channelList.getBoundingClientRect();
     return {
       version: 1,
       sourceId: selectedSourceId,
       group: serializeLiveGroup(),
       query: searchRaw,
       channelListScrollTop: Math.max(0, Math.round(Number(els.channelList.scrollTop) || 0)),
+      anchor: captureScrollAnchor(channelRows(), rowKey, bounds.top, bounds.bottom),
       pageScrollX: Math.max(0, Math.round(Number(window.scrollX) || 0)),
       pageScrollY: Math.max(0, Math.round(Number(window.scrollY) || 0)),
       focus: captureLiveFocus(),
@@ -3455,6 +3502,13 @@ function renderLivePage(initialSnapshot = null) {
       restoredChannelKey: restoredChannel ? channelKeyOf(restoredChannel) : null,
       previousChannelKey: previousChannel ? channelKeyOf(previousChannel) : null,
     };
+  }
+
+  function captureLiveList() {
+    if (!catalogLoaded) return null;
+    const snapshot = captureLiveState();
+    return {...snapshot, focus:listFocus, activeChannelId:null, activeChannelKey:null,
+      restoredChannelKey:snapshot.activeChannelKey || snapshot.restoredChannelKey, previousChannelKey:null};
   }
 
   function findSnapshotChannel(id, key) {
@@ -3467,28 +3521,21 @@ function renderLivePage(initialSnapshot = null) {
   }
 
   function restoreLiveViewport(state) {
-    if (!state) return;
+    if (!state || (state.viewportRevision !== undefined && state.viewportRevision !== viewportRevision())) return;
     const scrollTop = clampNumber(state.channelListScrollTop, 0, 10000000, 0);
     const pageX = clampNumber(state.pageScrollX, 0, 10000000, 0);
     const pageY = clampNumber(state.pageScrollY, 0, 10000000, 0);
-    const applyFocus = () => {
-      const target = resolveLiveFocus(state.focus);
-      if (!target || typeof target.focus !== 'function') return;
-      try { target.focus({preventScroll: true}); } catch { /* ignore focus failures */ }
-    };
-    els.channelList.scrollTop = scrollTop;
+    const bounds = els.channelList.getBoundingClientRect();
+    const offset = scrollAnchorDelta(channelRows(), rowKey, state.anchor, bounds.top);
+    els.channelList.scrollTop = offset === null ? scrollTop : els.channelList.scrollTop + offset;
     if (typeof window.scrollTo === 'function') {
       try { window.scrollTo(pageX, pageY); } catch { /* ignore scroll failures */ }
     }
-    applyFocus();
-    if (typeof window.requestAnimationFrame === 'function') {
-      const token = restoreSeq;
-      window.requestAnimationFrame(() => {
-        if (disposed || token !== restoreSeq) return;
-        els.channelList.scrollTop = scrollTop;
-        applyFocus();
-      });
-    }
+    focusLiveControl(state.focus);
+  }
+
+  function focusLiveControl(focus) {
+    try { resolveLiveFocus(focus)?.focus({preventScroll:true}); } catch { /* ignore focus failures */ }
   }
   function addScreen(ch) {
     const key = channelKeyOf(ch);
@@ -3738,6 +3785,7 @@ function renderLivePage(initialSnapshot = null) {
   }
 
   function renderGroupNav() {
+    const focus = els.groupNav.contains(document.activeElement) ? captureLiveFocus() : null;
     const scrollTop = els.groupNav.scrollTop;
     const frag = document.createDocumentFragment();
     frag.append(makeGroupButton('all', '全部', channels.length, selectedGroup === null, ''));
@@ -3777,6 +3825,7 @@ function renderLivePage(initialSnapshot = null) {
     }
     els.groupNav.replaceChildren(frag);
     els.groupNav.scrollTop = scrollTop;
+    if (focus?.type === 'group') focusLiveControl(focus);
   }
 
   function buildChannelItem(ch) {
@@ -3864,6 +3913,8 @@ function renderLivePage(initialSnapshot = null) {
 
   function renderChannelList() {
     if (!catalogLoaded || disposed) return;
+    const focus = els.channelList.contains(document.activeElement) ? captureLiveFocus() : null;
+    const scrollTop = els.channelList.scrollTop;
     const total = channels.length;
     const tokens = searchQuery ? searchQuery.split(/\s+/).filter(Boolean) : [];
     const matchesSearch = (ch) => {
@@ -3943,6 +3994,8 @@ function renderLivePage(initialSnapshot = null) {
     }
 
     els.channelList.replaceChildren(frag);
+    els.channelList.scrollTop = scrollTop;
+    if (focus?.type === 'channel') focusLiveControl(focus);
 
     if (!total) {
       els.resultCount.textContent = '0 个频道';
@@ -4156,6 +4209,7 @@ function renderLivePage(initialSnapshot = null) {
     resetLiveRuntime();
     restoredChannel = null;
     selectedGroup = null;
+    els.channelList.scrollTop = 0;
     if (liveCatalogCache.getSources()) void loadCatalog(next);
     else void loadLiveSources(captureLiveState());
     if (stepHistory) stepHistory.push();

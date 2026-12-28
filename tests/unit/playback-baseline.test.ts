@@ -55,6 +55,15 @@ describe("playback baseline API and privacy boundaries", () => {
         minMs: null,
         maxMs: null,
       },
+      firstFrame: {
+        count: 0,
+        totalMs: 0,
+        averageMs: null,
+        p50Ms: null,
+        p95Ms: null,
+        minMs: null,
+        maxMs: null,
+      },
       stalls: {
         count: 0,
         recovered: 0,
@@ -155,6 +164,73 @@ describe("playback baseline API and privacy boundaries", () => {
     expect(source).not.toMatch(/\b(?:fetch|XMLHttpRequest|sendBeacon|WebSocket|EventSource)\b/);
     expect(source).not.toMatch(/\b(?:localStorage|sessionStorage|indexedDB|caches|serviceWorker)\b/);
     expect(source).not.toMatch(/\.(?:src|currentSrc|title)\b/);
+  });
+});
+
+describe("first presented frame", () => {
+  it("requests a frame again when playback resumes before the first frame", () => {
+    const callbacks: Array<(at: number) => void> = [];
+    const video = createVideo({requestVideoFrameCallback: (handler: typeof callbacks[number]) => callbacks.push(handler)});
+    const clean = observePlayback(video, "vod");
+    video.paused = false;
+    fire(video, "play");
+    fire(video, "playing");
+    video.paused = true;
+    fire(video, "pause");
+    advance(100);
+    video.paused = false;
+    fire(video, "play");
+    advance(25);
+    callbacks[1](125);
+    expect(getPlaybackBaseline().firstFrame).toMatchObject({count: 1, p50Ms: 25});
+    clean();
+  });
+
+  it("records the compositor's presentation timestamp once for the active source", () => {
+    const callbacks: Array<(at: number, metadata: { presentationTime: number }) => void> = [];
+    const video = createVideo({
+      requestVideoFrameCallback: (handler: typeof callbacks[number]) => callbacks.push(handler),
+      cancelVideoFrameCallback: vi.fn(),
+    });
+    const clean = observePlayback(video, "live");
+    fire(video, "loadstart");
+    expect(callbacks).toHaveLength(0);
+    video.paused = false;
+    fire(video, "play");
+    advance(15);
+    fire(video, "emptied");
+    fire(video, "loadstart");
+    fire(video, "play");
+    advance(200);
+    callbacks[0](200, {presentationTime:180});
+    expect(getPlaybackBaseline().firstFrame.count).toBe(0);
+    callbacks[1](210, {presentationTime:205});
+    fire(video, "play");
+    fire(video, "playing");
+    expect(video.cancelVideoFrameCallback).toHaveBeenCalledExactlyOnceWith(1);
+    expect(callbacks).toHaveLength(2);
+    expect(getPlaybackBaseline().byKind.live.firstFrame).toMatchObject({count:1,p50Ms:190});
+    clean();
+  });
+
+  it("ignores late callbacks across baseline reset, cleanup, and privacy-marked media", () => {
+    const callbacks: Array<(at: number) => void> = [];
+    const video = createVideo({requestVideoFrameCallback: (handler: typeof callbacks[number]) => callbacks.push(handler)});
+    const clean = observePlayback(video, "vod");
+    fire(video, "loadstart");
+    fire(video, "play");
+    resetPlaybackBaseline();
+    callbacks[0](100);
+    fire(video, "loadstart");
+    fire(video, "play");
+    clean();
+    callbacks[1](200);
+    const privateVideo = createVideo({dataset:{privateMedia:"1"},requestVideoFrameCallback:vi.fn()});
+    observePlayback(privateVideo, "vod");
+    fire(privateVideo, "loadstart");
+    fire(privateVideo, "play");
+    expect(privateVideo.requestVideoFrameCallback).not.toHaveBeenCalled();
+    expect(getPlaybackBaseline().firstFrame.count).toBe(0);
   });
 });
 

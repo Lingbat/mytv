@@ -400,7 +400,7 @@ describe("app navigation wiring", () => {
   const picker = readFileSync(resolve("public/assets/vod-picker.js"), "utf8");
 
   it("routes popstate through the shared engine first and snapshots only live memory", () => {
-    expect(app).toContain("import {createStepHistory} from './navigation.js'");
+    expect(app).toMatch(/import \{[^}]*\bcreateStepHistory\b[^}]*\} from '\.\/navigation\.js'/);
     expect(app).toContain("stepHistory.handlePopState(event)");
     expect(app).toContain("captureLiveState");
     expect(app).toContain("restoreLiveState");
@@ -422,7 +422,7 @@ describe("app navigation wiring", () => {
 
   it("exposes closeOverlay from the VOD picker for back handling", () => {
     expect(picker).toContain("function closeOverlay()");
-    expect(picker).toMatch(/return\s*\{\s*element, reset, closeOverlay, destroy/);
+    expect(picker).toMatch(/return\s*\{\s*element, ready, reset, closeOverlay, destroy/);
     expect(app).toContain("registerBack:fn => register('backHub')(() => hubVisible && !stageRoot.hidden && fn())");
     expect(app).toContain("vodNavigation?.backHub?.()");
   });
