@@ -119,6 +119,7 @@ export function mediaSessionInfo({live=false,title='',episode='',pageTitle='',ar
 // The last player to start playback owns the single OS media session. Keeping
 // this at module scope lets an older/disposed player avoid clearing newer state.
 let mediaSessionOwner=null;
+let settingsCount=0;
 
 // A deadline may pass while there is no video element, or while HLS loads.
 export function consumeSleepPause(state,now=Date.now()){
@@ -149,6 +150,7 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
   const panel=element('div','','mp-panel');
   const bar=element('div','','mp-toolbar');
   const settings=element('div','','mp-settings');
+  settings.id='mp-settings-'+ ++settingsCount;
   const controls=element('div','','mp-options');
   const help=element('div','','mp-help');
   const stats=element('div','','mp-stats');
@@ -196,11 +198,21 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
     if(value!==undefined)input.value=String(value);
   }
   const toggle=action('播放设置',()=>{
-    settings.hidden=!settings.hidden;
-    toggle.setAttribute('aria-expanded',String(!settings.hidden));
+    setSettingsOpen(settings.hidden);
     update();
   });
   toggle.setAttribute('aria-expanded','false');
+  toggle.setAttribute('aria-controls',settings.id);
+  function setSettingsOpen(open){
+    settings.hidden=!open;
+    toggle.setAttribute('aria-expanded',String(open));
+  }
+  on(panel,'keydown',event=>{
+    if(event.defaultPrevented||event.key!=='Escape'||settings.hidden)return;
+    event.preventDefault();
+    setSettingsOpen(false);
+    toggle.focus();
+  });
   if(document.pictureInPictureEnabled && video.requestPictureInPicture && !video.disablePictureInPicture){
     const pip=action('画中画',async()=>{
       warn('');

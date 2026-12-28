@@ -1416,7 +1416,9 @@ describe("mountAudioDock", () => {
       expect(details.hidden).toBe(false);
       expect(byAction(dock, "volume").getAttribute("aria-label")).toBe("音量");
 
-      dock.fire("keydown", { key: "Escape" });
+      dock.fire("keydown", { key: "Escape", defaultPrevented: true });
+      expect(details.hidden).toBe(false);
+      expect(dock.fire("keydown", { key: "Escape" })).toBe(false);
       expect(details.hidden).toBe(true);
       expect(expand.getAttribute("aria-expanded")).toBe("false");
 

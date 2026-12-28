@@ -3525,7 +3525,15 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     }
   };
   root.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget)&&!recent.contains(e.relatedTarget))recent.hidden=true});
-  root.addEventListener('keydown',e=>{if(e.key==='Escape'){recent.hidden=true;search.blur()}});
+  form.addEventListener('keydown',closeRecentOnEscape);
+  recent.addEventListener('keydown',closeRecentOnEscape);
+  function closeRecentOnEscape(event){
+    if(event.defaultPrevented||event.key!=='Escape'||recent.hidden)return;
+    // Focus fires the search-history opener. Hide the history after returning focus.
+    search.focus();
+    recent.hidden=true;
+    event.preventDefault();
+  }
   root.addEventListener('focusin',e=>{
     if(!inDetail&&!catalog.active&&!privateView?.isActive())lastListFocus=captureFocus(e.target);
   },{signal:viewportController.signal});
@@ -4078,6 +4086,18 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   }
 
   function paintNav(){
+    const focusedTab=nav.contains(document.activeElement)?document.activeElement.dataset?.vodTab:'';
+    function tabButton(label,activate){
+      const current=active===label;
+      const tab=button(label,activate,current?'selected':'',{vodTab:label});
+      if(current)tab.setAttribute('aria-current','true');
+      return tab;
+    }
+    function restoreTabFocus(){
+      if(!focusedTab)return;
+      Array.from(nav.querySelectorAll('[data-vod-tab]'))
+        .find(tab=>tab.dataset.vodTab===focusedTab)?.focus({preventScroll:true});
+    }
     if(privateView?.isActive()){
       nav.classList.add('is-private');
       nav.replaceChildren(privateView.bar);
@@ -4089,21 +4109,23 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       return;
     }
     if(scope){
-      const items=[button('片源首页',()=>go('片源首页',0,1,{}, {category:''}),active==='片源首页'?'selected':'',{vodTab:'片源首页'}),
+      const items=[tabButton('片源首页',()=>go('片源首页',0,1,{}, {category:''})),
         button('返回',()=>catalog.back()),button('全部来源',()=>selectAllSources(),'',{vodAction:'allSources'}),
         button('刷新目录',refreshCatalog,'',{vodAction:'refreshCatalog'})];
       if(candidateSets.has(candidateKey))items.splice(1,0,otherSources());
       if(privateView?.bar)items.push(privateView.bar);
       nav.replaceChildren(...items);
+      restoreTabFocus();
       return;
     }
     const items=[];
     for(const t of tabs){
       if(t==='收藏'&&privateView?.bar)items.push(privateView.bar);
-      items.push(button(t,()=>go(t),t===active?'selected':'',{vodTab:t}));
+      items.push(tabButton(t,()=>go(t)));
     }
     if(!aggregateMode&&['推荐','榜单',...genres].includes(active))items.push(button('刷新目录',refreshCatalog,'',{vodAction:'refreshCatalog'}));
     nav.replaceChildren(...items);
+    restoreTabFocus();
   }
 
   function render(){
@@ -4799,7 +4821,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       video.pause();video.removeAttribute('src');video.load();
       stage.hidden=false;intro.hidden=true;
       status.textContent='正在加载 '+v.name+' · '+v.episodes[n]+'…';
-      Array.from(episodes.children).forEach((b,i)=>b.classList.toggle('selected',i===n));
+      Array.from(episodes.children).forEach((b,i)=>{
+        b.classList.toggle('selected',i===n);
+        if(i===n)b.setAttribute('aria-current','true');
+        else b.removeAttribute('aria-current');
+      });
       const current=()=>token===playing&&seq===id&&!closed;
       diagnosis.replaceChildren();
       const bufferTarget=hlsPolicy({target:bufferSeconds(healthOf(v),navigator.connection)}).maxBufferLength;

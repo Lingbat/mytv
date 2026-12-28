@@ -67,6 +67,8 @@ const MAX_RECOMMEND_TAG_GROUPS = 100;
 const MAX_RECOMMEND_TAGS_PER_GROUP = 200;
 const MAX_HOT_SEARCH_WORDS = 50;
 const MAX_HOT_SEARCH_WORD_CHARS = 80;
+const MIGU_TRACK_ID_FIELDS = Object.freeze(["id", "contentId", "songId"]);
+const MIGU_PLAYBACK_FIELDS = Object.freeze(["copyrightId", "primaryKey"]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PLATFORM_REFERERS = {
   kw: "https://www.kuwo.cn/",
@@ -85,6 +87,12 @@ export class ResolverError extends Error {
     this.name = "ResolverError";
     this.code = code;
     this.status = status;
+  }
+}
+
+class MiguMetadataError extends ResolverError {
+  constructor() {
+    super("resolve_failed", "咪咕歌曲缺少可核实的版权元数据", 502);
   }
 }
 
@@ -1104,6 +1112,55 @@ function extractListItems(value) {
   return [];
 }
 
+function miguTrackIdentity(raw) {
+  return Object.fromEntries(MIGU_TRACK_ID_FIELDS.flatMap((field) => {
+    if (typeof raw[field] === "number" && !Number.isSafeInteger(raw[field])) return [];
+    const id = pickFirstString(raw, [field]);
+    return id && id.length <= 256 ? [[field, id]] : [];
+  }));
+}
+
+function miguPlaybackFields(raw) {
+  const fields = {};
+  const containers = [raw, raw?._src?.migu, raw?.meta, raw?.meta?._src?.migu];
+  for (const key of MIGU_PLAYBACK_FIELDS) {
+    for (const container of containers) {
+      const field = container?.[key];
+      if (typeof field === "number" && !Number.isSafeInteger(field)) return null;
+      const value = pickFirstString(container, [key]);
+      if (!value) continue;
+      if (fields[key] !== undefined && String(fields[key]).trim() !== value) return null;
+      fields[key] ??= field;
+    }
+  }
+  return fields;
+}
+
+function matchMiguPlaybackFields(raw, identity, existingFields) {
+  const fields = { ...existingFields };
+  for (const item of extractListItems(coerceResponseValue(raw)).slice(0, MAX_RESULT_ITEMS)) {
+    if (!isPlainObject(item)) continue;
+    const candidate = miguTrackIdentity(item);
+    const shared = Object.keys(identity).filter((key) => candidate[key]);
+    if (!shared.some((key) => identity[key] === candidate[key])) continue;
+    if (!shared.every((key) => identity[key] === candidate[key])) return null;
+    if (isPlainObject(item.meta)) {
+      const nested = miguTrackIdentity(item.meta);
+      if (Object.keys(nested).some((key) => (
+        (candidate[key] && candidate[key] !== nested[key]) || (identity[key] && identity[key] !== nested[key])
+      ))) return null;
+    }
+    const found = miguPlaybackFields(item);
+    if (!found) return null;
+    for (const key of MIGU_PLAYBACK_FIELDS) {
+      if (found[key] === undefined) continue;
+      if (fields[key] !== undefined && String(fields[key]).trim() !== String(found[key]).trim()) return null;
+      fields[key] ??= found[key];
+    }
+  }
+  return fields.copyrightId === undefined ? undefined : fields;
+}
+
 function resolveHasMore(value, page, rawCount, limit = MAX_RESULT_ITEMS) {
   const readFlag = (source) => {
     if (!isPlainObject(source)) return undefined;
@@ -2010,6 +2067,7 @@ export async function createResolverService(options = {}) {
   const cache = new Map();
   const inflight = new Map();
   const capabilityCache = new Map();
+  const miguMetadataCache = new Map();
 
   const log = (level, event, fields) => emitLog(logger, now, level, event, fields);
 
@@ -2209,12 +2267,56 @@ export async function createResolverService(options = {}) {
     return task;
   };
 
-  const pruneCache = () => {
-    if (cache.size <= maxCacheEntries) return;
-    for (const key of cache.keys()) {
-      cache.delete(key);
-      if (cache.size <= maxCacheEntries) break;
+  const pruneCache = (entries) => {
+    if (entries.size <= maxCacheEntries) return;
+    for (const key of entries.keys()) {
+      entries.delete(key);
+      if (entries.size <= maxCacheEntries) break;
     }
+  };
+
+  const lookupMiguPlaybackFields = async (script, host, musicInfo, existingFields) => {
+    const identity = miguTrackIdentity(musicInfo);
+    const title = pickFirstString(musicInfo, ["title", "name", "songName", "songname", "musicName"]).slice(0, 200);
+    if (!Object.keys(identity).length || !title || !host.has("search") || !musicFreeSupportsSearchType(host, "music")) {
+      return null;
+    }
+    const artist = normalizeArtist(musicInfo.artist ?? musicInfo.singer ?? musicInfo.artists).trim();
+    const queries = new Set([title, `${title} ${artist}`.trim().slice(0, 200)]);
+    const key = stableStringify({ script: script.sha256, identity, existingFields, queries: [...queries] });
+    const cached = miguMetadataCache.get(key);
+    if (cached && cached.expiresAt > now()) return cached.task;
+    miguMetadataCache.delete(key);
+    const entry = { expiresAt: Infinity, task: null };
+    entry.task = (async () => {
+      for (const query of queries) {
+        const raw = await host.call("search", [query, 1, "music"]);
+        const match = matchMiguPlaybackFields(raw, identity, existingFields);
+        if (match !== undefined) return match;
+      }
+      return null;
+    })();
+    miguMetadataCache.set(key, entry);
+    pruneCache(miguMetadataCache);
+    try {
+      const fields = await entry.task;
+      entry.expiresAt = now() + (fields ? successTtlMs : negativeTtlMs);
+      return fields;
+    } catch (error) {
+      if (miguMetadataCache.get(key) === entry) miguMetadataCache.delete(key);
+      throw error;
+    }
+  };
+
+  const prepareMiguPlayback = async (script, host, musicInfo) => {
+    if (pickFirstString(musicInfo, ["copyrightId"])) return musicInfo;
+    const existingFields = miguPlaybackFields(musicInfo);
+    if (!existingFields) throw new MiguMetadataError();
+    const fields = existingFields.copyrightId !== undefined
+      ? existingFields
+      : await lookupMiguPlaybackFields(script, host, musicInfo, existingFields);
+    if (!fields) throw new MiguMetadataError();
+    return { ...musicInfo, ...fields };
   };
 
   const cacheKeyFor = (protocol, platform, scriptId, requestedQuality, verify, musicInfo) => sha256(stableStringify({
@@ -2237,6 +2339,7 @@ export async function createResolverService(options = {}) {
       try {
         host = await createHost(candidate);
         let qualities;
+        let playbackInfo = musicInfo;
         if (protocol === "lx") {
           const sourceInfo = host.sources?.[platform];
           if (!sourceInfo || !Array.isArray(sourceInfo.actions) || !sourceInfo.actions.includes("musicUrl")) {
@@ -2250,6 +2353,9 @@ export async function createResolverService(options = {}) {
             continue;
           }
           qualities = buildQualityCandidates(requestedQuality, "musicfree", null);
+          if (platform === "mg" && candidate.id === "mf-migu") {
+            playbackInfo = await prepareMiguPlayback(candidate, host, musicInfo);
+          }
         }
 
         for (const quality of qualities) {
@@ -2265,7 +2371,7 @@ export async function createResolverService(options = {}) {
                 ? { url: rawUrl, headers: {}, kind: detectKind(rawUrl) }
                 : rawUrl;
             } else {
-              source = await host.call("getMediaSource", [musicInfo, quality]);
+              source = await host.call("getMediaSource", [playbackInfo, quality]);
             }
             if (!source || typeof source.url !== "string" || !source.url) {
               throw new ResolverError("resolve_failed", "音源未返回有效播放地址", 502);
@@ -2427,16 +2533,20 @@ export async function createResolverService(options = {}) {
         const { ms, ...cacheValue } = result;
         void ms;
         cache.set(key, { ok: true, expiresAt: now() + successTtlMs, value: cacheValue });
-        pruneCache();
+        pruneCache(cache);
         return result;
       } catch (error) {
         const mapped = mapHostError(error);
-        cache.set(key, {
-          ok: false,
-          expiresAt: now() + negativeTtlMs,
-          error: { code: mapped.code, message: sanitizeText(mapped.message), status: mapped.status },
-        });
-        pruneCache();
+        // The metadata miss already has a TTL shared across quality/verify options.
+        // A second TTL here could outlast it and hide newly available metadata.
+        if (!(mapped instanceof MiguMetadataError)) {
+          cache.set(key, {
+            ok: false,
+            expiresAt: now() + negativeTtlMs,
+            error: { code: mapped.code, message: sanitizeText(mapped.message), status: mapped.status },
+          });
+          pruneCache(cache);
+        }
         throw mapped;
       }
     })();
@@ -3165,6 +3275,7 @@ export async function createResolverService(options = {}) {
     inflight.clear();
     stats.clear();
     capabilityCache.clear();
+    miguMetadataCache.clear();
     log("info", "registry_reloaded", { scripts: catalog.scripts.length, enabled: catalog.scripts.filter((s) => s.enabled).length });
     return listScripts();
   };
@@ -3173,6 +3284,7 @@ export async function createResolverService(options = {}) {
     cache.clear();
     inflight.clear();
     capabilityCache.clear();
+    miguMetadataCache.clear();
   };
 
   return {

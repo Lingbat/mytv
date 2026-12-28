@@ -9,6 +9,7 @@
 .mp-panel select{width:100%}
 .mp-panel button:hover,.mp-panel button[aria-expanded=true],.mp-panel button[aria-pressed=true]{border-color:var(--accent-border);color:var(--accent);background:var(--accent-soft)}
 .mp-settings{background:var(--bg-soft);border:1px solid var(--border);border-radius:12px;margin-top:10px;padding:12px;max-height:min(38vh,390px);overflow:auto}
+.mp-settings :focus-visible{outline-offset:-2px}
 .mp-time{color:var(--accent);margin-left:auto;font-variant-numeric:tabular-nums}
 .mp-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr));gap:12px;align-items:end}
 .mp-options label{min-width:0;display:grid;gap:4px}
@@ -23,4 +24,13 @@
 .mp-stats{color:var(--text);font-variant-numeric:tabular-nums}
 .mp-message{color:var(--amber)}
 .mp-panel [hidden],.mp-gestures[hidden],.mp-hud[hidden]{display:none!important}
-@media(pointer:coarse){.mp-panel button,.mp-panel select{min-height:42px}.mp-panel select{font-size:16px}}
+@media(pointer:coarse){
+  .mp-panel button,.mp-panel select,.mp-options input[type=range]{min-height:var(--media-touch-target,44px)}
+  .mp-panel select{font-size:16px}
+}
+@media (max-width:760px) and (orientation:portrait){
+  .mp-settings{max-height:none;overflow:visible}
+}
+@media(hover:none){
+  .mp-panel button:active:not(:disabled){border-color:var(--accent-border);background:var(--accent-soft)}
+}

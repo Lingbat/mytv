@@ -2661,9 +2661,9 @@ export function mountRadio(root, h, api, session, options = {}) {
   });
   bind(refs.clearFilters, 'click', () => { resetAllFilters(); });
   bind(view, 'keydown', event => {
-    if (event?.key === 'Escape' && directoryOpen) {
+    if (event?.key === 'Escape' && !event.defaultPrevented && directoryOpen) {
+      event.preventDefault?.();
       setDirectoryOpen(false);
-      refs.drawerToggle?.focus?.();
     }
   });
   bind(refs.grid, 'keydown', event => {
