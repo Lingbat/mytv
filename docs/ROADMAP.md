@@ -1,5 +1,7 @@
 # MyTV 从 0.7.0 到 1.0.0
 
+> 当前设计与实施计划见[系统设计](architecture/README.md)及[实施路线图](architecture/roadmap.md)。本页保留早期里程碑与发布记录。
+
 [0.13.4 影视资料与封面缓存](0.13.4-cache.md)
 
 [0.12.4 点播体验统一与旧接口清理](0.12.4-local.md)
