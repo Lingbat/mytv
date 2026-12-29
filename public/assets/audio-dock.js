@@ -424,6 +424,7 @@ export function mountAudioDock(root, h, session, options = {}) {
   let volumeHovering = false;
   let volumeFocusWithin = false;
   let volumeSuppressFocus = false;
+  let volumeHoverCloseTimer = null;
   let stoppedPinned = false;
   let stoppedKeyboard = false;
   let hoveringDock = false;
@@ -631,7 +632,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     role: 'group',
     'aria-label': '音量调节',
     hidden: true,
-  }, volumeInput);
+  }, muteButton, volumeInput);
   const volumeToggleButton = h('button', {
     type: 'button',
     class: 'audio-dock-btn audio-dock-volume-toggle',
@@ -640,13 +641,13 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-expanded': 'false',
     'aria-controls': volumePopoverId,
     title: '调节音量',
-  }, '▾');
+  }, '🔊');
   const volumeWrap = h('div', {
     class: 'audio-dock-volume-wrap',
     role: 'group',
     'aria-label': '音量控制',
     'data-audio-volume-wrap': 'true',
-  }, muteButton, volumeToggleButton, volumePopover);
+  }, volumeToggleButton, volumePopover);
   const seekLabel = h('span', { class: 'audio-dock-field-label audio-dock-visually-hidden' }, '进度');
   const seekInput = h('input', {
     type: 'range',
@@ -771,6 +772,7 @@ export function mountAudioDock(root, h, session, options = {}) {
       if (typeof clearInterval === 'function') clearInterval(id);
     }
     ownedTimers.clear();
+    volumeHoverCloseTimer = null;
   }
 
   function applyExpanded() {
@@ -1068,6 +1070,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     setAttr(muteButton, 'aria-label', muteLabel);
     setAttr(muteButton, 'title', muteLabel);
     const volumeToggleLabel = '调节音量（' + (mutedState ? '已静音' : percentText) + '）';
+    setText(volumeToggleButton, silent ? '🔇' : '🔊');
+    setAttr(volumeToggleButton, 'aria-label', volumeToggleLabel);
     setAttr(volumeToggleButton, 'title', volumeToggleLabel);
     if (volumeInput.style && typeof volumeInput.style.setProperty === 'function') {
       volumeInput.style.setProperty('--audio-volume', percentText);
@@ -1080,7 +1084,31 @@ export function mountAudioDock(root, h, session, options = {}) {
     setHidden(volumePopover, !open);
     setAttr(volumeWrap, 'data-volume-open', open ? 'true' : 'false');
     setAttr(volumeToggleButton, 'aria-expanded', open ? 'true' : 'false');
-    setText(volumeToggleButton, open ? '▴' : '▾');
+  }
+
+  function cancelVolumeHoverClose() {
+    if (volumeHoverCloseTimer === null) return;
+    if (typeof clearTimeout === 'function') clearTimeout(volumeHoverCloseTimer);
+    ownedTimers.delete(volumeHoverCloseTimer);
+    volumeHoverCloseTimer = null;
+  }
+
+  function scheduleVolumeHoverClose() {
+    cancelVolumeHoverClose();
+    if (typeof setTimeout !== 'function') {
+      volumeHovering = false;
+      syncVolumePopover();
+      return;
+    }
+    const timer = setTimeout(() => {
+      volumeHoverCloseTimer = null;
+      ownedTimers.delete(timer);
+      if (disposed) return;
+      volumeHovering = false;
+      syncVolumePopover();
+    }, 160);
+    volumeHoverCloseTimer = timer;
+    ownedTimers.add(timer);
   }
 
   function escapeShouldFocusVolumeToggle(event) {
@@ -1099,6 +1127,7 @@ export function mountAudioDock(root, h, session, options = {}) {
   }
 
   function closeVolumePopover(options = {}) {
+    cancelVolumeHoverClose();
     volumePinned = false;
     volumeHovering = false;
     volumeFocusWithin = false;
@@ -1844,15 +1873,21 @@ export function mountAudioDock(root, h, session, options = {}) {
     invokeSession(session, 'setMuted', !muted);
   });
   listen(volumeWrap, 'mouseenter', () => {
+    cancelVolumeHoverClose();
     volumeHovering = true;
     syncVolumePopover();
   });
   listen(volumeWrap, 'mouseleave', () => {
-    volumeHovering = false;
+    scheduleVolumeHoverClose();
+  });
+  listen(volumePopover, 'mouseenter', () => {
+    cancelVolumeHoverClose();
+    volumeHovering = true;
     syncVolumePopover();
   });
   listen(volumeWrap, 'focusin', () => {
     if (volumeSuppressFocus) return;
+    cancelVolumeHoverClose();
     volumeFocusWithin = true;
     syncVolumePopover();
   });
@@ -1874,6 +1909,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (event && typeof event.preventDefault === 'function') event.preventDefault();
     if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
     const open = !volumePinned;
+    cancelVolumeHoverClose();
     volumePinned = open;
     volumeHovering = false;
     if (open) {

@@ -1036,14 +1036,16 @@ def check_browser(engine):
     volume_wrap = dock.locator('.audio-dock-volume-wrap')
     volume_popover = dock.locator('[data-audio-volume-popover="true"]')
     volume_slider = dock.locator('[data-audio-action="volume"]')
-    assert mute_button.is_visible()
+    assert mute_button.is_hidden()
     assert volume_toggle.is_visible()
     assert volume_popover.is_hidden()
+    assert page.locator('.audio-dock-volume-wrap > [data-audio-action="mute"]').count() == 0
     assert (volume_slider.get_attribute("aria-valuetext") or "").endswith("%")
     toggle_box = volume_toggle.bounding_box()
     assert toggle_box
     page.mouse.move(toggle_box["x"] + toggle_box["width"] / 2, toggle_box["y"] + toggle_box["height"] / 2)
     volume_popover.wait_for(state="visible")
+    assert mute_button.is_visible()
     assert volume_slider.is_visible()
     slider_box = volume_slider.bounding_box()
     assert slider_box
@@ -1079,13 +1081,23 @@ def check_browser(engine):
     assert float(volume_slider.input_value()) < before_volume
     page.keyboard.press("Escape")
     volume_popover.wait_for(state="hidden")
+    assert mute_button.is_hidden()
+    volume_toggle.click()
+    volume_popover.wait_for(state="visible")
+    assert mute_button.is_visible()
     mute_button.click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true] [data-audio-action=mute]').getAttribute('aria-pressed') === 'true'")
     assert volume_slider.get_attribute("aria-valuetext") == "已静音"
+    assert "已静音" in (volume_toggle.get_attribute("aria-label") or "")
+    assert volume_toggle.inner_text().strip() == "🔇"
     mute_button.click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true] [data-audio-action=mute]').getAttribute('aria-pressed') === 'false'")
     assert (volume_slider.get_attribute("aria-valuetext") or "").endswith("%")
-    print("PASS volume popover opens by hover, focus and click, and mute/slider state is exposed")
+    assert "调节音量" in (volume_toggle.get_attribute("aria-label") or "")
+    assert volume_toggle.inner_text().strip() == "🔊"
+    page.keyboard.press("Escape")
+    volume_popover.wait_for(state="hidden")
+    print("PASS single volume trigger opens the popover; mute and slider stay inside")
 
     check_dock_text_and_popover_layout(page)
     check_short_viewport_panels(page)

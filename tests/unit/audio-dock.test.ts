@@ -1825,8 +1825,12 @@ describe('audio dock playback strip and inline lyrics', () => {
       const toggle = byAction(dock, 'volume-toggle');
       const popover = one(dock, node => node.getAttribute('data-audio-volume-popover') === 'true');
       const slider = byAction(dock, 'volume');
+      const mute = byAction(dock, 'mute');
       expect(popover.hidden).toBe(true);
+      expect(toggle.parentNode).toBe(wrap);
       expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(toggle.getAttribute('aria-label')).toContain('70%');
+      expect(mute.parentNode).toBe(popover);
       expect(slider.parentNode).toBe(popover);
 
       wrap.fire('mouseenter');
@@ -1855,7 +1859,8 @@ describe('audio dock playback strip and inline lyrics', () => {
       dock.fire('keydown', { key: 'Escape' });
       expect(popover.hidden).toBe(true);
 
-      const mute = byAction(dock, 'mute');
+      toggle.click();
+      expect(popover.hidden).toBe(false);
       mute.click();
       expect(fake.api.setMuted).toHaveBeenCalledWith(true);
       slider.value = '0.35';

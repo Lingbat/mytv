@@ -478,11 +478,13 @@
 }
 
 .audio-dock-volume-toggle {
-  width: 22px;
-  height: 32px;
-  padding: 0;
-  border-radius: 8px;
-  font-size: 0.7rem;
+  font-size: 0.95rem;
+}
+
+.audio-dock-volume-wrap[data-volume-open="true"] .audio-dock-volume-toggle {
+  border-color: var(--accent-border, rgba(94, 234, 212, 0.28));
+  color: var(--accent, #5eead4);
+  background: var(--accent-soft, rgba(94, 234, 212, 0.1));
 }
 
 .audio-dock-volume-popover {
@@ -493,9 +495,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 190px;
+  width: 212px;
   max-width: calc(100vw - 36px);
-  padding: 10px 12px;
+  padding: 8px 10px;
   border: 1px solid var(--border-strong, rgba(148, 176, 204, 0.28));
   border-radius: 12px;
   color: var(--text, #e8eef6);
