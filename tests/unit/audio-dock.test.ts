@@ -1404,13 +1404,13 @@ describe("mountAudioDock", () => {
     try {
       const expand = byAction(dock, "expand");
       const details = one(dock, node => node.getAttribute("id") === expand.getAttribute("aria-controls"));
-      expect(expand.getAttribute("aria-label")).toBe("展开完整控制");
+      expect(expand.getAttribute("aria-label")).toBe("更多播放控制");
       expect(expand.getAttribute("aria-expanded")).toBe("false");
       expect(expand.getAttribute("aria-pressed")).toBe("false");
       expect(details.hidden).toBe(true);
 
       expand.click();
-      expect(expand.getAttribute("aria-label")).toBe("收起完整控制");
+      expect(expand.getAttribute("aria-label")).toBe("收起更多控制");
       expect(expand.getAttribute("aria-expanded")).toBe("true");
       expect(expand.getAttribute("aria-pressed")).toBe("true");
       expect(details.hidden).toBe(false);
@@ -1616,8 +1616,9 @@ describe("mountAudioDock", () => {
     }
   });
 
-  it("degrades mini lyric failures to a hidden bar without breaking playback controls", async () => {
+  it("degrades mini lyric failures to a hidden bar without caching the failure permanently", async () => {
     const fakeDoc = new FakeDocument();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
     const loadLyrics = vi.fn(async () => {
       throw new Error("lyric endpoint unavailable");
     });
@@ -1632,8 +1633,17 @@ describe("mountAudioDock", () => {
       const mini = one(fakeDoc.body, node => node.getAttribute("data-audio-mini-player") === "inline");
       const lyric = one(mini, node => node.getAttribute("class") === "audio-mini-lyric");
       expect(loadLyrics).toHaveBeenCalledWith("mu_1");
+      expect(loadLyrics).toHaveBeenCalledTimes(1);
       expect(lyric.hidden).toBe(true);
       expect(lyric.textContent).toBe("");
+
+      fake.emit({ currentTime: 1.1 });
+      await flush();
+      expect(loadLyrics).toHaveBeenCalledTimes(1);
+      nowSpy.mockReturnValue(1_030_001);
+      fake.emit({ currentTime: 1.2 });
+      await flush();
+      expect(loadLyrics).toHaveBeenCalledTimes(2);
 
       byAction(mini, "toggle-play").click();
       expect(fake.api.pause).toHaveBeenCalledTimes(1);
@@ -1642,6 +1652,7 @@ describe("mountAudioDock", () => {
       expect(byAction(dock, "mini").getAttribute("aria-pressed")).toBe("false");
     } finally {
       mounted.destroy();
+      nowSpy.mockRestore();
     }
   });
 
@@ -1729,28 +1740,201 @@ describe("mountAudioDock", () => {
   });
 });
 
-describe('music dock entity shortcuts', () => {
-  it('opens song, artist and album without a settings gear and hides entity links on radio', () => {
-    const onOpenSongDetail = vi.fn(), onOpenEntity = vi.fn();
-    const { dock, fake, mounted } = mount(state(music()), { onOpenSongDetail, onOpenEntity }, { immediate: true });
-    expect(all(dock, node => node.getAttribute('data-audio-action') === 'settings')).toHaveLength(0);
-    for (const action of ['song-detail', 'artist', 'album']) byAction(dock, action).dispatchEvent(new Event('click'));
-    expect(onOpenSongDetail).toHaveBeenCalledWith(expect.objectContaining({ type: 'music' }), byAction(dock, 'song-detail'));
-    expect(onOpenEntity.mock.calls.map(call => call[0].type)).toEqual(['artist', 'album']);
-    fake.emit(state(radio()));
-    const entityLinks = all(dock, node => (node.getAttribute('class') || '').includes('audio-dock-entity-links'))[0];
-    expect(entityLinks.hidden).toBe(true);
-    mounted.destroy();
+describe('music dock compact controls', () => {
+  it('keeps the info, transport and secondary controls compact without duplicate entity links or settings', () => {
+    const onOpenSongDetail = vi.fn();
+    const { dock, mounted } = mount(state(music()), { onOpenSongDetail }, { immediate: true });
+    try {
+      expect(all(dock, node => node.getAttribute('data-audio-action') === 'settings')).toHaveLength(0);
+      expect(all(dock, node => ['song-detail', 'artist', 'album'].includes(node.getAttribute('data-audio-action') || ''))).toHaveLength(0);
+      const transport = one(dock, node => (node.getAttribute('class') || '').includes('audio-dock-transport'));
+      const secondary = one(dock, node => (node.getAttribute('class') || '').includes('audio-dock-secondary-actions'));
+      const details = one(dock, node => (node.getAttribute('class') || '') === 'audio-dock-details');
+      for (const action of ['previous', 'toggle-play', 'next']) expect(one(transport, node => node.getAttribute('data-audio-action') === action)).toBeTruthy();
+      for (const action of ['favorite', 'queue', 'switch', 'volume-toggle', 'expand']) expect(one(secondary, node => node.getAttribute('data-audio-action') === action)).toBeTruthy();
+      for (const action of ['stream', 'play-mode', 'long-play', 'lyrics', 'mini']) expect(one(details, node => node.getAttribute('data-audio-action') === action)).toBeTruthy();
+      const info = byAction(dock, 'open');
+      expect(info.tagName).toBe('BUTTON');
+      info.click();
+      expect(onOpenSongDetail).toHaveBeenCalledWith(expect.objectContaining({ type: 'music' }), info);
+    } finally {
+      mounted.destroy();
+    }
   });
 
-  it('hides unsupported artist and album shortcuts while keeping song detail available', () => {
-    const { dock, mounted } = mount(state(music({ sourceId: 'music:mg' })), {
-      canOpenEntity: (type: string) => type !== 'artist',
-      onOpenEntity: vi.fn(),
-    }, { immediate: true });
-    expect(byAction(dock, 'song-detail').hidden).toBe(false);
-    expect(byAction(dock, 'artist').hidden).toBe(true);
-    expect(byAction(dock, 'album').hidden).toBe(false);
-    mounted.destroy();
+  it('keeps full text in title attributes and clips it with single-line metadata classes', async () => {
+    const longTitle = 'A very long song title without any spaces '.repeat(8).trim();
+    const longArtist = 'Artist ' + 'x'.repeat(180);
+    const longAlbum = 'Album ' + 'y'.repeat(180);
+    const { dock, mounted } = mount(state(music({ title: longTitle, artist: longArtist, album: longAlbum })), {}, { immediate: true });
+    try {
+      const title = one(dock, node => (node.getAttribute('class') || '') === 'audio-dock-title');
+      const meta = one(dock, node => (node.getAttribute('class') || '') === 'audio-dock-meta');
+      expect(title.textContent).toBe(longTitle);
+      expect(title.getAttribute('title')).toBe(longTitle);
+      expect(meta.textContent).toContain(longArtist);
+      expect(meta.textContent).toContain(longAlbum);
+      expect(meta.getAttribute('title')).toContain(longArtist);
+      expect(meta.getAttribute('title')).toContain(longAlbum);
+      const css = await readFile(resolve('public/assets/audio-dock.css'), 'utf8');
+      expect(css).toContain('.audio-dock-info-block');
+      expect(css).toContain('text-overflow: ellipsis');
+      expect(css).toContain('white-space: nowrap');
+      expect(css).toMatch(/\.audio-dock-progress-wrap\s*\{[^}]*border-bottom/);
+    } finally {
+      mounted.destroy();
+    }
+  });
+});
+
+describe('audio dock playback strip and inline lyrics', () => {
+  it('keeps the seek bar visible at the top while the more panel is collapsed', () => {
+    const { dock, fake, mounted } = mount(
+      state(music(), { duration: 225, currentTime: 65 }),
+      {},
+      { immediate: true },
+    );
+    try {
+      const details = one(dock, node => (node.getAttribute('class') || '') === 'audio-dock-details');
+      expect(details.hidden).toBe(true);
+      const wrapper = one(dock, node => (node.getAttribute('class') || '').includes('audio-dock-progress-wrap'));
+      expect(wrapper.hidden).toBe(false);
+      expect(wrapper.parentNode).toBe(dock);
+      const seek = byAction(dock, 'seek');
+      expect(seek.getAttribute('aria-valuetext')).toBe('1:05 / 3:45');
+      const time = one(dock, node => (node.getAttribute('class') || '') === 'audio-dock-progress-time');
+      expect(time.textContent).toBe('1:05 / 3:45');
+      seek.value = '100';
+      seek.fire('input');
+      seek.fire('pointercancel');
+      fake.emit({ currentTime: 70 });
+      expect(seek.value).toBe('70');
+      seek.value = '100';
+      seek.fire('input');
+      seek.fire('change');
+      expect(fake.api.seek).toHaveBeenCalledWith(100);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it('opens the volume slider on hover, focus and click/touch and keeps the slider inside a popover', () => {
+    const { dock, fake, mounted } = mount(state(music()), {}, { immediate: true });
+    try {
+      const wrap = one(dock, node => (node.getAttribute('class') || '').includes('audio-dock-volume-wrap'));
+      const toggle = byAction(dock, 'volume-toggle');
+      const popover = one(dock, node => node.getAttribute('data-audio-volume-popover') === 'true');
+      const slider = byAction(dock, 'volume');
+      expect(popover.hidden).toBe(true);
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(slider.parentNode).toBe(popover);
+
+      wrap.fire('mouseenter');
+      expect(popover.hidden).toBe(false);
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
+      const toggleFocus = vi.spyOn(toggle, 'focus');
+      dock.fire('keydown', { key: 'Escape' });
+      expect(popover.hidden).toBe(true);
+      expect(toggleFocus).not.toHaveBeenCalled();
+      wrap.fire('mouseleave');
+      expect(popover.hidden).toBe(true);
+
+      wrap.fire('focusin');
+      expect(popover.hidden).toBe(false);
+      wrap.fire('focusout', { relatedTarget: new FakeNode('button') });
+      expect(popover.hidden).toBe(true);
+
+      toggle.click();
+      expect(popover.hidden).toBe(false);
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
+      toggle.click();
+      expect(popover.hidden).toBe(true);
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+
+      toggle.click();
+      dock.fire('keydown', { key: 'Escape' });
+      expect(popover.hidden).toBe(true);
+
+      const mute = byAction(dock, 'mute');
+      mute.click();
+      expect(fake.api.setMuted).toHaveBeenCalledWith(true);
+      slider.value = '0.35';
+      slider.fire('input');
+      slider.fire('pointercancel');
+      fake.emit({ volume: 0.7 });
+      expect(Number(slider.value)).toBeCloseTo(0.7, 2);
+      slider.value = '0.35';
+      slider.fire('input');
+      slider.fire('change');
+      expect(fake.api.setVolume).toHaveBeenCalledWith(0.35);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it('keeps the queue and more panels mutually exclusive on short viewports', () => {
+    const { dock, mounted } = mount(state(music()), {}, { immediate: true });
+    try {
+      const expand = byAction(dock, 'expand');
+      const details = one(dock, node => (node.getAttribute('class') || '') === 'audio-dock-details');
+      const queue = byAction(dock, 'queue');
+      const queuePanel = one(dock, node => (node.getAttribute('class') || '') === 'audio-dock-queue-panel');
+      expand.click();
+      expect(details.hidden).toBe(false);
+      queue.click();
+      expect(details.hidden).toBe(true);
+      expect(queuePanel.hidden).toBe(false);
+      expand.click();
+      expect(queuePanel.hidden).toBe(true);
+      expect(details.hidden).toBe(false);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it('shows one current lyric line without aria-live and opens the full lyrics panel', async () => {
+    const onLyrics = vi.fn(() => true);
+    const loadLyrics = vi.fn((trackId: string) => Promise.resolve(
+      trackId === 'mu_1'
+        ? { lyric: '[00:00.00]第一句歌词\n[00:01.00]第二句歌词', tlyric: '', available: true }
+        : { lyric: '', tlyric: '', available: false },
+    ));
+    const { dock, fake, mounted } = mount(
+      state(music(), { currentTime: 1.2 }),
+      { onLyrics, loadLyrics, onOpenSongDetail: vi.fn() },
+      { immediate: true },
+    );
+    try {
+      const info = byAction(dock, 'open');
+      const lyricLine = one(dock, node => node.getAttribute('data-audio-lyric-line') === 'true');
+      expect(lyricLine.parentNode).not.toBe(info);
+      expect(all(info, node => node === lyricLine)).toHaveLength(0);
+      expect(lyricLine.hidden).toBe(true);
+      await flush();
+      expect(lyricLine.hidden).toBe(false);
+      expect(lyricLine.textContent).toBe('第二句歌词');
+      expect(lyricLine.getAttribute('aria-live')).toBeNull();
+      expect(lyricLine.getAttribute('title')).toContain('第二句歌词');
+      expect(lyricLine.getAttribute('aria-label')).toContain('第二句歌词');
+      const lyricFocus = vi.spyOn(lyricLine, 'focus');
+      const lyricsFocus = vi.spyOn(byAction(dock, 'lyrics'), 'focus');
+      mounted.focusLyricsButton();
+      expect(lyricFocus).toHaveBeenCalledTimes(1);
+      expect(lyricsFocus).not.toHaveBeenCalled();
+      byAction(dock, 'expand').click();
+      mounted.focusLyricsButton();
+      expect(lyricsFocus).toHaveBeenCalledTimes(1);
+
+      lyricLine.click();
+      expect(onLyrics).toHaveBeenCalledTimes(1);
+      expect(byAction(dock, 'lyrics').getAttribute('aria-pressed')).toBe('true');
+
+      fake.emit({ current: music({ id: 'mu_2', title: '没有歌词' }), queue: [music({ id: 'mu_2' })], index: 0, currentTime: 0 });
+      await flush();
+      expect(lyricLine.hidden).toBe(true);
+      expect(lyricLine.textContent).toBe('');
+    } finally {
+      mounted.destroy();
+    }
   });
 });

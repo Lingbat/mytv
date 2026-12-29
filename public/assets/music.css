@@ -1353,7 +1353,7 @@
   z-index: 40;
   top: 84px;
   right: clamp(12px, 2.2vw, 28px);
-  bottom: calc(98px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(var(--audio-dock-reserved-size, 98px) + 6px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   width: min(380px, calc(100vw - 32px));
@@ -2855,7 +2855,7 @@
   .music-page .music-lyrics-panel {
     top: auto;
     right: 0;
-    bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(var(--audio-dock-reserved-size, 174px) + 6px + env(safe-area-inset-bottom, 0px));
     left: 0;
     width: 100%;
     max-width: none;

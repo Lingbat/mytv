@@ -545,6 +545,176 @@ def no_sensitive_storage(page):
     assert "ticket=" not in snapshot, snapshot
 
 
+
+
+def open_dock_more(page):
+    dock = page.locator('[data-audio-dock="true"]')
+    expand = dock.locator('[data-audio-action="expand"]')
+    details = page.locator("#" + expand.get_attribute("aria-controls"))
+    if expand.get_attribute("aria-expanded") != "true":
+        expand.click()
+    details.wait_for(state="visible")
+    return details
+
+
+def close_dock_more(page):
+    dock = page.locator('[data-audio-dock="true"]')
+    expand = dock.locator('[data-audio-action="expand"]')
+    details = page.locator("#" + expand.get_attribute("aria-controls"))
+    if expand.get_attribute("aria-expanded") == "true":
+        expand.click()
+    details.wait_for(state="hidden")
+
+
+
+def check_dock_text_and_popover_layout(page):
+    dock = page.locator('[data-audio-dock="true"]')
+    title = dock.locator('.audio-dock-title')
+    meta = dock.locator('.audio-dock-meta')
+    current_title = title.inner_text().strip()
+    current_meta = meta.inner_text().strip()
+    assert current_title and title.get_attribute("title") == current_title
+    assert current_meta and meta.get_attribute("title") == current_meta
+    assert current_title in (dock.locator('[data-audio-action="open"]').get_attribute("aria-label") or "")
+    for width in (320, 390, 1280):
+        page.set_viewport_size({"width": width, "height": 900})
+        page.wait_for_timeout(100)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), width
+        metrics = page.evaluate(
+            """() => {
+              const dock = document.querySelector('[data-audio-dock=true]');
+              const title = dock.querySelector('.audio-dock-title');
+              const meta = dock.querySelector('.audio-dock-meta');
+              const lyric = dock.querySelector('[data-audio-lyric-line]');
+              const lyricText = dock.querySelector('.audio-dock-lyric-text');
+              const info = dock.querySelector('.audio-dock-info-block');
+              const actions = dock.querySelector('.audio-dock-actions');
+              const transport = dock.querySelector('.audio-dock-transport');
+              const secondary = dock.querySelector('.audio-dock-secondary-actions');
+              const saved = {
+                titleText: title.textContent,
+                titleAttr: title.getAttribute('title'),
+                metaText: meta.textContent,
+                metaAttr: meta.getAttribute('title'),
+                metaAria: meta.getAttribute('aria-label'),
+                lyricText: lyricText.textContent,
+                lyricTitle: lyric.getAttribute('title'),
+                lyricAria: lyric.getAttribute('aria-label'),
+                lyricHidden: lyric.hidden,
+              };
+              lyric.hidden = true;
+              const heightOriginalNoLyric = dock.getBoundingClientRect().height;
+              const longTitle = ('超长中文标题无空格'.repeat(36) + ' Supercalifragilisticexpialidocious'.repeat(8)).slice(0, 360);
+              const longMeta = ('演出者甲、演出者乙、演出者丙/专辑名称'.repeat(28) + ' ArtistWithoutSpaces'.repeat(18)).slice(0, 420);
+              title.textContent = longTitle;
+              title.setAttribute('title', longTitle);
+              meta.textContent = longMeta;
+              meta.setAttribute('title', longMeta);
+              meta.setAttribute('aria-label', longMeta);
+              const heightLongNoLyric = dock.getBoundingClientRect().height;
+              lyricText.textContent = ('很长的当前歌词没有空格'.repeat(24) + ' current lyric line without spaces');
+              lyric.hidden = false;
+              const heightLongWithLyric = dock.getBoundingClientRect().height;
+              const styleMetrics = el => {
+                const s = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return {
+                  whiteSpace: s.whiteSpace,
+                  textOverflow: s.textOverflow,
+                  overflow: s.overflow,
+                  scrollWidth: el.scrollWidth,
+                  clientWidth: el.clientWidth,
+                  left: r.left,
+                  right: r.right,
+                  width: r.width,
+                  height: r.height,
+                };
+              };
+              const rect = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width }; };
+              const dockRect = rect(dock);
+              const result = {
+                title: styleMetrics(title),
+                meta: styleMetrics(meta),
+                lyric: styleMetrics(lyricText),
+                info: rect(info),
+                actions: rect(actions),
+                transport: rect(transport),
+                secondary: rect(secondary),
+                dock: dockRect,
+                heightOriginalNoLyric,
+                heightLongNoLyric,
+                heightLongWithLyric,
+              };
+              title.textContent = saved.titleText;
+              title.setAttribute('title', saved.titleAttr || '');
+              meta.textContent = saved.metaText;
+              meta.setAttribute('title', saved.metaAttr || '');
+              meta.setAttribute('aria-label', saved.metaAria || '');
+              lyricText.textContent = saved.lyricText;
+              lyric.setAttribute('title', saved.lyricTitle || '');
+              lyric.setAttribute('aria-label', saved.lyricAria || '');
+              lyric.hidden = saved.lyricHidden;
+              return result;
+            }"""
+        )
+        for label in ("title", "meta", "lyric"):
+            m = metrics[label]
+            assert m["whiteSpace"] == "nowrap", (width, label, m)
+            assert m["textOverflow"] == "ellipsis", (width, label, m)
+            assert m["overflow"] == "hidden", (width, label, m)
+            assert m["scrollWidth"] > m["clientWidth"], (width, label, m)
+        dock_box = metrics["dock"]
+        assert dock_box["left"] >= -1 and dock_box["right"] <= width + 1, (width, dock_box)
+        for key in ("info", "actions", "transport", "secondary"):
+            child = metrics[key]
+            assert child["left"] >= dock_box["left"] - 1, (width, key, child, dock_box)
+            assert child["right"] <= dock_box["right"] + 1, (width, key, child, dock_box)
+        assert abs(metrics["heightOriginalNoLyric"] - metrics["heightLongNoLyric"]) <= 1, (width, metrics)
+        assert abs(metrics["heightLongNoLyric"] - metrics["heightLongWithLyric"]) <= 1, (width, metrics)
+        volume_toggle = dock.locator('[data-audio-action="volume-toggle"]')
+        volume_toggle.click()
+        popover = dock.locator('[data-audio-volume-popover="true"]')
+        popover.wait_for(state="visible")
+        popover_box = popover.bounding_box()
+        assert popover_box and popover_box["x"] >= -1, (width, popover_box)
+        assert popover_box["x"] + popover_box["width"] <= width + 1, (width, popover_box)
+        assert popover_box["y"] >= -1 and popover_box["y"] + popover_box["height"] <= 901, (width, popover_box)
+        page.keyboard.press("Escape")
+        popover.wait_for(state="hidden")
+    page.set_viewport_size({"width": 1280, "height": 900})
+
+
+def check_short_viewport_panels(page):
+    dock = page.locator('[data-audio-dock="true"]')
+    expand = dock.locator('[data-audio-action="expand"]')
+    details = page.locator("#" + expand.get_attribute("aria-controls"))
+    queue_button = dock.locator('[data-audio-action="queue"]')
+    queue_panel = dock.locator('.audio-dock-queue-panel')
+    for width, height in ((320, 480), (568, 320), (390, 844)):
+        page.set_viewport_size({"width": width, "height": height})
+        close_dock_more(page)
+        if queue_button.get_attribute("aria-expanded") == "true":
+            queue_button.click()
+            queue_panel.wait_for(state="hidden")
+        expand.click()
+        details.wait_for(state="visible")
+        assert queue_panel.is_hidden()
+        box = dock.bounding_box()
+        assert box and box["y"] >= -1 and box["y"] + box["height"] <= height + 1, (width, height, box)
+        queue_button.click()
+        queue_panel.wait_for(state="visible")
+        details.wait_for(state="hidden")
+        box = dock.bounding_box()
+        assert box and box["y"] >= -1 and box["y"] + box["height"] <= height + 1, (width, height, box)
+        expand.click()
+        details.wait_for(state="visible")
+        queue_panel.wait_for(state="hidden")
+        box = dock.bounding_box()
+        assert box and box["y"] >= -1 and box["y"] + box["height"] <= height + 1, (width, height, box)
+        close_dock_more(page)
+    page.set_viewport_size({"width": 1280, "height": 900})
+
+
 def check_browser(engine):
     browser = engine.chromium.launch()
     page = browser.new_page(service_workers="block")
@@ -684,6 +854,18 @@ def check_browser(engine):
     dock = page.locator('[data-audio-dock="true"]')
     dock.wait_for(state="visible")
     assert "起风了" in dock.inner_text()
+    expand = dock.locator('[data-audio-action="expand"]')
+    dock_details = page.locator("#" + expand.get_attribute("aria-controls"))
+    assert expand.get_attribute("aria-expanded") == "false"
+    assert dock_details.is_hidden()
+    progress_strip = dock.locator('.audio-dock-progress-wrap')
+    assert progress_strip.is_visible()
+    assert dock.locator('.audio-dock-progress-time').is_visible()
+    seek = dock.locator('[data-audio-action="seek"]')
+    assert seek.is_visible()
+    seek_box = seek.bounding_box()
+    assert seek_box and seek_box["width"] > 80, seek_box
+    open_dock_more(page)
     dock_favorite = dock.locator('[data-audio-action="favorite"]')
     assert dock_favorite.is_visible()
     assert dock_favorite.get_attribute("aria-pressed") == "false"
@@ -727,6 +909,7 @@ def check_browser(engine):
         page.wait_for_timeout(100)
     switched_play = [e for e in events if e["type"] == "play" and e.get("audioType") == "music"][-1]
     assert switched_play["streamId"] == "320k", switched_play
+    page.wait_for_timeout(250)
     page.locator('[data-music-id="' + TRACKS[0]["id"] + '"] [data-music-action="audio-info"]').click()
     info_panel.wait_for(state="visible")
     page.locator('[data-music-audio-info-field="format"]').wait_for(state="visible")
@@ -739,11 +922,21 @@ def check_browser(engine):
     page.locator('[data-music-audio-info-dialog]').wait_for(state="hidden")
     print("PASS audio info uses current AudioSession quality query")
 
+    inline_lyric = dock.locator('[data-audio-lyric-line]')
+    inline_lyric.wait_for(state="visible")
+    assert inline_lyric.inner_text().strip() != ""
+    assert inline_lyric.get_attribute("aria-live") is None
+    inline_style = inline_lyric.locator('.audio-dock-lyric-text').evaluate(
+        "el => { const s = getComputedStyle(el); return { whiteSpace: s.whiteSpace, textOverflow: s.textOverflow, overflow: s.overflow }; }"
+    )
+    assert inline_style["whiteSpace"] == "nowrap", inline_style
+    assert inline_style["textOverflow"] == "ellipsis", inline_style
+    assert inline_style["overflow"] == "hidden", inline_style
     lyrics_entry = page.locator('[data-audio-action="lyrics"]')
     assert lyrics_entry.is_visible()
     assert page.locator('[data-music-action="lyrics"]').count() == 0
     assert lyrics_entry.get_attribute("aria-pressed") == "false"
-    lyrics_entry.click()
+    inline_lyric.click()
     lyrics_panel = page.locator('[data-music-lyrics-panel]')
     lyrics_panel.wait_for(state="visible")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
@@ -762,7 +955,7 @@ def check_browser(engine):
     assert lyrics_entry.get_attribute("aria-pressed") == "false"
     assert page.evaluate("document.activeElement === document.querySelector('[data-audio-action=lyrics]')")
     no_sensitive_storage(page)
-    print("PASS dock lyrics entry, lyric request, bilingual lines, timed highlight and close")
+    print("PASS inline lyric line opens full lyrics, bilingual lines, timed highlight and close")
 
     page.locator('[data-audio-action="mini"]').click()
     music_mini = page.locator('[data-audio-mini-player]')
@@ -806,6 +999,7 @@ def check_browser(engine):
     assert "已关闭" in (long_play.get_attribute("aria-label") or "")
     print("PASS pause/resume toggle, long-play persistence across track switch and switching tracks moves highlight")
 
+    close_dock_more(page)
     queue_button = dock.locator('[data-audio-action="queue"]')
     assert queue_button.is_visible()
     queue_panel_id = queue_button.get_attribute("aria-controls")
@@ -838,16 +1032,65 @@ def check_browser(engine):
     print("PASS music queue panel lists tracks, switches queue items and restores focus")
 
     mute_button = dock.locator('[data-audio-action="mute"]')
+    volume_toggle = dock.locator('[data-audio-action="volume-toggle"]')
+    volume_wrap = dock.locator('.audio-dock-volume-wrap')
+    volume_popover = dock.locator('[data-audio-volume-popover="true"]')
     volume_slider = dock.locator('[data-audio-action="volume"]')
     assert mute_button.is_visible()
+    assert volume_toggle.is_visible()
+    assert volume_popover.is_hidden()
     assert (volume_slider.get_attribute("aria-valuetext") or "").endswith("%")
+    toggle_box = volume_toggle.bounding_box()
+    assert toggle_box
+    page.mouse.move(toggle_box["x"] + toggle_box["width"] / 2, toggle_box["y"] + toggle_box["height"] / 2)
+    volume_popover.wait_for(state="visible")
+    assert volume_slider.is_visible()
+    slider_box = volume_slider.bounding_box()
+    assert slider_box
+    page.mouse.move(slider_box["x"] + slider_box["width"] / 2, slider_box["y"] + slider_box["height"] / 2, steps=10)
+    assert volume_popover.is_visible(), "hover popover closed while crossing the trigger gap"
+    before_hover_volume = float(volume_slider.input_value())
+    page.mouse.down()
+    page.mouse.move(slider_box["x"] + slider_box["width"] * 0.35, slider_box["y"] + slider_box["height"] / 2, steps=5)
+    page.mouse.up()
+    page.wait_for_timeout(100)
+    assert float(volume_slider.input_value()) < before_hover_volume, before_hover_volume
+    assert volume_popover.is_visible()
+    page.keyboard.press("Escape")
+    volume_popover.wait_for(state="hidden")
+    page.mouse.move(12, 12)
+    volume_wrap.hover()
+    volume_popover.wait_for(state="visible")
+    page.mouse.move(12, 12)
+    volume_popover.wait_for(state="hidden")
+    page.evaluate("document.activeElement?.blur()")
+    volume_toggle.focus()
+    volume_popover.wait_for(state="visible")
+    volume_toggle.click()
+    volume_popover.wait_for(state="visible")
+    page.keyboard.press("Escape")
+    volume_popover.wait_for(state="hidden")
+    assert page.evaluate("document.activeElement === document.querySelector('[data-audio-action=volume-toggle]')")
+    volume_toggle.click()
+    volume_popover.wait_for(state="visible")
+    volume_slider.focus()
+    before_volume = float(volume_slider.input_value())
+    page.keyboard.press("ArrowLeft")
+    assert float(volume_slider.input_value()) < before_volume
+    page.keyboard.press("Escape")
+    volume_popover.wait_for(state="hidden")
     mute_button.click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true] [data-audio-action=mute]').getAttribute('aria-pressed') === 'true'")
     assert volume_slider.get_attribute("aria-valuetext") == "已静音"
     mute_button.click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true] [data-audio-action=mute]').getAttribute('aria-pressed') === 'false'")
     assert (volume_slider.get_attribute("aria-valuetext") or "").endswith("%")
-    print("PASS compact mute button and volume slider expose state")
+    print("PASS volume popover opens by hover, focus and click, and mute/slider state is exposed")
+
+    check_dock_text_and_popover_layout(page)
+    check_short_viewport_panels(page)
+    print("PASS long title/meta truncate without overflow and dock height stays stable at 320/390/1280")
+    print("PASS queue and more panels stay mutually exclusive and inside short viewports")
 
     page.locator('[data-music-id="' + TRACKS[1]["id"] + '"] [data-music-action="audio-info"]').click()
     info_panel.wait_for(state="visible")
@@ -1172,8 +1415,13 @@ def check_browser(engine):
     assert dock.get_attribute("data-audio-kind") == "music"
     assert page.locator('[data-audio-action="stop"]').is_hidden()
     assert page.locator('[data-audio-action="favorite"]').is_visible()
+    assert dock.locator('.audio-dock-progress-wrap').is_visible()
+    assert dock.locator('[data-audio-action="seek"]').is_visible()
+    open_dock_more(page)
     assert page.locator('[data-audio-action="lyrics"]').is_visible()
-    page.locator('[data-audio-action="lyrics"]').click()
+    inline_mobile_lyric = dock.locator('[data-audio-lyric-line]')
+    inline_mobile_lyric.wait_for(state="visible")
+    inline_mobile_lyric.click()
     mobile_lyrics = page.locator('[data-music-lyrics-panel]')
     mobile_lyrics.wait_for(state="visible")
     page.locator('[data-music-lyric-line]').first.wait_for()
@@ -1227,10 +1475,11 @@ def check_browser(engine):
     )
     page.locator("#nav-live").click()
     page.locator("#video-player").wait_for()
-    dock_lyrics = page.locator('[data-audio-dock="true"] [data-audio-action="lyrics"]')
-    dock_lyrics.wait_for(state="visible")
-    assert dock_lyrics.get_attribute("aria-pressed") == "false"
-    dock_lyrics.click()
+    inline_dock_lyric = page.locator('[data-audio-dock="true"] [data-audio-lyric-line]')
+    inline_dock_lyric.wait_for(state="visible")
+    assert inline_dock_lyric.get_attribute("aria-live") is None
+    assert page.locator('[data-audio-dock="true"] [data-audio-action="lyrics"]').get_attribute("aria-pressed") == "false"
+    inline_dock_lyric.click()
     page.wait_for_function("location.pathname === '/music'")
     page.locator('[data-music-lyrics-panel]').wait_for(state="visible")
     page.locator('[data-music-lyric-line]').first.wait_for()
@@ -1238,7 +1487,7 @@ def check_browser(engine):
     page.locator('[data-music-action="close-lyrics"]').click()
     page.locator('[data-music-lyrics-panel]').wait_for(state="hidden")
     assert page.locator('[data-audio-action="lyrics"]').get_attribute("aria-pressed") == "false"
-    print("PASS dock lyrics entry navigates from another page to /music and opens the lyric panel")
+    print("PASS inline lyric line navigates from another page to /music and opens the lyric panel")
 
     page.close()
 
@@ -1511,6 +1760,85 @@ def check_browser(engine):
     new_page.close()
     home_state["mode"] = "data"
     print("PASS new-user home renders real discover/top-liked/playlist sections and deduped shuffle random play")
+
+    progress_page = browser.new_page(service_workers="block")
+    progress_page.add_init_script("try { Object.defineProperty(window, 'documentPictureInPicture', { value: undefined, configurable: true }); } catch {}")
+    progress_page.route("**/*", intercept)
+    progress_page.on("pageerror", lambda error: errors.append(error.stack))
+    progress_page.set_default_timeout(9000)
+    progress_page.goto("http://localhost/music")
+    progress_page.locator(".music-app").wait_for()
+    progress_page.locator('[data-music-home-section="for-you"] [data-music-track="' + TRACKS[0]["id"] + '"]').click()
+    progress_page.locator('[data-audio-dock="true"]').wait_for(state="visible")
+    progress_page.wait_for_function("document.querySelector('audio[data-mytv-audio]')?.currentTime > 0.5")
+    progress_dock = progress_page.locator('[data-audio-dock="true"]')
+    progress_expand = progress_dock.locator('[data-audio-action="expand"]')
+    assert progress_expand.get_attribute("aria-expanded") == "false"
+    assert progress_dock.locator(".audio-dock-progress-time").is_visible()
+    progress_seek = progress_dock.locator('[data-audio-action="seek"]')
+    assert progress_seek.is_visible()
+    progress_box = progress_seek.bounding_box()
+    assert progress_box and progress_box["width"] > 80
+    before_progress = float(progress_seek.input_value())
+    progress_page.mouse.move(progress_box["x"] + progress_box["width"] * 0.08, progress_box["y"] + progress_box["height"] / 2)
+    progress_page.mouse.down()
+    progress_page.mouse.move(progress_box["x"] + progress_box["width"] * 0.18, progress_box["y"] + progress_box["height"] / 2, steps=5)
+    progress_page.mouse.up()
+    progress_page.wait_for_timeout(200)
+    assert float(progress_seek.input_value()) > before_progress + 5, (before_progress, progress_seek.input_value())
+    assert progress_page.evaluate("document.querySelector('audio[data-mytv-audio]').currentTime > 5")
+    assert progress_page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    progress_lyric = progress_dock.locator('[data-audio-lyric-line]')
+    progress_lyric.wait_for(state="visible")
+    assert progress_expand.get_attribute("aria-expanded") == "false"
+    progress_lyric.click()
+    progress_lyrics_panel = progress_page.locator('[data-music-lyrics-panel]')
+    progress_lyrics_panel.wait_for(state="visible")
+    progress_page.locator('[data-music-action="close-lyrics"]').click()
+    progress_lyrics_panel.wait_for(state="hidden")
+    assert progress_page.evaluate(
+        "document.activeElement === document.querySelector('[data-audio-lyric-line]')"
+    )
+    progress_page.close()
+    print("PASS collapsed progress strip supports mouse drag and keeps current/total time visible")
+    print("PASS collapsed inline lyric opens full lyrics and returns focus to the inline control")
+
+    touch_context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, service_workers="block")
+    touch_page = touch_context.new_page()
+    touch_page.add_init_script("try { Object.defineProperty(window, 'documentPictureInPicture', { value: undefined, configurable: true }); } catch {}")
+    touch_page.route("**/*", intercept)
+    touch_page.on("pageerror", lambda error: errors.append(error.stack))
+    touch_page.set_default_timeout(9000)
+    touch_page.goto("http://localhost/music")
+    touch_page.locator(".music-app").wait_for()
+    touch_page.locator('[data-music-home-section="for-you"] [data-music-track="' + TRACKS[0]["id"] + '"]').click()
+    touch_page.locator('[data-audio-dock="true"]').wait_for(state="visible")
+    touch_page.wait_for_function("document.querySelector('audio[data-mytv-audio]')?.currentTime > 0.5")
+    touch_lyric = touch_page.locator('[data-audio-lyric-line]')
+    touch_lyric.wait_for(state="visible")
+    touch_lyric_box = touch_lyric.bounding_box()
+    assert touch_lyric_box and touch_lyric_box["height"] <= 18, touch_lyric_box
+    touch_page.touchscreen.tap(
+        touch_lyric_box["x"] + touch_lyric_box["width"] / 2,
+        touch_lyric_box["y"] - 8,
+    )
+    touch_lyrics_panel = touch_page.locator('[data-music-lyrics-panel]')
+    touch_lyrics_panel.wait_for(state="visible")
+    assert "起风了" in touch_lyrics_panel.inner_text()
+    touch_page.locator('[data-music-action="close-lyrics"]').tap()
+    touch_lyrics_panel.wait_for(state="hidden")
+    touch_toggle = touch_page.locator('[data-audio-action="volume-toggle"]')
+    touch_popover = touch_page.locator('[data-audio-volume-popover="true"]')
+    assert touch_popover.is_hidden()
+    touch_toggle.tap()
+    touch_popover.wait_for(state="visible")
+    assert touch_page.locator('[data-audio-action="volume"]').is_visible()
+    touch_toggle.tap()
+    touch_popover.wait_for(state="hidden")
+    assert touch_page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    touch_page.close()
+    touch_context.close()
+    print("PASS touch lyric hit area opens full lyrics and touch volume control expands/collapses without overflow")
 
     assert not errors, errors
     browser.close()

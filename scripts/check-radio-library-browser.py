@@ -224,7 +224,11 @@ def check_browser(engine):
     assert "本地对照二台" in queue_panel.inner_text()
     queue_panel.locator('[data-audio-action="queue-close"]').click()
     assert queue_panel.is_hidden()
+    expand_button = page.locator('[data-audio-action="expand"]')
+    if expand_button.get_attribute("aria-expanded") != "true":
+        expand_button.click()
     assert page.locator('[data-audio-dock="true"] [data-audio-action="lyrics"]').is_hidden()
+    assert page.locator('[data-audio-dock="true"] [data-audio-action="play-mode"]').is_hidden()
     long_play = page.locator('[data-audio-dock="true"] [data-audio-action="long-play"]')
     assert long_play.is_visible()
     assert page.locator('[data-audio-dock="true"]').get_attribute("data-long-play") == "false"
@@ -274,6 +278,8 @@ def check_browser(engine):
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'playing' && !document.querySelector('audio[data-mytv-audio]').paused")
     print("PASS Space toggles pause/play without replacing the unified session")
 
+    expand_button.click()
+    page.locator('[data-audio-action="mini"]').wait_for(state="visible")
     page.locator('[data-audio-action="mini"]').click()
     mini = page.locator('[data-audio-mini-player="inline"]')
     mini.wait_for(state="visible")
