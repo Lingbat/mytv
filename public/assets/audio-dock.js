@@ -83,6 +83,7 @@ function normalizeStreams(value) {
 }
 
 function formatStreamLabel(stream, index) {
+  if (stream && String(stream.id || '').trim().toLowerCase() === 'auto') return '自动';
   if (stream && typeof stream.label === 'string' && stream.label.trim()) {
     return stream.label.trim();
   }
@@ -409,6 +410,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     : ((win && win.documentPictureInPicture) ||
       (typeof globalThis !== 'undefined' ? globalThis.documentPictureInPicture : null));
   const onOpen = options && typeof options.onOpen === 'function' ? options.onOpen : null;
+  const canOpenEntity = options && typeof options.canOpenEntity === 'function' ? options.canOpenEntity : null;
   const onLyrics = options && typeof options.onLyrics === 'function' ? options.onLyrics : null;
   const loadLyrics = options && typeof options.loadLyrics === 'function' ? options.loadLyrics : null;
   const getLibrary = options && typeof options.getLibrary === 'function'
@@ -462,6 +464,10 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-atomic': 'true',
   });
   const summaryMeta = h('span', { class: 'audio-dock-meta', hidden: true });
+  const songButton = h('button', { type: 'button', 'aria-label': '打开歌曲详情', 'data-audio-action': 'song-detail' }, '歌曲详情');
+  const artistButton = h('button', { type: 'button', 'aria-label': '打开歌手', 'data-audio-action': 'artist' });
+  const albumButton = h('button', { type: 'button', 'aria-label': '打开专辑', 'data-audio-action': 'album' });
+  const entityLinks = h('div', { class: 'audio-dock-entity-links', hidden: true }, songButton, artistButton, albumButton);
   const infoChildren = [
     titleNode,
     h('div', { class: 'audio-dock-status-line' }, statusDot, statusNode, summaryMeta),
@@ -493,6 +499,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     hidden: true,
   }, launcherGlyph, launcherLabel, launcherDot);
 
+  const settingsButton = h('button', { type: 'button', class: 'audio-dock-btn', 'data-audio-action': 'settings', 'aria-label': '音乐播放设置', hidden: true }, '⚙');
   const togglePlayButton = h('button', {
     type: 'button',
     class: 'audio-dock-btn audio-dock-toggle-play',
@@ -597,6 +604,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     title: expanded ? '收起完整控制' : '展开完整控制',
   }, expanded ? '⌄' : '⌃');
   const actions = h('div', { class: 'audio-dock-actions' },
+    settingsButton,
+    entityLinks,
     previousButton,
     togglePlayButton,
     retryButton,
@@ -1360,6 +1369,15 @@ export function mountAudioDock(root, h, session, options = {}) {
     const rawTitle = asText(current.title ?? current.name);
     const title = rawTitle || (audioKind === 'music' ? '未命名歌曲' : '未命名电台');
     setAttr(dock, 'data-status', status);
+    setHidden(settingsButton, audioKind !== 'music');
+    setHidden(entityLinks, audioKind !== 'music');
+    setText(artistButton, current.artist || '');
+    setText(albumButton, current.album || '');
+    const sourcePlatform = asText(current.sourceId).replace(/^music:/, '');
+    const artistAvailable = !canOpenEntity || canOpenEntity('artist', sourcePlatform);
+    const albumAvailable = !canOpenEntity || canOpenEntity('album', sourcePlatform);
+    setHidden(artistButton, !current.artist || !artistAvailable);
+    setHidden(albumButton, !current.album || !albumAvailable);
     setText(titleNode, title);
     setAttr(titleNode, 'title', title);
     if (onOpen) {
@@ -1728,6 +1746,15 @@ export function mountAudioDock(root, h, session, options = {}) {
     invokeSession(session, 'setLongPlay', !active);
   }
 
+  listen(settingsButton, 'click', () => options.onOpenSettings?.());
+  listen(songButton, 'click', () => options.onOpenSongDetail?.(latestState.current, songButton));
+  for (const [type, button] of [['artist', artistButton], ['album', albumButton]]) {
+    listen(button, 'click', () => {
+      const current = latestState.current;
+      if (current?.type !== 'music' || !current[type]) return;
+      options.onOpenEntity?.({ type, query: current[type], platform: asText(current.sourceId).replace(/^music:/, '') });
+    });
+  }
   listen(togglePlayButton, 'click', () => {
     const state = readSessionState(session);
     const status = normalizeStatus(state.status !== undefined ? state.status : latestState.status);
@@ -1830,7 +1857,8 @@ export function mountAudioDock(root, h, session, options = {}) {
   if (onOpen) {
     listen(info, 'click', () => {
       try {
-        const result = onOpen();
+        const result = latestState.current?.type === 'music' && options.onOpenSongDetail
+          ? options.onOpenSongDetail(latestState.current, info) : onOpen();
         if (result && typeof result.catch === 'function') result.catch(() => {});
       } catch { /* navigation errors stay outside the dock */ }
     });

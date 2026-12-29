@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { mountMusic, buildMusicItem, formatMusicDuration } = await import(
+const { mountMusic, buildMusicItem, formatMusicDuration, supportsMusicEntry, filterMusicSearchItems } = await import(
   pathToFileURL(resolve("public/assets/music.js")).href
 );
 const { createMusicCollections, createMusicEntityLikes } = await import(
@@ -249,7 +249,7 @@ const ENTITIES = [
     id: "me_artist_1",
     entityType: "artist",
     protocol: "lx",
-    platform: "tx",
+    platform: "wy",
     trackId: "artist-1",
     title: "周杰伦",
     artist: "周杰伦",
@@ -263,7 +263,7 @@ const ENTITIES = [
     id: "me_album_1",
     entityType: "album",
     protocol: "lx",
-    platform: "tx",
+    platform: "wy",
     trackId: "album-1",
     title: "十一月的萧邦",
     artist: "周杰伦",
@@ -660,6 +660,7 @@ function mountWith(options: any = {}) {
   const api = options.api || makeApi(options.apiOverrides || {});
   const view = mountMusic(root as any, fakeH as any, api as any, session as any, {
     initial: options.initial || null,
+    preferences: options.preferences,
     library,
     collections: "collections" in options ? options.collections : null,
     ...("entityLikes" in options ? { entityLikes: options.entityLikes } : {}),
@@ -888,7 +889,7 @@ describe("music page wiring", () => {
   });
 
   it("app.js 注册 /music 路由、顶栏高亮、快照恢复与清理生命周期", () => {
-    expect(app).toContain("import {mountMusic} from './music.js';");
+    expect(app).toMatch(/import\s*\{[^}]*\bmountMusic\b[^}]*\}\s*from '\.\/music\.js'/);
     expect(app).toContain("if (path === '/music') {");
     expect(app).toContain("document.title = '音乐 · MyTV';");
     expect(app).toContain("appRoot.replaceChildren(renderTopbar('music'), main);");
@@ -994,7 +995,7 @@ describe("music page wiring", () => {
     expect(musicSource).toContain("♥");
     expect(musicSource).not.toContain("★");
     expect(musicSource).not.toContain("☆");
-    expect(musicSource).toContain("return { destroy, refresh, capture, restore, openLyrics, closeLyrics, toggleLyrics, isLyricsOpen };");
+    expect(musicSource).toContain("return { destroy, refresh, capture, restore, openSearchFor, openSongDetail, openLyrics, closeLyrics, toggleLyrics, isLyricsOpen };");
     expect(musicSource).not.toContain("music-lyrics-entry");
     expect(musicSource).not.toContain("'data-music-action': 'lyrics'");
     expect(musicCss).not.toContain(".music-lyrics-entry");
@@ -1763,7 +1764,7 @@ describe("music view", () => {
     expect(artistCard.textContent).toContain("周杰伦");
     expect(artistCard.textContent).toContain("华语流行歌手");
     expect(artistCard.textContent).toContain("30 首");
-    expect(artistCard.textContent).toContain("QQ 音乐");
+    expect(artistCard.textContent).toContain("网易云");
     expect(artistCard.textContent).toContain("查看详情");
     expect(root.textContent).not.toContain("private-script");
     expect(root.textContent).not.toContain("upstream.example");
@@ -1856,7 +1857,7 @@ describe("music view", () => {
     const { root, session, library, view } = mountWith({ api });
     await submitSearch(root, "周杰伦");
     const platform = platformSelect(root);
-    platform.value = "tx";
+    platform.value = "wy";
     fire(platform, "change");
     await settle();
     await chooseSearchType(root, "album");
@@ -1912,7 +1913,7 @@ describe("music view", () => {
     await settle();
     expect(entityCards(root)).toHaveLength(1);
     expect(searchInput(root).value).toBe("周杰伦");
-    expect(platformSelect(root).value).toBe("tx");
+    expect(platformSelect(root).value).toBe("wy");
     expect(searchTypeButton(root, "album").getAttribute("aria-pressed")).toBe("true");
     expect(sortSelect(root).value).toBe("name");
     expect(requestCalls(api, "/api/music/search")).toHaveLength(searchCallsBeforeDetail);
@@ -2196,18 +2197,18 @@ describe("music view", () => {
     chooseSort(root, "track_count_desc");
     expect(entityIds()).toEqual(["ent_b1", "ent_b2", "ent_a"]);
     const platform = platformSelect(root);
-    platform.value = "tx";
+    platform.value = "wy";
     fire(platform, "change");
     await settle();
     const filtered = requestCalls(api, "/api/music/search").at(-1)!;
     expect(filtered.params.get("type")).toBe("artist");
-    expect(filtered.params.get("platform")).toBe("tx");
+    expect(filtered.params.get("platform")).toBe("wy");
     expect(sortSelect(root).value).toBe("track_count_desc");
     fire(searchForm(root), "submit");
     await settle();
     expect(requestCalls(api, "/api/music/search").at(-1)!.params.get("type")).toBe("artist");
     expect(sortSelect(root).value).toBe("track_count_desc");
-    expect(view.capture()).toMatchObject({ searchType: "artist", sort: "track_count_desc", platform: "tx" });
+    expect(view.capture()).toMatchObject({ searchType: "artist", sort: "track_count_desc", platform: "wy" });
     view.destroy();
   });
 
@@ -2264,7 +2265,7 @@ describe("music view", () => {
     const first = mountWith({ api });
     await submitSearch(first.root, "周杰伦");
     const platform = platformSelect(first.root);
-    platform.value = "tx";
+    platform.value = "wy";
     fire(platform, "change");
     await settle();
     await chooseSearchType(first.root, "album");
@@ -2276,7 +2277,7 @@ describe("music view", () => {
       v: 1,
       tab: "search",
       query: "周杰伦",
-      platform: "tx",
+      platform: "wy",
       searchType: "album",
       sort: "track_count_desc",
       entityId: "me_album_1",
@@ -2289,14 +2290,14 @@ describe("music view", () => {
     expect(byAttr(restored.root, "data-music-entity-detail", "me_album_1")).toHaveLength(1);
     expect(trackRows(restored.root)).toHaveLength(2);
     expect(searchInput(restored.root).value).toBe("周杰伦");
-    expect(platformSelect(restored.root).value).toBe("tx");
+    expect(platformSelect(restored.root).value).toBe("wy");
     expect(searchTypeButton(restored.root, "album").getAttribute("aria-pressed")).toBe("true");
     expect(sortSelect(restored.root).value).toBe("track_count_desc");
     fire(byAction(restored.root, "entity-back"), "click");
     await settle();
     expect(entityCards(restored.root)).toHaveLength(1);
     expect(searchInput(restored.root).value).toBe("周杰伦");
-    expect(platformSelect(restored.root).value).toBe("tx");
+    expect(platformSelect(restored.root).value).toBe("wy");
     restored.view.destroy();
 
     const inPlace = mountWith({ api });
@@ -2743,7 +2744,7 @@ describe("music 0.15.6c1b information architecture", () => {
       id: "me_artist_2",
       entityType: "artist",
       protocol: "",
-      platform: "",
+      platform: "wy",
       trackId: "artist-2",
       title: "未知歌手实体",
       artist: "",
@@ -2807,7 +2808,7 @@ describe("music 0.15.6c1b information architecture", () => {
     expect(detailBanner.textContent).toContain("未知歌手");
     expect(detailBanner.textContent).toContain("暂无简介");
     expect(detailBanner.textContent).toContain("曲目数未知");
-    expect(detailBanner.textContent).toContain("未知来源");
+    expect(detailBanner.textContent).toContain("网易云");
     expect(byAttr(detailBanner, "data-music-entity-source")).toHaveLength(1);
     const unknownCover = findAll(detailBanner, node => node.classList.contains("music-entity-banner-cover"))[0];
     expect(unknownCover.tagName).toBe("SPAN");
@@ -4387,5 +4388,289 @@ describe("music discovery and hot search", () => {
     expect(subTabButton(root, "discover", "recommends").getAttribute("aria-selected")).toBe("true");
     expect(subTabButton(root, "discover", "recommends").focused).toBe(true);
     view.destroy();
+  });
+});
+
+
+describe("music entity entry contracts", () => {
+  it("capability matrix defaults closed and keeps supported paths open", () => {
+    for (const platform of ["kw", "kg", "wy", "qishui"]) {
+      for (const type of ["music", "artist", "album", "playlist"]) {
+        expect(supportsMusicEntry(platform, type)).toBe(true);
+        expect(supportsMusicEntry(platform, type, "entity")).toBe(true);
+      }
+    }
+    for (const [platform, type] of [["mg", "artist"], ["tx", "artist"], ["tx", "album"], ["maoerfm", "artist"], ["maoerfm", "playlist"], ["unknown", "music"]]) {
+      expect(supportsMusicEntry(platform, type)).toBe(false);
+      expect(supportsMusicEntry(platform, type, "entity")).toBe(false);
+    }
+    expect(supportsMusicEntry("mg", "album")).toBe(true);
+    expect(supportsMusicEntry("tx", "playlist")).toBe(true);
+    expect(supportsMusicEntry("maoerfm", "album")).toBe(true);
+    expect(supportsMusicEntry("qs", "artist")).toBe(true);
+    expect(supportsMusicEntry("", "artist", "entity")).toBe(true);
+  });
+
+  it("restores aggregated-search and discover entity details without blocking them", async () => {
+    const aggregated = mountWith({ initial: {
+      v: 1, tab: "search", query: "周杰伦", platform: "",
+      searchType: "artist", entityId: "me_artist_1", entityType: "artist",
+    } });
+    await settle(30);
+    expect(byAttr(aggregated.root, "data-music-entity-detail", "me_artist_1")).toHaveLength(1);
+    expect(trackRows(aggregated.root)).toHaveLength(2);
+    expect(requestCalls(aggregated.api, "/api/music/entity/me_artist_1")).toHaveLength(1);
+    aggregated.view.destroy();
+
+    const discover = mountWith({ initial: {
+      v: 1, tab: "discover", query: "", platform: "", discoverPlatform: "tx",
+      discoverSection: "recommends", entityId: "me_playlist_1", entityType: "playlist",
+    } });
+    await settle(30);
+    expect(byAttr(discover.root, "data-music-entity-detail", "me_playlist_1")).toHaveLength(1);
+    expect(trackRows(discover.root)).toHaveLength(2);
+    discover.view.destroy();
+  });
+
+  it("case setting refreshes already loaded pages without losing pagination or playback selector", async () => {
+    let sensitive = false;
+    let notify = () => {};
+    const unsubscribe = vi.fn();
+    const tracks = [{ ...TRACKS[0], title: "Hello", id: "case_a" }, { ...TRACKS[1], title: "hello", id: "case_b" }];
+    const mounted = mountWith({ preferences: { get: () => ({ caseSensitiveSearch: sensitive }), subscribe: (fn: any) => { notify = fn; return unsubscribe; } },
+      api: makeApi({ search: { items: tracks, hasMore: true } }) });
+    await mounted.view.openSearchFor({ type: "music", query: "Hello", platform: "wy" });
+    expect(trackRows(mounted.root)).toHaveLength(2);
+    sensitive = true; notify();
+    expect(trackRows(mounted.root)).toHaveLength(1);
+    expect(byAction(mounted.root, "load-more-search")).toBeTruthy();
+    fire(trackButton(mounted.root, "case_a"), "click");
+    await settle();
+    expect(mounted.session.setQueue).toHaveBeenCalled();
+    sensitive = false; notify();
+    expect(trackRows(mounted.root)).toHaveLength(2);
+    expect(filterMusicSearchItems(tracks, "Hello", true)).toHaveLength(1);
+    mounted.view.destroy();
+    expect(unsubscribe).toHaveBeenCalled();
+  });
+
+  it("platform switch falls back from artist and blocks disabled entity detail requests", async () => {
+    const blocked = { ...ENTITIES[0], id: "blocked_artist", platform: "mg" };
+    const mounted = mountWith({ api: makeApi({ searchByType: { artist: { items: [blocked], hasMore: false } } }) });
+    await mounted.view.openSearchFor({ type: "artist", query: "Singer", platform: "wy" });
+    fire(entityCard(mounted.root, blocked.id), "click"); await settle();
+    expect(requestCalls(mounted.api, "/api/music/entity/" + blocked.id)).toHaveLength(0);
+    const platform = platformSelect(mounted.root); platform.value = "mg"; fire(platform, "change"); await settle();
+    expect(mounted.view.capture()).toMatchObject({ searchType: "music", platform: "mg" });
+    expect(searchTypeButton(mounted.root, "artist").disabled).toBe(true);
+    expect(requestCalls(mounted.api, "/api/music/search").at(-1)!.params.get("type")).toBe("music");
+    expect(mounted.root.textContent).toContain("暂不可用");
+    mounted.view.destroy();
+  });
+
+  it("song detail explicitly searches exact title and artist alternatives with deduplication", async () => {
+    const song = { ...TRACKS[0], title: "Hello", artist: "Singer", platform: "wy", trackId: "original" };
+    const other = { ...song, id: "other", platform: "kw", trackId: "other", qualities: ["320k"] };
+    const mounted = mountWith({ api: makeApi({ search: { items: [song, other, other, { ...other, id: "wrong", artist: "Different" }], hasMore: false } }) });
+    mounted.view.openSongDetail(song); await settle();
+    expect(audioInfoDialog(mounted.root).hidden).toBe(false);
+    expect(requestCalls(mounted.api, "/api/music/search")).toHaveLength(0);
+    fire(byAction(mounted.root, "find-other-sources"), "click"); await settle();
+    const calls = requestCalls(mounted.api, "/api/music/search");
+    expect(calls[0].params.get("q")).toBe("Hello Singer");
+    expect(calls[0].params.get("type")).toBe("music");
+    expect(calls[0].params.has("platform")).toBe(false);
+    expect(byAttr(mounted.root, "data-music-action", "play-other-source")).toHaveLength(1);
+    expect(audioInfoDialog(mounted.root).textContent).toContain("320k");
+    fire(byAction(mounted.root, "play-other-source"), "click"); await settle();
+    expect(mounted.session.setQueue).toHaveBeenCalled();
+    mounted.view.destroy();
+  });
+
+  it("artist and album row links search supported platforms; playlist cards still open details", async () => {
+    const mounted = mountWith({ api: makeApi({ search: { items: [{ ...TRACKS[0], platform: "wy" }], hasMore: false } }) });
+    await mounted.view.openSearchFor({ query: "song", type: "music", platform: "wy" });
+    fire(byAttr(mounted.root, "data-music-track-entity", "artist")[0], "click"); await settle();
+    expect(mounted.view.capture()).toMatchObject({ searchType: "artist", query: TRACKS[0].artist, platform: "wy" });
+    await mounted.view.openSearchFor({ query: "song", type: "music", platform: "wy" });
+    fire(byAttr(mounted.root, "data-music-track-entity", "album")[0], "click"); await settle();
+    expect(mounted.view.capture()).toMatchObject({ searchType: "album", query: TRACKS[0].album });
+    mounted.view.openSongDetail({ title: "Known", artist: "Singer", album: "Album" }); await settle();
+    expect(audioInfoDialog(mounted.root).textContent).toContain("Known");
+    expect(audioInfoPanel(mounted.root).getAttribute("data-music-audio-info-state")).toBe("empty");
+    mounted.view.destroy();
+  });
+});
+
+
+describe("music detail defensive states", () => {
+  it("filters every search entity type and refreshes loaded results when case changes", async () => {
+    for (const type of ["artist", "album", "playlist"]) {
+      let notify = () => {};
+      let sensitive = true;
+      const mounted = mountWith({ preferences: { get: () => ({ caseSensitiveSearch: sensitive }), subscribe: (fn: any) => { notify = fn; } },
+        api: makeApi({ search: { items: [{ ...ENTITIES[0], id: type + "_upper", entityType: type, title: "HELLO" }, { ...ENTITIES[0], id: type + "_lower", entityType: type, title: "hello" }], hasMore: false } }) });
+      await mounted.view.openSearchFor({ type, query: "HELLO", platform: "wy" });
+      expect(entityCards(mounted.root)).toHaveLength(1);
+      sensitive = false; notify();
+      expect(entityCards(mounted.root)).toHaveLength(2);
+      fire(entityCard(mounted.root, type + "_upper"), "click"); await settle();
+      expect(requestCalls(mounted.api, "/api/music/entity/" + type + "_upper")).toHaveLength(1);
+      mounted.view.destroy();
+    }
+  });
+  it("alternative sources expose loading, error retry and empty states", async () => {
+    let rejectRequest: any;
+    let attempts = 0;
+    const mounted = mountWith({ api: makeApi({ search: () => ++attempts === 1
+      ? new Promise((_resolve, reject) => { rejectRequest = reject; }) : { items: [], hasMore: false } }) });
+    mounted.view.openSongDetail(TRACKS[0]); await settle();
+    fire(byAction(mounted.root, "find-other-sources"), "click"); await settle();
+    expect(byAction(mounted.root, "find-other-sources").disabled).toBe(true);
+    expect(audioInfoDialog(mounted.root).textContent).toContain("正在查找");
+    rejectRequest(new Error("synthetic")); await settle();
+    expect(audioInfoDialog(mounted.root).textContent).toContain("查找失败");
+    fire(byAction(mounted.root, "find-other-sources"), "click"); await settle();
+    expect(audioInfoDialog(mounted.root).textContent).toContain("没有找到标题和歌手一致");
+    mounted.view.destroy();
+  });
+  it("blocked direct searches do not call artist/album endpoints and keyboard skips disabled tabs", async () => {
+    const mounted = mountWith();
+    for (const [platform, type] of [["mg", "artist"], ["tx", "album"], ["maoerfm", "playlist"]]) {
+      const before = requestCalls(mounted.api, "/api/music/search").length;
+      await mounted.view.openSearchFor({ platform, type, query: "Test" });
+      expect(requestCalls(mounted.api, "/api/music/search")).toHaveLength(before);
+      expect(mounted.root.textContent).toContain("暂不可用");
+    }
+    await mounted.view.openSearchFor({ platform: "tx", type: "music", query: "Test" });
+    fire(searchTypeButton(mounted.root, "music"), "keydown", { key: "ArrowRight" }); await settle();
+    expect(mounted.view.capture().searchType).toBe("playlist");
+    mounted.view.destroy();
+  });
+});
+
+describe("music detail review regressions", () => {
+  it("cycles focus both ways across dialog controls, closes with Escape and returns focus to dock trigger", async () => {
+    const mounted = mountWith();
+    const trigger = fakeH("button", {}, "播放器详情");
+    mounted.view.openSongDetail({ ...TRACKS[0], platform: "wy" }, trigger);
+    await settle();
+    const panel = audioInfoPanel(mounted.root);
+    const close = byAction(mounted.root, "close-audio-info");
+    const find = byAction(mounted.root, "find-other-sources");
+    const controls = [close, ...byAttr(audioInfoDialog(mounted.root), "data-music-track-entity"), find];
+    for (let index = 0; index < controls.length; index++) {
+      for (const control of controls) control.focused = false;
+      const event = fire(controls[index], "keydown", { key: "Tab" });
+      expect(event.defaultPrevented).toBe(true);
+      expect(controls[(index + 1) % controls.length].focused).toBe(true);
+      for (const control of controls) control.focused = false;
+      fire(controls[index], "keydown", { key: "Tab", shiftKey: true });
+      expect(controls[(index - 1 + controls.length) % controls.length].focused).toBe(true);
+    }
+    const link = fakeH("a", { href: "#synthetic" }, "链接");
+    const input = fakeH("input", { type: "text" });
+    const hidden = fakeH("div", { hidden: true }, fakeH("button", {}, "隐藏"));
+    const disabled = fakeH("button", { disabled: true }, "禁用");
+    const skipped = fakeH("button", { tabindex: "-1" }, "跳过");
+    panel.append(link, input, hidden, disabled, skipped);
+    link.focused = false;
+    fire(find, "keydown", { key: "Tab" });
+    expect(link.focused).toBe(true);
+    input.focused = false;
+    fire(link, "keydown", { key: "Tab" });
+    expect(input.focused).toBe(true);
+    close.focused = false;
+    fire(input, "keydown", { key: "Tab" });
+    expect(close.focused).toBe(true);
+    fire(input, "keydown", { key: "Escape" });
+    expect(audioInfoDialog(mounted.root).hidden).toBe(true);
+    expect(trigger.focused).toBe(true);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    mounted.view.destroy();
+  });
+
+  it("keeps focus in the panel when every control is disabled, and restores list trigger on close", async () => {
+    const mounted = mountWith();
+    await mounted.view.openSearchFor({ query: "Test", platform: "wy" });
+    const trigger = audioInfoButton(mounted.root, TRACKS[0].id);
+    fire(trigger, "click"); await settle();
+    const panel = audioInfoPanel(mounted.root);
+    for (const node of findAll(panel, node => node.tagName === "BUTTON")) node.disabled = true;
+    for (const shiftKey of [false, true]) {
+      panel.focused = false;
+      const event = fire(panel, "keydown", { key: "Tab", shiftKey });
+      expect(event.defaultPrevented).toBe(true);
+      expect(panel.focused).toBe(true);
+    }
+    panel.replaceChildren();
+    for (const shiftKey of [false, true]) {
+      panel.focused = false;
+      fire(panel, "keydown", { key: "Tab", shiftKey });
+      expect(panel.focused).toBe(true);
+    }
+    fire(panel, "keydown", { key: "Escape" });
+    expect(trigger.focused).toBe(true);
+    expect(audioInfoDialog(mounted.root).hidden).toBe(true);
+    mounted.view.destroy();
+  });
+
+  it("requires matching album or close valid durations, including AudioItem seconds conversion", async () => {
+    const base = { ...TRACKS[0], title: "Hello", artist: "Singer", platform: "wy", album: "", durationMs: undefined, duration: 200, trackId: "original" };
+    const candidate = (id: string, extra: any) => ({ ...base, platform: "kw", id, trackId: id, duration: undefined, ...extra });
+    const entries = [
+      candidate("near", { durationMs: 201999 }),
+      candidate("boundary", { durationMs: 202000 }),
+      candidate("far", { durationMs: 202001 }),
+      candidate("unknown", { durationMs: undefined }),
+      candidate("zero", { durationMs: 0 }),
+      candidate("negative", { durationMs: -1000 }),
+      candidate("nan", { durationMs: "invalid" }),
+      candidate("other-artist", { artist: "Another", durationMs: 200000 }),
+      candidate("live-title", { title: "Hello (Live)", durationMs: 200000 }),
+    ];
+    const mounted = mountWith({ api: makeApi({ search: { items: entries, hasMore: false } }) });
+    mounted.view.openSongDetail(base); await settle();
+    fire(byAction(mounted.root, "find-other-sources"), "click"); await settle();
+    expect(byAttr(mounted.root, "data-music-action", "play-other-source")).toHaveLength(2);
+    mounted.view.destroy();
+
+    const albumBase = { ...base, album: "Studio", duration: undefined, durationMs: undefined };
+    const albumMounted = mountWith({ api: makeApi({ search: { items: [
+      candidate("same-album", { album: "  STUDIO  " }),
+      candidate("other-album", { album: "Live", durationMs: 200000 }),
+      candidate("no-evidence", { album: "" }),
+    ], hasMore: false } }) });
+    albumMounted.view.openSongDetail(albumBase); await settle();
+    fire(byAction(albumMounted.root, "find-other-sources"), "click"); await settle();
+    expect(byAttr(albumMounted.root, "data-music-action", "play-other-source")).toHaveLength(1);
+    albumMounted.view.destroy();
+  });
+
+  it("rejects different albums even with equal durations and excludes candidates without corroboration", async () => {
+    const song = { ...TRACKS[0], album: "Studio", durationMs: 200000 };
+    const mounted = mountWith({ api: makeApi({ search: { items: [
+      { ...song, id: "live", trackId: "live", platform: "kw", album: "Live" },
+      { ...song, id: "rerecorded", trackId: "rerecorded", platform: "kg", album: "", durationMs: 220000 },
+      { ...song, id: "insufficient", trackId: "insufficient", platform: "mg", album: "", durationMs: undefined },
+    ], hasMore: false } }) });
+    mounted.view.openSongDetail(song); await settle();
+    fire(byAction(mounted.root, "find-other-sources"), "click"); await settle();
+    expect(byAttr(mounted.root, "data-music-action", "play-other-source")).toHaveLength(0);
+    expect(audioInfoDialog(mounted.root).textContent).toContain("证据充分");
+    mounted.view.destroy();
+  });
+
+  it("normalizes known platforms and falls unknown platforms back to aggregated search", async () => {
+    const mounted = mountWith();
+    await mounted.view.openSearchFor({ query: "Test", type: "artist", platform: "  WY  " });
+    expect(mounted.view.capture()).toMatchObject({ platform: "wy", searchType: "artist" });
+    await mounted.view.openSearchFor({ query: "Test", type: "album", platform: "not-a-platform" });
+    expect(mounted.view.capture()).toMatchObject({ platform: "", searchType: "album" });
+    expect(platformSelect(mounted.root).value).toBe("");
+    const call = requestCalls(mounted.api, "/api/music/search").at(-1)!;
+    expect(call.params.has("platform")).toBe(false);
+    expect(call.params.get("type")).toBe("album");
+    mounted.view.destroy();
   });
 });

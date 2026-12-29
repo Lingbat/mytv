@@ -2027,3 +2027,166 @@ describe("0.15.6d long play recovery", () => {
     });
   });
 });
+
+describe('music preference playback policies', () => {
+  it('chooses preferred quality and keeps explicit switching immediate', async () => {
+    const { session, resolveStream } = createHarness({ getPreferences: () => ({ defaultQuality: 'standard' }) });
+    await session.playItem(music());
+    expect(resolveStream.mock.calls[0][1].streamId).toBe('128k');
+    await session.selectStream('auto');
+    expect(resolveStream.mock.calls.at(-1)?.[1].streamId).toBe('auto');
+    await session.destroy();
+  });
+  it.each(['otherQuality', 'next', 'pause', 'switchSource'])('bounds retries for %s', async behavior => {
+    vi.useFakeTimers();
+    const resolver = vi.fn(async () => { throw Error('unavailable'); });
+    const alternate = vi.fn(async () => music({ id: 'alternate', sourceId: 'music:other', streams: [{ id: '128k', bitrateKbps: 128 }] }));
+    const { session } = createHarness({ resolveStream: resolver, getPreferences: () => ({ playbackFailureBehavior: behavior }), resolveAlternateSource: alternate });
+    await session.setQueue([music(), music({ id: 'second' })], 0, { autoplay: true });
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(session.getState().status).toBe(behavior === 'pause' ? 'paused' : 'error');
+    expect(resolver.mock.calls.length).toBeLessThanOrEqual(12);
+    if (behavior === 'pause') expect(resolver).toHaveBeenCalledTimes(3);
+    if (behavior === 'next') expect(session.getState().current.id).toBe('second');
+    if (behavior === 'otherQuality') expect(resolver).toHaveBeenCalledTimes(6);
+    if (behavior === 'switchSource') expect(alternate).toHaveBeenCalledTimes(1);
+    await session.destroy();
+  });
+  it('uses the highest available stream by default so 320k-only music is not skipped', async () => {
+    const { session, resolveStream } = createHarness({ getPreferences: () => ({ defaultQuality: 'super', missingQualityBehavior: 'lower' }) });
+    const onlyHigh = music({ streams: [{ id: '320k', codec: 'mp3', bitrateKbps: 320 }, { id: 'auto' }] });
+    await session.setQueue([onlyHigh], 0, { autoplay: true });
+    expect(resolveStream.mock.calls[0][1].streamId).toBe('320k');
+    expect(session.getState().current.id).toBe(onlyHigh.id);
+    await session.destroy();
+  });
+  it('skips unavailable preferred quality without resolving it', async () => {
+    const { session, resolveStream } = createHarness({ getPreferences: () => ({ defaultQuality: 'super', missingQualityBehavior: 'skip' }) });
+    await session.setQueue([music(), music({ id: 'lossless', streams: [{ id: 'flac' }] })], 0, { autoplay: true });
+    await flush();
+    expect(session.getState().current.id).toBe('lossless');
+    expect(resolveStream).toHaveBeenCalledTimes(1);
+    await session.destroy();
+  });
+});
+
+describe('bounded automatic source recovery', () => {
+  it('does not repeat auto when resolution reports a concrete stream id', async () => {
+    vi.useFakeTimers();
+    const audio = new FakeAudio();
+    audio.play = vi.fn(async () => { throw Error('media failed'); });
+    const resolver = vi.fn(async () => ({ url: '/p/test', streamId: '128k', kind: 'progressive' }));
+    const { session } = createHarness({ createAudio: () => audio, resolveStream: resolver, getPreferences: () => ({ playbackFailureBehavior: 'otherQuality' }) });
+    await session.playItem(music());
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(session.getState().status).toBe('error');
+    expect(resolver).toHaveBeenCalledTimes(6);
+    await session.destroy();
+  });
+  it('falls back to remaining quality when alternate lookup fails, once only', async () => {
+    vi.useFakeTimers();
+    const alternate = vi.fn(async () => { throw Error('lookup unavailable'); });
+    const resolver = vi.fn(async () => { throw Error('media unavailable'); });
+    const { session } = createHarness({ resolveStream: resolver, resolveAlternateSource: alternate, getPreferences: () => ({ playbackFailureBehavior: 'switchSource' }) });
+    await session.playItem(music());
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(alternate).toHaveBeenCalledTimes(1);
+    expect(resolver).toHaveBeenCalledTimes(6);
+    expect(session.getState().status).toBe('error');
+    await session.destroy();
+  });
+  it('ignores an alternate lookup that completes after an explicit song change', async () => {
+    vi.useFakeTimers();
+    const pending = deferred();
+    const alternate = vi.fn(() => pending.promise);
+    const { session } = createHarness({ resolveStream: vi.fn(async () => { throw Error(); }), resolveAlternateSource: alternate, getPreferences: () => ({ playbackFailureBehavior: 'switchSource' }) });
+    await session.playItem(music());
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(alternate).toHaveBeenCalledTimes(1);
+    await session.playItem(music({ id: 'selected' }), { autoplay: false });
+    pending.resolve(music({ id: 'alternate', sourceId: 'music:other' }));
+    await flush();
+    expect(session.getState().current.id).toBe('selected');
+    await session.destroy();
+  });
+});
+
+describe('alternate source queue reconciliation', () => {
+  const alternate = music({ id: 'alternate', sourceId: 'music:other', title: 'Existing recording' });
+  function setup(pending: ReturnType<typeof deferred>, extra = {}) {
+    const resolveStream = vi.fn(async (item: any, context: any) => {
+      if (item.id === 'mu_1') throw Error('failed recording');
+      return { url: '/p/test', streamId: context.streamId, kind: 'progressive' };
+    });
+    return createHarness({
+      resolveStream,
+      resolveAlternateSource: () => pending.promise,
+      getPreferences: () => ({ playbackFailureBehavior: 'switchSource' }),
+      ...extra,
+    });
+  }
+  it.each([true, false])('reuses an existing alternate before/after the failed item (%s)', async before => {
+    vi.useFakeTimers();
+    const pending = deferred();
+    const { session } = setup(pending);
+    const tail = music({ id: 'tail' });
+    await session.setQueue(before ? [alternate, music(), tail] : [music(), alternate, tail], before ? 1 : 0, { autoplay: true });
+    await vi.advanceTimersByTimeAsync(2500);
+    pending.resolve({ ...alternate, title: 'Lookup copy must not overwrite existing metadata' });
+    await flush(); await flush();
+    const state = session.getState();
+    expect(state.queue.map((item: any) => item.id)).toEqual(['alternate', 'tail']);
+    expect(state.current.title).toBe('Existing recording');
+    expect(state.index).toBe(0);
+    expect(state.queue[state.index]).toEqual(state.current);
+    expect(new Set(state.queue.map((item: any) => item.id)).size).toBe(state.queue.length);
+    await session.destroy();
+  });
+  it('safely replaces a new alternate at the current position after a pending queue edit', async () => {
+    vi.useFakeTimers();
+    const pending = deferred();
+    const { session } = setup(pending);
+    await session.setQueue([music({ id: 'before' }), music(), music({ id: 'tail' })], 1, { autoplay: true });
+    await vi.advanceTimersByTimeAsync(2500);
+    session.removeQueueItem('before');
+    pending.resolve(alternate);
+    await flush(); await flush();
+    expect(session.getState()).toMatchObject({ index: 0, current: { id: 'alternate' } });
+    expect(session.getState().queue.map((item: any) => item.id)).toEqual(['alternate', 'tail']);
+    await session.destroy();
+  });
+  it('declines alternate adoption when the active item is no longer in the queue', async () => {
+    vi.useFakeTimers();
+    const pending = deferred();
+    const { session, resolveStream } = setup(pending);
+    await session.playItem(music());
+    await vi.advanceTimersByTimeAsync(2500);
+    await session.setQueue([music({ id: 'remaining' })], 0);
+    expect(session.getState().index).toBe(-1);
+    pending.resolve(alternate);
+    await vi.advanceTimersByTimeAsync(10000);
+    const state = session.getState();
+    expect(state.queue.map((item: any) => item.id)).toEqual(['remaining']);
+    expect(state.index).toBe(-1);
+    expect(state.current.id).toBe('mu_1');
+    expect(state.status).toBe('error');
+    expect(resolveStream.mock.calls.every(([item]: any[]) => item.id !== 'alternate')).toBe(true);
+    await session.destroy();
+  });
+  it('remaps shuffle visits by identity when an existing alternate shifts position', async () => {
+    vi.useFakeTimers();
+    const pending = deferred();
+    const { session, audio } = setup(pending, { random: () => 0 });
+    await session.setQueue([music({ id: 'visited' }), music(), alternate, music({ id: 'unvisited' })], 0, { autoplay: true, shuffle: true });
+    await session.next();
+    expect(session.getState().current.id).toBe('mu_1');
+    await vi.advanceTimersByTimeAsync(2500);
+    pending.resolve(alternate);
+    await flush(); await flush();
+    expect(session.getState()).toMatchObject({ index: 1, current: { id: 'alternate' } });
+    audio.fire('ended');
+    await flush(); await flush();
+    expect(session.getState().current.id).toBe('unvisited');
+    await session.destroy();
+  });
+});

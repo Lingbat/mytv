@@ -1728,3 +1728,28 @@ describe("mountAudioDock", () => {
     expect(source).toContain("audio-mini-lyric");
   });
 });
+
+describe('music dock settings and entities', () => {
+  it('opens settings, song, artist and album and hides music actions on radio', () => {
+    const onOpenSettings = vi.fn(), onOpenSongDetail = vi.fn(), onOpenEntity = vi.fn();
+    const { dock, fake, mounted } = mount(state(music()), { onOpenSettings, onOpenSongDetail, onOpenEntity }, { immediate: true });
+    for (const action of ['settings', 'song-detail', 'artist', 'album']) byAction(dock, action).dispatchEvent(new Event('click'));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(onOpenSongDetail).toHaveBeenCalledWith(expect.objectContaining({ type: 'music' }), byAction(dock, 'song-detail'));
+    expect(onOpenEntity.mock.calls.map(call => call[0].type)).toEqual(['artist', 'album']);
+    fake.emit(state(radio()));
+    expect(byAction(dock, 'settings').hidden).toBe(true);
+    mounted.destroy();
+  });
+
+  it('hides unsupported artist and album shortcuts while keeping song detail available', () => {
+    const { dock, mounted } = mount(state(music({ sourceId: 'music:mg' })), {
+      canOpenEntity: (type: string) => type !== 'artist',
+      onOpenEntity: vi.fn(),
+    }, { immediate: true });
+    expect(byAction(dock, 'song-detail').hidden).toBe(false);
+    expect(byAction(dock, 'artist').hidden).toBe(true);
+    expect(byAction(dock, 'album').hidden).toBe(false);
+    mounted.destroy();
+  });
+});

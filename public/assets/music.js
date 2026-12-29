@@ -8,6 +8,47 @@ import { activeLyricIndex, alignLyricLines, parseLrc } from './music-lyrics.js';
 import { normalizeCollectionName } from './music-collections.js';
 import { createSessionCatalogCache } from './catalog-cache.js';
 import { createListPosition } from './navigation.js';
+import { filterMusicItemsByCase, isSameMusicRecording } from './music-preferences.js';
+
+const entryCapability = (searchSupported, entityDetailSupported, enabled, reason = '') =>
+  Object.freeze({ searchSupported, entityDetailSupported, enabled, reason });
+const fullEntryCapabilities = () => Object.freeze(Object.fromEntries(
+  ['music', 'artist', 'album', 'playlist'].map(type => [type, entryCapability(true, true, true)]),
+));
+export const MUSIC_ENTRY_CAPABILITIES = Object.freeze({
+  kw: fullEntryCapabilities(), kg: fullEntryCapabilities(), wy: fullEntryCapabilities(), qishui: fullEntryCapabilities(), qs: fullEntryCapabilities(),
+  tx: Object.freeze({ ...fullEntryCapabilities(),
+    artist: entryCapability(false, null, false, '歌手搜索暂不可用，详情能力尚未确认'),
+    album: entryCapability(false, null, false, '专辑搜索暂不可用，详情能力尚未确认'),
+  }),
+  mg: Object.freeze({ ...fullEntryCapabilities(),
+    artist: entryCapability(true, true, false, '歌手入口曲目历史播放失败，暂不可用'),
+  }),
+  maoerfm: Object.freeze({ ...fullEntryCapabilities(),
+    artist: entryCapability(false, false, false, '旧版插件不支持歌手入口'),
+    playlist: entryCapability(false, null, false, '歌单搜索暂不可用，详情能力尚未确认'),
+  }),
+});
+export function supportsMusicEntry(platform, type, kind = 'search') {
+  const entryType = cleanText(type).toLowerCase();
+  if (!['music', 'artist', 'album', 'playlist'].includes(entryType)) return false;
+  // Aggregated search, restored snapshots and legacy entities may not carry a
+  // platform. Let the server be authoritative for those instead of blocking.
+  const key = cleanText(platform).toLowerCase();
+  if (!key) return true;
+  const capability = MUSIC_ENTRY_CAPABILITIES[key]?.[entryType];
+  return capability?.enabled === true && capability[kind === 'entity' ? 'entityDetailSupported' : 'searchSupported'] === true;
+}
+function musicEntryUnavailable(platform, type) {
+  const prefix = platformLabel(platform);
+  const reason = MUSIC_ENTRY_CAPABILITIES[cleanText(platform).toLowerCase()]?.[cleanText(type).toLowerCase()]?.reason
+    || '当前入口能力尚未确认，暂不可用';
+  return (prefix ? prefix + '：' : '') + reason;
+}
+export function filterMusicSearchItems(items, query, caseSensitive) {
+  if (!caseSensitive || !cleanText(query)) return items;
+  return filterMusicItemsByCase(items, query, true);
+}
 
 const musicCatalogCache = createSessionCatalogCache();
 
@@ -53,6 +94,7 @@ const PLATFORM_OPTIONS = Object.freeze([
   Object.freeze({ value: 'wy', label: '网易云' }),
   Object.freeze({ value: 'mg', label: '咪咕' }),
   Object.freeze({ value: 'qishui', label: '汽水音乐' }),
+  Object.freeze({ value: 'maoerfm', label: '猫耳 FM（旧版）' }),
 ]);
 const PLATFORM_VALUES = new Set(PLATFORM_OPTIONS.map(option => option.value));
 const SEARCH_TYPES = Object.freeze(['music', 'artist', 'album', 'playlist']);
@@ -103,6 +145,7 @@ const PLATFORM_LABELS = Object.freeze({
   qishui: '汽水',
   qs: '汽水',
   local: '本地',
+  maoerfm: '猫耳 FM',
   musicfree: 'MusicFree',
 });
 const MUSIC_CAPABILITIES = Object.freeze({
@@ -298,7 +341,16 @@ function normalizeTrack(raw) {
     protocol,
     trackId: cleanText(raw.trackId ?? raw.platformId ?? raw.sourceItemId),
     qualities: trackQualities(raw),
+    artistEntity: isObject(raw.artistEntity) ? normalizeEntity(raw.artistEntity, 'artist') : null,
+    albumEntity: isObject(raw.albumEntity) ? normalizeEntity(raw.albumEntity, 'album') : null,
   };
+}
+
+function musicDurationMs(track) {
+  const ms = finiteNumber(track?.durationMs);
+  if (ms !== null && ms > 0) return ms;
+  const seconds = finiteNumber(track?.duration);
+  return seconds !== null && seconds > 0 ? seconds * 1000 : null;
 }
 
 function safeAudioInfoText(value, maxLength = 120) {
@@ -1003,6 +1055,12 @@ export function mountMusic(root, h, api, session, options = {}) {
   let destroyed = false;
   let mounted = false;
   let unsubscribeSession = null;
+  let unsubscribePreferences = null;
+  function caseSensitiveSearch() {
+    try { return options.preferences?.get?.()?.caseSensitiveSearch === true; } catch { return false; }
+  }
+  let previousCaseSensitive = caseSensitiveSearch();
+  const alternatives = { seq: 0, loading: false, loaded: false, error: '', items: [] };
   let libraryUnsubscribe = null;
   let entityLikesUnsubscribe = null;
   let playingId = '';
@@ -1609,6 +1667,10 @@ export function mountMusic(root, h, api, session, options = {}) {
   }
 
   function onLyricsKeyDown(event) {
+    if (event?.key === 'Tab' && audioInfoState.open && !collectionDialog.open) {
+      cycleAudioInfoFocus(event);
+      return;
+    }
     if (!event || event.key !== 'Escape') return;
     if (collectionDialog.open) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -1829,6 +1891,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   }
 
   function clearAudioInfoState() {
+    alternatives.seq += 1;
     audioInfoState.open = false;
     audioInfoState.track = null;
     audioInfoState.trigger = null;
@@ -1838,6 +1901,40 @@ export function mountMusic(root, h, api, session, options = {}) {
     audioInfoState.error = '';
     audioInfoState.errorCode = '';
     audioInfoState.data = null;
+  }
+
+  function cycleAudioInfoFocus(event) {
+    const panel = refs.audioInfoPanel;
+    if (!panel) return;
+    const candidates = [];
+    function visit(node, blocked = false) {
+      if (!node || typeof node.getAttribute !== 'function') return;
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+      const hidden = blocked || node.hidden || node.hasAttribute('hidden') || node.hasAttribute('inert')
+        || node.getAttribute('aria-hidden') === 'true' || style?.display === 'none' || style?.visibility === 'hidden';
+      if (hidden) return;
+      const tag = cleanText(node.tagName).toLowerCase();
+      const disabled = node.disabled || node.matches?.(':disabled');
+      const tabIndexAttr = node.getAttribute('tabindex');
+      const tabIndex = tabIndexAttr === null ? 0 : Number(tabIndexAttr);
+      const native = ['button', 'select', 'textarea', 'iframe', 'object', 'embed', 'summary'].includes(tag)
+        || (tag === 'input' && node.getAttribute('type') !== 'hidden')
+        || (['a', 'area'].includes(tag) && node.hasAttribute('href'))
+        || (['audio', 'video'].includes(tag) && node.hasAttribute('controls'))
+        || (node.hasAttribute('contenteditable') && node.getAttribute('contenteditable') !== 'false');
+      if (!disabled && tabIndex >= 0 && (native || tabIndexAttr !== null)) candidates.push({ node, tabIndex });
+      for (const child of Array.from(node.children || [])) visit(child, hidden);
+    }
+    for (const child of Array.from(panel.children || [])) visit(child);
+    candidates.sort((a, b) => (a.tabIndex > 0 ? a.tabIndex : Infinity) - (b.tabIndex > 0 ? b.tabIndex : Infinity));
+    const current = (typeof document !== 'undefined' && document.activeElement) || event.target;
+    const index = candidates.findIndex(entry => entry.node === current);
+    const next = candidates.length
+      ? candidates[index < 0 ? (event.shiftKey ? candidates.length - 1 : 0)
+        : (index + (event.shiftKey ? -1 : 1) + candidates.length) % candidates.length].node
+      : panel;
+    event.preventDefault?.();
+    next.focus?.();
   }
 
   function closeAudioInfo({ restoreFocus = true } = {}) {
@@ -1867,6 +1964,8 @@ export function mountMusic(root, h, api, session, options = {}) {
         h('strong', { class: 'music-audio-info-title' }, track.title || '未命名歌曲'),
         h('span', { class: 'music-audio-info-meta' }, '歌手：' + (track.artist || '未知歌手')),
         h('span', { class: 'music-audio-info-meta' }, '专辑：' + (track.album || '未知专辑')),
+        renderTrackEntityLinks(track),
+        h('span', { class: 'music-audio-info-meta' }, '可用音质：' + (trackQualities(track).join(' / ') || '未知')),
         h('div', { class: 'music-audio-info-tags' },
           h('span', { class: 'music-platform-tag' }, '平台：' + (platformLabel(track.platform) || '未知平台')),
           h('span', { class: 'music-audio-info-quality' }, '当前音质：' + formatAudioQuality(quality)),
@@ -1962,6 +2061,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       stateName = 'empty';
       nodes.push(renderEmptyBlock('暂无音频信息', '当前曲目还没有可展示的音频探测结果。', 'ℹ'));
     }
+    nodes.push(renderAlternativeSources());
     refs.audioInfoBody.replaceChildren(...nodes);
     refs.audioInfoDialog.hidden = false;
     refs.audioInfoDialog.removeAttribute('hidden');
@@ -2037,6 +2137,8 @@ export function mountMusic(root, h, api, session, options = {}) {
     }
     audioInfoState.seq += 1;
     cancelAudioInfoRequest();
+    alternatives.seq += 1;
+    Object.assign(alternatives, { loading: false, loaded: false, error: '', items: [] });
     audioInfoState.open = true;
     audioInfoState.track = {
       id: cleanText(track.id),
@@ -2044,7 +2146,12 @@ export function mountMusic(root, h, api, session, options = {}) {
       artist: cleanText(track.artist),
       album: cleanText(track.album),
       artwork: safeArtworkUrl(track.artwork),
-      platform: cleanText(track.platform),
+      platform: cleanText(track.platform) || cleanText(track.sourceId).replace(/^music:/, ''),
+      qualities: trackQualities(track),
+      artistEntity: isObject(track.artistEntity) ? normalizeEntity(track.artistEntity, 'artist') : null,
+      albumEntity: isObject(track.albumEntity) ? normalizeEntity(track.albumEntity, 'album') : null,
+      trackId: cleanText(track.trackId ?? track.platformId ?? track.sourceItemId),
+      durationMs: musicDurationMs(track),
     };
     audioInfoState.trigger = trigger || null;
     audioInfoState.quality = currentAudioInfoQuality();
@@ -2058,6 +2165,123 @@ export function mountMusic(root, h, api, session, options = {}) {
     }
     renderAudioInfoDialog({ focus: true });
     void loadAudioInfo();
+  }
+
+  function enforceSearchCapability() {
+    if (!supportsMusicEntry(state.platform, state.searchType)) {
+      const reason = musicEntryUnavailable(state.platform, state.searchType);
+      state.searchType = 'music';
+      state.sort = 'relevance';
+      state.entityId = '';
+      state.entityType = '';
+      clearEntityDetail();
+      showNotice(reason + '，已切换到歌曲搜索');
+    }
+    updateSearchTypeControls();
+  }
+
+  function openSearchFor({ type = 'music', query = '', platform = '' } = {}) {
+    if (destroyed) return Promise.resolve();
+    closeAudioInfo({ restoreFocus: false });
+    const normalizedPlatform = cleanText(platform).toLowerCase();
+    const nextPlatform = PLATFORM_VALUES.has(normalizedPlatform) ? normalizedPlatform : '';
+    const nextType = SEARCH_TYPES.includes(type) ? type : 'music';
+    if (!supportsMusicEntry(nextPlatform, nextType)) {
+      showNotice(musicEntryUnavailable(nextPlatform, nextType));
+      return Promise.resolve();
+    }
+    state.tab = 'search';
+    state.query = cleanText(query).slice(0, 200);
+    state.platform = nextPlatform;
+    state.searchType = nextType;
+    state.sort = defaultSortForSearchType(state.searchType);
+    state.entityId = '';
+    state.entityType = '';
+    state.playlistId = '';
+    clearEntityDetail();
+    clearCollectionSelection();
+    refs.searchInput.value = state.query;
+    refs.platformSelect.value = state.platform;
+    enforceSearchCapability();
+    updateSearchClear();
+    updateTabs();
+    void ensureHotSearch();
+    return runSearch({ reset: true });
+  }
+
+  function openSongDetail(track, trigger) { openAudioInfo(track, trigger); }
+
+  function renderTrackEntityLinks(track) {
+    const links = h('div', { class: 'music-entity-links' });
+    for (const type of ['artist', 'album']) {
+      const name = cleanText(track[type]);
+      if (!name) continue;
+      const supported = supportsMusicEntry(track.platform || state.platform, type);
+      const button = h('button', {
+        type: 'button', class: 'music-entity-link',
+        'data-music-track-entity': type,
+        'aria-label': '检索' + SEARCH_TYPE_LABELS[type] + '：' + name,
+        disabled: !supported,
+        title: supported ? name : musicEntryUnavailable(track.platform || state.platform, type),
+      }, SEARCH_TYPE_LABELS[type] + '：' + name + (supported ? '' : '（暂不可用）'));
+      bind(button, 'click', () => {
+        if (!supported) return;
+        const known = track[type + 'Entity'];
+        if (isObject(known) && known.id) {
+          closeAudioInfo({ restoreFocus: false });
+          void openEntity(known.id, { known, entityType: type });
+        } else void openSearchFor({ type, query: name, platform: track.platform || state.platform });
+      });
+      links.append(button);
+    }
+    return links;
+  }
+
+  function renderAlternativeSources() {
+    const track = audioInfoState.track;
+    const button = h('button', {
+      type: 'button', class: 'music-button', 'data-music-action': 'find-other-sources',
+      disabled: alternatives.loading || !track?.title || !track?.artist,
+    }, alternatives.loading ? '正在查找…' : '查找其他来源');
+    bind(button, 'click', () => { void findAlternativeSources(); });
+    const body = h('section', { class: 'music-other-sources', 'aria-label': '其他来源' }, button);
+    body.append(h('p', { role: 'status', 'aria-live': 'polite' }, alternatives.loading ? '正在查找其他来源…'
+      : alternatives.error || (alternatives.loaded && !alternatives.items.length ? '没有找到标题和歌手一致、且专辑或时长证据充分的其他来源。' : '')));
+    for (const item of alternatives.items) {
+      const play = h('button', { type: 'button', class: 'music-button', 'data-music-action': 'play-other-source',
+        'aria-label': '播放此来源：' + platformLabel(item.platform) }, '播放此来源');
+      bind(play, 'click', () => playTrack(item, alternatives.items));
+      body.append(h('div', { class: 'music-other-source' },
+        h('span', {}, platformLabel(item.platform) + ' · ' + (trackQualities(item).join(' / ') || '音质未知')), play));
+    }
+    return body;
+  }
+
+  async function findAlternativeSources() {
+    const track = audioInfoState.track;
+    if (!track?.title || !track?.artist || alternatives.loading) return;
+    const seq = ++alternatives.seq;
+    alternatives.loading = true;
+    alternatives.error = '';
+    renderAudioInfoDialog();
+    try {
+      const params = new URLSearchParams({ q: track.title + ' ' + track.artist, type: 'music' });
+      const payload = await api('/api/music/search?' + params.toString());
+      if (destroyed || seq !== alternatives.seq || !audioInfoState.open) return;
+      const key = item => item.platform + ':' + (item.trackId || item.id);
+      const seen = new Set([key(track)]);
+      alternatives.items = (Array.isArray(payload?.items) ? payload.items : []).map(normalizeTrack).filter(item => {
+        if (!item || !isSameMusicRecording(track, item) || seen.has(key(item))) return false;
+        seen.add(key(item)); return true;
+      }).slice(0, 6);
+    } catch {
+      if (destroyed || seq !== alternatives.seq || !audioInfoState.open) return;
+      alternatives.error = '其他来源查找失败，请重试。';
+    }
+    if (destroyed || seq !== alternatives.seq || !audioInfoState.open) return;
+    alternatives.loading = false;
+    alternatives.loaded = true;
+    renderAudioInfoDialog();
   }
 
   function renderArtwork(track, className) {
@@ -2163,12 +2387,12 @@ export function mountMusic(root, h, api, session, options = {}) {
         'aria-haspopup': 'dialog',
         'aria-controls': AUDIO_INFO_DIALOG_ID,
         'aria-expanded': 'false',
-        'aria-label': '查看音频信息：' + track.title,
-        title: '音频信息',
+        'aria-label': '查看歌曲详情与音频信息：' + track.title,
+        title: '歌曲详情与音频信息',
       }, 'ⓘ');
       bind(audioInfoButton, 'click', () => openAudioInfo(track, audioInfoButton));
 
-      const actionButtons = [favButton, collectionButton, audioInfoButton];
+      const actionButtons = [favButton, collectionButton, audioInfoButton, renderTrackEntityLinks(track)];
       if (typeof session?.appendToQueue === 'function') {
         const queueButton = h('button', {
           type: 'button',
@@ -2360,11 +2584,14 @@ export function mountMusic(root, h, api, session, options = {}) {
       const normalized = normalizeStoredEntity(entity);
       if (!normalized) continue;
       const label = entityTypeLabel(normalized.entityType);
+      const entrySupported = supportsMusicEntry(normalized.platform, normalized.entityType, 'entity');
       const count = entityTrackCountLabel(normalized);
       const main = h('button', {
         type: 'button',
         class: 'music-entity-main',
         'data-music-entity': normalized.id,
+        'aria-disabled': entrySupported ? 'false' : 'true',
+        title: entrySupported ? '查看详情' : musicEntryUnavailable(normalized.platform, normalized.entityType),
         'data-music-entity-type': normalized.entityType,
         'aria-label': '查看' + label + ' ' + normalized.title + '，' + count,
       },
@@ -2379,7 +2606,7 @@ export function mountMusic(root, h, api, session, options = {}) {
           normalized.description ? h('span', { class: 'music-entity-desc' }, normalized.description) : null,
           h('span', { class: 'music-entity-meta' },
             h('span', {}, count),
-            h('span', { class: 'music-entity-enter' }, '查看详情 →'),
+            h('span', { class: 'music-entity-enter' }, entrySupported ? '查看详情 →' : musicEntryUnavailable(normalized.platform, normalized.entityType)),
           ),
         ),
       );
@@ -2583,6 +2810,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   function renderSearchPanel() {
     const controls = renderSearchControls();
     if (state.entityId) return [...controls, ...renderEntityDetail()];
+    const visibleItems = filterMusicSearchItems(search.items, state.query, caseSensitiveSearch());
     const type = state.searchType;
     const label = searchTypeLabel(type);
     if (search.error) {
@@ -2601,7 +2829,7 @@ export function mountMusic(root, h, api, session, options = {}) {
         type === 'artist' ? '♙' : (type === 'album' ? '◎' : '♫'),
       )];
     }
-    if (!search.items.length) {
+    if (!visibleItems.length && !search.hasMore) {
       if (search.emptyReason === 'unsupported') {
         return [...controls, renderSearchNotice(
           '当前平台暂不支持该类型',
@@ -2617,8 +2845,9 @@ export function mountMusic(root, h, api, session, options = {}) {
     const summary = [];
     const unit = type === 'music' ? '首' : '个';
     summary.push(search.total !== null ? `共 ${search.total} ${unit}` : `已加载 ${search.items.length} ${unit}`);
+    if (caseSensitiveSearch()) summary.push('大小写匹配 ' + visibleItems.length + ' ' + unit);
     if (search.loading) summary.push('正在加载…');
-    const sortedItems = sortSearchItems(search.items, type, state.sort);
+    const sortedItems = sortSearchItems(visibleItems, type, state.sort);
     const nodes = [
       ...controls,
       h('div', { class: 'music-section-head' },
@@ -2628,7 +2857,8 @@ export function mountMusic(root, h, api, session, options = {}) {
         ),
         h('span', { class: 'music-result-summary' }, summary.join(' · ')),
       ),
-      type === 'music' ? renderTrackList(sortedItems) : renderEntityList(sortedItems),
+      !visibleItems.length ? h('p', { role: 'status' }, '当前已加载结果没有大小写匹配项，可继续加载更多。')
+        : type === 'music' ? renderTrackList(sortedItems) : renderEntityList(sortedItems),
     ];
     if (search.moreError) {
       nodes.push(renderErrorBlock(search.moreError, '加载更多失败', '重试', 'retry-search-more', () => {
@@ -5187,6 +5417,9 @@ export function mountMusic(root, h, api, session, options = {}) {
   function updateSearchTypeControls() {
     for (const [type, button] of (refs.searchTypeButtons || new Map())) {
       const active = type === state.searchType;
+      button.disabled = !supportsMusicEntry(state.platform, type);
+      button.setAttribute('aria-disabled', button.disabled ? 'true' : 'false');
+      button.setAttribute('title', button.disabled ? musicEntryUnavailable(state.platform, type) : '搜索' + SEARCH_TYPE_LABELS[type]);
       setClassFlag(button, 'is-active', active);
       button.setAttribute('aria-pressed', active ? 'true' : 'false');
       button.setAttribute('aria-selected', active ? 'true' : 'false');
@@ -5219,6 +5452,7 @@ export function mountMusic(root, h, api, session, options = {}) {
 
   function setSearchType(type) {
     const next = SEARCH_TYPES.includes(type) ? type : 'music';
+    if (!supportsMusicEntry(state.platform, next)) { showNotice(musicEntryUnavailable(state.platform, next)); return; }
     if (state.searchType === next) return;
     if (refs.searchInput) state.query = cleanText(refs.searchInput.value).slice(0, 200);
     state.searchType = next;
@@ -5237,20 +5471,23 @@ export function mountMusic(root, h, api, session, options = {}) {
   function onSearchTypeKeyDown(event, currentType) {
     const key = event && event.key;
     if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown' && key !== 'Home' && key !== 'End') return;
-    const index = SEARCH_TYPES.indexOf(currentType);
+    const availableTypes = SEARCH_TYPES.filter(type => supportsMusicEntry(state.platform, type));
+    const index = availableTypes.indexOf(currentType);
     if (index < 0) return;
     let nextIndex = index;
-    if (key === 'ArrowLeft' || key === 'ArrowUp') nextIndex = (index - 1 + SEARCH_TYPES.length) % SEARCH_TYPES.length;
-    else if (key === 'ArrowRight' || key === 'ArrowDown') nextIndex = (index + 1) % SEARCH_TYPES.length;
+    if (key === 'ArrowLeft' || key === 'ArrowUp') nextIndex = (index - 1 + availableTypes.length) % availableTypes.length;
+    else if (key === 'ArrowRight' || key === 'ArrowDown') nextIndex = (index + 1) % availableTypes.length;
     else if (key === 'Home') nextIndex = 0;
-    else if (key === 'End') nextIndex = SEARCH_TYPES.length - 1;
+    else if (key === 'End') nextIndex = availableTypes.length - 1;
     if (typeof event.preventDefault === 'function') event.preventDefault();
-    const nextType = SEARCH_TYPES[nextIndex];
+    const nextType = availableTypes[nextIndex];
     setSearchType(nextType);
     refs.searchTypeButtons?.get(nextType)?.focus?.();
   }
 
   async function runSearch({ reset = false, page = 0, force = false } = {}) {
+    enforceSearchCapability();
+    if (!supportsMusicEntry(state.platform, state.searchType)) { showNotice(musicEntryUnavailable(state.platform, state.searchType)); return; }
     const query = cleanText(state.query);
     const requestType = state.searchType;
     if (!query) {
@@ -5409,6 +5646,11 @@ export function mountMusic(root, h, api, session, options = {}) {
     const known = optionsEntity
       || (entityDetail.id === entityId ? entityDetail.entity : null)
       || findSearchEntity(entityId);
+    const contextPlatform = known?.platform || (state.tab === 'discover' ? activeDiscoverPlatform() : state.platform);
+    const entityType = options.entityType || known?.entityType || state.entityType;
+    if (!supportsMusicEntry(contextPlatform, entityType, 'entity')) {
+      showNotice(musicEntryUnavailable(contextPlatform, entityType)); return;
+    }
     const originTab = options.originTab && SNAPSHOT_TABS.includes(options.originTab)
       ? options.originTab
       : state.tab;
@@ -6048,6 +6290,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       clearTimeout(noticeTimer);
       noticeTimer = 0;
     }
+    try { unsubscribePreferences?.(); } catch { /* optional preferences */ }
     try { unsubscribeSession?.(); } catch { /* ignore unsubscribe failures */ }
     unsubscribeSession = null;
     try { libraryUnsubscribe?.(); } catch { /* ignore library unsubscribe failures */ }
@@ -6165,6 +6408,7 @@ export function mountMusic(root, h, api, session, options = {}) {
   bind(refs.platformSelect, 'change', () => {
     const platform = cleanText(refs.platformSelect.value);
     state.platform = PLATFORM_VALUES.has(platform) ? platform : '';
+    enforceSearchCapability();
     if (state.tab === 'search') {
       if (cleanText(state.query)) void runSearch({ reset: true });
       void ensureHotSearch();
@@ -6258,6 +6502,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     id: AUDIO_INFO_DIALOG_ID,
     'data-music-audio-info-panel': '',
     'data-music-audio-info-state': 'closed',
+    tabindex: '-1',
     role: 'dialog',
     'aria-modal': 'true',
     'aria-label': '曲目音频信息',
@@ -6266,7 +6511,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     h('div', { class: 'music-audio-info-head' },
       h('div', { class: 'music-audio-info-heading' },
         h('span', { class: 'music-eyebrow' }, 'AUDIO INFO'),
-        h('h2', { class: 'music-audio-info-title', id: 'music-audio-info-title' }, '音频信息'),
+        h('h2', { class: 'music-audio-info-title', id: 'music-audio-info-title' }, '歌曲详情'),
       ),
       refs.audioInfoClose,
     ),
@@ -6365,6 +6610,15 @@ export function mountMusic(root, h, api, session, options = {}) {
     } catch { /* collection updates remain optional */ }
   }
 
+  try {
+    unsubscribePreferences = options.preferences?.subscribe?.(() => {
+      if (destroyed) return;
+      const next = caseSensitiveSearch();
+      if (next === previousCaseSensitive) return;
+      previousCaseSensitive = next;
+      if (state.tab === 'search') renderActivePanel();
+    });
+  } catch { /* optional preferences */ }
   updateSearchTypeControls();
   updateSearchClear();
   updateTabs();
@@ -6423,5 +6677,5 @@ export function mountMusic(root, h, api, session, options = {}) {
     void Promise.resolve(initialTask).then(() => listPosition.apply(initialPosition));
   }
 
-  return { destroy, refresh, capture, restore, openLyrics, closeLyrics, toggleLyrics, isLyricsOpen };
+  return { destroy, refresh, capture, restore, openSearchFor, openSongDetail, openLyrics, closeLyrics, toggleLyrics, isLyricsOpen };
 }

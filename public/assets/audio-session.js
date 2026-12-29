@@ -1,3 +1,5 @@
+import { normalizeMusicPreferences, selectPreferredMusicStream } from './music-preferences.js';
+
 const STATUSES = new Set([
   'idle',
   'buffering',
@@ -249,6 +251,11 @@ export function createAudioSession(options = {}) {
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const randomFn = typeof opts.random === 'function' ? opts.random : Math.random;
   const failedStreams = new Set();
+  let attemptedStreamId = '';
+  let alternateAttempted = false;
+  const skippedItems = new Set();
+  const preferences = () => normalizeMusicPreferences(opts.getPreferences?.());
+  const usesPreferences = item => item?.type === 'music' && typeof opts.getPreferences === 'function';
 
   let repeat = normalizeRepeat(opts.repeat);
   let shuffle = opts.shuffle === true;
@@ -851,7 +858,7 @@ export function createAudioSession(options = {}) {
     const item = queue[requested];
     index = requested;
     current = item;
-    currentStreamId = chooseStreamId(item, options.streamId);
+    currentStreamId = chooseStreamId(item, usesPreferences(item) ? undefined : options.streamId);
     retryCount = 0;
     resetPositionForItem(item, { restart: true });
     clearPositionState();
@@ -908,7 +915,7 @@ export function createAudioSession(options = {}) {
     if (reportedGeneration === gen) return;
     reportedGeneration = gen;
     retryCount = 0;
-    failedStreams.clear();
+    if (!usesPreferences(current)) failedStreams.clear();
     errorCode = '';
     readTimeFromAudio();
     updatePositionState();
@@ -1078,6 +1085,7 @@ export function createAudioSession(options = {}) {
     if (!isActiveAttempt(gen)) return;
     const code = failureCode || (isMediaSourceError(error) ? 'source_unavailable' : 'playback_error');
     failureHandledGeneration = gen;
+    if (usesPreferences(current) && attemptedStreamId) failedStreams.add(attemptedStreamId);
     clearLeaseRenew();
     readTimeFromAudio();
     if (isSeekableMusic() && currentTime > 0 && pendingSeek === null) pendingSeek = currentTime;
@@ -1088,8 +1096,90 @@ export function createAudioSession(options = {}) {
       return;
     }
 
+    if (usesPreferences(current)) {
+      const behavior = preferences().playbackFailureBehavior;
+      if (behavior === 'next') { skipFailedItem(); return; }
+      if (behavior === 'pause') { finishPreferenceFailure('playback_error', 'paused'); return; }
+      if (behavior === 'switchSource' && !alternateAttempted) {
+        alternateAttempted = true;
+        setStatus('reconnecting');
+        emit();
+        const original = cloneItem(current);
+        void Promise.resolve().then(() => isCurrent(gen) ? opts.resolveAlternateSource?.(original) : null).then(raw => {
+          if (!isCurrent(gen)) return;
+          const alternate = normalizeAudioItem(raw);
+          if (alternate?.type === 'music' && alternate.id !== current.id && alternate.sourceId !== current.sourceId
+            && adoptAlternateQueueItem(alternate)) {
+            const lease = heldLeaseId;
+            heldLeaseId = null;
+            void releaseLeaseSafe(lease, false);
+            updateMediaMetadata();
+            failedStreams.clear();
+            retryCount = 0;
+            emit('queue-edit');
+            if (isCurrent(gen)) void beginAttempt({ item: current, preserveRetry: true });
+          } else continuePreferenceQuality(gen);
+        }).catch(() => { if (isCurrent(gen)) continuePreferenceQuality(gen); });
+        return;
+      }
+    }
+
+    continuePreferenceQuality(gen, code);
+  }
+
+  // Queue edits can occur while the alternate lookup is pending. Resolve the
+  // current position from its identity, and preserve visited identities as
+  // removing the failed item shifts all later shuffle positions.
+  function adoptAlternateQueueItem(alternate) {
+    if (!current) return false;
+    const currentIndex = index >= 0 && index < queue.length && queue[index]?.id === current.id
+      ? index : queue.findIndex(item => item.id === current.id);
+    if (currentIndex < 0) return false;
+    const visitedIds = new Set([...shuffleVisited].map(position => queue[position]?.id));
+    const existing = queue.find(item => item.id === alternate.id);
+    const selected = existing || alternate;
+    const nextQueue = existing
+      ? queue.filter((_, position) => position !== currentIndex)
+      : queue.map((item, position) => position === currentIndex ? selected : item);
+    visitedIds.delete(current.id);
+    visitedIds.add(selected.id);
+    queue = nextQueue;
+    current = selected;
+    index = queue.findIndex(item => item.id === selected.id);
+    shuffleVisited = new Set(queue.flatMap((item, position) => visitedIds.has(item.id) ? [position] : []));
+    return true;
+  }
+
+  function finishPreferenceFailure(code = 'playback_error', nextStatus = 'error') {
+    resolvingStream = false;
+    const lease = heldLeaseId;
+    heldLeaseId = null;
+    setStatus(nextStatus);
+    if (nextStatus === 'error') errorCode = code;
+    emit();
+    void releaseLeaseSafe(lease, false);
+  }
+
+  function skipFailedItem() {
+    skippedItems.add(current?.id);
+    const target = queue.findIndex((item, offset) => offset > index && !skippedItems.has(item.id));
+    if (target < 0) { finishPreferenceFailure('quality_unavailable'); return; }
+    current = queue[target];
+    index = target;
+    currentStreamId = chooseStreamId(current);
+    retryCount = 0;
+    failedStreams.clear();
+    alternateAttempted = false;
+    resetPositionForItem(current, { restart: true });
+    updateMediaMetadata();
+    void beginAttempt({ item: current, streamId: currentStreamId, leaseId: heldLeaseId, preserveRetry: true });
+  }
+
+  function continuePreferenceQuality(gen, code = 'playback_error') {
     // The current line exhausted its bounded retries. Try the next public
     // stream that has not already failed in this playback cycle.
+    if (currentStreamId) failedStreams.add(currentStreamId);
+    if (attemptedStreamId) failedStreams.add(attemptedStreamId);
     const nextStream = current && Array.isArray(current.streams)
       ? current.streams.find(stream => stream.id !== currentStreamId && !failedStreams.has(stream.id))
       : null;
@@ -1230,6 +1320,9 @@ export function createAudioSession(options = {}) {
   function chooseStreamId(item, requested) {
     const requestedId = cleanText(requested);
     if (requestedId && item.streams.some(stream => stream.id === requestedId)) return requestedId;
+    if (usesPreferences(item)) {
+      return selectPreferredMusicStream(item.streams.length ? item.streams : [{ id: 'auto' }], preferences())?.id || '';
+    }
     if (item.type === 'music') return 'auto';
     return item.streams[0]?.id || '';
   }
@@ -1261,10 +1354,17 @@ export function createAudioSession(options = {}) {
     if (!preserveRetry) {
       retryCount = 0;
       failedStreams.clear();
+      alternateAttempted = false;
+      skippedItems.clear();
     }
     failureHandledGeneration = -1;
     reportedGeneration = -1;
     currentStreamId = chooseStreamId(item, streamId);
+    attemptedStreamId = currentStreamId;
+    if (usesPreferences(item) && !currentStreamId) {
+      skipFailedItem();
+      return;
+    }
     lineIndex = null;
     lineCount = null;
     expiresAt = null;

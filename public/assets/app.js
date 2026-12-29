@@ -25,7 +25,9 @@ import {createAudioSession} from './audio-session.js';
 import {createAudioLibrary} from './audio-library.js';
 import {mountAudioDock} from './audio-dock.js';
 import {mountRadio} from './radio.js';
-import {mountMusic} from './music.js';
+import {createMusicPreferences, isSameMusicRecording} from './music-preferences.js';
+import {mountMusicSettingsDialog} from './music-settings-dialog.js';
+import {mountMusic, buildMusicItem, supportsMusicEntry} from './music.js';
 import {createMusicCollections, createMusicEntityLikes} from './music-collections.js';
 /* ==========================================================================
  * MyTV · 私人云直播 — 原生 ES module 单页应用
@@ -406,6 +408,48 @@ let navigationRestoreSeq = 0;
 let radioNavigation = null;
 let musicNavigation = null;
 let pendingMusicLyrics = false;
+let pendingMusicAction = null;
+const musicPreferences = createMusicPreferences();
+let musicSettingsDialog = null;
+function openMusicSettings() {
+  musicSettingsDialog ||= mountMusicSettingsDialog(document.body, h, musicPreferences);
+  musicSettingsDialog.open();
+}
+window.addEventListener('mytv:open-music-settings', openMusicSettings);
+function openMusicAction(action) {
+  if (action?.type !== 'song' && !supportsMusicEntry(action?.platform || '', action?.type)) {
+    showToast('当前平台暂不支持该入口');
+    return;
+  }
+  if (normalizePath(location.pathname) === '/music' && musicNavigation) {
+    if (action.type === 'song') return musicNavigation.openSongDetail?.(action.track, action.trigger);
+    return musicNavigation.openSearchFor?.(action);
+  }
+  pendingMusicAction = action;
+  navigate('/music');
+}
+async function resolveAlternateMusicSource(item) {
+  const normalized = value => String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!normalized(item.title) || !normalized(item.artist)) return null;
+  const params = new URLSearchParams({ q: item.title + ' ' + item.artist, type: 'music', page: '1' });
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timeout = controller ? window.setTimeout(() => controller.abort(), 8000) : 0;
+  let result;
+  try {
+    result = await apiRequest('/api/music/search?' + params, {
+      redirectOn401: false,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timeout) window.clearTimeout(timeout);
+  }
+  for (const candidate of (Array.isArray(result?.items) ? result.items : []).slice(0, 12)) {
+    const alternate = buildMusicItem(candidate);
+    if (alternate && alternate.id !== item.id && alternate.sourceId !== item.sourceId
+      && isSameMusicRecording(item, alternate)) return alternate;
+  }
+  return null;
+}
 let audioSession = null;
 let audioLibrary = null;
 let musicLibrary = null;
@@ -446,6 +490,8 @@ function disposeAudio() {
 function ensureAudioSession() {
   if (audioSession) return audioSession;
   audioSession = createAudioSession({
+    getPreferences: musicPreferences.get,
+    resolveAlternateSource: resolveAlternateMusicSource,
     resolveStream: (item, {streamId, leaseId, signal} = {}) => apiRequest('/api/play', {
       method: 'POST',
       redirectOn401: false,
@@ -543,6 +589,10 @@ function ensureAudioDock() {
   ensureAudioLibrary();
   audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
     getLibrary: ensureDockLibrary,
+    onOpenSettings: openMusicSettings,
+    onOpenSongDetail: (track, trigger) => openMusicAction({ type: 'song', track, trigger }),
+    onOpenEntity: entity => openMusicAction(entity),
+    canOpenEntity: (type, platform) => supportsMusicEntry(platform, type),
     onOpen: () => {
       let current = null;
       try { current = ensureAudioSession().getState?.().current || null; } catch { current = null; }
@@ -936,6 +986,7 @@ function renderRoute(options = {}) {
     appRoot.replaceChildren(renderTopbar('music'), main);
     const session = ensureAudioSession();
     const mount = mountMusic(main, h, apiRequest, session, {
+      preferences: musicPreferences,
       steps: ensureStepHistory(),
       initial: options.musicSnapshot || routeLists.get('/music') || null,
       library: ensureMusicLibrary(),
@@ -947,6 +998,11 @@ function renderRoute(options = {}) {
       },
     });
     musicNavigation = mount;
+    if (pendingMusicAction) {
+      const action = pendingMusicAction;
+      pendingMusicAction = null;
+      Promise.resolve().then(() => openMusicAction(action)).catch(() => {});
+    }
     if (pendingMusicLyrics) {
       pendingMusicLyrics = false;
       try { mount.openLyrics?.(); } catch { /* keep the music page usable */ }

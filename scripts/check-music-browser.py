@@ -59,7 +59,7 @@ ENTITIES = [
         "id": "me_artist_1",
         "entityType": "artist",
         "protocol": "lx",
-        "platform": "tx",
+        "platform": "kw",
         "trackId": "artist-1",
         "title": "周杰伦",
         "artist": "周杰伦",
@@ -71,7 +71,7 @@ ENTITIES = [
         "id": "me_album_1",
         "entityType": "album",
         "protocol": "lx",
-        "platform": "tx",
+        "platform": "kw",
         "trackId": "album-1",
         "title": "十一月的萧邦",
         "artist": "周杰伦",
@@ -675,7 +675,7 @@ def check_browser(engine):
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 0.5 && !document.querySelector('audio[data-mytv-audio]').paused")
     play_event = next(e for e in events if e["type"] == "play" and e.get("audioType") == "music")
     assert play_event["itemId"] == "mu_11111111111111111111111111111111", play_event
-    assert play_event["streamId"] == "auto", play_event
+    assert play_event["streamId"] == "320k", play_event
     page.wait_for_function("document.querySelector('[data-music-id=mu_11111111111111111111111111111111]').getAttribute('aria-current') === 'true'")
     first = page.locator('[data-music-id="mu_11111111111111111111111111111111"]')
     assert "is-current" in (first.get_attribute("class") or "")
@@ -859,7 +859,7 @@ def check_browser(engine):
     assert "128 kbps（估算）" in page.locator('[data-music-audio-info-field="bitrate"]').inner_text()
     hls_event = [e for e in events if e["type"] == "audio-info"][-1]
     assert hls_event["trackId"] == TRACKS[1]["id"], hls_event
-    assert hls_event["quality"] == "auto", hls_event
+    assert hls_event["quality"] == "128k", hls_event
     page.locator('[data-music-action="close-audio-info"]').click()
     page.locator('[data-music-audio-info-dialog]').wait_for(state="hidden")
     print("PASS HLS audio info does not fabricate file size")
@@ -912,7 +912,7 @@ def check_browser(engine):
     assert "周杰伦" in artist_card.inner_text()
     assert "华语流行歌手" in artist_card.inner_text()
     assert "30 首" in artist_card.inner_text()
-    assert "QQ 音乐" in artist_card.inner_text()
+    assert "酷我" in artist_card.inner_text()
     assert sort.input_value() == "name"
     assert artist_card.evaluate("el => el.querySelectorAll('button').length") == 0
     entity_like = page.locator('[data-music-entity-like="artist:me_artist_1"]')
@@ -944,10 +944,10 @@ def check_browser(engine):
     album_card.wait_for(state="visible")
     album_search = [e for e in events if e["type"] == "search"][-1]
     assert album_search["searchType"] == "album" and album_search["q"] == "周杰伦", album_search
-    page.locator(".music-platform-select").select_option("tx")
+    page.locator(".music-platform-select").select_option("kw")
     page.wait_for_function("!document.querySelector('.music-loading') && document.querySelector('[data-music-entity=\"me_album_1\"]')")
     album_platform = [e for e in events if e["type"] == "search"][-1]
-    assert album_platform["searchType"] == "album" and album_platform["platform"] == "tx", album_platform
+    assert album_platform["searchType"] == "album" and album_platform["platform"] == "kw", album_platform
     page.locator(".music-platform-select").select_option("")
     page.wait_for_function("!document.querySelector('.music-loading') && document.querySelector('[data-music-entity=\"me_album_1\"]')")
 
@@ -976,7 +976,7 @@ def check_browser(engine):
     assert "十一月的萧邦" in entity_text
     assert "第六张录音室专辑" in entity_text
     assert "2 首" in entity_text
-    assert "QQ 音乐" in entity_text and "LX" in entity_text
+    assert "酷我" in entity_text and "LX" in entity_text
     assert "专辑" in entity_text and "歌手：周杰伦" in entity_text
     assert page.locator('[data-music-entity-detail] .music-entity-banner-cover').count() == 1
     assert page.locator('[data-music-action="play-entity-all"]').is_visible()
@@ -1139,7 +1139,7 @@ def check_browser(engine):
     mobile_entity_detail.wait_for(state="visible")
     mobile_entity_text = mobile_entity_detail.inner_text()
     assert "华语流行歌手" in mobile_entity_text and "30 首" in mobile_entity_text
-    assert "QQ 音乐" in mobile_entity_text and "LX" in mobile_entity_text
+    assert "酷我" in mobile_entity_text and "LX" in mobile_entity_text
     assert "歌手：周杰伦" in mobile_entity_text
     assert mobile_entity_detail.locator("img.music-entity-banner-cover").count() == 1
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
