@@ -583,8 +583,6 @@ function ensureAudioDock() {
   audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
     getLibrary: ensureDockLibrary,
     onOpenSongDetail: (track, trigger) => openMusicAction({ type: 'song', track, trigger }),
-    onOpenEntity: entity => openMusicAction(entity),
-    canOpenEntity: (type, platform) => supportsMusicEntry(platform, type),
     onOpen: () => {
       let current = null;
       try { current = ensureAudioSession().getState?.().current || null; } catch { current = null; }

@@ -18,6 +18,7 @@ const STATUS_LABELS = Object.freeze({
 let dockSequence = 0;
 
 const MINI_LYRIC_CACHE_LIMIT = 24;
+const MINI_LYRIC_RETRY_MS = 30000;
 const MINI_PIP_WIDTH = 360;
 const MINI_PIP_HEIGHT = 132;
 const MINI_PIP_HEIGHT_WITH_LYRICS = 168;
@@ -355,25 +356,6 @@ function invokeSession(session, method, ...args) {
   } catch { /* the session owns playback errors and retry state */ }
 }
 
-function startCompact(options) {
-  if (options && typeof options.compact === 'boolean') return options.compact;
-  if (options && typeof options.smallScreen === 'boolean') return options.smallScreen;
-  const view = typeof globalThis !== 'undefined' ? globalThis : null;
-  const win = view && view.window ? view.window : null;
-  const matchMedia = view && typeof view.matchMedia === 'function'
-    ? view.matchMedia.bind(view)
-    : win && typeof win.matchMedia === 'function' ? win.matchMedia.bind(win) : null;
-  if (matchMedia) {
-    try { return Boolean(matchMedia('(max-width: 720px)').matches); } catch { /* fall through */ }
-  }
-  const width = Number.isFinite(view && view.innerWidth)
-    ? view.innerWidth
-    : Number.isFinite(win && win.innerWidth) ? win.innerWidth : NaN;
-  if (Number.isFinite(width)) return width <= 720;
-  // Without viewport information start as the expandable mini bar.
-  return true;
-}
-
 function setSessionVolume(session, value) {
   for (const method of ['setVolume', 'setVolumeLevel', 'changeVolume']) {
     if (session && typeof session[method] === 'function') {
@@ -401,6 +383,7 @@ export function mountAudioDock(root, h, session, options = {}) {
   const barId = 'audio-dock-bar-' + dockSequenceNumber;
   const surfaceId = 'audio-dock-surface-' + dockSequenceNumber;
   const queuePanelId = 'audio-dock-queue-' + dockSequenceNumber;
+  const volumePopoverId = 'audio-dock-volume-' + dockSequenceNumber;
   const doc = options && options.document ? options.document : (typeof document !== 'undefined' ? document : null);
   const win = options && options.window
     ? options.window
@@ -410,7 +393,8 @@ export function mountAudioDock(root, h, session, options = {}) {
     : ((win && win.documentPictureInPicture) ||
       (typeof globalThis !== 'undefined' ? globalThis.documentPictureInPicture : null));
   const onOpen = options && typeof options.onOpen === 'function' ? options.onOpen : null;
-  const canOpenEntity = options && typeof options.canOpenEntity === 'function' ? options.canOpenEntity : null;
+  const onOpenSongDetail = options && typeof options.onOpenSongDetail === 'function'
+    ? options.onOpenSongDetail : null;
   const onLyrics = options && typeof options.onLyrics === 'function' ? options.onLyrics : null;
   const loadLyrics = options && typeof options.loadLyrics === 'function' ? options.loadLyrics : null;
   const getLibrary = options && typeof options.getLibrary === 'function'
@@ -418,7 +402,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     : (options && isObject(options.library) ? () => options.library : null);
   let expanded = typeof (options && options.expanded) === 'boolean'
     ? options.expanded
-    : !startCompact(options);
+    : false;
   let disposed = false;
   let unsubscribe = null;
   let resolvedRadioLibrary = null;
@@ -435,6 +419,12 @@ export function mountAudioDock(root, h, session, options = {}) {
   let latestState = {};
   let miniPlayer = null;
   let miniOpening = false;
+  let progressAvailable = false;
+  let volumePinned = false;
+  let volumeHovering = false;
+  let volumeFocusWithin = false;
+  let volumeSuppressFocus = false;
+  let volumeHoverCloseTimer = null;
   let stoppedPinned = false;
   let stoppedKeyboard = false;
   let hoveringDock = false;
@@ -447,6 +437,7 @@ export function mountAudioDock(root, h, session, options = {}) {
   let lyricsOpen = false;
   const miniLyricsCache = new Map();
   const miniLyricsLoading = new Map();
+  const miniLyricsRetryAfter = new Map();
   const disposers = [];
   const ownedTimers = new Set();
 
@@ -464,23 +455,26 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-atomic': 'true',
   });
   const summaryMeta = h('span', { class: 'audio-dock-meta', hidden: true });
-  const songButton = h('button', { type: 'button', 'aria-label': '打开歌曲详情', 'data-audio-action': 'song-detail' }, '歌曲详情');
-  const artistButton = h('button', { type: 'button', 'aria-label': '打开歌手', 'data-audio-action': 'artist' });
-  const albumButton = h('button', { type: 'button', 'aria-label': '打开专辑', 'data-audio-action': 'album' });
-  const entityLinks = h('div', { class: 'audio-dock-entity-links', hidden: true }, songButton, artistButton, albumButton);
-  const infoChildren = [
-    titleNode,
-    h('div', { class: 'audio-dock-status-line' }, statusDot, statusNode, summaryMeta),
-  ];
-  const info = onOpen
+  const lyricLineText = h('span', { class: 'audio-dock-lyric-text' });
+  const lyricLine = h('button', {
+    type: 'button',
+    class: 'audio-dock-lyric-line',
+    'data-audio-lyric-line': 'true',
+    'aria-label': '查看完整歌词',
+    title: '查看完整歌词',
+    hidden: true,
+  }, lyricLineText);
+  const statusLine = h('div', { class: 'audio-dock-status-line' }, statusDot, statusNode, summaryMeta);
+  const info = (onOpen || onOpenSongDetail)
     ? h('button', {
         type: 'button',
         class: 'audio-dock-info audio-dock-open',
         'data-audio-action': 'open',
-        'aria-label': '打开电台页面',
-        title: '打开电台页面',
-      }, ...infoChildren)
-    : h('div', { class: 'audio-dock-info' }, ...infoChildren);
+        'aria-label': '打开音频页面',
+        title: '打开音频页面',
+      }, titleNode)
+    : h('div', { class: 'audio-dock-info' }, titleNode);
+  const infoBlock = h('div', { class: 'audio-dock-info-block' }, info, statusLine, lyricLine);
 
   const launcherGlyph = h('span', {
     class: 'audio-dock-launcher-glyph',
@@ -596,28 +590,12 @@ export function mountAudioDock(root, h, session, options = {}) {
     type: 'button',
     class: 'audio-dock-btn audio-dock-expand',
     'data-audio-action': 'expand',
-    'aria-label': expanded ? '收起完整控制' : '展开完整控制',
+    'aria-label': expanded ? '收起更多控制' : '更多播放控制',
     'aria-expanded': String(expanded),
     'aria-pressed': String(expanded),
     'aria-controls': detailsId,
-    title: expanded ? '收起完整控制' : '展开完整控制',
-  }, expanded ? '⌄' : '⌃');
-  const actions = h('div', { class: 'audio-dock-actions' },
-    entityLinks,
-    previousButton,
-    togglePlayButton,
-    retryButton,
-    switchButton,
-    stopButton,
-    nextButton,
-    favoriteButton,
-    lyricsButton,
-    playModeButton,
-    queueButton,
-    miniButton,
-    expandButton,
-  );
-
+    title: expanded ? '收起更多控制' : '更多播放控制',
+  }, expanded ? '⌃' : '⋯');
   const streamSelect = h('select', {
     class: 'audio-dock-select',
     'data-audio-action': 'stream',
@@ -647,12 +625,30 @@ export function mountAudioDock(root, h, session, options = {}) {
     step: '0.01',
     value: '1',
   });
+  const volumePopover = h('div', {
+    class: 'audio-dock-volume-popover',
+    id: volumePopoverId,
+    'data-audio-volume-popover': 'true',
+    role: 'group',
+    'aria-label': '音量调节',
+    hidden: true,
+  }, muteButton, volumeInput);
+  const volumeToggleButton = h('button', {
+    type: 'button',
+    class: 'audio-dock-btn audio-dock-volume-toggle',
+    'data-audio-action': 'volume-toggle',
+    'aria-label': '调节音量',
+    'aria-expanded': 'false',
+    'aria-controls': volumePopoverId,
+    title: '调节音量',
+  }, '🔊');
   const volumeWrap = h('div', {
-    class: 'audio-dock-field audio-dock-volume-wrap',
+    class: 'audio-dock-volume-wrap',
     role: 'group',
     'aria-label': '音量控制',
-  }, muteButton, volumeInput);
-  const seekLabel = h('span', { class: 'audio-dock-field-label' }, '进度');
+    'data-audio-volume-wrap': 'true',
+  }, volumeToggleButton, volumePopover);
+  const seekLabel = h('span', { class: 'audio-dock-field-label audio-dock-visually-hidden' }, '进度');
   const seekInput = h('input', {
     type: 'range',
     class: 'audio-dock-progress',
@@ -668,7 +664,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-hidden': 'true',
   }, '0:00 / 0:00');
   const progressWrap = h('div', {
-    class: 'audio-dock-field audio-dock-progress-wrap',
+    class: 'audio-dock-progress-wrap',
     hidden: true,
   });
   const longPlayButton = h('button', {
@@ -680,15 +676,35 @@ export function mountAudioDock(root, h, session, options = {}) {
     'aria-pressed': 'false',
     title: '长播：已关闭（点击开启）',
   }, '长播');
+  const transportActions = h('div', { class: 'audio-dock-transport' },
+    previousButton,
+    togglePlayButton,
+    retryButton,
+    nextButton,
+  );
+  const secondaryActions = h('div', { class: 'audio-dock-secondary-actions' },
+    favoriteButton,
+    queueButton,
+    switchButton,
+    volumeWrap,
+    stopButton,
+    expandButton,
+  );
+  const actions = h('div', { class: 'audio-dock-actions' }, transportActions, secondaryActions);
+  const advancedActions = h('div', { class: 'audio-dock-advanced-actions' },
+    playModeButton,
+    longPlayButton,
+    lyricsButton,
+    miniButton,
+  );
   const detailRow = h('div', { class: 'audio-dock-detail-row' },
     streamWrap,
-    longPlayButton,
-    volumeWrap,
+    advancedActions,
   );
   const detailMeta = h('p', { class: 'audio-dock-detail-meta', hidden: true });
   const detailsAttrs = { class: 'audio-dock-details', id: detailsId };
   if (!expanded) detailsAttrs.hidden = true;
-  const details = h('div', detailsAttrs, detailRow, progressWrap, detailMeta);
+  const details = h('div', detailsAttrs, detailRow, detailMeta);
 
   const queueCount = h('span', { class: 'audio-dock-queue-count' });
   const queueCloseButton = h('button', {
@@ -712,7 +728,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     queueCloseButton,
   ), queueEmpty, queueList);
 
-  const bar = h('div', { class: 'audio-dock-bar', id: barId }, artwork, info, actions);
+  const bar = h('div', { class: 'audio-dock-bar', id: barId }, artwork, infoBlock, actions);
   const dock = h('aside', {
     class: 'audio-dock',
     id: surfaceId,
@@ -725,7 +741,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     'data-long-play': 'false',
     'aria-label': '全局音频播放器',
     hidden: true,
-  }, launcher, bar, details, queuePanel);
+  }, launcher, progressWrap, bar, details, queuePanel);
   const spacer = h('div', {
     class: 'audio-dock-spacer',
     'data-expanded': String(expanded),
@@ -756,6 +772,7 @@ export function mountAudioDock(root, h, session, options = {}) {
       if (typeof clearInterval === 'function') clearInterval(id);
     }
     ownedTimers.clear();
+    volumeHoverCloseTimer = null;
   }
 
   function applyExpanded() {
@@ -764,10 +781,10 @@ export function mountAudioDock(root, h, session, options = {}) {
     setHidden(details, !expanded);
     setAttr(expandButton, 'aria-expanded', expanded ? 'true' : 'false');
     setAttr(expandButton, 'aria-pressed', expanded ? 'true' : 'false');
-    const label = expanded ? '收起完整控制' : '展开完整控制';
+    const label = expanded ? '收起更多控制' : '更多播放控制';
     setAttr(expandButton, 'aria-label', label);
     setAttr(expandButton, 'title', label);
-    setText(expandButton, expanded ? '⌄' : '⌃');
+    setText(expandButton, expanded ? '⌃' : '⋯');
     applySurfaceState();
   }
 
@@ -788,6 +805,7 @@ export function mountAudioDock(root, h, session, options = {}) {
       setHidden(launcher, true);
       setHidden(bar, false);
       setHidden(details, !expanded);
+      setHidden(progressWrap, !progressAvailable);
       setAttr(launcher, 'aria-expanded', 'false');
       return;
     }
@@ -797,6 +815,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     setHidden(launcher, open);
     setHidden(bar, !open);
     setHidden(details, !open);
+    setHidden(progressWrap, !progressAvailable || !open);
     setAttr(launcher, 'aria-expanded', open ? 'true' : 'false');
   }
 
@@ -902,8 +921,10 @@ export function mountAudioDock(root, h, session, options = {}) {
 
   function updateLyricsButton(open) {
     lyricsOpen = Boolean(open);
-    setAttr(lyricsButton, 'aria-pressed', lyricsOpen ? 'true' : 'false');
-    setAttr(lyricsButton, 'data-active', lyricsOpen ? 'true' : 'false');
+    for (const button of [lyricsButton, lyricLine]) {
+      setAttr(button, 'aria-pressed', lyricsOpen ? 'true' : 'false');
+      setAttr(button, 'data-active', lyricsOpen ? 'true' : 'false');
+    }
   }
 
   function parseMiniLyricLines(payload) {
@@ -932,13 +953,24 @@ export function mountAudioDock(root, h, session, options = {}) {
     const id = asText(trackId);
     if (!id || !loadLyrics) return;
     if (miniLyricsCache.has(id) || miniLyricsLoading.has(id)) return;
+    const retryAfter = miniLyricsRetryAfter.get(id);
+    if (retryAfter && retryAfter > Date.now()) return;
     const task = Promise.resolve()
       .then(() => loadLyrics(id))
-      .then(payload => { if (!disposed) storeMiniLyrics(id, parseMiniLyricLines(payload)); })
-      .catch(() => { if (!disposed) storeMiniLyrics(id, []); })
+      .then(payload => {
+        if (disposed) return;
+        miniLyricsRetryAfter.delete(id);
+        storeMiniLyrics(id, parseMiniLyricLines(payload));
+      })
+      .catch(() => {
+        if (disposed) return;
+        // Failures are temporary; keep the line hidden but allow a later retry
+        // instead of turning a transient lyric outage into a permanent cache miss.
+        miniLyricsRetryAfter.set(id, Date.now() + MINI_LYRIC_RETRY_MS);
+      })
       .then(() => {
         miniLyricsLoading.delete(id);
-        if (!disposed && miniPlayer) {
+        if (!disposed) {
           try { render(latestState); } catch { /* lyric refresh never breaks playback */ }
         }
       });
@@ -1037,10 +1069,70 @@ export function mountAudioDock(root, h, session, options = {}) {
     const muteLabel = mutedState ? '取消静音' : '静音';
     setAttr(muteButton, 'aria-label', muteLabel);
     setAttr(muteButton, 'title', muteLabel);
+    const volumeToggleLabel = '调节音量（' + (mutedState ? '已静音' : percentText) + '）';
+    setText(volumeToggleButton, silent ? '🔇' : '🔊');
+    setAttr(volumeToggleButton, 'aria-label', volumeToggleLabel);
+    setAttr(volumeToggleButton, 'title', volumeToggleLabel);
     if (volumeInput.style && typeof volumeInput.style.setProperty === 'function') {
       volumeInput.style.setProperty('--audio-volume', percentText);
       volumeInput.style.setProperty('--vol', percentText);
     }
+  }
+
+  function syncVolumePopover() {
+    const open = volumePinned || volumeHovering || volumeFocusWithin;
+    setHidden(volumePopover, !open);
+    setAttr(volumeWrap, 'data-volume-open', open ? 'true' : 'false');
+    setAttr(volumeToggleButton, 'aria-expanded', open ? 'true' : 'false');
+  }
+
+  function cancelVolumeHoverClose() {
+    if (volumeHoverCloseTimer === null) return;
+    if (typeof clearTimeout === 'function') clearTimeout(volumeHoverCloseTimer);
+    ownedTimers.delete(volumeHoverCloseTimer);
+    volumeHoverCloseTimer = null;
+  }
+
+  function scheduleVolumeHoverClose() {
+    cancelVolumeHoverClose();
+    if (typeof setTimeout !== 'function') {
+      volumeHovering = false;
+      syncVolumePopover();
+      return;
+    }
+    const timer = setTimeout(() => {
+      volumeHoverCloseTimer = null;
+      ownedTimers.delete(timer);
+      if (disposed) return;
+      volumeHovering = false;
+      syncVolumePopover();
+    }, 160);
+    volumeHoverCloseTimer = timer;
+    ownedTimers.add(timer);
+  }
+
+  function escapeShouldFocusVolumeToggle(event) {
+    if (volumePinned) return true;
+    const active = doc && doc.activeElement;
+    if (active && isNodeWithin(volumeWrap, active)) return true;
+    const target = event && event.target;
+    return Boolean(target && isNodeWithin(volumeWrap, target));
+  }
+
+  function focusVolumeToggle() {
+    if (typeof volumeToggleButton.focus !== 'function') return;
+    volumeSuppressFocus = true;
+    try { volumeToggleButton.focus(); } catch { /* focus is best effort */ }
+    finally { volumeSuppressFocus = false; }
+  }
+
+  function closeVolumePopover(options = {}) {
+    cancelVolumeHoverClose();
+    volumePinned = false;
+    volumeHovering = false;
+    volumeFocusWithin = false;
+    syncVolumePopover();
+    if (options.focusToggle) focusVolumeToggle();
   }
 
   function updateSeekUi(position, duration) {
@@ -1332,10 +1424,16 @@ export function mountAudioDock(root, h, session, options = {}) {
       lastRenderedStatus = '';
       seekDraft = null;
       lastProgressKey = '';
+      progressAvailable = false;
       if (progressWrap.children && progressWrap.children.length) {
         replaceChildrenSafe(progressWrap, []);
       }
       setHidden(progressWrap, true);
+      setHidden(lyricLine, true);
+      setText(lyricLineText, '');
+      setAttr(lyricLine, 'aria-label', '查看完整歌词');
+      setAttr(lyricLine, 'title', '查看完整歌词');
+      closeVolumePopover();
       setHidden(dock, true);
       setHidden(spacer, true);
       setHidden(launcher, true);
@@ -1367,17 +1465,9 @@ export function mountAudioDock(root, h, session, options = {}) {
     const rawTitle = asText(current.title ?? current.name);
     const title = rawTitle || (audioKind === 'music' ? '未命名歌曲' : '未命名电台');
     setAttr(dock, 'data-status', status);
-    setHidden(entityLinks, audioKind !== 'music');
-    setText(artistButton, current.artist || '');
-    setText(albumButton, current.album || '');
-    const sourcePlatform = asText(current.sourceId).replace(/^music:/, '');
-    const artistAvailable = !canOpenEntity || canOpenEntity('artist', sourcePlatform);
-    const albumAvailable = !canOpenEntity || canOpenEntity('album', sourcePlatform);
-    setHidden(artistButton, !current.artist || !artistAvailable);
-    setHidden(albumButton, !current.album || !albumAvailable);
     setText(titleNode, title);
     setAttr(titleNode, 'title', title);
-    if (onOpen) {
+    if (onOpen || onOpenSongDetail) {
       const openLabel = audioKind === 'music'
         ? (rawTitle ? '打开 ' + rawTitle : '打开音乐')
         : (rawTitle ? '打开 ' + rawTitle : '打开电台页面');
@@ -1441,6 +1531,7 @@ export function mountAudioDock(root, h, session, options = {}) {
       lastProgressKey = progressKey;
       seekDraft = null;
     }
+    progressAvailable = showProgress;
     if (showProgress) {
       if (!progressWrap.children || progressWrap.children.length === 0) {
         replaceChildrenSafe(progressWrap, [seekLabel, seekInput, seekTime]);
@@ -1463,7 +1554,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     const canSwitch = streams.length > 1;
     const activeStreamId = canSwitch ? selectedStreamId(latestState, current, streams) : '';
     setHidden(streamWrap, !canSwitch);
-    setHidden(switchButton, !canSwitch || (status !== 'error' && status !== 'unsupported'));
+    setHidden(switchButton, !canSwitch);
     const switchLabel = audioKind === 'music' ? '切换音质' : '切换线路';
     setAttr(switchButton, 'aria-label', switchLabel);
     setAttr(switchButton, 'title', switchLabel);
@@ -1519,8 +1610,14 @@ export function mountAudioDock(root, h, session, options = {}) {
     const summary = summaryParts.join(' · ');
     setText(summaryMeta, summary);
     setHidden(summaryMeta, !summary);
+    if (summary) {
+      setAttr(summaryMeta, 'title', summary);
+      setAttr(summaryMeta, 'aria-label', summary);
+    } else {
+      removeAttr(summaryMeta, 'title');
+      removeAttr(summaryMeta, 'aria-label');
+    }
     const detailParts = [];
-    if (summary) detailParts.push(summary);
     if (status === 'unsupported') {
       detailParts.push(canSwitch ? '请切换到受支持的音频格式' : '当前没有其他可选格式');
     }
@@ -1534,10 +1631,18 @@ export function mountAudioDock(root, h, session, options = {}) {
     setHidden(detailMeta, !detailText);
 
     if (volumeDraft === null) updateVolumeUi(latestState.volume, latestState.muted === true);
-    if (miniPlayer) {
-      if (audioKind === 'music') ensureMiniLyrics(current.id);
-      miniPlayer.update(latestState);
+    if (audioKind === 'music') ensureMiniLyrics(current.id);
+    const lyricText = audioKind === 'music' ? currentMiniLyricLine(latestState) : '';
+    setText(lyricLineText, lyricText);
+    setHidden(lyricLine, !lyricText);
+    if (lyricText) {
+      setAttr(lyricLine, 'title', lyricText);
+      setAttr(lyricLine, 'aria-label', '查看完整歌词：' + lyricText);
+    } else {
+      setAttr(lyricLine, 'title', '查看完整歌词');
+      setAttr(lyricLine, 'aria-label', '查看完整歌词');
     }
+    if (miniPlayer) miniPlayer.update(latestState);
     setAttr(miniButton, 'aria-pressed', miniPlayer ? 'true' : 'false');
 
     setText(launcherGlyph, firstGlyph(title));
@@ -1694,6 +1799,9 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (disposed) return;
     if (queueButton.hidden) return;
     if (queueOpen) return;
+    // Keep the dock within short viewports: the queue and the optional
+    // "more" controls are mutually exclusive panels.
+    if (expanded) setExpanded(false);
     queueOpen = true;
     renderQueuePanel(latestState);
     setHidden(queuePanel, false);
@@ -1743,14 +1851,6 @@ export function mountAudioDock(root, h, session, options = {}) {
     invokeSession(session, 'setLongPlay', !active);
   }
 
-  listen(songButton, 'click', () => options.onOpenSongDetail?.(latestState.current, songButton));
-  for (const [type, button] of [['artist', artistButton], ['album', albumButton]]) {
-    listen(button, 'click', () => {
-      const current = latestState.current;
-      if (current?.type !== 'music' || !current[type]) return;
-      options.onOpenEntity?.({ type, query: current[type], platform: asText(current.sourceId).replace(/^music:/, '') });
-    });
-  }
   listen(togglePlayButton, 'click', () => {
     const state = readSessionState(session);
     const status = normalizeStatus(state.status !== undefined ? state.status : latestState.status);
@@ -1760,8 +1860,7 @@ export function mountAudioDock(root, h, session, options = {}) {
   listen(retryButton, 'click', () => invokeSession(session, 'retry'));
   listen(switchButton, 'click', () => {
     if (switchButton.hidden) return;
-    expanded = true;
-    applyExpanded();
+    setExpanded(true);
     streamSelect.focus?.();
   });
   listen(stopButton, 'click', () => invokeSession(session, 'stop'));
@@ -1772,6 +1871,56 @@ export function mountAudioDock(root, h, session, options = {}) {
     const state = readSessionState(session);
     const muted = state.muted !== undefined ? state.muted === true : latestState.muted === true;
     invokeSession(session, 'setMuted', !muted);
+  });
+  listen(volumeWrap, 'mouseenter', () => {
+    cancelVolumeHoverClose();
+    volumeHovering = true;
+    syncVolumePopover();
+  });
+  listen(volumeWrap, 'mouseleave', () => {
+    scheduleVolumeHoverClose();
+  });
+  listen(volumePopover, 'mouseenter', () => {
+    cancelVolumeHoverClose();
+    volumeHovering = true;
+    syncVolumePopover();
+  });
+  listen(volumeWrap, 'focusin', () => {
+    if (volumeSuppressFocus) return;
+    cancelVolumeHoverClose();
+    volumeFocusWithin = true;
+    syncVolumePopover();
+  });
+  for (const node of [muteButton, volumeToggleButton, volumeInput]) {
+    listen(node, 'focus', () => {
+      if (volumeSuppressFocus) return;
+      volumeFocusWithin = true;
+      syncVolumePopover();
+    });
+  }
+  listen(volumeWrap, 'focusout', event => {
+    const next = event && event.relatedTarget;
+    if (next && isNodeWithin(volumeWrap, next)) return;
+    volumeFocusWithin = false;
+    syncVolumePopover();
+  });
+  listen(volumeToggleButton, 'click', event => {
+    if (disposed) return;
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+    const open = !volumePinned;
+    cancelVolumeHoverClose();
+    volumePinned = open;
+    volumeHovering = false;
+    if (open) {
+      syncVolumePopover();
+      if (typeof volumeInput.focus === 'function') volumeInput.focus();
+    } else {
+      volumeFocusWithin = false;
+      if (typeof volumeInput.blur === 'function') volumeInput.blur();
+      syncVolumePopover();
+      focusVolumeToggle();
+    }
   });
   listen(playModeButton, 'click', cyclePlayMode);
   listen(playModeButton, 'keydown', event => {
@@ -1843,6 +1992,13 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (typeof event.preventDefault === 'function') event.preventDefault();
     toggleDockLyrics();
   });
+  listen(lyricLine, 'click', toggleDockLyrics);
+  listen(lyricLine, 'keydown', event => {
+    if (!event || (event.key !== 'Enter' && event.key !== ' ')) return;
+    if (event.defaultPrevented) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    toggleDockLyrics();
+  });
   listen(miniButton, 'click', () => { void openMiniPlayer(); });
   if (doc && typeof doc.addEventListener === 'function') {
     doc.addEventListener('keydown', handleDockKeydown);
@@ -1850,18 +2006,29 @@ export function mountAudioDock(root, h, session, options = {}) {
       try { doc.removeEventListener('keydown', handleDockKeydown); } catch { /* ignore */ }
     });
   }
-  if (onOpen) {
+  if (onOpen || onOpenSongDetail) {
     listen(info, 'click', () => {
       try {
-        const result = latestState.current?.type === 'music' && options.onOpenSongDetail
-          ? options.onOpenSongDetail(latestState.current, info) : onOpen();
+        const result = latestState.current?.type === 'music' && onOpenSongDetail
+          ? onOpenSongDetail(latestState.current, info)
+          : onOpen?.();
         if (result && typeof result.catch === 'function') result.catch(() => {});
       } catch { /* navigation errors stay outside the dock */ }
     });
   }
-  function toggleExpanded() {
-    expanded = !expanded;
+  function setExpanded(next) {
+    const value = Boolean(next);
+    if (value && queueOpen) {
+      queueOpen = false;
+      setHidden(queuePanel, true);
+      setAttr(queueButton, 'aria-expanded', 'false');
+    }
+    expanded = value;
     applyExpanded();
+  }
+
+  function toggleExpanded() {
+    setExpanded(!expanded);
   }
   listen(expandButton, 'click', toggleExpanded);
   listen(expandButton, 'keydown', event => {
@@ -1891,6 +2058,12 @@ export function mountAudioDock(root, h, session, options = {}) {
       : volumeInput.value;
     sendVolume(raw, 'change');
   });
+  listen(volumeInput, 'pointercancel', () => {
+    volumeDraft = null;
+  });
+  listen(volumeInput, 'blur', () => {
+    volumeDraft = null;
+  });
   listen(seekInput, 'input', event => {
     const raw = event && event.target && event.target.value !== undefined
       ? event.target.value
@@ -1903,8 +2076,20 @@ export function mountAudioDock(root, h, session, options = {}) {
       : seekInput.value;
     sendSeek(raw, 'change');
   });
+  listen(seekInput, 'pointercancel', () => {
+    seekDraft = null;
+  });
+  listen(seekInput, 'blur', () => {
+    seekDraft = null;
+  });
   function handleDockKeydown(event) {
     if (event?.defaultPrevented) return;
+    if (event && event.key === 'Escape' && (volumePinned || volumeHovering || volumeFocusWithin)) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      closeVolumePopover({ focusToggle: escapeShouldFocusVolumeToggle(event) });
+      return;
+    }
     if (event && event.key === 'Escape' && queueOpen) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       if (typeof event.stopPropagation === 'function') event.stopPropagation();
@@ -1979,8 +2164,11 @@ export function mountAudioDock(root, h, session, options = {}) {
   });
   if (doc && typeof doc.addEventListener === 'function') {
     const handleOutsidePointer = event => {
-      if (!isStoppedSurface()) return;
       const target = event && event.target;
+      if (volumePinned && (!target || !isNodeWithin(volumeWrap, target))) {
+        closeVolumePopover();
+      }
+      if (!isStoppedSurface()) return;
       if (target && isNodeWithin(dock, target)) return;
       if (stoppedPinned || hoveringDock) closeStoppedSurface();
     };
@@ -1991,6 +2179,12 @@ export function mountAudioDock(root, h, session, options = {}) {
   }
   listen(dock, 'keydown', event => {
     if (!event || event.defaultPrevented || event.key !== 'Escape') return;
+    if (volumePinned || volumeHovering || volumeFocusWithin) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      closeVolumePopover({ focusToggle: escapeShouldFocusVolumeToggle(event) });
+      return;
+    }
     if (queueOpen) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       if (typeof event.stopPropagation === 'function') event.stopPropagation();
@@ -2059,6 +2253,7 @@ export function mountAudioDock(root, h, session, options = {}) {
     resolvedMusicLibrary = null;
     miniLyricsCache.clear();
     miniLyricsLoading.clear();
+    miniLyricsRetryAfter.clear();
     if (typeof unsubscribe === 'function') {
       try { unsubscribe(); } catch { /* ignore teardown errors */ }
     }
@@ -2078,8 +2273,15 @@ export function mountAudioDock(root, h, session, options = {}) {
       updateLyricsButton(open);
     },
     focusLyricsButton() {
-      if (disposed || lyricsButton.hidden || typeof lyricsButton.focus !== 'function') return;
-      try { lyricsButton.focus(); } catch { /* focus is best effort */ }
+      if (disposed) return;
+      const targets = details.hidden
+        ? [lyricLine, lyricsButton]
+        : [lyricsButton, lyricLine];
+      for (const target of targets) {
+        if (!target || target.hidden || typeof target.focus !== 'function') continue;
+        try { target.focus(); } catch { /* focus is best effort */ }
+        if (!doc || !doc.activeElement || doc.activeElement === target) return;
+      }
     },
     isLyricsOpen() {
       return lyricsOpen;

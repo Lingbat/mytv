@@ -70,6 +70,11 @@ def run(engine):
     assert [e for e in base.events if e['type'] == 'play'][-1]['streamId'] == '320k'
     assert page.locator('[data-audio-action="settings"]').count() == 0
     assert page.locator('.music-settings-overlay').count() == 0
+    expand = page.locator('[data-audio-action=expand]')
+    assert expand.get_attribute('aria-expanded') == 'false'
+    assert page.locator('[data-audio-action=stream]').is_hidden()
+    expand.click()
+    page.locator('[data-audio-action=stream]').wait_for(state='visible')
     page.locator('[data-audio-action=stream]').select_option('128k')
     page.wait_for_function("document.querySelector('[data-audio-action=stream]').value === '128k'")
     page.wait_for_timeout(150)
@@ -78,7 +83,9 @@ def run(engine):
     page.wait_for_function("document.querySelector('[data-audio-action=stream]').value === '320k'")
     page.wait_for_timeout(150)
     assert [e for e in base.events if e['type'] == 'play'][-1]['streamId'] == '320k'
-    print('PASS tabs, playback progress, no dock settings gear and explicit quality switching')
+    expand.click()
+    assert expand.get_attribute('aria-expanded') == 'false'
+    print('PASS tabs, collapsed progress, no dock settings gear and explicit quality switching')
 
     panel = open_settings(page)
     for label, value in [('默认音质', 'high'), ('音质缺失时', 'higher'), ('播放失败时', 'pause')]:
