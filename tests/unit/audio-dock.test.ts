@@ -1729,16 +1729,17 @@ describe("mountAudioDock", () => {
   });
 });
 
-describe('music dock settings and entities', () => {
-  it('opens settings, song, artist and album and hides music actions on radio', () => {
-    const onOpenSettings = vi.fn(), onOpenSongDetail = vi.fn(), onOpenEntity = vi.fn();
-    const { dock, fake, mounted } = mount(state(music()), { onOpenSettings, onOpenSongDetail, onOpenEntity }, { immediate: true });
-    for (const action of ['settings', 'song-detail', 'artist', 'album']) byAction(dock, action).dispatchEvent(new Event('click'));
-    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+describe('music dock entity shortcuts', () => {
+  it('opens song, artist and album without a settings gear and hides entity links on radio', () => {
+    const onOpenSongDetail = vi.fn(), onOpenEntity = vi.fn();
+    const { dock, fake, mounted } = mount(state(music()), { onOpenSongDetail, onOpenEntity }, { immediate: true });
+    expect(all(dock, node => node.getAttribute('data-audio-action') === 'settings')).toHaveLength(0);
+    for (const action of ['song-detail', 'artist', 'album']) byAction(dock, action).dispatchEvent(new Event('click'));
     expect(onOpenSongDetail).toHaveBeenCalledWith(expect.objectContaining({ type: 'music' }), byAction(dock, 'song-detail'));
     expect(onOpenEntity.mock.calls.map(call => call[0].type)).toEqual(['artist', 'album']);
     fake.emit(state(radio()));
-    expect(byAction(dock, 'settings').hidden).toBe(true);
+    const entityLinks = all(dock, node => (node.getAttribute('class') || '').includes('audio-dock-entity-links'))[0];
+    expect(entityLinks.hidden).toBe(true);
     mounted.destroy();
   });
 

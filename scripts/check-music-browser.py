@@ -570,8 +570,8 @@ def check_browser(engine):
     assert "深夜电台" in page.locator('[data-music-home-section="playlists"]').inner_text()
     assert page.locator(".music-tabs").get_attribute("role") == "tablist"
     nav_tabs = page.locator(".music-tabs [data-music-tab]")
-    assert nav_tabs.count() == 6
-    assert [nav_tabs.nth(i).inner_text() for i in range(6)] == ["首页", "发现", "歌单", "喜欢", "收藏", "最近"]
+    assert nav_tabs.count() == 7
+    assert [nav_tabs.nth(i).inner_text() for i in range(7)] == ["首页", "发现", "歌单", "喜欢", "收藏", "最近", "设置"]
     assert page.locator("[data-music-home-discover-entry]").is_visible()
     assert page.locator('.music-tab[data-music-tab="search"]').count() == 0
     assert page.locator('.music-app').get_attribute("data-music-tab") == "home"
@@ -1256,7 +1256,7 @@ def check_browser(engine):
     discover_page.goto("http://localhost/music")
     discover_page.locator(".music-app").wait_for()
     discover_page.locator("[data-music-home-discover-entry]").wait_for(state="visible")
-    assert discover_page.locator(".music-tabs [data-music-tab]").count() == 6
+    assert discover_page.locator(".music-tabs [data-music-tab]").count() == 7
     assert "发现平台榜单 / 推荐歌单" in discover_page.locator("[data-music-home-discover-entry]").inner_text()
 
     for _ in range(30):

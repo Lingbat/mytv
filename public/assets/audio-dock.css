@@ -208,6 +208,22 @@
   font-weight: 600;
 }
 
+.audio-dock-entity-links {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.audio-dock-entity-links button {
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
 .audio-dock-actions {
   flex: none;
   display: flex;

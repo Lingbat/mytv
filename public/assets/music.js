@@ -8,7 +8,7 @@ import { activeLyricIndex, alignLyricLines, parseLrc } from './music-lyrics.js';
 import { normalizeCollectionName } from './music-collections.js';
 import { createSessionCatalogCache } from './catalog-cache.js';
 import { createListPosition } from './navigation.js';
-import { filterMusicItemsByCase, isSameMusicRecording } from './music-preferences.js';
+import { filterMusicItemsByCase, isSameMusicRecording, normalizeMusicPreferences } from './music-preferences.js';
 
 const entryCapability = (searchSupported, entityDetailSupported, enabled, reason = '') =>
   Object.freeze({ searchSupported, entityDetailSupported, enabled, reason });
@@ -52,8 +52,8 @@ export function filterMusicSearchItems(items, query, caseSensitive) {
 
 const musicCatalogCache = createSessionCatalogCache();
 
-const TABS = Object.freeze(['home', 'discover', 'playlists', 'favorites', 'collections', 'recent']);
-const SNAPSHOT_TABS = Object.freeze(['home', 'discover', 'search', 'playlists', 'favorites', 'collections', 'recent']);
+const TABS = Object.freeze(['home', 'discover', 'playlists', 'favorites', 'collections', 'recent', 'settings']);
+const SNAPSHOT_TABS = Object.freeze(['home', 'discover', 'search', 'playlists', 'favorites', 'collections', 'recent', 'settings']);
 const TAB_LABELS = Object.freeze({
   home: '首页',
   discover: '发现',
@@ -62,7 +62,13 @@ const TAB_LABELS = Object.freeze({
   favorites: '喜欢',
   collections: '收藏',
   recent: '最近',
+  settings: '设置',
 });
+const MUSIC_SETTINGS_FIELDS = Object.freeze([
+  ['defaultQuality', '默认音质', '新曲目默认使用的音质', [['low', '低音质'], ['standard', '标准音质'], ['high', '高音质'], ['super', '超高音质']]],
+  ['missingQualityBehavior', '音质缺失时', '所选音质不可用时的处理方式', [['lower', '播放更低音质'], ['higher', '播放更高音质'], ['skip', '跳过']]],
+  ['playbackFailureBehavior', '播放失败时', '重试结束后的处理方式', [['switchSource', '尝试更换音源'], ['otherQuality', '播放其他音质'], ['next', '跳到下一首'], ['pause', '暂停播放']]],
+]);
 const DISCOVER_DEFAULT_PLATFORM = 'tx';
 const DISCOVER_PLATFORM_OPTIONS = Object.freeze([
   Object.freeze({ value: 'tx', label: 'QQ 音乐' }),
@@ -1962,9 +1968,8 @@ export function mountMusic(root, h, api, session, options = {}) {
       renderArtwork(track, 'music-audio-info-cover'),
       h('div', { class: 'music-audio-info-track-copy' },
         h('strong', { class: 'music-audio-info-title' }, track.title || '未命名歌曲'),
-        h('span', { class: 'music-audio-info-meta' }, '歌手：' + (track.artist || '未知歌手')),
-        h('span', { class: 'music-audio-info-meta' }, '专辑：' + (track.album || '未知专辑')),
-        renderTrackEntityLinks(track),
+        h('span', { class: 'music-audio-info-meta' }, '歌手：', renderTrackEntityControl(track, 'artist', '未知歌手')),
+        h('span', { class: 'music-audio-info-meta' }, '专辑：', renderTrackEntityControl(track, 'album', '未知专辑')),
         h('span', { class: 'music-audio-info-meta' }, '可用音质：' + (trackQualities(track).join(' / ') || '未知')),
         h('div', { class: 'music-audio-info-tags' },
           h('span', { class: 'music-platform-tag' }, '平台：' + (platformLabel(track.platform) || '未知平台')),
@@ -2211,30 +2216,34 @@ export function mountMusic(root, h, api, session, options = {}) {
 
   function openSongDetail(track, trigger) { openAudioInfo(track, trigger); }
 
-  function renderTrackEntityLinks(track) {
-    const links = h('div', { class: 'music-entity-links' });
-    for (const type of ['artist', 'album']) {
-      const name = cleanText(track[type]);
-      if (!name) continue;
-      const supported = supportsMusicEntry(track.platform || state.platform, type);
-      const button = h('button', {
-        type: 'button', class: 'music-entity-link',
-        'data-music-track-entity': type,
-        'aria-label': '检索' + SEARCH_TYPE_LABELS[type] + '：' + name,
-        disabled: !supported,
-        title: supported ? name : musicEntryUnavailable(track.platform || state.platform, type),
-      }, SEARCH_TYPE_LABELS[type] + '：' + name + (supported ? '' : '（暂不可用）'));
-      bind(button, 'click', () => {
-        if (!supported) return;
-        const known = track[type + 'Entity'];
-        if (isObject(known) && known.id) {
-          closeAudioInfo({ restoreFocus: false });
-          void openEntity(known.id, { known, entityType: type });
-        } else void openSearchFor({ type, query: name, platform: track.platform || state.platform });
-      });
-      links.append(button);
+  function renderTrackEntityControl(track, type, fallback = '') {
+    const name = cleanText(track?.[type]);
+    if (!name) return h('span', { class: 'music-entity-inline is-static' }, fallback || '');
+    const supported = supportsMusicEntry(track.platform || state.platform, type);
+    const button = h('button', {
+      type: 'button', class: 'music-entity-inline',
+      'data-music-track-entity': type,
+      'aria-label': '检索' + SEARCH_TYPE_LABELS[type] + '：' + name,
+      disabled: !supported,
+      title: supported ? name : musicEntryUnavailable(track.platform || state.platform, type),
+    }, name);
+    if (supported) bind(button, 'click', () => {
+      const known = track[type + 'Entity'];
+      if (isObject(known) && known.id) {
+        closeAudioInfo({ restoreFocus: false });
+        void openEntity(known.id, { known, entityType: type });
+      } else void openSearchFor({ type, query: name, platform: track.platform || state.platform });
+    });
+    return button;
+  }
+
+  function renderTrackMetaLine(track) {
+    const parts = [renderTrackEntityControl(track, 'artist', '未知歌手')];
+    if (cleanText(track?.album)) {
+      parts.push(h('span', { class: 'music-track-meta-sep', 'aria-hidden': 'true' }, '·'));
+      parts.push(renderTrackEntityControl(track, 'album', track.album));
     }
-    return links;
+    return h('div', { class: 'music-track-meta' }, ...parts);
   }
 
   function renderAlternativeSources() {
@@ -2341,10 +2350,6 @@ export function mountMusic(root, h, api, session, options = {}) {
             rank ? h('span', { class: 'music-track-rank', 'data-music-rank': String(rank) }, '第 ' + rank + ' 名') : null,
             h('span', { class: 'music-track-title' }, track.title),
           ),
-          h('span', { class: 'music-track-meta' },
-            track.artist || '未知歌手',
-            track.album ? ' · ' + track.album : '',
-          ),
         ),
         h('span', { class: 'music-track-side' },
           likeCount > 0
@@ -2392,7 +2397,7 @@ export function mountMusic(root, h, api, session, options = {}) {
       }, 'ⓘ');
       bind(audioInfoButton, 'click', () => openAudioInfo(track, audioInfoButton));
 
-      const actionButtons = [favButton, collectionButton, audioInfoButton, renderTrackEntityLinks(track)];
+      const actionButtons = [];
       if (typeof session?.appendToQueue === 'function') {
         const queueButton = h('button', {
           type: 'button',
@@ -2408,6 +2413,7 @@ export function mountMusic(root, h, api, session, options = {}) {
         });
         actionButtons.push(queueButton);
       }
+      actionButtons.push(favButton, collectionButton, audioInfoButton);
       if (collectionId) {
         const removeButton = h('button', {
           type: 'button',
@@ -2419,10 +2425,11 @@ export function mountMusic(root, h, api, session, options = {}) {
         bind(removeButton, 'click', () => { void removeTrackFromCollection(track.id); });
         actionButtons.push(removeButton);
       }
+      const rowLead = h('div', { class: 'music-track-lead' }, playButton, renderTrackMetaLine(track));
       const row = h('li', {
         class: 'music-track' + (current ? ' is-current' : '') + (active ? ' is-playing' : ''),
         'data-music-id': track.id,
-      }, playButton, h('div', { class: 'music-track-actions' }, ...actionButtons));
+      }, rowLead, h('div', { class: 'music-track-actions' }, ...actionButtons));
       if (current) row.setAttribute('aria-current', 'true');
       rows.push(row);
       registerRecord(trackRecords, track.id, { row, playButton, badge, track });
@@ -5353,6 +5360,60 @@ export function mountMusic(root, h, api, session, options = {}) {
     return refs.hotSearch;
   }
 
+  function renderSettingsPanel() {
+    const prefs = normalizeMusicPreferences(options.preferences?.get?.());
+    const fields = [];
+    for (const [key, label, description, choices] of MUSIC_SETTINGS_FIELDS) {
+      const selectId = 'music-setting-' + key;
+      const select = h('select', {
+        id: selectId,
+        class: 'music-settings-select',
+        'data-music-setting': key,
+        'aria-label': label,
+      }, ...choices.map(([value, text]) => h('option', { value }, text)));
+      select.value = prefs[key];
+      if (typeof options.preferences?.set === 'function') {
+        bind(select, 'change', () => { options.preferences.set({ [key]: select.value }); });
+      }
+      fields.push(h('label', { class: 'music-settings-item', for: selectId },
+        h('span', { class: 'music-settings-copy' },
+          h('strong', {}, label),
+          h('span', {}, description),
+        ),
+        select,
+      ));
+    }
+    const checkbox = h('input', {
+      type: 'checkbox',
+      id: 'music-setting-caseSensitiveSearch',
+      'data-music-setting': 'caseSensitiveSearch',
+      'aria-label': '搜索区分大小写',
+    });
+    checkbox.checked = prefs.caseSensitiveSearch === true;
+    if (typeof options.preferences?.set === 'function') {
+      bind(checkbox, 'change', () => {
+        options.preferences.set({ caseSensitiveSearch: checkbox.checked === true });
+      });
+    }
+    fields.push(h('label', { class: 'music-settings-item music-settings-check', for: 'music-setting-caseSensitiveSearch' },
+      h('span', { class: 'music-settings-copy' },
+        h('strong', {}, '搜索区分大小写'),
+        h('span', {}, '默认关闭；开启后仅保留大小写完全匹配的搜索结果'),
+      ),
+      checkbox,
+    ));
+    return [
+      h('div', { class: 'music-settings-panel', 'data-music-settings-panel': '' },
+        h('div', { class: 'music-settings-head' },
+          h('span', { class: 'music-eyebrow' }, 'MUSIC SETTINGS'),
+          h('h2', { class: 'music-section-title' }, '音乐设置'),
+          h('p', { class: 'music-settings-hint' }, '更改会立即保存，并用于之后播放的歌曲。'),
+        ),
+        h('div', { class: 'music-settings-grid' }, ...fields),
+      ),
+    ];
+  }
+
   function renderActivePanel() {
     if (!refs.panel) return;
     trackRecords.clear();
@@ -5368,6 +5429,7 @@ export function mountMusic(root, h, api, session, options = {}) {
     else if (state.tab === 'favorites') nodes = renderLibraryPanel('favorites');
     else if (state.tab === 'collections') nodes = renderCollectionsPanel();
     else if (state.tab === 'recent') nodes = renderLibraryPanel('recent');
+    else if (state.tab === 'settings') nodes = renderSettingsPanel();
     else nodes = renderSearchPanel();
     refs.panel.replaceChildren(...nodes);
     if (refs.app) refs.app.setAttribute('data-music-tab', state.tab);
@@ -5948,6 +6010,10 @@ export function mountMusic(root, h, api, session, options = {}) {
     }
     if (next === 'favorites' || next === 'recent') {
       readLibrary();
+      renderActivePanel();
+      return;
+    }
+    if (next === 'settings') {
       renderActivePanel();
       return;
     }

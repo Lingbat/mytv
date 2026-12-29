@@ -35,6 +35,7 @@ class FakeNode extends EventTarget {
   hidden = false;
   disabled = false;
   value = "";
+  checked = false;
   focused = false;
   scrollIntoView: ((options?: any) => void) | null = null;
   private text = "";
@@ -1500,8 +1501,9 @@ describe("music view", () => {
       "favorites",
       "collections",
       "recent",
+      "settings",
     ]);
-    expect(navTabs.map(node => node.textContent)).toEqual(["首页", "发现", "歌单", "喜欢", "收藏", "最近"]);
+    expect(navTabs.map(node => node.textContent)).toEqual(["首页", "发现", "歌单", "喜欢", "收藏", "最近", "设置"]);
     expect(byAttr(root, "data-music-home-discover-entry")).toHaveLength(1);
     expect(requestCalls(api, "/api/music/charts")[0]?.params.get("platform")).toBe("tx");
     expect(requestCalls(api, "/api/music/recommend-tags")[0]?.params.get("platform")).toBe("tx");
@@ -2365,6 +2367,32 @@ describe("music view", () => {
     view.destroy();
   });
 
+  it("renders compact track rows with queue before favorite and inline meta outside play button", async () => {
+    const session = { ...createSession(), appendToQueue: vi.fn(() => true) };
+    const { root, view } = mountWith({ session });
+    await submitSearch(root, "起风了");
+    const row = byAttr(root, "data-music-id", TRACKS[0].id)[0];
+    const play = trackButton(root, TRACKS[0].id);
+    const meta = findAll(row, node => node.classList.contains("music-track-meta"))[0];
+    const actions = findAll(row, node => node.classList.contains("music-track-actions"))[0];
+    expect(findAll(play, node => node.getAttribute("data-music-track-entity") !== null)).toHaveLength(0);
+    expect(findAll(meta, node => node.getAttribute("data-music-track-entity") !== null).map(node => node.getAttribute("data-music-track-entity")))
+      .toEqual(["artist", "album"]);
+    expect(meta.textContent).toContain(TRACKS[0].artist);
+    expect(meta.textContent).toContain(TRACKS[0].album);
+    const buttons = findAll(actions, node => node.tagName === "BUTTON");
+    expect(buttons.map(node => node.getAttribute("data-music-queue-add") ? "queue"
+      : node.getAttribute("data-music-favorite") ? "favorite"
+        : node.getAttribute("data-music-collection-add") ? "collection"
+          : node.getAttribute("data-music-action") || "")).toEqual(["queue", "favorite", "collection", "audio-info"]);
+    fire(buttons[0], "click");
+    expect(session.appendToQueue).toHaveBeenCalledWith(expect.objectContaining({ id: TRACKS[0].id }));
+    fire(findAll(meta, node => node.getAttribute("data-music-track-entity") === "artist")[0], "click");
+    await settle();
+    expect(session.setQueue).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
   it("再次点击当前曲目切换暂停/继续，点击另一首按队列索引播放并移动高亮", async () => {
     const { root, session, view } = mountWith();
     await submitSearch(root, "起风了");
@@ -2515,7 +2543,7 @@ describe("music view", () => {
     view.destroy();
   });
 
-  it("键盘可操作：方向键切换六个栏目、搜索视图无导航选中、Escape 与清除按钮复位", async () => {
+  it("键盘可操作：方向键切换七个栏目、搜索视图无导航选中、Escape 与清除按钮复位", async () => {
     const { root, view } = mountWith();
     await settle();
     const app = findAll(root, node => node.classList.contains("music-app"))[0];
@@ -2537,16 +2565,16 @@ describe("music view", () => {
     expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
     fire(tabButton(root, "home"), "keydown", { key: "End" });
     await settle();
-    expect(tabButton(root, "recent").getAttribute("aria-selected")).toBe("true");
-    expect(tabButton(root, "recent").focused).toBe(true);
-    fire(tabButton(root, "recent"), "keydown", { key: "Home" });
+    expect(tabButton(root, "settings").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(root, "settings").focused).toBe(true);
+    fire(tabButton(root, "settings"), "keydown", { key: "Home" });
     await settle();
     expect(tabButton(root, "home").getAttribute("aria-selected")).toBe("true");
 
     await submitSearch(root, "起风了");
     expect(trackRows(root)).toHaveLength(2);
     expect(app.getAttribute("data-music-tab")).toBe("search");
-    for (const tab of ["home", "discover", "playlists", "favorites", "collections", "recent"]) {
+    for (const tab of ["home", "discover", "playlists", "favorites", "collections", "recent", "settings"]) {
       expect(tabButton(root, tab).getAttribute("aria-selected")).toBe("false");
       expect(tabButton(root, tab).getAttribute("aria-current")).toBeNull();
     }
@@ -4487,21 +4515,91 @@ describe("music entity entry contracts", () => {
     mounted.view.destroy();
   });
 
-  it("artist and album row links search supported platforms; playlist cards still open details", async () => {
+  it("artist and album inline text search supported platforms without playing the row", async () => {
     const mounted = mountWith({ api: makeApi({ search: { items: [{ ...TRACKS[0], platform: "wy" }], hasMore: false } }) });
     await mounted.view.openSearchFor({ query: "song", type: "music", platform: "wy" });
-    fire(byAttr(mounted.root, "data-music-track-entity", "artist")[0], "click"); await settle();
+    const row = byAttr(mounted.root, "data-music-id", TRACKS[0].id)[0];
+    const play = trackButton(mounted.root, TRACKS[0].id);
+    const meta = findAll(row, node => node.classList.contains("music-track-meta"))[0];
+    expect(findAll(play, node => node.getAttribute("data-music-track-entity") !== null)).toHaveLength(0);
+    expect(findAll(meta, node => node.getAttribute("data-music-track-entity") !== null).map(node => node.getAttribute("data-music-track-entity")))
+      .toEqual(["artist", "album"]);
+    fire(findAll(meta, node => node.getAttribute("data-music-track-entity") === "artist")[0], "click"); await settle();
     expect(mounted.view.capture()).toMatchObject({ searchType: "artist", query: TRACKS[0].artist, platform: "wy" });
+    expect(mounted.session.setQueue).not.toHaveBeenCalled();
     await mounted.view.openSearchFor({ query: "song", type: "music", platform: "wy" });
-    fire(byAttr(mounted.root, "data-music-track-entity", "album")[0], "click"); await settle();
+    const nextMeta = findAll(mounted.root, node => node.classList.contains("music-track-meta"))[0];
+    fire(findAll(nextMeta, node => node.getAttribute("data-music-track-entity") === "album")[0], "click"); await settle();
     expect(mounted.view.capture()).toMatchObject({ searchType: "album", query: TRACKS[0].album });
+    expect(mounted.session.setQueue).not.toHaveBeenCalled();
     mounted.view.openSongDetail({ title: "Known", artist: "Singer", album: "Album" }); await settle();
     expect(audioInfoDialog(mounted.root).textContent).toContain("Known");
     expect(audioInfoPanel(mounted.root).getAttribute("data-music-audio-info-state")).toBe("empty");
     mounted.view.destroy();
   });
+
+  it("greys unsupported inline artist text without adding unavailable copy or requests", async () => {
+    const api = makeApi({ search: { items: [{ ...TRACKS[0], platform: "mg" }], hasMore: false } });
+    const mounted = mountWith({ api });
+    await mounted.view.openSearchFor({ query: "song", type: "music", platform: "mg" });
+    const artist = byAttr(mounted.root, "data-music-track-entity", "artist")[0];
+    expect(artist.disabled).toBe(true);
+    expect(artist.textContent).toBe(TRACKS[0].artist);
+    expect(artist.textContent).not.toContain("暂不可用");
+    const before = requestCalls(api, "/api/music/search").length;
+    fire(artist, "click"); await settle();
+    expect(requestCalls(api, "/api/music/search")).toHaveLength(before);
+    mounted.view.destroy();
+  });
 });
 
+
+describe("music settings tab", () => {
+  it("is last, persists preferences, and survives snapshot restore without search requests", async () => {
+    const prefState: Record<string, any> = {
+      defaultQuality: "standard",
+      missingQualityBehavior: "lower",
+      playbackFailureBehavior: "otherQuality",
+      caseSensitiveSearch: false,
+    };
+    const preferences = {
+      get: vi.fn(() => ({ ...prefState })),
+      set: vi.fn((patch: Record<string, any>) => Object.assign(prefState, patch)),
+      subscribe: vi.fn(() => vi.fn()),
+    };
+    const mounted = mountWith({ preferences });
+    await settle();
+    const tabs = findAll(mounted.root, node => node.classList.contains("music-tab"));
+    expect(tabs.map(node => node.getAttribute("data-music-tab"))).toEqual([
+      "home", "discover", "playlists", "favorites", "collections", "recent", "settings",
+    ]);
+    fire(tabButton(mounted.root, "settings"), "click"); await settle();
+    expect(byAttr(mounted.root, "data-music-settings-panel")).toHaveLength(1);
+    expect(tabButton(mounted.root, "settings").getAttribute("aria-selected")).toBe("true");
+    const quality = byAttr(mounted.root, "data-music-setting", "defaultQuality")[0];
+    expect(quality.value).toBe("standard");
+    quality.value = "high";
+    fire(quality, "change");
+    expect(prefState.defaultQuality).toBe("high");
+    const checkbox = byAttr(mounted.root, "data-music-setting", "caseSensitiveSearch")[0];
+    expect(checkbox.checked).toBe(false);
+    checkbox.checked = true;
+    fire(checkbox, "change");
+    expect(prefState.caseSensitiveSearch).toBe(true);
+    const snapshot = mounted.view.capture();
+    expect(snapshot.tab).toBe("settings");
+    expect(requestCalls(mounted.api, "/api/music/search")).toHaveLength(0);
+    mounted.view.destroy();
+
+    const restored = mountWith({ preferences, initial: snapshot });
+    await settle();
+    expect(restored.view.capture().tab).toBe("settings");
+    expect(byAttr(restored.root, "data-music-setting", "defaultQuality")[0].value).toBe("high");
+    expect(byAttr(restored.root, "data-music-setting", "caseSensitiveSearch")[0].checked).toBe(true);
+    expect(requestCalls(restored.api, "/api/music/search")).toHaveLength(0);
+    restored.view.destroy();
+  });
+});
 
 describe("music detail defensive states", () => {
   it("filters every search entity type and refreshes loaded results when case changes", async () => {

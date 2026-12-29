@@ -499,7 +499,6 @@ export function mountAudioDock(root, h, session, options = {}) {
     hidden: true,
   }, launcherGlyph, launcherLabel, launcherDot);
 
-  const settingsButton = h('button', { type: 'button', class: 'audio-dock-btn', 'data-audio-action': 'settings', 'aria-label': '音乐播放设置', hidden: true }, '⚙');
   const togglePlayButton = h('button', {
     type: 'button',
     class: 'audio-dock-btn audio-dock-toggle-play',
@@ -604,7 +603,6 @@ export function mountAudioDock(root, h, session, options = {}) {
     title: expanded ? '收起完整控制' : '展开完整控制',
   }, expanded ? '⌄' : '⌃');
   const actions = h('div', { class: 'audio-dock-actions' },
-    settingsButton,
     entityLinks,
     previousButton,
     togglePlayButton,
@@ -1369,7 +1367,6 @@ export function mountAudioDock(root, h, session, options = {}) {
     const rawTitle = asText(current.title ?? current.name);
     const title = rawTitle || (audioKind === 'music' ? '未命名歌曲' : '未命名电台');
     setAttr(dock, 'data-status', status);
-    setHidden(settingsButton, audioKind !== 'music');
     setHidden(entityLinks, audioKind !== 'music');
     setText(artistButton, current.artist || '');
     setText(albumButton, current.album || '');
@@ -1746,7 +1743,6 @@ export function mountAudioDock(root, h, session, options = {}) {
     invokeSession(session, 'setLongPlay', !active);
   }
 
-  listen(settingsButton, 'click', () => options.onOpenSettings?.());
   listen(songButton, 'click', () => options.onOpenSongDetail?.(latestState.current, songButton));
   for (const [type, button] of [['artist', artistButton], ['album', albumButton]]) {
     listen(button, 'click', () => {

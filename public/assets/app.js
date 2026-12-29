@@ -26,7 +26,6 @@ import {createAudioLibrary} from './audio-library.js';
 import {mountAudioDock} from './audio-dock.js';
 import {mountRadio} from './radio.js';
 import {createMusicPreferences, isSameMusicRecording} from './music-preferences.js';
-import {mountMusicSettingsDialog} from './music-settings-dialog.js';
 import {mountMusic, buildMusicItem, supportsMusicEntry} from './music.js';
 import {createMusicCollections, createMusicEntityLikes} from './music-collections.js';
 /* ==========================================================================
@@ -410,12 +409,6 @@ let musicNavigation = null;
 let pendingMusicLyrics = false;
 let pendingMusicAction = null;
 const musicPreferences = createMusicPreferences();
-let musicSettingsDialog = null;
-function openMusicSettings() {
-  musicSettingsDialog ||= mountMusicSettingsDialog(document.body, h, musicPreferences);
-  musicSettingsDialog.open();
-}
-window.addEventListener('mytv:open-music-settings', openMusicSettings);
 function openMusicAction(action) {
   if (action?.type !== 'song' && !supportsMusicEntry(action?.platform || '', action?.type)) {
     showToast('当前平台暂不支持该入口');
@@ -589,7 +582,6 @@ function ensureAudioDock() {
   ensureAudioLibrary();
   audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
     getLibrary: ensureDockLibrary,
-    onOpenSettings: openMusicSettings,
     onOpenSongDetail: (track, trigger) => openMusicAction({ type: 'song', track, trigger }),
     onOpenEntity: entity => openMusicAction(entity),
     canOpenEntity: (type, platform) => supportsMusicEntry(platform, type),
