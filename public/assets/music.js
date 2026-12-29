@@ -2346,18 +2346,14 @@ export function mountMusic(root, h, api, session, options = {}) {
       },
         renderArtwork(track, 'music-track-art'),
         h('span', { class: 'music-track-copy' },
-          h('span', { class: 'music-track-title-row' },
+          h('span', { class: 'music-track-title-row', 'data-music-title-row': '' },
             rank ? h('span', { class: 'music-track-rank', 'data-music-rank': String(rank) }, '第 ' + rank + ' 名') : null,
             h('span', { class: 'music-track-title' }, track.title),
+            likeCount > 0
+              ? h('span', { class: 'music-track-like-count', 'data-music-like-count': String(likeCount) }, likeCount + ' 人喜欢')
+              : null,
+            badge,
           ),
-        ),
-        h('span', { class: 'music-track-side' },
-          likeCount > 0
-            ? h('span', { class: 'music-track-like-count', 'data-music-like-count': String(likeCount) }, likeCount + ' 人喜欢')
-            : null,
-          track.platform ? h('span', { class: 'music-platform-tag' }, platformLabel(track.platform)) : null,
-          h('span', { class: 'music-track-duration' }, formatMusicDuration(track.durationMs)),
-          badge,
         ),
       );
       bind(playButton, 'click', () => playTrack(track, tracks));
@@ -2425,11 +2421,26 @@ export function mountMusic(root, h, api, session, options = {}) {
         bind(removeButton, 'click', () => { void removeTrackFromCollection(track.id); });
         actionButtons.push(removeButton);
       }
-      const rowLead = h('div', { class: 'music-track-lead' }, playButton, renderTrackMetaLine(track));
+      const sourceLabel = platformLabel(track.platform) || '未知源';
+      const sourceColumn = h('span', {
+        class: 'music-track-source',
+        'data-music-source-column': '',
+        title: sourceLabel,
+      }, h('span', { class: 'music-platform-tag' }, sourceLabel));
+      const durationColumn = h('span', {
+        class: 'music-track-duration',
+        'data-music-duration-column': '',
+      }, formatMusicDuration(track.durationMs));
       const row = h('li', {
         class: 'music-track' + (current ? ' is-current' : '') + (active ? ' is-playing' : ''),
         'data-music-id': track.id,
-      }, rowLead, h('div', { class: 'music-track-actions' }, ...actionButtons));
+      },
+        playButton,
+        renderTrackMetaLine(track),
+        sourceColumn,
+        durationColumn,
+        h('div', { class: 'music-track-actions' }, ...actionButtons),
+      );
       if (current) row.setAttribute('aria-current', 'true');
       rows.push(row);
       registerRecord(trackRecords, track.id, { row, playButton, badge, track });

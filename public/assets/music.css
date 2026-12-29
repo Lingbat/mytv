@@ -735,11 +735,20 @@
 }
 
 .music-page .music-track {
+  --music-track-control-height: 40px;
+  --music-track-cover-size: 36px;
+  --music-track-cover-gap: 10px;
+  --music-track-main-pad: 4px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: 40px minmax(0, 1fr) 88px 58px auto;
+  grid-template-areas:
+    "main main source duration actions"
+    ". meta . . .";
   align-items: center;
-  gap: 8px;
-  padding: 4px 6px 4px 4px;
+  column-gap: 10px;
+  row-gap: 2px;
+  min-height: 66px;
+  padding: 4px 6px;
   border: 1px solid transparent;
   border-radius: 14px;
   background: rgba(21, 34, 51, .38);
@@ -761,19 +770,17 @@
   color: var(--accent, #5eead4);
 }
 
-.music-page .music-track-lead {
-  display: grid;
-  min-width: 0;
-}
-
 .music-page .music-track-main {
+  grid-area: main;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: var(--music-track-cover-size) minmax(0, 1fr);
   align-items: center;
-  gap: 10px;
+  gap: var(--music-track-cover-gap);
   width: 100%;
   min-width: 0;
-  padding: 4px 4px 2px;
+  height: var(--music-track-control-height);
+  padding: 0 var(--music-track-main-pad);
+  box-sizing: border-box;
   border: 0;
   border-radius: 10px;
   background: transparent;
@@ -787,10 +794,10 @@
 }
 
 .music-page .music-track-art {
-  width: 40px;
-  height: 40px;
-  flex: 0 0 40px;
-  border-radius: 10px;
+  width: var(--music-track-cover-size);
+  height: var(--music-track-cover-size);
+  flex: 0 0 var(--music-track-cover-size);
+  border-radius: 9px;
   object-fit: cover;
   background: rgba(7, 11, 17, .6);
 }
@@ -808,15 +815,18 @@
 
 .music-page .music-track-copy {
   display: grid;
-  gap: 2px;
+  align-items: center;
   min-width: 0;
+  height: 100%;
 }
 
 .music-page .music-track-title-row {
   display: flex;
   align-items: center;
   gap: 7px;
+  width: 100%;
   min-width: 0;
+  height: 100%;
 }
 
 .music-page .music-track-rank {
@@ -833,6 +843,7 @@
 }
 
 .music-page .music-track-title {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--text, #e8eef6);
@@ -843,15 +854,17 @@
 }
 
 .music-page .music-track-meta {
+  grid-area: meta;
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
-  padding: 0 4px 2px calc(40px + 10px + 4px);
+  height: 16px;
+  padding: 0;
   overflow: hidden;
   color: var(--text-muted, #9eb0c5);
   font-size: .78rem;
-  line-height: 1.25;
+  line-height: 16px;
   white-space: nowrap;
 }
 
@@ -898,27 +911,32 @@
   outline-offset: 2px;
 }
 
-.music-page .music-track-side {
+.music-page .music-track-source {
+  grid-area: source;
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   min-width: 0;
+  height: var(--music-track-control-height);
+  overflow: hidden;
 }
 
 .music-page .music-platform-tag {
+  max-width: 100%;
   padding: 2px 8px;
+  overflow: hidden;
   border: 1px solid var(--accent-border, rgba(94, 234, 212, .28));
   border-radius: 999px;
   background: var(--accent-soft, rgba(94, 234, 212, .1));
   color: var(--accent, #5eead4);
   font-size: .72rem;
   font-weight: 700;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .music-page .music-track-like-count {
+  flex: 0 0 auto;
   padding: 2px 8px;
   border: 1px solid rgba(251, 113, 133, .25);
   border-radius: 999px;
@@ -930,6 +948,11 @@
 }
 
 .music-page .music-track-duration {
+  grid-area: duration;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: var(--music-track-control-height);
   color: var(--text-faint, #72859b);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: .78rem;
@@ -1520,13 +1543,15 @@
 /* 个人收藏夹与选择面板 */
 
 .music-page .music-track-actions {
+  grid-area: actions;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  height: var(--music-track-control-height);
 }
 
 .music-page .music-collection-add,
@@ -1562,6 +1587,12 @@
 .music-page .music-audio-info-trigger,
 .music-page .music-queue-add {
   font-size: .98rem;
+}
+
+.music-page .music-track-actions :is(.music-fav, .music-collection-add, .music-collection-remove, .music-queue-add, .music-audio-info-trigger) {
+  flex: 0 0 var(--music-track-control-height);
+  width: var(--music-track-control-height);
+  height: var(--music-track-control-height);
 }
 
 .music-page .music-collection-add:disabled {
@@ -2536,10 +2567,44 @@
 
 @media (max-width: 760px) {
   .music-page .music-track {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "main main main"
+      "meta meta meta"
+      "source duration duration"
+      "actions actions actions";
+    row-gap: 4px;
+    min-height: 0;
+    padding: 6px;
+  }
+
+  .music-page .music-track-main {
+    grid-area: main;
+    grid-template-columns: var(--music-track-cover-size) minmax(0, 1fr);
+    gap: var(--music-track-cover-gap);
+    padding: 0 var(--music-track-main-pad);
+  }
+
+  .music-page .music-track-meta {
+    grid-area: meta;
+    padding-left: calc(var(--music-track-cover-size) + var(--music-track-cover-gap) + var(--music-track-main-pad));
+  }
+
+  .music-page .music-track-source {
+    grid-area: source;
+    height: 28px;
+    justify-content: flex-start;
+  }
+
+  .music-page .music-track-duration {
+    grid-area: duration;
+    height: 28px;
+    justify-content: flex-end;
   }
 
   .music-page .music-track-actions {
+    grid-area: actions;
+    height: 40px;
     justify-content: flex-end;
   }
 
@@ -2703,18 +2768,6 @@
   .music-page .music-subpanel,
   .music-page .music-collection-section {
     max-width: 100%;
-  }
-
-  .music-page .music-track-main {
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 10px;
-    padding: 4px 4px 2px;
-  }
-
-  .music-page .music-track-side {
-    grid-column: 1 / -1;
-    justify-content: flex-start;
-    padding-left: 2px;
   }
 
   .music-page .music-playlist-grid {

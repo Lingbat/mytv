@@ -110,22 +110,56 @@ def run(engine):
 
     page.set_viewport_size({'width': 1280, 'height': 900})
     row = page.locator('[data-music-id="' + seed['id'] + '"]')
-    actions = row.locator('.music-track-actions button')
-    assert actions.count() == 4
+    main = row.locator('.music-track-main')
+    title_row = main.locator('[data-music-title-row]')
+    meta = row.locator('.music-track-meta')
+    source = row.locator('.music-track-source')
+    duration = row.locator('.music-track-duration')
+    actions = row.locator('.music-track-actions')
+    buttons = actions.locator('button')
+    assert buttons.count() == 4
     assert row.locator('.music-track-actions [data-music-track-entity]').count() == 0
     assert row.locator('.music-track-main [data-music-track-entity]').count() == 0
-    assert row.locator('.music-track-meta [data-music-track-entity]').count() == 2
-    assert actions.nth(0).get_attribute('data-music-queue-add') == seed['id']
-    assert actions.nth(1).get_attribute('data-music-favorite') == seed['id']
-    assert actions.nth(2).get_attribute('data-music-collection-add') == seed['id']
-    assert actions.nth(3).get_attribute('data-music-action') == 'audio-info'
+    assert row.locator('.music-track-main .music-platform-tag').count() == 0
+    assert row.locator('.music-track-main .music-track-duration').count() == 0
+    assert meta.locator('[data-music-track-entity]').count() == 2
+    assert source.inner_text() == '汽水', source.inner_text()
+    assert duration.inner_text() == '4:29', duration.inner_text()
+    assert buttons.nth(0).get_attribute('data-music-queue-add') == seed['id']
+    assert buttons.nth(1).get_attribute('data-music-favorite') == seed['id']
+    assert buttons.nth(2).get_attribute('data-music-collection-add') == seed['id']
+    assert buttons.nth(3).get_attribute('data-music-action') == 'audio-info'
     row_height = row.bounding_box()['height']
-    assert row_height <= 76, row_height
+    assert row_height <= 70, row_height
+    main_box = main.bounding_box()
+    title_box = title_row.bounding_box()
+    source_box = source.bounding_box()
+    duration_box = duration.bounding_box()
+    actions_box = actions.bounding_box()
+    button_box = buttons.first.bounding_box()
+    box_specs = [('title', title_box), ('source', source_box), ('duration', duration_box), ('actions', actions_box), ('button', button_box)]
+    def center_y(box):
+        return box['y'] + box['height'] / 2
+    for name, box in box_specs:
+        assert abs(box['height'] - main_box['height']) <= 0.75, (name, box, main_box)
+        assert abs(center_y(box) - center_y(main_box)) <= 0.75, (name, box, main_box)
+    assert buttons.evaluate_all('(els) => new Set(els.map((el) => Math.round(el.getBoundingClientRect().y * 10) / 10)).size') == 1
+    row_meta_box = meta.bounding_box()
+    assert abs(row_meta_box['x'] - title_box['x']) <= 1, (row_meta_box, title_box)
+    for width in (320, 390, 1280):
+        page.set_viewport_size({'width': width, 'height': 900})
+        row_box = row.bounding_box()
+        for name, selector in [('main', '.music-track-main'), ('meta', '.music-track-meta'), ('source', '.music-track-source'), ('duration', '.music-track-duration'), ('actions', '.music-track-actions')]:
+            child_box = row.locator(selector).bounding_box()
+            assert child_box['x'] >= row_box['x'] - 1 and child_box['x'] + child_box['width'] <= row_box['x'] + row_box['width'] + 1, (width, name, child_box, row_box)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1'), ('row overflow', width)
+        assert buttons.evaluate_all('(els) => new Set(els.map((el) => Math.round(el.getBoundingClientRect().y * 10) / 10)).size') == 1, ('actions wrapped', width)
+    page.set_viewport_size({'width': 1280, 'height': 900})
     play_events_before_meta = len([e for e in base.events if e['type'] == 'play'])
-    row.locator('.music-track-meta [data-music-track-entity="artist"]').click()
+    meta.locator('[data-music-track-entity="artist"]').click()
     expect(page.locator('[data-music-search-type="artist"]')).to_have_attribute('aria-pressed', 'true')
     assert len([e for e in base.events if e['type'] == 'play']) == play_events_before_meta
-    print('PASS compact row height, queue-before-favorite order and inline meta does not trigger playback')
+    print('PASS compact row height, aligned 5-column row, queue-before-favorite and inline meta does not trigger playback')
 
     page.locator('[data-music-search-type="music"]').click()
     search(page, 'MiXeD')

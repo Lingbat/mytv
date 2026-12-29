@@ -2367,19 +2367,35 @@ describe("music view", () => {
     view.destroy();
   });
 
-  it("renders compact track rows with queue before favorite and inline meta outside play button", async () => {
+  it("renders compact track rows with aligned source, duration and action columns", async () => {
     const session = { ...createSession(), appendToQueue: vi.fn(() => true) };
     const { root, view } = mountWith({ session });
     await submitSearch(root, "起风了");
     const row = byAttr(root, "data-music-id", TRACKS[0].id)[0];
     const play = trackButton(root, TRACKS[0].id);
     const meta = findAll(row, node => node.classList.contains("music-track-meta"))[0];
+    const source = findAll(row, node => node.classList.contains("music-track-source"))[0];
+    const duration = findAll(row, node => node.classList.contains("music-track-duration"))[0];
     const actions = findAll(row, node => node.classList.contains("music-track-actions"))[0];
+    const titleRow = findAll(play, node => node.getAttribute("data-music-title-row") !== null)[0];
+    expect(titleRow).toBeTruthy();
+    expect(titleRow.textContent).toContain(TRACKS[0].title);
     expect(findAll(play, node => node.getAttribute("data-music-track-entity") !== null)).toHaveLength(0);
+    expect(findAll(play, node => node.classList.contains("music-platform-tag"))).toHaveLength(0);
+    expect(findAll(play, node => node.classList.contains("music-track-duration"))).toHaveLength(0);
     expect(findAll(meta, node => node.getAttribute("data-music-track-entity") !== null).map(node => node.getAttribute("data-music-track-entity")))
       .toEqual(["artist", "album"]);
     expect(meta.textContent).toContain(TRACKS[0].artist);
     expect(meta.textContent).toContain(TRACKS[0].album);
+    expect(source.textContent).toContain("汽水");
+    expect(duration.textContent).toBe("4:29");
+    const order = row.children.filter(child => child instanceof FakeNode).map(child =>
+      child.classList.contains("music-track-main") ? "main"
+        : child.classList.contains("music-track-meta") ? "meta"
+          : child.classList.contains("music-track-source") ? "source"
+            : child.classList.contains("music-track-duration") ? "duration"
+              : child.classList.contains("music-track-actions") ? "actions" : "other");
+    expect(order).toEqual(["main", "meta", "source", "duration", "actions"]);
     const buttons = findAll(actions, node => node.tagName === "BUTTON");
     expect(buttons.map(node => node.getAttribute("data-music-queue-add") ? "queue"
       : node.getAttribute("data-music-favorite") ? "favorite"
