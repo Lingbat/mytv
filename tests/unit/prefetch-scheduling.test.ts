@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 const {
   canSchedulePrefetch,
   forwardBufferedSeconds,
+  nextEpisodePrefetchPolicy,
   PREFETCH_MAX_BYTES,
   PREFETCH_MAX_MILLIS,
   PREFETCH_MAX_SEGMENTS,
@@ -60,6 +61,27 @@ describe("next-episode prefetch scheduling", () => {
       expect(canSchedulePrefetch({ ...healthy, ...change })).toBe(false);
     }
     expect(canSchedulePrefetch({ ...healthy, bufferAheadSeconds: Number.NaN })).toBe(false);
+  });
+
+  it("lets smooth mode start sooner on a healthy connection with ten seconds of buffer", () => {
+    const state = { ...healthy, stableForMs: 5000, connection: { effectiveType: "4g" } };
+    expect(canSchedulePrefetch({ ...state, preloadMode: "balanced" })).toBe(false);
+    expect(canSchedulePrefetch({ ...state, preloadMode: "smooth" })).toBe(true);
+    expect(canSchedulePrefetch({ ...state, preloadMode: "smooth", bufferAheadSeconds: 9 })).toBe(false);
+    expect(canSchedulePrefetch({ ...state, preloadMode: "smooth", live: true })).toBe(false);
+  });
+
+  it("throttles cellular and 3G, and blocks speculative work in data saver or 2G", () => {
+    for (const connection of [{ effectiveType: "3g" }, { type: "cellular" }]) {
+      expect(nextEpisodePrefetchPolicy({ preloadMode: "smooth", connection })).toEqual({
+        enabled: true, stableMillis: PREFETCH_STABLE_MILLIS,
+        maxSegments: 1, maxBytes: 2 * 1024 * 1024, maxMillis: 4000,
+      });
+    }
+    for (const connection of [{ saveData: true }, { effectiveType: "2g" }, { effectiveType: "slow-2g" }]) {
+      expect(canSchedulePrefetch({ ...healthy, preloadMode: "smooth", connection })).toBe(false);
+    }
+    expect(canSchedulePrefetch({ ...healthy, preloadMode: "save-data" })).toBe(false);
   });
 
   it("keeps the 30-second episode window and existing request limits", () => {

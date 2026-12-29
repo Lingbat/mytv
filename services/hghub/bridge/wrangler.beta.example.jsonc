@@ -1,0 +1,11 @@
+{
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "mytv-hghub-bridge",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-19",
+  "workers_dev": false,
+  "preview_urls": false,
+  "vpc_services": [
+    { "binding": "HGHUB_VPC", "service_id": "<VPC_SERVICE_ID>" }
+  ]
+}

@@ -22,6 +22,7 @@
   <link rel="stylesheet" href="/assets/epg.css">
   <link rel="stylesheet" href="/assets/player.css">
   <link rel="stylesheet" href="/assets/radio.css">
+  <link rel="stylesheet" href="/assets/music.css">
   <link rel="stylesheet" href="/assets/audio-dock.css">
   <link rel="stylesheet" href="/assets/remote.css">
   <link rel="stylesheet" href="/assets/ai.css">
@@ -34,6 +35,7 @@
   <link rel="stylesheet" href="/assets/live-source-insights.css">
   <script defer src="/assets/vendor/hls.min.js"></script>
   <script type="module" src="/assets/app.js"></script>
+  <link rel="stylesheet" href="/assets/music-settings.css">
 </head>
 <body>
   <a class="skip-link" href="#app">跳到主要内容</a>
@@ -66,6 +68,7 @@
           <a class="nav-link" id="nav-live" href="/live" data-link>直播</a>
           <a class="nav-link" id="nav-vod" href="/vod" data-link>点播</a>
           <a class="nav-link" id="nav-radio" href="/radio" data-link>电台</a>
+          <a class="nav-link" id="nav-music" href="/music" data-link>音乐</a>
           <button type="button" class="nav-link" id="nav-remote">遥控</button>
         </nav>
         <div class="topbar-right">
@@ -382,10 +385,25 @@
       <div class="section-head">
         <div>
           <h2>视频源</h2>
-          <p class="section-sub">分析订阅，管理动态点播源与已启用和已停用的直播源。</p>
+          <p class="section-sub">分析订阅并管理直播、点播与 HPP 插件。</p>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" id="sources-refresh-btn">刷新列表</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="sources-refresh-btn">刷新直播源</button>
       </div>
+      <section class="card add-source-card" id="source-overview" aria-labelledby="source-overview-title">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title" id="source-overview-title">来源概览</h3>
+            <p class="section-sub">启用状态表示配置已启用。搜索、详情和播放需各自验证。</p>
+          </div>
+        </div>
+        <div class="source-overview-grid">
+          <button type="button" class="btn btn-soft" data-source-section="inspect-title" disabled><strong>订阅兼容性</strong><span>查看格式、运行依赖与下一步</span></button>
+          <button type="button" class="btn btn-soft" data-source-section="subscription-title" disabled><strong>订阅快照</strong><span id="source-overview-subscriptions">正在读取…</span></button>
+          <button type="button" class="btn btn-soft" data-source-section="vod-admin-title"><strong>动态点播</strong><span id="source-overview-vod">正在读取…</span></button>
+          <button type="button" class="btn btn-soft" data-source-section="hpp-admin-panel" disabled><strong>HPP 插件</strong><span id="source-overview-hpp">正在读取…</span></button>
+          <button type="button" class="btn btn-soft" data-source-section="sources-list-title"><strong>直播源</strong><span id="source-overview-live">正在读取…</span></button>
+        </div>
+      </section>
       <div class="feedback" id="sources-feedback" role="status" aria-live="polite" hidden></div>
       <div id="source-config-sync"></div>
       <section class="card add-source-card" aria-labelledby="inspect-title" id="inspect-panel" hidden>
@@ -434,7 +452,7 @@
 
       <section class="card hpp-center" id="hpp-admin-panel" aria-label="HPP 插件中心"></section>
 
-      <h3 class="card-title">直播源列表</h3>
+      <h3 class="card-title" id="sources-list-title">直播源列表</h3>
       <div id="sources-list" data-testid="sources-list" class="source-list" aria-live="polite">
         <div class="state-panel"><span class="spinner" aria-hidden="true"></span><p>正在加载直播源…</p></div>
       </div>

@@ -3,11 +3,12 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { createStepHistory } = await import(
+const { createStepHistory, createListPosition } = await import(
   pathToFileURL(resolve("public/assets/navigation.js")).href
 ) as {
   createStepHistory: (options?: {
     capture?: () => unknown;
+    captureDeparture?: (href: string) => unknown;
     restore?: (snapshot: any) => unknown;
     backOverlay?: () => boolean;
   }) => {
@@ -17,6 +18,16 @@ const { createStepHistory } = await import(
     destroy: () => void;
     reset: () => boolean;
     handlePopState: (event?: Event) => boolean;
+  };
+  createListPosition: (root: any, options: {
+    anchorSelector: string;
+    anchorKey: (node: any) => string;
+    focusAttributes: string[];
+  }) => {
+    capture: () => any;
+    prepare: (position: any) => unknown;
+    apply: (request: unknown) => boolean;
+    destroy: () => void;
   };
 };
 
@@ -127,6 +138,60 @@ afterEach(() => {
 });
 
 describe("shared step history", () => {
+  it("checkpoints the departing audio entry on a native route traversal", async () => {
+    const harness = createHarness({ urls: ["/music"] });
+    let mounted = { href: "/music", query: "first" };
+    const steps = createStepHistory({
+      capture: () => mounted,
+      captureDeparture: href => href === mounted.href ? mounted : null,
+      restore: value => { mounted = value; },
+    });
+    harness.history.pushState(null, "", "/radio");
+    mounted = { href: "/radio", query: "" };
+    steps.push();
+    mounted.query = "station";
+    harness.history.back();
+    await flush();
+    expect(mounted).toEqual({ href: "/music", query: "first" });
+    harness.history.forward();
+    await flush();
+    expect(mounted).toEqual({ href: "/radio", query: "station" });
+    expect(JSON.stringify(harness.history.state)).not.toContain("station");
+    steps.destroy();
+  });
+
+  it("restores a list anchor and focus only while the viewport is untouched", () => {
+    const { win, document } = createHarness();
+    const body = {};
+    const old = {
+      getAttribute: () => "track",
+      getBoundingClientRect: () => ({ height: 30, top: 100, bottom: 130 }),
+      closest: () => null,
+      focus: vi.fn(),
+    };
+    const root = new EventTarget() as EventTarget & Record<string, any>;
+    const doc = Object.assign(document, { defaultView: win, activeElement: old as unknown, body });
+    Object.assign(win, { scrollY: 500, innerHeight: 700, scrollTo: vi.fn() });
+    Object.assign(root, { ownerDocument: doc, querySelectorAll: () => [old], contains: () => true });
+    const position = createListPosition(root, {
+      anchorSelector: "[data-focus]", anchorKey: node => node.getAttribute("data-focus"),
+      focusAttributes: ["data-focus"],
+    });
+    const snapshot = position.capture();
+    doc.activeElement = body;
+    win.scrollY = 0;
+    old.getBoundingClientRect = () => ({ height: 30, top: 480, bottom: 510 });
+    expect(position.apply(position.prepare(snapshot))).toBe(true);
+    expect(win.scrollTo).toHaveBeenCalledWith({ top: 380, left: 0, behavior: "auto" });
+    expect(old.focus).toHaveBeenCalledWith({ preventScroll: true });
+    const interrupted = position.prepare(snapshot);
+    win.dispatchEvent(new Event("wheel"));
+    expect(position.apply(interrupted)).toBe(false);
+    expect(win.scrollTo).toHaveBeenCalledTimes(1);
+    expect(old.focus).toHaveBeenCalledTimes(1);
+    position.destroy();
+  });
+
   it("stores only opaque markers and restores snapshots on back and forward", async () => {
     const harness = createHarness({ urls: ["/outside", "/live"], index: 1 });
     let state: any = { view: "list", token: "private-pin-123456" };
@@ -400,7 +465,7 @@ describe("app navigation wiring", () => {
   const picker = readFileSync(resolve("public/assets/vod-picker.js"), "utf8");
 
   it("routes popstate through the shared engine first and snapshots only live memory", () => {
-    expect(app).toContain("import {createStepHistory} from './navigation.js'");
+    expect(app).toMatch(/import \{[^}]*\bcreateStepHistory\b[^}]*\} from '\.\/navigation\.js'/);
     expect(app).toContain("stepHistory.handlePopState(event)");
     expect(app).toContain("captureLiveState");
     expect(app).toContain("restoreLiveState");
@@ -422,7 +487,7 @@ describe("app navigation wiring", () => {
 
   it("exposes closeOverlay from the VOD picker for back handling", () => {
     expect(picker).toContain("function closeOverlay()");
-    expect(picker).toMatch(/return\s*\{\s*element, reset, closeOverlay, destroy/);
+    expect(picker).toMatch(/return\s*\{\s*element, ready, reset, closeOverlay, destroy/);
     expect(app).toContain("registerBack:fn => register('backHub')(() => hubVisible && !stageRoot.hidden && fn())");
     expect(app).toContain("vodNavigation?.backHub?.()");
   });

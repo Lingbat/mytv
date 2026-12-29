@@ -1,6 +1,105 @@
 // In-memory step history for browser navigation inside the SPA.
 // Browser entries only carry an opaque token; snapshots never leave memory.
 
+export function trackViewportInteraction(view, signal, accepts = () => true) {
+  let revision = 0;
+  const mark = event => { if (accepts(event)) revision++; };
+  for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+    view.addEventListener(type, mark, {capture:true, passive:true, signal});
+  }
+  return () => revision;
+}
+
+export function captureScrollAnchor(items, keyOf, top = 0, bottom = Infinity) {
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!key) continue;
+    const rect = item.getBoundingClientRect();
+    if (rect.height > 0 && rect.bottom > top && rect.top < bottom) {
+      return {key, offset: rect.top - top};
+    }
+  }
+  return null;
+}
+
+export function scrollAnchorDelta(items, keyOf, anchor, top = 0) {
+  if (!anchor || typeof anchor.key !== 'string' || !Number.isFinite(anchor.offset)) return null;
+  for (const item of items) {
+    if (keyOf(item) !== anchor.key) continue;
+    const rect = item.getBoundingClientRect();
+    if (rect.height > 0) return rect.top - top - anchor.offset;
+  }
+  return null;
+}
+
+export function createListPosition(root, {anchorSelector, anchorKey, focusAttributes}) {
+  const doc = root.ownerDocument ?? globalThis.document;
+  const win = doc?.defaultView ?? globalThis.window;
+  const controller = new AbortController();
+  const readInteraction = win?.addEventListener
+    ? trackViewportInteraction(win, controller.signal, event =>
+      event.type !== 'pointerdown' || !event.target?.closest?.('a[data-link]'))
+    : () => 0;
+  let pending = null;
+  let lastFocus;
+
+  const anchorItems = () => Array.from(root.querySelectorAll?.(anchorSelector) ?? []);
+  const viewportTop = () => Math.max(0, doc?.querySelector?.('.topbar')?.getBoundingClientRect?.().bottom || 0);
+
+  function focusOf(node) {
+    for (const attribute of focusAttributes) {
+      const key = node?.getAttribute?.(attribute);
+      if (key !== null && key !== undefined) return {attribute, key};
+    }
+  }
+
+  root.addEventListener?.('focusin', event => {
+    lastFocus = focusOf(event.target);
+  }, {signal: controller.signal});
+
+  function capture() {
+    if (pending && isCurrent(pending)) return pending.position;
+    const scrollY = Math.max(0, Number(win?.scrollY) || 0);
+    const scrollTop = Math.max(0, Number(root.scrollTop) || 0);
+    const anchor = captureScrollAnchor(anchorItems(), anchorKey, viewportTop(), win?.innerHeight);
+    const active = doc?.activeElement;
+    const focus = active && root.contains?.(active) ? focusOf(active) : lastFocus;
+    return {scrollY, scrollTop, ...(anchor ? {anchor} : {}), ...(focus ? {focus} : {})};
+  }
+
+  function prepare(position) {
+    pending = position ? {position, interaction: readInteraction()} : null;
+    return pending;
+  }
+
+  function isCurrent(request) {
+    return Boolean(request && request === pending && request.interaction === readInteraction() && !controller.signal.aborted);
+  }
+
+  function apply(request) {
+    if (!isCurrent(request)) return false;
+    const {scrollY, scrollTop, anchor, focus} = request.position;
+    pending = null;
+    root.scrollTop = Math.max(0, Number(scrollTop) || 0);
+    const delta = scrollAnchorDelta(anchorItems(), anchorKey, anchor, viewportTop());
+    const top = delta === null ? Math.max(0, Number(scrollY) || 0) : Math.max(0, (Number(win?.scrollY) || 0) + delta);
+    win?.scrollTo?.({top, left: 0, behavior: 'auto'});
+    if (focusAttributes.includes(focus?.attribute) && typeof focus.key === 'string') {
+      const active = doc?.activeElement;
+      if (!active || active === doc.body || active === doc.documentElement) {
+        const candidates = root.querySelectorAll?.('[' + focus.attribute + ']') ?? [];
+        const target = Array.from(candidates).find(node =>
+          node.getAttribute(focus.attribute) === focus.key && !node.closest?.('[hidden]') &&
+          !node.disabled && (node.getClientRects?.().length ?? 1) > 0);
+        target?.focus?.({preventScroll: true});
+      }
+    }
+    return true;
+  }
+
+  return {capture, prepare, isCurrent, apply, destroy: () => controller.abort()};
+}
+
 const MARKER_KEY = '__mytvStep';
 
 let tokenSequence = 0;
@@ -130,12 +229,14 @@ function privacyBlocked(doc) {
  *
  * @param {{
  *   capture?: () => unknown,
+ *   captureDeparture?: (href: string) => unknown,
  *   restore?: (snapshot: unknown) => unknown | Promise<unknown>,
  *   backOverlay?: () => boolean
  * }} options
  */
 export function createStepHistory(options = {}) {
   const capture = typeof options.capture === 'function' ? options.capture : () => null;
+  const captureDeparture = typeof options.captureDeparture === 'function' ? options.captureDeparture : () => null;
   const restore = typeof options.restore === 'function' ? options.restore : () => undefined;
   const backOverlay = typeof options.backOverlay === 'function' ? options.backOverlay : () => false;
 
@@ -253,14 +354,14 @@ export function createStepHistory(options = {}) {
     return entry;
   }
 
-  function checkpointCurrent(expectedHref) {
+  function checkpointCurrent(expectedHref, read = capture) {
     if (destroyed || restoreRunning) return false;
     const current = entries[index];
     if (!current) return false;
     if (expectedHref !== undefined && current.href !== expectedHref) return false;
     let snapshot;
     try {
-      snapshot = cloneSnapshot(capture());
+      snapshot = cloneSnapshot(read());
     } catch {
       return false;
     }
@@ -313,6 +414,12 @@ export function createStepHistory(options = {}) {
       // step, otherwise capture() sees the target URL and would cross-write.
       if (current && target && targetIndex !== index && current.href === target.href) {
         checkpointCurrent(target.href);
+      } else if (current && target && targetIndex !== index) {
+        // Opt-in views can capture the still-mounted route using the old URL.
+        try {
+          const departing = captureDeparture(current.href);
+          if (departing) checkpointCurrent(current.href, () => departing);
+        } catch { /* keep the existing entry if a view cannot capture */ }
       }
       let overlayHandled = false;
       try {

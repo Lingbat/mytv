@@ -1,0 +1,16 @@
+{
+  // 复制为独立部署目录中的 wrangler.beta.jsonc 后使用；不要修改仓库根 Pages 配置。
+  // service_id 必须替换为 `wrangler vpc service create mytv-lx-resolver-beta ...`
+  // 返回的 B 环境专用 VPC service ID；不得复用 A 环境资源。
+  "name": "mytv-lx-bridge-beta",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-19",
+  "workers_dev": false,
+  "preview_urls": false,
+  "vpc_services": [
+    {
+      "binding": "LX_VPC",
+      "service_id": "REPLACE_WITH_BETA_LX_VPC_SERVICE_ID"
+    }
+  ]
+}

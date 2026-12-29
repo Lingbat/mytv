@@ -86,6 +86,45 @@ export function sourceHealth(line,now=Date.now()){
   return Math.max(1,Math.round(100/(1+line.latency/4000)));
 }
 
+// Backend summaries are computed from persisted line_stats rows. A missing score
+// means no sample (or health unavailable), which is distinct from a measured 0.
+export function backendHealthScore(source){
+  const raw=source&&source.health;
+  if(!raw||raw.score===null||raw.score===undefined)return null;
+  const score=Number(raw.score);
+  if(!Number.isFinite(score))return null;
+  return Math.max(0,Math.min(100,Math.round(score)));
+}
+
+export function compareHealthScore(left,right){
+  const rank=score=>score===null||score===undefined?1:(Number(score)<=0?2:0);
+  const lr=rank(left), rr=rank(right);
+  if(lr!==rr)return lr-rr;
+  if(lr===0&&Number(left)!==Number(right))return Number(right)-Number(left);
+  return 0;
+}
+
+export function pickPreferredAggregateEntry(entries){
+  const list=(Array.isArray(entries)?entries:[]).filter(entry=>entry&&entry.source&&entry.item);
+  if(!list.length)return null;
+  const vod=list.filter(entry=>entry.source.kind==='vod');
+  const pool=vod.length?vod:list.filter(entry=>entry.source.kind==='hpp');
+  if(!pool.length)return null;
+  return pool
+    .map((entry,index)=>({
+      entry,
+      index,
+      health:backendHealthScore(entry.source),
+      priority:Number(entry.source.priority)||0,
+    }))
+    .sort((left,right)=>{
+      const healthCompare=compareHealthScore(left.health,right.health);
+      if(healthCompare!==0)return healthCompare;
+      if(left.priority!==right.priority)return right.priority-left.priority;
+      return left.index-right.index;
+    })[0].entry;
+}
+
 export function bufferSeconds(score,connection){
   if(connection?.saveData||['slow-2g','2g'].includes(connection?.effectiveType))return 12;
   if(score===null)return 24;

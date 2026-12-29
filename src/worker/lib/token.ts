@@ -37,6 +37,8 @@ export interface PlaybackResource {
   headers: Record<string, string>;
   /** Advisory kind hint used to decide whether a body is a playlist. */
   kind: PlaybackResourceKind;
+  /** Resolver-probed audio/video MIME used to correct upstream response headers. */
+  mime?: string;
 }
 
 export interface PlaybackTokenPayload {
@@ -183,6 +185,16 @@ function normalizeKind(value: unknown): PlaybackResourceKind {
   return value === "hls" || value === "progressive" ? value : "unknown";
 }
 
+function normalizeResourceMime(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const mime = value.trim().toLowerCase();
+  if (
+    mime.length > 100
+    || !/^(?:audio|video)\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(mime)
+  ) return undefined;
+  return mime;
+}
+
 function validateResourceUrl(value: unknown): string {
   if (typeof value !== "string" || !value || value.length > MAX_RESOURCE_URL_LENGTH) {
     throw new HttpError(400, "invalid_resource", "上游资源地址无效");
@@ -206,11 +218,13 @@ function validateResourceUrl(value: unknown): string {
 export async function encryptResource(env: Env, resource: PlaybackResource): Promise<string> {
   const secret = requireEncryptionSecret(env);
   const url = validateResourceUrl(resource?.url);
+  const mime = normalizeResourceMime(resource?.mime);
   const plaintext = encoder.encode(
     JSON.stringify({
       url,
       headers: sanitizeUpstreamHeaders(resource.headers),
       kind: normalizeKind(resource.kind),
+      ...(mime ? { mime } : {}),
     }),
   );
   if (plaintext.byteLength > MAX_RESOURCE_PLAINTEXT_LENGTH) {
@@ -271,10 +285,12 @@ export async function decryptResource(env: Env, encrypted: string): Promise<Play
   } catch {
     throw invalidToken();
   }
+  const mime = normalizeResourceMime(obj.mime);
   return {
     url,
     headers: sanitizeUpstreamHeaders(obj.headers),
     kind: normalizeKind(obj.kind),
+    ...(mime ? { mime } : {}),
   };
 }
 

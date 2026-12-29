@@ -7,7 +7,7 @@ const PUBLIC_DIR = resolve(process.cwd(), "public");
 const SW_PATH = resolve(PUBLIC_DIR, "sw.js");
 const ORIGIN = "https://mytv.test";
 const { version } = JSON.parse(readFileSync(resolve("package.json"), "utf8"));
-const SHELL_CACHE = `mytv-shell-v${version}-r20`;
+const SHELL_CACHE = `mytv-shell-v${version}-r43`;
 
 interface ManifestIcon {
   src: string;
@@ -176,6 +176,7 @@ describe("MyTV service worker shell inventory", () => {
 
   it("only references local files that actually exist and uses a versioned cache", () => {
     expect(shellAssets.length).toBeGreaterThanOrEqual(20);
+    expect(shellAssets).toContain("/assets/catalog-cache.js");
     expect(new Set(shellAssets).size).toBe(shellAssets.length);
     for (const asset of shellAssets) {
       expect(asset.startsWith("/"), asset).toBe(true);

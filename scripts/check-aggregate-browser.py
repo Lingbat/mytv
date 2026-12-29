@@ -7,7 +7,8 @@ from playwright.sync_api import sync_playwright
 local=run_path(str(Path(__file__).with_name("check-vod-browser.py")))
 films=local["films"]
 uid=films["id"]
-sources=[dict(id="iq",name="普通测试",kind="vod",capabilities=dict(search=True)),
+sources=[dict(id="iq",name="普通测试",kind="vod",capabilities=dict(search=True),
+              health=dict(score=92,attempts=5,wins=5,avgFirstFrameMs=500)),
          dict(films,id="hpp:"+uid,apiHost="",kind="hpp",capabilities=dict(search=True))]
 calls=[]
 errors=[]
@@ -69,9 +70,14 @@ with sync_playwright() as engine:
         config(True)
         search()
         assert calls.count("hpp")==1,calls
-        page.get_by_text("2 个来源",exact=True).wait_for()
+        page.get_by_text("2 个来源/插件",exact=True).wait_for()
         page.locator(".aggregate-grid .vcard").first.click()
-        page.locator("dialog.aggregate-choice button",has_text="Blender").click()
+        page.locator(".vbody .vintro").wait_for()
+        assert page.locator("dialog.aggregate-choice").count()==0
+        assert page.locator(".vsubs").count()==0
+        assert "健康度 92/100" in page.locator(".vsource-list").inner_text()
+        assert "Blender" not in page.evaluate("JSON.stringify(history.state)")
+        page.get_by_role("button",name="Blender 开放电影",exact=True).click()
         page.locator(".hpp-detail:visible").wait_for()
         page.get_by_text("切换来源 · 2",exact=True).click()
         page.locator("dialog.aggregate-choice button",has_text="普通测试").click()
@@ -80,13 +86,15 @@ with sync_playwright() as engine:
         page.locator(".hpp-detail:visible").wait_for()
         checkpoint=len(calls)
         page.go_back()
-        page.get_by_text("2 个来源",exact=True).wait_for()
+        page.locator(".vbody .vintro").wait_for()
+        page.go_back()
+        page.get_by_text("2 个来源/插件",exact=True).wait_for()
         assert len(calls)==checkpoint,calls
         fail.append(True)
         search()
         n=calls.count("hpp")
         page.get_by_role("button",name="重试未完成来源").click()
-        page.get_by_text("2 个来源",exact=True).wait_for()
+        page.get_by_text("2 个来源/插件",exact=True).wait_for()
         assert calls.count("hpp")==n,calls
         page.locator("button.vod-picker-select").click()
         page.get_by_role("button",name="我的常用来源",exact=True).click()
@@ -102,14 +110,14 @@ with sync_playwright() as engine:
         search()
         assert calls.count("hpp")==n,calls
         page.locator(".vprivacy-entry").click()
-        page.locator("dialog input[type=password]").fill("123456")
+        page.locator("dialog input.vprivacy-pin").fill("123456")
         page.get_by_role("button",name="解锁",exact=True).click()
         page.locator(".vprivate:visible").wait_for()
         assert page.locator(".aggregate-grid").count()==0
         assert page.locator(".vod-picker-manage").is_hidden()
         assert "Bunny" not in page.evaluate("JSON.stringify(history.state)")
         assert not errors,errors
-        print("PASS default off, opt-in, mixed grouping, HPP detail, back without replay, partial retry, favorites, revoke",calls)
+        print("PASS mixed grouping, direct detail, unified source/plugin panel, HPP manual switch, back without replay, partial retry, favorites, revoke",calls)
     except Exception:
         print(calls,errors,page.locator("body").inner_text()[-640:])
         raise

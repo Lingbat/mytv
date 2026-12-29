@@ -291,6 +291,9 @@ describe("GET /api/v1/sources 来源目录", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
+    const seenAt = Date.now();
+    db.prepare("INSERT INTO line_stats VALUES('vod',?,0,4,3,2400,?)").run("爱奇资源", seenAt - 2000);
+    db.prepare("INSERT INTO line_stats VALUES('vod-v1','xa',0,2,2,400,?)").run(seenAt - 1000);
     const response = await api("/api/v1/sources");
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
@@ -324,6 +327,15 @@ describe("GET /api/v1/sources 来源目录", () => {
       playback: true,
       health: true,
     });
+    expect(iq.health).toMatchObject({
+      attempts: 4,
+      wins: 3,
+      failures: 1,
+      successRate: 0.75,
+      avgFirstFrameMs: 800,
+      score: 63,
+    });
+    expect(typeof iq.health.lastSeenAt).toBe("number");
 
     const dynamic = body.sources.find((s: Json) => s.id === "xa");
     expect(dynamic).toMatchObject({
@@ -333,6 +345,14 @@ describe("GET /api/v1/sources 来源目录", () => {
       execution: "server",
       builtin: false,
       adapter: "maccms",
+      health: {
+        attempts: 2,
+        wins: 2,
+        failures: 0,
+        successRate: 1,
+        avgFirstFrameMs: 200,
+        score: 95,
+      },
     });
 
     const hpp = body.sources.find((s: Json) => s.id === `hpp:${HPP_ENABLED_ID}`);
@@ -621,6 +641,27 @@ describe("普通来源浏览、搜索、详情与选集契约", () => {
 });
 
 describe("健康检测读写契约", () => {
+  it("合并网页旧统计与 v1 健康统计，并按成功率与平均首帧输出分数", async () => {
+    const now = Date.now();
+    db.prepare("INSERT INTO line_stats VALUES('vod-v1','xa',0,2,2,400,?)").run(now - 1000);
+    db.prepare("INSERT INTO line_stats VALUES('vod',?,0,3,1,900,?)").run(DYNAMIC_NAME, now);
+    const response = await api("/api/v1/sources/xa/health");
+    expect(response.status).toBe(200);
+    const health = await jsonOf(response);
+    expect(health).toMatchObject({
+      attempts: 5,
+      wins: 3,
+      failures: 2,
+      successRate: 0.6,
+      avgFirstFrameMs: 433,
+      totalMs: 1300,
+      score: 54,
+    });
+    expect(health.lines).toEqual([
+      { idx: 0, attempts: 5, wins: 3, total_ms: 1300, seen: now },
+    ]);
+  });
+
   it("通过既有 /api/health 契约写入，并读取持久化汇总；无数据与失败不伪造成 0", async () => {
     installUpstreamMock();
 

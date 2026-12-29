@@ -207,6 +207,37 @@ def check_browser(engine):
         assert forbidden not in serialized, serialized
     print("PASS playback records recent/queue sync without URLs, headers or tokens")
 
+    dock_favorite = page.locator('[data-audio-dock="true"] [data-audio-action="favorite"]')
+    dock_favorite.wait_for(state="visible")
+    assert dock_favorite.get_attribute("aria-pressed") == "true"
+    assert dock_favorite.inner_text() == "♥"
+    assert "取消收藏电台" in (dock_favorite.get_attribute("aria-label") or "")
+    assert page.locator('[data-audio-dock="true"] [data-audio-action="play-mode"]').is_hidden()
+    queue_button = page.locator('[data-audio-dock="true"] [data-audio-action="queue"]')
+    assert queue_button.is_visible()
+    queue_button.click()
+    queue_panel = page.locator('.audio-dock-queue-panel')
+    assert queue_panel.is_visible()
+    assert queue_panel.locator('[data-audio-queue-id]').count() == 2
+    assert queue_panel.locator('[data-audio-queue-id="rst_local_1"]').get_attribute("aria-current") == "true"
+    assert "本地 HLS 对照台" in queue_panel.inner_text()
+    assert "本地对照二台" in queue_panel.inner_text()
+    queue_panel.locator('[data-audio-action="queue-close"]').click()
+    assert queue_panel.is_hidden()
+    assert page.locator('[data-audio-dock="true"] [data-audio-action="lyrics"]').is_hidden()
+    long_play = page.locator('[data-audio-dock="true"] [data-audio-action="long-play"]')
+    assert long_play.is_visible()
+    assert page.locator('[data-audio-dock="true"]').get_attribute("data-long-play") == "false"
+    assert long_play.get_attribute("aria-pressed") == "false"
+    assert "已关闭" in (long_play.get_attribute("aria-label") or "")
+    long_play.click()
+    page.wait_for_function(
+        "document.querySelector('[data-audio-dock=true]').dataset.longPlay === 'true' "
+        "&& document.querySelector('[data-audio-dock=true] [data-audio-action=long-play]').getAttribute('aria-pressed') === 'true'"
+    )
+    assert "已开启" in (long_play.get_attribute("aria-label") or "")
+    print("PASS dock radio favorite and queue reflect radio state; music-only controls stay hidden")
+
     next_button = page.locator('[data-audio-action="next"]')
     next_button.wait_for(state="visible")
     next_button.click()
@@ -214,6 +245,14 @@ def check_browser(engine):
     page.wait_for_function("document.querySelector('audio[data-mytv-audio]').currentTime > 1")
     wait_for(lambda: any(v.get("id") == "rst_local_2" for v in sync_values("local", "radioRecent")), page)
     wait_for(lambda: any(v.get("id") == "rst_local_2" and v.get("active") is True for v in sync_values("local", "radioQueue")), page)
+    assert page.locator('[data-audio-dock="true"]').get_attribute("data-long-play") == "true"
+    assert long_play.get_attribute("aria-pressed") == "true"
+    long_play.click()
+    page.wait_for_function(
+        "document.querySelector('[data-audio-dock=true]').dataset.longPlay === 'false' "
+        "&& document.querySelector('[data-audio-dock=true] [data-audio-action=long-play]').getAttribute('aria-pressed') === 'false'"
+    )
+    print("PASS long-play toggles from details, survives station switching and keeps synced aria state")
     print("PASS expanded dock next control advances the unified queue and updates synced recent/queue")
 
     expand_button = page.locator('[data-audio-action="expand"]')
@@ -239,10 +278,17 @@ def check_browser(engine):
     mini = page.locator('[data-audio-mini-player="inline"]')
     mini.wait_for(state="visible")
     assert mini.locator('.audio-mini-title').inner_text() == "本地对照二台"
-    mini.locator('[data-audio-action="pause"]').click()
+    assert mini.locator('.audio-mini-lyric').is_hidden()
+    assert mini.locator('[data-audio-action="play"]').count() == 0
+    assert mini.locator('[data-audio-action="pause"]').count() == 0
+    mini_toggle = mini.locator('[data-audio-action="toggle-play"]')
+    assert mini_toggle.get_attribute("aria-label") == "暂停"
+    mini_toggle.click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'paused'")
-    mini.locator('[data-audio-action="play"]').click()
+    assert mini_toggle.get_attribute("aria-label") == "播放"
+    mini_toggle.click()
     page.wait_for_function("document.querySelector('[data-audio-dock=true]').dataset.status === 'playing'")
+    assert mini_toggle.get_attribute("aria-label") == "暂停"
     mini.locator('[data-audio-action="close"]').click()
     mini.wait_for(state="detached")
     assert page.locator('[data-audio-action="mini"]').get_attribute("aria-pressed") == "false"
@@ -278,8 +324,16 @@ def check_browser(engine):
     page2.set_viewport_size({"width": 390, "height": 844})
     page2.reload()
     page2.locator(".radio-station-card").first.wait_for()
-    page2.locator('[data-audio-action="expand"]').click()
+    dock2 = page2.locator('[data-audio-dock="true"]')
+    dock2.locator(".audio-dock-launcher").wait_for(state="visible")
+    assert not dock2.locator(".audio-dock-bar").is_visible()
+    page2.mouse.move(1, 1)
+    pill = dock2.locator(".audio-dock-launcher").bounding_box()
+    assert pill is not None
+    page2.mouse.move(pill["x"] + pill["width"] / 2, pill["y"] + pill["height"] / 2)
+    dock2.locator(".audio-dock-bar").wait_for(state="visible")
     page2.locator('[data-audio-action="next"]').wait_for(state="visible")
+    assert page2.locator('[data-audio-action="toggle-play"]').is_visible()
     assert page2.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     print("PASS mobile radio library controls fit without horizontal overflow")
 

@@ -151,7 +151,7 @@ describe("admin integrations tab · navigation", () => {
     expect(setupPage).not.toContain("navigate('/live', { replace: true });");
     // 首次初始化仍走同一个 setup API，行为不变。
     expect(setupPage).toContain("apiRequest('/api/auth/setup'");
-    expect(setupPage).toContain("await applyAuthPayload(data);");
+    expect(setupPage).toContain("await applyAuthPayload(data, {freshSession: true});");
     expect(setupPage).toContain("setupRequired = false;");
 
     const loginPage = sectionBetween(app, "function renderLoginPage()", "function renderSetupPage()");

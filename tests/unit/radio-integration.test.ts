@@ -13,20 +13,23 @@ const proxy = read("src/worker/routes/proxy.ts");
 const pkg = JSON.parse(read("package.json")) as { version: string };
 
 describe("0.14 电台统一音频接线", () => {
-  it("导航保持 直播｜点播｜电台｜遥控，且 0.14 不开放音乐入口", () => {
+  it("导航保持 直播｜点播｜电台｜音乐｜遥控，0.15 在电台与遥控之间开放音乐入口", () => {
     const nav = index.slice(index.indexOf('<nav class="primary-nav"'), index.indexOf("</nav>", index.indexOf('<nav class="primary-nav"')));
     const live = nav.indexOf("直播");
     const vod = nav.indexOf("点播");
     const radio = nav.indexOf("电台");
+    const music = nav.indexOf("音乐");
     const remote = nav.indexOf("遥控");
     expect(live).toBeGreaterThanOrEqual(0);
     expect(live).toBeLessThan(vod);
     expect(vod).toBeLessThan(radio);
-    expect(radio).toBeLessThan(remote);
-    expect(nav).not.toContain("音乐");
+    expect(radio).toBeLessThan(music);
+    expect(music).toBeLessThan(remote);
+    expect(nav).toContain('id="nav-music" href="/music" data-link');
     expect(index).toContain('id="nav-radio" href="/radio"');
     expect(index).toContain('href="/assets/audio-dock.css"');
     expect(index).toContain('href="/assets/radio.css"');
+    expect(index).toContain('href="/assets/music.css"');
   });
 
   it("全局音频条位于页面根节点之外，跨路由清理不会销毁音频会话", () => {

@@ -20,4 +20,10 @@ export interface Env {
   HGHUB_BRIDGE?: Fetcher;
   /** 服务端电台目录镜像，逗号分隔的 https 基础地址；仅用于覆盖默认顺序。 */
   RADIO_BROWSER_MIRRORS?: string;
+  /** Internal LX/MusicFree resolver service binding (preferred over URL mode). */
+  LX_RESOLVER?: Fetcher;
+  /** Optional HTTPS resolver base URL used when no service binding is configured. */
+  LX_RESOLVER_URL?: string;
+  /** Bearer token for the HTTPS resolver endpoint. */
+  LX_RESOLVER_TOKEN?: string;
 }

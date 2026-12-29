@@ -22,7 +22,7 @@ const KIND_LABELS = {
 };
 
 const CHECK_STATUS = {
-  ok: ['通过', 'is-on'],
+  ok: ['检测通过', 'badge-muted'],
   warning: ['需注意', 'badge-muted'],
   failed: ['失败', 'is-off'],
 };
@@ -39,9 +39,16 @@ function stringValue(input) {
 
 function errorText(error, fallback) {
   if (error && typeof error.message === 'string' && error.message.trim()) {
-    return error.message.trim();
+    return safeSourceText(error.message);
   }
   return fallback;
+}
+
+export function safeSourceText(value) {
+  return typeof value === 'string' ? value
+    .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[地址已隐藏]')
+    .replace(/(["']?[a-z0-9_-]*(?:authorization|cookie|password|token|api[_-]?key|secret|signature)[a-z0-9_-]*["']?)\s*[:=]\s*[^\r\n，；]+/gi, '[敏感信息已隐藏]')
+    .trim() : '';
 }
 
 function byteLength(value) {
@@ -82,17 +89,17 @@ function normalizeSummary(value) {
   };
 }
 
-function normalizeCapability(value) {
+export function normalizeCapability(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   if (typeof value.label !== 'string' || !value.label.trim() || typeof value.supported !== 'boolean') return null;
   const capability = {
     runtime: typeof value.runtime === 'string' ? value.runtime.slice(0, 40) : 'unknown',
-    label: value.label.trim().slice(0, 80),
+    label: safeSourceText(value.label).slice(0, 80),
     supported: value.supported,
     host: typeof value.host === 'string' ? value.host.slice(0, 40) : 'none',
   };
   if (typeof value.blocker === 'string' && value.blocker.trim()) {
-    capability.blocker = value.blocker.trim().slice(0, 500);
+    capability.blocker = safeSourceText(value.blocker).slice(0, 500);
   }
   return capability;
 }
@@ -172,14 +179,15 @@ function normalizeDetail(value, summary) {
   };
 }
 
-function formatLabel(format) {
-  return FORMAT_LABELS[format] || format || '未知格式';
+export function formatLabel(format) {
+  return Object.hasOwn(FORMAT_LABELS, format) ? FORMAT_LABELS[format] : '未知格式';
 }
 
-function hostOf(value) {
+export function hostOf(value) {
   if (!value) return '';
   try {
-    return new URL(value).hostname;
+    const url = new URL(value);
+    return /^(https?):$/.test(url.protocol) ? url.hostname : '';
   } catch {
     return '';
   }
@@ -201,7 +209,8 @@ function dependencyNote(entry) {
   const capability = entry.capability;
   if (capability && capability.supported === false) {
     const blocker = capability.blocker || '当前宿主没有可用运行器，仅保留只读声明。';
-    return '依赖说明：' + capability.label + ' 需要外部运行器，当前宿主不可运行；' + blocker + '不下载或执行外部代码。';
+    const dependency = capability.host === 'external' ? '需要外部运行器，当前宿主不可运行' : '当前不可用';
+    return '依赖说明：' + capability.label + ' ' + dependency + '。阻塞原因：' + blocker;
   }
   if (entry.kind === 'cms') {
     if (entry.manualConfirmation === true) {
@@ -225,20 +234,55 @@ function dependencyNote(entry) {
   return '依赖说明：该条目依赖扩展格式或脚本环境，当前仅保留只读声明。';
 }
 
+export function sourceCategory(entry) {
+  if (entry.capability?.supported === false || !Object.hasOwn(KIND_LABELS, entry.kind) || entry.kind === 'unsupported') {
+    if (entry.capability?.host === 'external'
+        || (typeof entry.reason === 'string' && entry.reason.includes('需要外部运行器'))) return 'external';
+    return 'unsupported';
+  }
+  return entry.kind;
+}
+
+export const SOURCE_KIND_LABELS = { ...KIND_LABELS, external: '需要外部运行器' };
+
+const NEXT_STEPS = new Map([
+  ['cms', '确认接口后检测搜索、详情和播放；识别不代表可播。'],
+  ['live', '先预览频道和线路，再确认保存。'],
+  ['subscription', '打开子订阅，逐仓分析。'],
+  ['hpp', '先核对静态声明和版本。'],
+  ['tvbox-js', '需要兼容的 JS 规则宿主；或向来源提供方索取标准接口。'],
+  ['tvbox-jar', '需确认 JAR 的 JVM 或 Android 依赖并适配；或索取标准接口。'],
+  ['tvbox-python', '需要兼容的 Python 运行器；或索取标准接口。'],
+  ['tvbox-type4', '需适配 Type 4 协议；或索取标准接口。'],
+  ['tvbox-proxy', '需适配代理协议；或索取直连直播列表。'],
+  ['tvbox-spider', '运行时未知，需确认依赖及宿主接口；或索取标准接口。'],
+]);
+
+export function sourceNextStep(entry) {
+  const category = sourceCategory(entry);
+  const key = category === 'external' ? entry.capability?.runtime : category;
+  return '下一步：' + (NEXT_STEPS.get(key) || '请向来源提供方确认格式或索取标准接口。');
+}
+
+export function sourceState(entry) {
+  switch (sourceCategory(entry)) {
+    case 'external': return '当前宿主不可运行';
+    case 'unsupported': return '当前不可用';
+    case 'subscription': return '待展开';
+    default: return '待核验';
+  }
+}
+
+function checkableEntry(entry) {
+  const category = sourceCategory(entry);
+  return category === 'cms' || category === 'hpp';
+}
+
 function pluginVersion(entry) {
   if (entry && typeof entry.version === 'string' && entry.version.trim()) return entry.version.trim();
   const match = /插件版本\s+([^，。,]+)/.exec(String(entry && entry.reason ? entry.reason : ''));
   const version = match && match[1] ? match[1].trim() : '';
   return version && version !== '未知' ? version : '';
-}
-
-function kindLabel(entry) {
-  if (entry && entry.kind === 'unsupported'
-    && ((typeof entry.reason === 'string' && entry.reason.includes('需要外部运行器'))
-      || (entry.capability && entry.capability.supported === false && entry.capability.host === 'external'))) {
-    return '需要外部运行器';
-  }
-  return KIND_LABELS[entry && entry.kind] || KIND_LABELS.unsupported;
 }
 
 function makeIdempotencyKey() {
@@ -340,18 +384,29 @@ function placeCardAfterPanel(panel, card, root) {
   return false;
 }
 
+const CHECK_LEVELS = new Map([
+  ['L4', 'L4 搜索通过'], ['L5', 'L5 详情通过'], ['L6', 'L6 已提取候选地址'],
+]);
+
 function renderCheckResults(h, container, results) {
   const rows = Array.isArray(results)
     ? results
       .filter(item => item && typeof item === 'object')
       .map(item => {
-        const status = typeof item.status === 'string' ? item.status : 'failed';
-        const meta = CHECK_STATUS[status] || [status, 'badge-muted'];
+        const status = Object.hasOwn(CHECK_STATUS, item.status) ? item.status : 'failed';
+        const meta = CHECK_STATUS[status];
+        const level = CHECK_LEVELS.get(item.verificationLevel);
+        const next = status === 'failed'
+          ? '核对反馈中的接口或声明，修正后重新检测。'
+          : status === 'warning'
+            ? '按反馈核对上游变化或缺失步骤，再重新检测。'
+            : '可在已配置的来源中继续验证实际播放。';
         return h('div', { class: 'inspection-row subscription-check-result' },
-          h('span', { class: 'badge ' + meta[1] }, meta[0]),
+          h('span', { class: 'badge ' + meta[1] }, level ? meta[0] + ' · ' + level : meta[0]),
           h('div', { class: 'inspection-info' },
-            h('strong', {}, typeof item.name === 'string' && item.name ? item.name : '未命名条目'),
-            h('p', { class: 'field-hint' }, typeof item.message === 'string' ? item.message : '')));
+            h('strong', {}, safeSourceText(item.name) || '未命名条目'),
+            h('p', { class: 'field-hint' }, safeSourceText(item.message) || '未提供检测详情。'),
+            h('p', { class: 'field-hint' }, '下一步：' + next)));
       })
     : [];
   if (!rows.length) {
@@ -581,13 +636,15 @@ export function mountSubscriptions(root, options = {}) {
   }
 
   function renderEntry(summary, inspection, entry, index, detailState) {
-    const checkable = entry.kind === 'cms' || entry.kind === 'hpp';
+    const category = sourceCategory(entry);
+    const displayName = safeSourceText(entry.name);
+    const checkable = checkableEntry(entry);
     let checkbox = null;
     if (checkable) {
       checkbox = h('input', {
         type: 'checkbox',
         'data-entry-index': String(index),
-        'aria-label': '选择检测 ' + entry.name,
+        'aria-label': '选择检测 ' + displayName,
         on: {
           change: () => {
             if (checkBusy) {
@@ -616,14 +673,10 @@ export function mountSubscriptions(root, options = {}) {
       detailState.checkboxes.push({ checkbox, index });
     }
 
-    const details = [entry.id, hostOf(entry.url), entry.reason].filter(Boolean).join(' · ');
-    const flags = [];
+    const details = [safeSourceText(entry.id), hostOf(entry.url), safeSourceText(entry.reason)].filter(Boolean).join(' · ');
+    const flags = [h('span', { class: 'badge ' + (['external', 'unsupported'].includes(category) ? 'is-off' : 'badge-muted') }, sourceState(entry))];
     if (entry.capability) {
       flags.push(h('span', { class: 'badge badge-muted' }, entry.capability.label));
-      if (!entry.capability.supported) {
-        flags.push(h('span', { class: 'badge is-off' },
-          entry.capability.host === 'external' ? '当前宿主不可运行' : '当前不可用'));
-      }
     }
     if (entry.manualConfirmation === true) {
       flags.push(h('span', { class: 'badge badge-muted' }, '需手动确认检测'));
@@ -633,20 +686,21 @@ export function mountSubscriptions(root, options = {}) {
       flags.push(h('span', { class: 'badge ' + (entry.enabled ? 'is-on' : 'is-off') },
         entry.enabled ? '仓库已启用' : '仓库已停用'));
     }
-    const infoChildren = [h('strong', {}, entry.name)];
+    const infoChildren = [h('strong', {}, displayName)];
     if (details) infoChildren.push(h('p', { class: 'field-hint' }, details));
     infoChildren.push(h('p', { class: 'field-hint subscription-dependency' }, dependencyNote(entry)));
+    infoChildren.push(h('p', { class: 'field-hint' }, sourceNextStep(entry)));
     if (flags.length) infoChildren.push(h('div', { class: 'preview-chips' }, ...flags));
     const info = h('div', { class: 'inspection-info' }, ...infoChildren);
     const rowChildren = [];
     if (checkbox) rowChildren.push(checkbox);
-    rowChildren.push(h('span', { class: 'chip' }, kindLabel(entry)), info);
+    rowChildren.push(h('span', { class: 'chip' }, SOURCE_KIND_LABELS[category]), info);
 
-    if (entry.kind === 'subscription' && typeof options.inspectSaved === 'function'
+    if (category === 'subscription' && typeof options.inspectSaved === 'function'
         && /^https:\/\/[^\s]+$/i.test(entry.url)) {
       rowChildren.push(createButton(h, '分析此仓', 'btn btn-soft btn-sm',
-        { 'aria-label': '分析此仓：' + entry.name }, () => options.inspectSaved(entry.url)));
-    } else if (entry.kind === 'live') {
+        { 'aria-label': '分析此仓：' + displayName }, () => options.inspectSaved(entry.url)));
+    } else if (category === 'live') {
       rowChildren.push(createButton(h, '填入直播表单', 'btn btn-soft btn-sm', {}, () => {
         const candidate = liveCandidate(summary, inspection, entry);
         if (!candidate.url && !candidate.text) {
@@ -656,15 +710,15 @@ export function mountSubscriptions(root, options = {}) {
         void invokeFill(
           fillLive,
           candidate,
-          '已填入直播表单“' + entry.name + '”，请预览并手动确认保存。',
+          '已填入直播表单“' + displayName + '”，请预览并手动确认保存。',
           '填入直播表单失败');
       }));
-    } else if (entry.kind === 'hpp' && entry.mature !== true && fillPlugin) {
+    } else if (category === 'hpp' && entry.mature !== true && fillPlugin) {
       rowChildren.push(createButton(
         h,
         '填入插件表单',
         'btn btn-soft btn-sm',
-        { title: '插件入口', 'aria-label': '插件入口：' + entry.name },
+        { title: '插件入口', 'aria-label': '插件入口：' + displayName },
         () => {
           void invokeFill(
             fillPlugin,
@@ -674,7 +728,7 @@ export function mountSubscriptions(root, options = {}) {
               id: entry.id || '',
               version: pluginVersion(entry),
             },
-            '已打开插件入口“' + entry.name + '”。',
+            '已打开插件入口“' + displayName + '”。',
             '打开插件入口失败');
         }));
     }
@@ -685,8 +739,9 @@ export function mountSubscriptions(root, options = {}) {
     const data = detailState.data;
     const inspection = data.inspection;
     const entries = inspection.entries;
-    const eligibleCount = entries.filter(entry => entry.kind === 'cms' || entry.kind === 'hpp').length;
-    const blockedCount = entries.filter(entry => entry.capability && entry.capability.supported === false).length;
+    const eligibleCount = entries.filter(checkableEntry).length;
+    const blockedCount = entries.filter(entry => entry.capability?.supported === false
+      || sourceCategory(entry) === 'external').length;
     const checkboxes = [];
     const keywordInput = h('input', {
       id: 'subscription-check-keyword',
@@ -817,14 +872,14 @@ export function mountSubscriptions(root, options = {}) {
       ? h('div', { class: 'inspection-rows subscription-entries' }, ...entryRows)
       : h('p', { class: 'field-hint' }, '当前快照没有可展示的条目。');
 
-    const warnings = inspection.warnings.map(warning => h('p', { class: 'field-hint' }, warning));
+    const warnings = inspection.warnings.map(warning => h('p', { class: 'field-hint' }, safeSourceText(warning)));
     const detailElement = h('div', {
       class: 'subscription-detail',
       'data-detail-for': summary.id,
       style: 'flex:1 1 100%; min-width:0; display:grid; gap:12px;',
     },
       h('div', { class: 'preview-head' },
-        h('h4', { class: 'preview-title' }, data.name + ' · 快照 v' + data.version),
+        h('h4', { class: 'preview-title' }, safeSourceText(data.name) + ' · 快照 v' + data.version),
         h('span', { class: 'badge badge-muted' }, formatLabel(inspection.format || summary.format))),
       h('p', { class: 'field-hint' },
         '共 ' + entries.length + ' 个条目' + (eligibleCount ? '，其中 ' + eligibleCount + ' 个可检测。' : '。')
@@ -859,7 +914,7 @@ export function mountSubscriptions(root, options = {}) {
       h('span', { class: 'badge badge-muted' }, 'v' + summary.version),
       h('span', { class: 'badge badge-muted' }, summary.count + ' 条'));
     const info = h('div', { class: 'vod-source-info subscription-info' },
-      h('strong', {}, summary.name),
+      h('strong', {}, safeSourceText(summary.name)),
       h('p', { class: 'field-hint' }, '更新于 ' + formatTime(summary.updatedAt)),
       badges);
     const expandButton = createButton(
@@ -897,6 +952,11 @@ export function mountSubscriptions(root, options = {}) {
   }
 
   function renderList() {
+    if (!listLoading) {
+      const message = listLoadFailed ? '读取失败，可在快照中重试'
+        : '已读取 ' + items.length + ' 个快照' + (nextCursor ? ' · 还有更多' : '');
+      options.onSummary?.(message);
+    }
     loadMoreButton.hidden = !nextCursor || !items.length;
     loadMoreButton.disabled = listLoading || loadingMore;
     loadMoreButton.textContent = loadingMore ? '加载中…' : '加载更多';
@@ -1045,7 +1105,7 @@ export function mountSubscriptions(root, options = {}) {
       pendingSaveFingerprint = '';
       nameInput.value = '';
       renderList();
-      setNotice('已保存订阅“' + created.name + '”（v' + created.version + '）。');
+      setNotice('已保存订阅“' + safeSourceText(created.name) + '”（v' + created.version + '）。');
     } catch (error) {
       if (current()) setError('保存订阅失败：' + errorText(error, '请稍后重试。'));
     } finally {
@@ -1166,7 +1226,7 @@ export function mountSubscriptions(root, options = {}) {
       }
       if (wasExpanded) await toggleDetail(next);
       if (!errorElement.hidden) return;
-      setNotice('已手动刷新“' + next.name + '”，生成 v' + next.version + '。');
+      setNotice('已手动刷新“' + safeSourceText(next.name) + '”，生成 v' + next.version + '。');
     } catch (error) {
       if (current()) setError('刷新订阅失败：' + errorText(error, '请稍后重试。'));
     } finally {
@@ -1209,7 +1269,7 @@ export function mountSubscriptions(root, options = {}) {
         detailRequestVersion = 0;
         checkBusy = false;
       }
-      setNotice('已将“' + next.name + '”回滚到 v' + targetVersion + '，并生成新版本 v' + next.version + '。');
+      setNotice('已将“' + safeSourceText(next.name) + '”回滚到 v' + targetVersion + '，并生成新版本 v' + next.version + '。');
     } catch (error) {
       if (current()) setError('回滚订阅失败：' + errorText(error, '请稍后重试。'));
     } finally {
@@ -1234,7 +1294,7 @@ export function mountSubscriptions(root, options = {}) {
     try {
       confirmed = confirmAction(
         root,
-        '确定删除订阅“' + summary.name + '”及其全部历史版本？此操作不可恢复。',
+        '确定删除订阅“' + safeSourceText(summary.name) + '”及其全部历史版本？此操作不可恢复。',
       );
     } catch (error) {
       setError('无法显示删除确认框：' + errorText(error, '请稍后重试。'));
@@ -1267,7 +1327,7 @@ export function mountSubscriptions(root, options = {}) {
       detailSeq += 1;
       detailLoadingId = '';
       detailRequestVersion = 0;
-      setNotice('已删除订阅“' + summary.name + '”。');
+      setNotice('已删除订阅“' + safeSourceText(summary.name) + '”。');
     } catch (error) {
       if (current()) setError('删除订阅失败：' + errorText(error, '请稍后重试。'));
     } finally {

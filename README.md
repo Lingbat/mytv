@@ -1,4 +1,8 @@
-# MyTV 0.9.6.3
+# MyTV
+
+> [系统设计](docs/architecture/README.md)记录当前架构与发布边界，[实施路线图](docs/architecture/roadmap.md)记录下一阶段的优先级、依赖和验收门槛。
+
+> 当前版本、架构、部署边界和接手顺序请先看 [项目手册](docs/PROJECT-HANDBOOK-2026-12-26.md) 与 [接手入口](docs/HANDOFF-2026-12-26.md)。仓库包含 Web/PWA、Pages Worker、D1 迁移、LX/MusicFree Resolver，以及 `services/hghub/` 下的 HGhub Go 服务与 Bridge。
 
 [0.9.6 播放中断恢复与插件诊断](docs/0.9.6-release-notes.md)
 

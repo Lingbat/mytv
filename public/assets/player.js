@@ -1,3 +1,4 @@
+import {videoPreloadMode, VIDEO_PRELOAD_MODE_KEY} from './hls-policy.js';
 // Add capabilities around the native video controls. No third-party cast SDK,
 // uploaded subtitles or media URL exposed to an outside service.
 const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
@@ -118,12 +119,24 @@ export function mediaSessionInfo({live=false,title='',episode='',pageTitle='',ar
 // The last player to start playback owns the single OS media session. Keeping
 // this at module scope lets an older/disposed player avoid clearing newer state.
 let mediaSessionOwner=null;
+let settingsCount=0;
+
+// A deadline may pass while there is no video element, or while HLS loads.
+export function consumeSleepPause(state,now=Date.now()){
+  if(state.sleepPaused)return true;
+  if(!state.pausePending&&!(state.deadline>0&&state.deadline<=now))return false;
+  state.sleepPaused=true;
+  state.pausePending=false;
+  state.deadline=0;
+  state.value='0';
+  return true;
+}
 
 export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},mediaSession:mediaSessionEnabled=true}={}){
   // Private-space playback is an explicit system-media exclusion boundary.
   // Both the caller option and the DOM marker disable Media Session ownership.
   const allowMediaSession=mediaSessionEnabled!==false&&video?.dataset?.privateMedia!=='1';
-  let disposed=false, deadline=0, objectURL, track, loading=0, hintTimer, sleepTimer, gesture;
+  let disposed=false, objectURL, track, loading=0, hintTimer, sleepTimer, gesture;
   let subtitleText='',subtitleOffset=readSubtitleOffset();
   const sessionOwner={};
   let mediaOwner=false,mediaMetadataKey='';
@@ -137,6 +150,7 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
   const panel=element('div','','mp-panel');
   const bar=element('div','','mp-toolbar');
   const settings=element('div','','mp-settings');
+  settings.id='mp-settings-'+ ++settingsCount;
   const controls=element('div','','mp-options');
   const help=element('div','','mp-help');
   const stats=element('div','','mp-stats');
@@ -184,11 +198,21 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
     if(value!==undefined)input.value=String(value);
   }
   const toggle=action('播放设置',()=>{
-    settings.hidden=!settings.hidden;
-    toggle.setAttribute('aria-expanded',String(!settings.hidden));
+    setSettingsOpen(settings.hidden);
     update();
   });
   toggle.setAttribute('aria-expanded','false');
+  toggle.setAttribute('aria-controls',settings.id);
+  function setSettingsOpen(open){
+    settings.hidden=!open;
+    toggle.setAttribute('aria-expanded',String(open));
+  }
+  on(panel,'keydown',event=>{
+    if(event.defaultPrevented||event.key!=='Escape'||settings.hidden)return;
+    event.preventDefault();
+    setSettingsOpen(false);
+    toggle.focus();
+  });
   if(document.pictureInPictureEnabled && video.requestPictureInPicture && !video.disablePictureInPicture){
     const pip=action('画中画',async()=>{
       warn('');
@@ -221,29 +245,45 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
   const timerText=element('span','','mp-time');
   bar.append(timerText);
   select('画面比例',[['contain','原比例'],['cover','裁切铺满'],['fill','拉伸铺满']],v=>video.style.objectFit=v);
+  const preloadMode=select('视频预加载',[
+    ['save-data','节省流量'],['balanced','均衡'],['smooth','流畅优先']
+  ],value=>{
+    try{
+      localStorage.setItem(VIDEO_PRELOAD_MODE_KEY,value);
+    }catch{
+      preloadMode.value=videoPreloadMode();
+      warn('未能保存预加载设置，请检查浏览器存储权限。');
+      return;
+    }
+    hint(live?'下次加载 HLS 时应用缓冲设置':value==='save-data'?'已关闭下一集预取':'网络良好时提前准备下一集');
+  });
+  preloadMode.value=videoPreloadMode();
+  preloadMode.title='本机视频通用设置。新缓冲预算在下次加载 HLS 时生效，直播不会预取其他频道。';
   const sleep=select('定时暂停',[
     ['0','关闭'],...(!live?[['end','本集结束']]:[]),
     ...[10,15,30,45,60,90,120].map(n=>[n,n+' 分钟'])
   ],value=>{
-    clearTimeout(sleepTimer);deadline=0;delete video.dataset.stopAtEnd;
+    clearTimeout(sleepTimer);timerState.deadline=0;timerState.pausePending=false;delete video.dataset.stopAtEnd;
     if(value==='end')video.dataset.stopAtEnd='1';
     else if(Number(value)){
-      deadline=Date.now()+Number(value)*60000;
+      timerState.deadline=Date.now()+Number(value)*60000;
       sleepTimer=setTimeout(expire,Number(value)*60000);
     }
     update();
   });
   function expire(){
-    if(!deadline||Date.now()<deadline)return;
-    deadline=0;sleep.value='0';timerText.textContent='';
+    if(!timerState.deadline||Date.now()<timerState.deadline)return;
+    timerState.deadline=0;sleep.value='0';timerText.textContent='';
+    timerState.pausePending=true;
     video.pause();hint('已定时暂停');
   }
   // A provider switch creates a new element. Preserve an active sleep timer
   // without extending its deadline by the time spent finding another source.
-  if(timerState.deadline>Date.now()){
-    deadline=timerState.deadline;
+  on(video,'play',()=>{timerState.pausePending=false;timerState.sleepPaused=false});
+  if(timerState.deadline>0){
     sleep.value=timerState.value;
-    sleepTimer=setTimeout(expire,deadline-Date.now());
+    if(timerState.deadline<=Date.now())expire();
+    else sleepTimer=setTimeout(expire,timerState.deadline-Date.now());
   }else if(!live&&timerState.end){
     video.dataset.stopAtEnd='1';
     sleep.value='end';
@@ -363,8 +403,9 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
     if(disposed)return;
     expire();
     if(mediaOwner)syncMediaMetadata();
+    if(!timerState.deadline&&sleep.value!=='end')sleep.value='0';
     if(sleep.value==='end'&&!video.dataset.stopAtEnd)sleep.value='0';
-    timerText.textContent=deadline?formatTime(Math.ceil((deadline-Date.now())/1000))+' 后暂停':
+    timerText.textContent=timerState.deadline?formatTime(Math.ceil((timerState.deadline-Date.now())/1000))+' 后暂停':
       video.dataset.stopAtEnd?'本集结束暂停':'';
     if(settings.hidden)return;
     const h=getHls();
@@ -628,7 +669,6 @@ export function enhancePlayer(video,{live=false,getHls=()=>null,timerState={},me
     listen.forEach(remove=>remove());
     clearInterval(poll);clearTimeout(hintTimer);clearTimeout(sleepTimer);
     timerState.value=sleep.value;
-    timerState.deadline=deadline;
     timerState.end=video.dataset.stopAtEnd==='1';
     wakeWanted=false;releaseWakeLock();releaseMediaSession();
     finish();clearTrack();delete video.dataset.stopAtEnd;

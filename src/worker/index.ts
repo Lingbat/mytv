@@ -26,6 +26,7 @@ import { sourcesRoutes } from "./routes/sources";
 import { v1SourcesRoutes } from "./routes/v1-sources";
 import { liveRoutes } from "./routes/live";
 import { radioRoutes } from "./routes/radio";
+import { musicRoutes } from "./routes/music";
 import { radioAdminRoutes } from "./routes/radio-admin";
 import { sourceConfigSyncRoutes } from "./routes/source-config-sync";
 import { playbackRoutes } from "./routes/playback";
@@ -60,6 +61,7 @@ const API_ROUTES: RouteHandler[] = [
   radioAdminRoutes,
   sourceConfigSyncRoutes,
   radioRoutes,
+  musicRoutes,
   vodRoutes,
   vodMetaRoutes,
   aiRoutes,

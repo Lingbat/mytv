@@ -92,7 +92,7 @@ def check_browser(engine):
         switch = page.locator(".vprivacy-entry")
         assert switch.evaluate("el=>el.parentElement.nextElementSibling.textContent") == "收藏"
         switch.click()
-        page.locator("dialog input[type=password]").wait_for()
+        page.locator("dialog input.vprivacy-pin").wait_for()
         page.keyboard.press("Escape")
         assert page.locator("dialog").is_hidden()
         assert switch.evaluate("el=>document.activeElement===el")
@@ -213,7 +213,7 @@ def check_browser(engine):
         item.click()
         switch = page.locator(".vprivacy-entry")
         switch.click()
-        pin = page.locator('dialog input[type=password]')
+        pin = page.locator('dialog input.vprivacy-pin')
         pin.fill("123456")
         page.get_by_role("button", name="解锁", exact=True).click()
         page.locator(".vprivate:visible").wait_for()

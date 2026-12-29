@@ -17,6 +17,8 @@
  *     session + lease + expiry，不绑定 line，已有 token 继续可用）。
  * ========================================================================== */
 
+import { videoPreloadMode } from './hls-policy.js';
+
 const DEFAULT_BASE = 'https://mytv.invalid/';
 const textDecoder = new TextDecoder('utf-8');
 
@@ -32,6 +34,7 @@ export const PREFETCH_MAX_MILLIS = 8000;
 export const PREFETCH_TARGET_SECONDS = 10;
 /** Require this much continuous stable playback before scheduling a prefetch. */
 export const PREFETCH_STABLE_MILLIS = 8000;
+const SMOOTH_STABLE_MILLIS = 5000;
 /** 单个 playlist 的读取上限（Worker 允许的最大值为 2MB）。 */
 export const PREFETCH_PLAYLIST_BYTES = 1024 * 1024;
 /**
@@ -455,9 +458,28 @@ export function forwardBufferedSeconds(ranges, currentTime) {
 /** Additional playback-health gates shared by the UI scheduler and unit tests. */
 export function canSchedulePrefetch(state = {}) {
   const { bufferAheadSeconds, stableForMs, visible, paused, seeking, waiting, saveData } = state;
-  return Number.isFinite(bufferAheadSeconds) && bufferAheadSeconds >= PREFETCH_TARGET_SECONDS &&
-    Number.isFinite(stableForMs) && stableForMs >= PREFETCH_STABLE_MILLIS &&
+  const { enabled, stableMillis } = nextEpisodePrefetchPolicy(state);
+  return enabled && Number.isFinite(bufferAheadSeconds) && bufferAheadSeconds >= PREFETCH_TARGET_SECONDS &&
+    Number.isFinite(stableForMs) && stableForMs >= stableMillis &&
     visible === true && paused !== true && seeking !== true && waiting !== true && saveData !== true;
+}
+
+export function nextEpisodePrefetchPolicy({ preloadMode, connection = globalThis.navigator?.connection, live = false } = {}) {
+  const mode = videoPreloadMode(preloadMode);
+  const enabled = !live && mode !== 'save-data' && !connection?.saveData &&
+    !['slow-2g', '2g'].includes(connection?.effectiveType);
+  const constrained = connection?.effectiveType === '3g' || connection?.type === 'cellular';
+  return {
+    enabled,
+    stableMillis: mode === 'smooth' && !constrained ? SMOOTH_STABLE_MILLIS : PREFETCH_STABLE_MILLIS,
+    maxSegments: constrained ? 1 : PREFETCH_MAX_SEGMENTS,
+    maxBytes: constrained ? 2 * 1024 * 1024 : PREFETCH_MAX_BYTES,
+    maxMillis: constrained ? 4000 : PREFETCH_MAX_MILLIS,
+  };
+}
+
+function cappedLimit(value, cap, min = 1) {
+  return Number.isFinite(value) ? Math.max(min, Math.min(Math.floor(value), cap)) : cap;
 }
 
 /** Pick no more than maxSegments, stopping once the selected media spans targetSeconds. */
@@ -726,6 +748,7 @@ async function readResponseBytes(response, limit, signal) {
  *   releaseLease   async (leaseId) => void  (only for a brand-new lease)
  *   fetchImpl, baseUrl, signal, now, cache
  *   maxSegments, maxBytes, maxMillis, maxAgeMs, playlistBytes
+ *   preloadMode, connection, live (policy inputs for speculative next episodes)
  *   targetSeconds  optional VOD offset; picks the EXTINF segment containing it
  *                  and warms at most the next PREFETCH_MAX_SEGMENTS segments
  *   expectedDuration optional episode duration in seconds for a mismatch guard
@@ -753,11 +776,6 @@ export async function prefetchNextEpisode(options = {}) {
     releaseLease,
     signal,
     now = () => Date.now(),
-    maxSegments = PREFETCH_MAX_SEGMENTS,
-    maxBytes = PREFETCH_MAX_BYTES,
-    maxMillis = PREFETCH_MAX_MILLIS,
-    maxAgeMs = PREFETCH_TTL_MS,
-    playlistBytes = PREFETCH_PLAYLIST_BYTES,
     targetSeconds,
     expectedDuration,
     strict = false,
@@ -765,6 +783,16 @@ export async function prefetchNextEpisode(options = {}) {
   const hasTarget = targetSeconds !== undefined && targetSeconds !== null;
   const hasExpected = expectedDuration !== undefined && expectedDuration !== null;
   const strictMode = strict === true;
+  const speculative = !hasTarget && !hasExpected;
+  const policy = speculative ? nextEpisodePrefetchPolicy(options) : null;
+  if (options.live || (policy && !policy.enabled)) {
+    return { ok: false, reason: 'preload_disabled', grant: null, cache: null };
+  }
+  const maxSegments = cappedLimit(options.maxSegments, policy?.maxSegments ?? PREFETCH_MAX_SEGMENTS, 0);
+  const maxBytes = cappedLimit(options.maxBytes, policy?.maxBytes ?? PREFETCH_MAX_BYTES, 0);
+  const maxMillis = cappedLimit(options.maxMillis, policy?.maxMillis ?? PREFETCH_MAX_MILLIS);
+  const maxAgeMs = cappedLimit(options.maxAgeMs, PREFETCH_TTL_MS);
+  const playlistBytes = cappedLimit(options.playlistBytes, PREFETCH_PLAYLIST_BYTES);
   if (hasTarget && !(typeof targetSeconds === 'number' && Number.isFinite(targetSeconds) && targetSeconds >= 0)) {
     return { ok: false, reason: 'invalid_target', grant: null, cache: null };
   }
@@ -795,6 +823,27 @@ export async function prefetchNextEpisode(options = {}) {
   let succeeded = false;
   const startedAt = now();
   const fail = (reason) => ({ ok: false, reason, grant, cache: null });
+
+  const getGrant = async () => {
+    let onAbort;
+    const cancelled = new Promise((resolve) => {
+      onAbort = () => resolve(null);
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      // Let the grant response arrive even after cancellation so an unexpected
+      // new lease can still be released. The caller can stop waiting immediately.
+      const requested = Promise.resolve(requestGrant()).then(async (issued) => {
+        if (issued?.leaseId && issued.leaseId !== leaseId && typeof releaseLease === 'function') {
+          try { await releaseLease(issued.leaseId); } catch { /* best effort */ }
+        }
+        return issued;
+      });
+      return await Promise.race([requested, cancelled]);
+    } finally {
+      controller.signal.removeEventListener('abort', onAbort);
+    }
+  };
 
   const chargeCached = (size) => {
     const amount = Number(size);
@@ -877,7 +926,13 @@ export async function prefetchNextEpisode(options = {}) {
       cancelBody(response);
       throw codedError('HTTP', status);
     }
-    const body = await readResponseBytes(response, cap, controller.signal);
+    let body;
+    try {
+      body = await readResponseBytes(response, cap, controller.signal);
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError') throw codedError('ABORT');
+      throw error;
+    }
     if (controller.signal.aborted) throw codedError('ABORT');
     bytes += body.byteLength;
     const rawResponseUrl = typeof response.url === 'string' && response.url ? response.url : url;
@@ -900,15 +955,11 @@ export async function prefetchNextEpisode(options = {}) {
   };
 
   try {
-    grant = await requestGrant();
-    if (!grant || typeof grant.url !== 'string' || !grant.url) return fail('grant_failed');
-    if (grant.leaseId !== leaseId) {
-      if (grant.leaseId && typeof releaseLease === 'function') {
-        try { await releaseLease(grant.leaseId); } catch { /* best effort */ }
-      }
-      return fail('lease_mismatch');
-    }
+    if (controller.signal.aborted) return fail('aborted');
+    grant = await getGrant();
     if (controller.signal.aborted) return fail(timedOut ? 'timeout' : 'aborted');
+    if (!grant || typeof grant.url !== 'string' || !grant.url) return fail('grant_failed');
+    if (grant.leaseId !== leaseId) return fail('lease_mismatch');
 
     const topUrl = resolveUrl(grant.url, baseUrl);
     if (!topUrl) return fail('bad_grant_url');
@@ -988,12 +1039,9 @@ export async function prefetchNextEpisode(options = {}) {
       }
       if (targetIndex < 0) return fail('target_out_of_range');
     }
-    const chosenLimit = hasTarget
-      ? Math.max(0, Math.min(PREFETCH_MAX_SEGMENTS, Number.isFinite(maxSegments) ? Math.floor(maxSegments) : PREFETCH_MAX_SEGMENTS))
-      : Math.max(0, Math.floor(maxSegments));
-    const availableSegments = media.segments.slice(targetIndex, targetIndex + chosenLimit);
-    const chosenSegments = !hasTarget && !hasExpected
-      ? selectPrefetchSegments(availableSegments, chosenLimit)
+    const availableSegments = media.segments.slice(targetIndex, targetIndex + maxSegments);
+    const chosenSegments = speculative
+      ? selectPrefetchSegments(availableSegments, maxSegments)
       : availableSegments;
 
     if (strictMode) {
@@ -1112,6 +1160,7 @@ export async function prefetchNextEpisode(options = {}) {
         break;
       }
     }
+    if (controller.signal.aborted) throw codedError('ABORT');
     if (!fetched.length) {
       return fail(
         timedOut ? 'timeout'
@@ -1148,7 +1197,7 @@ export async function prefetchNextEpisode(options = {}) {
   } catch (error) {
     return fail(
       timedOut ? 'timeout'
-        : error?.code === 'ABORT' ? 'aborted'
+        : controller.signal.aborted || error?.code === 'ABORT' ? 'aborted'
           : error?.code === 'BUDGET' ? 'budget'
             : error?.code === 'UNSAFE_URL' ? 'unsafe_url'
               : error?.code === 'INVALID_RESPONSE' ? 'invalid_response'

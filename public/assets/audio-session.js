@@ -1,3 +1,5 @@
+import { normalizeMusicPreferences, selectPreferredMusicStream } from './music-preferences.js';
+
 const STATUSES = new Set([
   'idle',
   'buffering',
@@ -10,7 +12,13 @@ const STATUSES = new Set([
 const DEFAULT_PAUSE_RELEASE_MS = 30000;
 const RETRY_DELAY_MS = 1000;
 const MAX_RETRIES = 2;
+const LONG_PLAY_MAX_RETRIES = 6;
+const LONG_PLAY_RETRY_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000, 15000, 30000]);
+const PLAYBACK_STALL_TIMEOUT_MS = 15000;
 const LEASE_RENEW_TIMEOUT_MS = 10000;
+const LONG_PLAY_LEASE_RENEW_DEFAULT_MS = 30000;
+const LONG_PLAY_RENEW_RETRY_DELAYS_MS = Object.freeze([2000, 4000, 8000, 15000, 30000]);
+const REPEAT_MODES = new Set(['off', 'all', 'one']);
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -27,6 +35,10 @@ function finiteNumber(value) {
   return value !== null && value !== undefined && value !== '' && Number.isFinite(number)
     ? number
     : null;
+}
+
+function normalizeRepeat(value) {
+  return REPEAT_MODES.has(value) ? value : 'off';
 }
 
 function normalizeArtwork(value) {
@@ -119,6 +131,16 @@ function getDefaultMediaSession() {
   }
 }
 
+function getDefaultWakeLock() {
+  try {
+    return typeof navigator !== 'undefined' && navigator && navigator.wakeLock
+      ? navigator.wakeLock
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function defaultCreateAudio() {
   const AudioCtor = typeof globalThis !== 'undefined' ? globalThis.Audio : null;
   if (typeof AudioCtor !== 'function') throw new Error('audio_unavailable');
@@ -129,20 +151,42 @@ function createAbortController() {
   return typeof AbortController === 'function' ? new AbortController() : null;
 }
 
-function isUnsupportedError(error) {
-  if (!error) return false;
-  if (error.name === 'NotSupportedError' || error.code === 4) return true;
-  const message = typeof error.message === 'string' ? error.message.toLowerCase() : '';
-  return message.includes('not supported') || message.includes('unsupported');
+function normalizeMime(value) {
+  return cleanText(value).split(';')[0].trim().toLowerCase();
 }
 
-function isUnsupportedHlsData(data) {
-  if (!data) return false;
+function normalizeResolutionKind(value) {
+  const kind = cleanText(value).toLowerCase();
+  if (!kind) return '';
+  if (kind === 'hls' || kind === 'm3u8' || kind.includes('mpegurl')) return 'hls';
+  if (
+    kind === 'progressive' || kind === 'progressive_stream' || kind === 'progressive-stream'
+    || kind === 'audio' || kind.startsWith('audio/') || kind.startsWith('video/')
+  ) return 'progressive';
+  return '';
+}
+
+function isMediaSourceError(error) {
+  return Boolean(error) && (error.name === 'NotSupportedError' || error.code === 4);
+}
+
+function classifyHlsError(data) {
+  if (!data) return { unsupported: false, code: 'playback_error' };
   const details = cleanText(data.details).toLowerCase();
   const type = cleanText(data.type).toLowerCase();
-  if (details === 'manifestparsingerror' || details === 'manifestparsingerror') return true;
-  if (type === 'keysystemerror') return true;
-  return isUnsupportedError(data.error);
+  if (details.includes('incompatiblecodecs') || details.includes('addcodec')) {
+    return { unsupported: true, code: 'unsupported_audio_codec' };
+  }
+  if (type === 'keysystemerror' || details.startsWith('keysystem')) {
+    return { unsupported: false, code: 'drm_unsupported' };
+  }
+  if (
+    details.includes('manifestload') || details.includes('manifestparsing')
+    || details.includes('levelload') || details.includes('fragload') || details.includes('timeout')
+  ) {
+    return { unsupported: false, code: 'source_unavailable' };
+  }
+  return { unsupported: false, code: 'playback_error' };
 }
 
 export function createAudioSession(options = {}) {
@@ -159,6 +203,16 @@ export function createAudioSession(options = {}) {
     : id => globalThis.clearTimeout(id);
   const hasInjectedMediaSession = Object.prototype.hasOwnProperty.call(opts, 'mediaSession');
   const mediaSession = hasInjectedMediaSession ? opts.mediaSession : getDefaultMediaSession();
+  const hasInjectedDocument = Object.prototype.hasOwnProperty.call(opts, 'document');
+  const doc = hasInjectedDocument
+    ? opts.document
+    : (typeof document !== 'undefined' ? document : null);
+  const hasInjectedWindow = Object.prototype.hasOwnProperty.call(opts, 'window');
+  const win = hasInjectedWindow
+    ? opts.window
+    : (doc && doc.defaultView ? doc.defaultView : (typeof window !== 'undefined' ? window : null));
+  const hasInjectedWakeLock = Object.prototype.hasOwnProperty.call(opts, 'wakeLock');
+  const wakeLockApi = hasInjectedWakeLock ? opts.wakeLock : getDefaultWakeLock();
 
   let status = 'idle';
   let queue = [];
@@ -177,28 +231,57 @@ export function createAudioSession(options = {}) {
   let failureHandledGeneration = -1;
   let heldLeaseId = null;
   let activeAbort = null;
+  let resolvingStream = false;
   let retryTimer = null;
   let pauseTimer = null;
+  let stallTimer = null;
   let leaseRenewTimer = null;
+  let leaseRenewFailures = 0;
+  let renewalRun = null;
   let audio = null;
   let audioBindings = [];
   let hls = null;
   let hlsBinding = null;
   let mediaReady = false;
+  let mediaMime = '';
+  let errorCode = '';
   let destroyed = false;
   let destroyPromise = null;
   const renewLease = typeof opts.renewLease === 'function' ? opts.renewLease : null;
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const randomFn = typeof opts.random === 'function' ? opts.random : Math.random;
   const failedStreams = new Set();
+  let attemptedStreamId = '';
+  let alternateAttempted = false;
+  const skippedItems = new Set();
+  const preferences = () => normalizeMusicPreferences(opts.getPreferences?.());
+  const usesPreferences = item => item?.type === 'music' && typeof opts.getPreferences === 'function';
+
+  let repeat = normalizeRepeat(opts.repeat);
+  let shuffle = opts.shuffle === true;
+  let longPlay = opts.longPlay === true;
+  let wakeLockSentinel = null;
+  let wakeLockPending = false;
+  let wakeLockGeneration = 0;
+  let currentTime = 0;
+  let pendingSeek = null;
+  let positionItemId = '';
+  let shuffleVisited = new Set();
+  let positionStateActive = false;
 
   const listeners = new Set();
   const releasedLeaseIds = new Set();
+  const recoveryBindings = [];
 
   function isCurrent(gen) {
     return !destroyed && gen === generation;
   }
 
   function makeSnapshot() {
+    const snapshotDuration = effectiveDuration();
+    const snapshotTime = isSeekableMusic()
+      ? clampTime(readTimeFromAudio(), snapshotDuration)
+      : 0;
     return {
       status: STATUSES.has(status) ? status : 'idle',
       current: current ? cloneItem(current) : null,
@@ -211,15 +294,22 @@ export function createAudioSession(options = {}) {
       lineCount,
       expiresAt,
       retryCount,
+      ...(resolvingStream ? { resolvingStream: true } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      duration: snapshotDuration,
+      currentTime: snapshotTime,
+      repeat,
+      shuffle,
+      longPlay,
     };
   }
 
-  function emit() {
+  function emit(event) {
     if (destroyed || listeners.size === 0) return;
     for (const listener of [...listeners]) {
       if (destroyed) break;
       try {
-        listener(makeSnapshot());
+        listener(makeSnapshot(), event);
       } catch {
         /* subscriber errors must not break playback */
       }
@@ -228,6 +318,209 @@ export function createAudioSession(options = {}) {
 
   function setStatus(next) {
     status = STATUSES.has(next) ? next : 'idle';
+    if (status !== 'error' && status !== 'unsupported') errorCode = '';
+    syncWakeLock();
+  }
+
+  function isRenewableStatus(value = status) {
+    return value === 'playing' || value === 'buffering' || value === 'reconnecting';
+  }
+
+  function isActiveAttempt(gen) {
+    return isCurrent(gen) && failureHandledGeneration !== gen && isRenewableStatus();
+  }
+
+  function documentIsVisible() {
+    if (!doc) return true;
+    if (typeof doc.visibilityState === 'string') return doc.visibilityState === 'visible';
+    return doc.hidden !== true;
+  }
+
+  function shouldHoldWakeLock() {
+    return !destroyed && longPlay && isRenewableStatus() && documentIsVisible();
+  }
+
+  function releaseWakeLockSentinel(sentinel) {
+    if (!sentinel || typeof sentinel.release !== 'function') return;
+    try {
+      const result = sentinel.release();
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    } catch {
+      /* screen wake lock release is best effort */
+    }
+  }
+
+  function releaseWakeLock() {
+    wakeLockGeneration += 1;
+    wakeLockPending = false;
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    releaseWakeLockSentinel(sentinel);
+  }
+
+  function requestWakeLock() {
+    if (!wakeLockApi || typeof wakeLockApi.request !== 'function') return;
+    if (wakeLockPending || wakeLockSentinel) return;
+    const requestGeneration = wakeLockGeneration;
+    wakeLockPending = true;
+    let request;
+    try {
+      request = wakeLockApi.request('screen');
+    } catch {
+      wakeLockPending = false;
+      return;
+    }
+    Promise.resolve(request).then(sentinel => {
+      if (requestGeneration !== wakeLockGeneration || !shouldHoldWakeLock()) {
+        if (requestGeneration === wakeLockGeneration) wakeLockPending = false;
+        releaseWakeLockSentinel(sentinel);
+        return;
+      }
+      wakeLockPending = false;
+      wakeLockSentinel = sentinel || null;
+    }).catch(() => {
+      if (requestGeneration === wakeLockGeneration) wakeLockPending = false;
+    });
+  }
+
+  function syncWakeLock() {
+    if (!shouldHoldWakeLock()) {
+      releaseWakeLock();
+      return;
+    }
+    requestWakeLock();
+  }
+
+  function isSeekableMusic(item = current) {
+    return Boolean(
+      item &&
+      item.type === 'music' &&
+      item.capabilities &&
+      item.capabilities.seekable === true
+    );
+  }
+
+  function effectiveDuration(item = current) {
+    if (!item || item.type !== 'music') return null;
+    if (audio && mediaReady) {
+      const mediaDuration = finiteNumber(audio.duration);
+      if (mediaDuration !== null && mediaDuration > 0) return mediaDuration;
+    }
+    const itemDuration = finiteNumber(item.duration);
+    return itemDuration !== null && itemDuration >= 0 ? itemDuration : null;
+  }
+
+  function clampTime(value, durationValue = effectiveDuration()) {
+    const number = finiteNumber(value);
+    if (number === null) return 0;
+    const clamped = Math.max(0, number);
+    if (durationValue !== null && durationValue >= 0) return Math.min(durationValue, clamped);
+    return clamped;
+  }
+
+  function readTimeFromAudio() {
+    if (!isSeekableMusic()) {
+      currentTime = 0;
+      return 0;
+    }
+    if (audio && mediaReady) {
+      const mediaTime = finiteNumber(audio.currentTime);
+      if (mediaTime !== null && mediaTime >= 0) {
+        if (pendingSeek !== null) {
+          const target = clampTime(pendingSeek);
+          if (Math.abs(mediaTime - target) <= 1.5) {
+            pendingSeek = null;
+          } else {
+            currentTime = target;
+            return currentTime;
+          }
+        }
+        currentTime = clampTime(mediaTime);
+        return currentTime;
+      }
+    }
+    if (pendingSeek !== null) currentTime = clampTime(pendingSeek);
+    return currentTime;
+  }
+
+  function hasPositionState() {
+    if (!mediaSession) return false;
+    try {
+      return typeof mediaSession.setPositionState === 'function';
+    } catch {
+      return false;
+    }
+  }
+
+  function clearPositionState() {
+    if (!hasPositionState()) {
+      positionStateActive = false;
+      return;
+    }
+    if (!positionStateActive) return;
+    try {
+      mediaSession.setPositionState();
+    } catch {
+      /* media session position state is best effort */
+    } finally {
+      positionStateActive = false;
+    }
+  }
+
+  function updatePositionState() {
+    if (!hasPositionState()) return;
+    const activeStatus = status === 'playing' || status === 'buffering' || status === 'reconnecting';
+    if (destroyed || !isSeekableMusic() || !activeStatus) {
+      clearPositionState();
+      return;
+    }
+    const durationValue = effectiveDuration();
+    if (durationValue === null || durationValue <= 0) {
+      clearPositionState();
+      return;
+    }
+    const position = clampTime(readTimeFromAudio(), durationValue);
+    try {
+      mediaSession.setPositionState({
+        duration: durationValue,
+        playbackRate: 1,
+        position,
+      });
+      positionStateActive = true;
+    } catch {
+      clearPositionState();
+    }
+  }
+
+  function resetPositionForItem(item, options = {}) {
+    const restart = options.restart === true;
+    const nextId = item ? item.id : '';
+    if (!restart && nextId === positionItemId) return;
+    positionItemId = nextId;
+    currentTime = 0;
+    pendingSeek = isSeekableMusic(item) ? 0 : null;
+  }
+
+  function applyPendingSeek(target) {
+    if (!target || pendingSeek === null || !isSeekableMusic()) return;
+    const durationValue = effectiveDuration();
+    if (durationValue === null || durationValue <= 0) return;
+    const next = clampTime(pendingSeek, durationValue);
+    try {
+      target.currentTime = next;
+      currentTime = next;
+      pendingSeek = null;
+      updatePositionState();
+    } catch {
+      /* metadata may not be ready yet; retry on loadedmetadata/durationchange */
+    }
+  }
+
+  function resetShuffleCycle(indexValue = index) {
+    shuffleVisited = new Set();
+    if (Number.isInteger(indexValue) && indexValue >= 0 && indexValue < queue.length) {
+      shuffleVisited.add(indexValue);
+    }
   }
 
   function updateMediaMetadata() {
@@ -235,6 +528,7 @@ export function createAudioSession(options = {}) {
     try {
       if (destroyed || !current) {
         mediaSession.metadata = null;
+        clearPositionState();
         return;
       }
       const data = {
@@ -262,11 +556,17 @@ export function createAudioSession(options = {}) {
     let wrapper = null;
     const id = scheduleTimer(() => {
       if (kind === 'retry') {
-        if (retryTimer === wrapper) retryTimer = null;
+        if (retryTimer !== wrapper) return;
+        retryTimer = null;
       } else if (kind === 'pause') {
-        if (pauseTimer === wrapper) pauseTimer = null;
+        if (pauseTimer !== wrapper) return;
+        pauseTimer = null;
       } else if (kind === 'renew') {
-        if (leaseRenewTimer === wrapper) leaseRenewTimer = null;
+        if (leaseRenewTimer !== wrapper) return;
+        leaseRenewTimer = null;
+      } else if (kind === 'stall') {
+        if (stallTimer !== wrapper) return;
+        stallTimer = null;
       }
       fn();
     }, delay);
@@ -298,7 +598,27 @@ export function createAudioSession(options = {}) {
     leaseRenewTimer = null;
   }
 
+  function clearStallTimer() {
+    clearTimerRecord(stallTimer, cancelTimer);
+    stallTimer = null;
+  }
+
+  function watchPlaybackProgress(gen, target) {
+    if (!isActiveAttempt(gen)) return;
+    const position = finiteNumber(target.currentTime);
+    if (stallTimer?.position === position) return;
+    clearStallTimer();
+    stallTimer = trackTimer(() => {
+      if (!isActiveAttempt(gen)) return;
+      // A stalled download can still have buffered audio to play.
+      if (position !== finiteNumber(target.currentTime)) return;
+      handleFailure(gen, new Error('playback_stalled'), 'source_unavailable');
+    }, PLAYBACK_STALL_TIMEOUT_MS, 'stall');
+    stallTimer.position = position;
+  }
+
   function abortActive() {
+    resolvingStream = false;
     const controller = activeAbort;
     activeAbort = null;
     if (!controller) return;
@@ -336,8 +656,7 @@ export function createAudioSession(options = {}) {
       /* fake or restricted audio element */
     }
     try {
-      const doc = opts.document && opts.document.body ? opts.document : null;
-      if (doc && typeof audio.setAttribute === 'function') {
+      if (doc && doc.body && typeof audio.setAttribute === 'function') {
         audio.setAttribute('data-mytv-audio', 'true');
         audio.hidden = true;
         audio.setAttribute('aria-hidden', 'true');
@@ -372,19 +691,41 @@ export function createAudioSession(options = {}) {
     const target = ensureAudio();
     const handlers = {
       playing: () => {
-        if (isCurrent(gen)) reportPlaying(gen);
+        if (isActiveAttempt(gen) && target.paused !== true) reportPlaying(gen);
+      },
+      waiting: () => watchPlaybackProgress(gen, target),
+      stalled: () => watchPlaybackProgress(gen, target),
+      timeupdate: () => {
+        if (!isActiveAttempt(gen)) return;
+        if (stallTimer && finiteNumber(target.currentTime) !== stallTimer.position) {
+          clearStallTimer();
+        }
+        if (!isSeekableMusic()) return;
+        readTimeFromAudio();
+        updatePositionState();
+        emit();
+      },
+      durationchange: () => {
+        if (!isCurrent(gen) || !isSeekableMusic()) return;
+        readTimeFromAudio();
+        applyPendingSeek(target);
+        updatePositionState();
+        emit();
+      },
+      loadedmetadata: () => {
+        if (!isCurrent(gen) || !isSeekableMusic()) return;
+        readTimeFromAudio();
+        applyPendingSeek(target);
+        updatePositionState();
+        emit();
       },
       error: event => {
-        if (!isCurrent(gen)) return;
-        const error = target.error || (event && event.error) || event || new Error('audio_error');
-        if (isUnsupportedError(error)) markUnsupported(gen);
-        else handleFailure(gen, error);
+        if (!isActiveAttempt(gen)) return;
+        const error = target.error || event?.error;
+        if (error) handleFailure(gen, error);
       },
       ended: () => {
-        if (!isCurrent(gen)) return;
-        setStatus('paused');
-        emit();
-        schedulePauseRelease();
+        if (isActiveAttempt(gen) && target.ended !== false) handleEnded(gen);
       },
     };
 
@@ -446,6 +787,7 @@ export function createAudioSession(options = {}) {
   }
 
   function teardownMedia(pauseAudio = true) {
+    clearStallTimer();
     unbindAudio();
     destroyHls();
     if (audio) {
@@ -461,19 +803,130 @@ export function createAudioSession(options = {}) {
     mediaReady = false;
   }
 
-  function reportPlaying(gen) {
+  function nextSequentialIndex(base, allowWrap) {
+    if (!queue.length) return -1;
+    const normalizedBase = base >= 0 ? Math.min(base, queue.length - 1) : -1;
+    if (normalizedBase + 1 < queue.length) return normalizedBase + 1;
+    return allowWrap ? 0 : -1;
+  }
+
+  function chooseShuffleIndex(base, allowReset) {
+    if (!queue.length) return -1;
+    const normalizedBase = base >= 0 && base < queue.length ? base : 0;
+    if (queue.length === 1) return allowReset ? 0 : -1;
+    if (!shuffleVisited.has(normalizedBase)) shuffleVisited.add(normalizedBase);
+    let candidates = [];
+    for (let candidate = 0; candidate < queue.length; candidate += 1) {
+      if (candidate !== normalizedBase && !shuffleVisited.has(candidate)) candidates.push(candidate);
+    }
+    if (!candidates.length) {
+      if (!allowReset) return -1;
+      shuffleVisited = new Set([normalizedBase]);
+      for (let candidate = 0; candidate < queue.length; candidate += 1) {
+        if (candidate !== normalizedBase) candidates.push(candidate);
+      }
+    }
+    if (!candidates.length) return -1;
+    let raw = 0;
+    try {
+      raw = Number(randomFn());
+    } catch {
+      raw = 0;
+    }
+    const factor = Number.isFinite(raw) ? Math.min(0.999999, Math.max(0, raw)) : 0;
+    const target = candidates[Math.floor(factor * candidates.length)];
+    shuffleVisited.add(target);
+    return Number.isInteger(target) ? target : -1;
+  }
+
+  async function replayCurrent() {
+    if (destroyed || !current) return;
+    resetPositionForItem(current, { restart: true });
+    clearPositionState();
+    await beginAttempt({
+      item: current,
+      streamId: currentStreamId || chooseStreamId(current),
+      leaseId: heldLeaseId,
+      preserveRetry: false,
+    });
+  }
+
+  async function playQueueIndex(targetIndex, options = {}) {
+    if (destroyed) return;
+    const requested = Number(targetIndex);
+    if (!Number.isInteger(requested) || requested < 0 || requested >= queue.length) return;
+    const item = queue[requested];
+    index = requested;
+    current = item;
+    currentStreamId = chooseStreamId(item, usesPreferences(item) ? undefined : options.streamId);
+    retryCount = 0;
+    resetPositionForItem(item, { restart: true });
+    clearPositionState();
+    if (!options.preserveShuffle) resetShuffleCycle(requested);
+    updateMediaMetadata();
+    await beginAttempt({
+      item,
+      streamId: currentStreamId,
+      leaseId: heldLeaseId,
+      preserveRetry: false,
+    });
+  }
+
+  function retryLimit() {
+    return longPlay ? LONG_PLAY_MAX_RETRIES : MAX_RETRIES;
+  }
+
+  function retryDelayForAttempt(attempt) {
+    if (!longPlay) return RETRY_DELAY_MS;
+    const index = Math.max(0, Math.min(LONG_PLAY_RETRY_DELAYS_MS.length - 1, attempt - 1));
+    return LONG_PLAY_RETRY_DELAYS_MS[index];
+  }
+
+  function handleEnded(gen) {
     if (!isCurrent(gen) || !current) return;
+    readTimeFromAudio();
+    if (current.type === 'radio' && longPlay) {
+      handleFailure(gen, new Error('live_stream_ended'), 'stream_ended');
+      return;
+    }
+    if (current.type === 'music') {
+      if (repeat === 'one') {
+        void replayCurrent();
+        return;
+      }
+      let base = index;
+      if (!Number.isInteger(base) || base < 0 || base >= queue.length) {
+        base = queue.findIndex(item => item.id === current.id);
+      }
+      const target = shuffle
+        ? chooseShuffleIndex(base, repeat === 'all')
+        : nextSequentialIndex(base, repeat === 'all');
+      if (target >= 0) {
+        void playQueueIndex(target, { preserveShuffle: true, streamId: currentStreamId });
+        return;
+      }
+    }
+    void pause();
+  }
+
+  function reportPlaying(gen) {
+    if (!isActiveAttempt(gen) || !current) return;
+    clearStallTimer();
     if (reportedGeneration === gen) return;
     reportedGeneration = gen;
     retryCount = 0;
-    failedStreams.clear();
+    if (!usesPreferences(current)) failedStreams.clear();
+    errorCode = '';
+    readTimeFromAudio();
+    updatePositionState();
     const kind = current.type;
     if (status !== 'playing') {
       setStatus('playing');
       emit();
     }
+    if (!isActiveAttempt(gen)) return;
     scheduleLeaseRenew(gen);
-    if (!destroyed && typeof opts.onPlaybackStarted === 'function') {
+    if (typeof opts.onPlaybackStarted === 'function') {
       try {
         const result = opts.onPlaybackStarted(kind);
         if (result && typeof result.catch === 'function') result.catch(() => {});
@@ -484,46 +937,28 @@ export function createAudioSession(options = {}) {
   }
 
   async function playAudio(gen) {
-    if (!audio || !isCurrent(gen)) return;
-    let result;
+    if (!audio || !isActiveAttempt(gen)) return;
+    watchPlaybackProgress(gen, audio);
     try {
-      result = typeof audio.play === 'function' ? audio.play() : undefined;
-    } catch (error) {
-      if (isCurrent(gen)) {
-        if (error && error.name === 'NotAllowedError') {
-          clearLeaseRenew();
-          setStatus('paused');
-          emit();
-          schedulePauseRelease();
-        } else {
-          handleFailure(gen, error);
-        }
-      }
-      return;
-    }
-    if (result && typeof result.then === 'function') {
-      try {
+      const result = typeof audio.play === 'function' ? audio.play() : undefined;
+      if (result && typeof result.then === 'function') {
         await result;
-      } catch (error) {
-        if (isCurrent(gen)) {
-          if (error && error.name === 'NotAllowedError') {
-            clearLeaseRenew();
-            setStatus('paused');
-            emit();
-            schedulePauseRelease();
-          } else if (isUnsupportedError(error)) markUnsupported(gen);
-          else handleFailure(gen, error);
-        }
-        return;
-      }
-      if (isCurrent(gen) && (status === 'buffering' || status === 'reconnecting')) {
+        if (reportedGeneration !== gen) reportPlaying(gen);
+      } else if (audio.paused === false || audio.paused === undefined) {
         reportPlaying(gen);
       }
-      return;
-    }
-    if (isCurrent(gen) && (status === 'buffering' || status === 'reconnecting') &&
-        (audio.paused === false || audio.paused === undefined)) {
-      reportPlaying(gen);
+    } catch (error) {
+      if (!isActiveAttempt(gen) || reportedGeneration === gen) return;
+      if (error?.name === 'NotAllowedError') {
+        clearStallTimer();
+        clearLeaseRenew();
+        setStatus('paused');
+        clearPositionState();
+        schedulePauseRelease();
+        emit();
+      } else {
+        handleFailure(gen, error);
+      }
     }
   }
 
@@ -540,17 +975,28 @@ export function createAudioSession(options = {}) {
   }
 
   function kindFromResolution(kindValue, stream) {
-    const kind = cleanText(kindValue).toLowerCase();
-    if (kind === 'hls' || kind === 'progressive') return kind;
-    if (!kind) {
-      return stream && (stream.hls || stream.protocol.toLowerCase() === 'hls')
-        ? 'hls'
-        : 'progressive';
-    }
-    return 'unsupported';
+    const direct = normalizeResolutionKind(kindValue);
+    const byMime = normalizeResolutionKind(mediaMime);
+    if (byMime === 'hls') return 'hls';
+    if (direct) return direct;
+    if (byMime) return byMime;
+    const protocol = stream ? cleanText(stream.protocol).toLowerCase() : '';
+    return stream && (stream.hls === true || protocol === 'hls' || protocol === 'm3u8' || protocol.includes('mpegurl'))
+      ? 'hls'
+      : 'progressive';
   }
 
-  function mountHls(gen, url, target) {
+  function progressiveMimeSupport() {
+    if (!mediaMime || !/^(?:audio|video)\//.test(mediaMime)) return null;
+    if (!audio || typeof audio.canPlayType !== 'function') return null;
+    try {
+      return audio.canPlayType(mediaMime) !== '';
+    } catch {
+      return null;
+    }
+  }
+
+  function mountHls(url, target) {
     const HlsImpl = typeof opts.getHls === 'function' ? opts.getHls() : getDefaultHls();
     let supported = false;
     if (HlsImpl) {
@@ -562,8 +1008,8 @@ export function createAudioSession(options = {}) {
     }
     if (!supported) {
       if (nativeHlsSupported(target)) {
-        target.src = url;
         mediaReady = true;
+        target.src = url;
         return true;
       }
       return false;
@@ -574,28 +1020,36 @@ export function createAudioSession(options = {}) {
     const events = (HlsImpl && HlsImpl.Events) || (instance && instance.Events) || {};
     const errorEvent = events.ERROR || 'hlsError';
     const onError = (maybeEvent, maybeData) => {
-      if (!isCurrent(gen)) return;
+      if (hls !== instance) return;
       const data = maybeData !== undefined ? maybeData : maybeEvent;
       if (data && data.fatal === false) return;
-      if (isUnsupportedHlsData(data)) {
-        markUnsupported(gen);
+      if (status === 'paused') {
+        readTimeFromAudio();
+        teardownMedia(false);
+        return;
+      }
+      const gen = generation;
+      if (!isActiveAttempt(gen)) return;
+      const classification = classifyHlsError(data);
+      if (classification.unsupported) {
+        markUnsupported(gen, classification.code);
         return;
       }
       const error = data && (data.error || data);
-      if (isUnsupportedError(error)) markUnsupported(gen);
-      else handleFailure(gen, error || new Error('hls_error'));
+      handleFailure(gen, error || new Error('hls_error'), classification.code);
     };
     if (typeof instance.on === 'function') {
       instance.on(errorEvent, onError);
       hlsBinding = { event: errorEvent, handler: onError };
     }
     if (typeof instance.loadSource === 'function') instance.loadSource(url);
+    if (hls !== instance) return true;
     if (typeof instance.attachMedia === 'function') instance.attachMedia(target);
-    mediaReady = true;
+    if (hls === instance) mediaReady = true;
     return true;
   }
 
-  function markUnsupported(gen) {
+  function markUnsupported(gen, code = 'unsupported_audio') {
     if (!isCurrent(gen)) return;
     failureHandledGeneration = gen;
     clearRetryTimer();
@@ -603,39 +1057,129 @@ export function createAudioSession(options = {}) {
     teardownMedia();
     const lease = heldLeaseId;
     heldLeaseId = null;
+    errorCode = code;
     setStatus('unsupported');
+    clearPositionState();
     emit();
     void releaseLeaseSafe(lease, false);
   }
 
-  function handleFailure(gen, error) {
-    if (!isCurrent(gen) || failureHandledGeneration === gen) return;
-    if (isUnsupportedError(error)) {
-      markUnsupported(gen);
-      return;
-    }
+  function retryCurrentStream() {
+    void beginAttempt({
+      item: current,
+      streamId: currentStreamId,
+      leaseId: heldLeaseId,
+      preserveRetry: true,
+    });
+  }
+
+  function scheduleRetry(gen, delay) {
+    setStatus('reconnecting');
+    retryTimer = trackTimer(() => {
+      if (isCurrent(gen)) retryCurrentStream();
+    }, delay, 'retry');
+    emit();
+  }
+
+  function handleFailure(gen, error, failureCode = '') {
+    if (!isActiveAttempt(gen)) return;
+    const code = failureCode || (isMediaSourceError(error) ? 'source_unavailable' : 'playback_error');
     failureHandledGeneration = gen;
+    if (usesPreferences(current) && attemptedStreamId) failedStreams.add(attemptedStreamId);
     clearLeaseRenew();
+    readTimeFromAudio();
+    if (isSeekableMusic() && currentTime > 0 && pendingSeek === null) pendingSeek = currentTime;
     teardownMedia();
-    if (retryCount < MAX_RETRIES) {
+    if (retryCount < retryLimit()) {
       retryCount += 1;
-      setStatus('reconnecting');
-      emit();
-      retryTimer = trackTimer(() => {
-        if (destroyed || gen !== generation || !current) return;
-        void beginAttempt({
-          item: current,
-          streamId: currentStreamId,
-          leaseId: heldLeaseId,
-          preserveRetry: true,
-          startStatus: 'reconnecting',
-        });
-      }, RETRY_DELAY_MS, 'retry');
+      scheduleRetry(gen, retryDelayForAttempt(retryCount));
       return;
     }
 
+    if (usesPreferences(current)) {
+      const behavior = preferences().playbackFailureBehavior;
+      if (behavior === 'next') { skipFailedItem(); return; }
+      if (behavior === 'pause') { finishPreferenceFailure('playback_error', 'paused'); return; }
+      if (behavior === 'switchSource' && !alternateAttempted) {
+        alternateAttempted = true;
+        setStatus('reconnecting');
+        emit();
+        const original = cloneItem(current);
+        void Promise.resolve().then(() => isCurrent(gen) ? opts.resolveAlternateSource?.(original) : null).then(raw => {
+          if (!isCurrent(gen)) return;
+          const alternate = normalizeAudioItem(raw);
+          if (alternate?.type === 'music' && alternate.id !== current.id && alternate.sourceId !== current.sourceId
+            && adoptAlternateQueueItem(alternate)) {
+            const lease = heldLeaseId;
+            heldLeaseId = null;
+            void releaseLeaseSafe(lease, false);
+            updateMediaMetadata();
+            failedStreams.clear();
+            retryCount = 0;
+            emit('queue-edit');
+            if (isCurrent(gen)) void beginAttempt({ item: current, preserveRetry: true });
+          } else continuePreferenceQuality(gen);
+        }).catch(() => { if (isCurrent(gen)) continuePreferenceQuality(gen); });
+        return;
+      }
+    }
+
+    continuePreferenceQuality(gen, code);
+  }
+
+  // Queue edits can occur while the alternate lookup is pending. Resolve the
+  // current position from its identity, and preserve visited identities as
+  // removing the failed item shifts all later shuffle positions.
+  function adoptAlternateQueueItem(alternate) {
+    if (!current) return false;
+    const currentIndex = index >= 0 && index < queue.length && queue[index]?.id === current.id
+      ? index : queue.findIndex(item => item.id === current.id);
+    if (currentIndex < 0) return false;
+    const visitedIds = new Set([...shuffleVisited].map(position => queue[position]?.id));
+    const existing = queue.find(item => item.id === alternate.id);
+    const selected = existing || alternate;
+    const nextQueue = existing
+      ? queue.filter((_, position) => position !== currentIndex)
+      : queue.map((item, position) => position === currentIndex ? selected : item);
+    visitedIds.delete(current.id);
+    visitedIds.add(selected.id);
+    queue = nextQueue;
+    current = selected;
+    index = queue.findIndex(item => item.id === selected.id);
+    shuffleVisited = new Set(queue.flatMap((item, position) => visitedIds.has(item.id) ? [position] : []));
+    return true;
+  }
+
+  function finishPreferenceFailure(code = 'playback_error', nextStatus = 'error') {
+    resolvingStream = false;
+    const lease = heldLeaseId;
+    heldLeaseId = null;
+    setStatus(nextStatus);
+    if (nextStatus === 'error') errorCode = code;
+    emit();
+    void releaseLeaseSafe(lease, false);
+  }
+
+  function skipFailedItem() {
+    skippedItems.add(current?.id);
+    const target = queue.findIndex((item, offset) => offset > index && !skippedItems.has(item.id));
+    if (target < 0) { finishPreferenceFailure('quality_unavailable'); return; }
+    current = queue[target];
+    index = target;
+    currentStreamId = chooseStreamId(current);
+    retryCount = 0;
+    failedStreams.clear();
+    alternateAttempted = false;
+    resetPositionForItem(current, { restart: true });
+    updateMediaMetadata();
+    void beginAttempt({ item: current, streamId: currentStreamId, leaseId: heldLeaseId, preserveRetry: true });
+  }
+
+  function continuePreferenceQuality(gen, code = 'playback_error') {
     // The current line exhausted its bounded retries. Try the next public
     // stream that has not already failed in this playback cycle.
+    if (currentStreamId) failedStreams.add(currentStreamId);
+    if (attemptedStreamId) failedStreams.add(attemptedStreamId);
     const nextStream = current && Array.isArray(current.streams)
       ? current.streams.find(stream => stream.id !== currentStreamId && !failedStreams.has(stream.id))
       : null;
@@ -646,69 +1190,90 @@ export function createAudioSession(options = {}) {
       lineIndex = null;
       lineCount = null;
       expiresAt = null;
-      setStatus('reconnecting');
-      emit();
-      retryTimer = trackTimer(() => {
-        if (destroyed || gen !== generation || !current) return;
-        void beginAttempt({
-          item: current,
-          streamId: currentStreamId,
-          leaseId: heldLeaseId,
-          preserveRetry: true,
-          startStatus: 'reconnecting',
-        });
-      }, RETRY_DELAY_MS, 'retry');
+      scheduleRetry(gen, RETRY_DELAY_MS);
       return;
     }
 
     const lease = heldLeaseId;
     heldLeaseId = null;
+    errorCode = code;
     setStatus('error');
     emit();
     void releaseLeaseSafe(lease, false);
   }
 
   function scheduleLeaseRenew(gen, overrideDelay = null) {
-    if (!renewLease || destroyed || !heldLeaseId || leaseRenewTimer) return;
-    if (status !== 'playing' && status !== 'buffering' && status !== 'reconnecting') return;
+    if (!renewLease || !isActiveAttempt(gen) || !heldLeaseId || leaseRenewTimer) return;
     const remaining = expiresAt === null ? null : expiresAt - nowFn();
-    const computed = overrideDelay !== null
-      ? overrideDelay
-      : remaining === null || !Number.isFinite(remaining) || remaining <= 0
-        ? null
-        : Math.max(1000, Math.min(60000, Math.floor(remaining * 0.6)));
+    let computed;
+    if (overrideDelay !== null) {
+      computed = overrideDelay;
+    } else if (remaining === null || !Number.isFinite(remaining)) {
+      computed = longPlay ? LONG_PLAY_LEASE_RENEW_DEFAULT_MS : null;
+    } else if (remaining <= 0) {
+      computed = longPlay ? 1000 : null;
+    } else {
+      computed = Math.max(1000, Math.min(60000, Math.floor(remaining * 0.6)));
+    }
     if (computed === null) return;
     const delay = Math.max(1000, Math.min(60000, Math.floor(computed)));
-    leaseRenewTimer = trackTimer(async () => {
+    leaseRenewTimer = trackTimer(() => {
       if (destroyed || gen !== generation || !heldLeaseId || !current) return;
-      if (status !== 'playing' && status !== 'buffering' && status !== 'reconnecting') return;
-      const leaseId = heldLeaseId;
-      try {
-        const result = await renewWithTimeout(leaseId);
-        if (!isCurrent(gen) || heldLeaseId !== leaseId) return;
-        const nextExpiry = finiteNumber(result && (result.leaseExpiresAt ?? result.expiresAt));
-        if (nextExpiry !== null) {
-          expiresAt = nextExpiry;
-          emit();
-          scheduleLeaseRenew(gen);
-        } else {
-          // A renewal response without an explicit expiry must not silently
-          // stop future renewals; retry on a conservative cadence.
-          emit();
-          scheduleLeaseRenew(gen, 30000);
-        }
-      } catch (error) {
-        if (!isCurrent(gen) || heldLeaseId !== leaseId) return;
-        if (error && (error.status === 401 || error.status === 403 || error.code === 'lease_invalid')) {
-          heldLeaseId = null;
-          handleFailure(gen, error);
-          return;
-        }
-        // Keep the current stream playing on transient renewal failures and
-        // try again shortly; the proxy still revalidates each media request.
-        scheduleLeaseRenew(gen, 5000);
-      }
+      if (!isRenewableStatus()) return;
+      void runLeaseRenew(gen, heldLeaseId);
     }, delay, 'renew');
+  }
+
+  async function runLeaseRenew(gen, leaseId) {
+    if (destroyed || !isCurrent(gen) || heldLeaseId !== leaseId) return;
+    if (renewalRun && renewalRun.gen === gen && renewalRun.leaseId === leaseId) return;
+    const run = { gen, leaseId };
+    renewalRun = run;
+    let result;
+    let error = null;
+    try {
+      result = await renewWithTimeout(leaseId);
+    } catch (caught) {
+      error = caught;
+    }
+    if (renewalRun === run) renewalRun = null;
+    if (!isCurrent(gen) || heldLeaseId !== leaseId) return;
+    if (error) {
+      if (error && (error.status === 401 || error.status === 403 || error.code === 'lease_invalid')) {
+        heldLeaseId = null;
+        handleFailure(gen, error);
+        return;
+      }
+      leaseRenewFailures += 1;
+      const delay = longPlay
+        ? LONG_PLAY_RENEW_RETRY_DELAYS_MS[
+          Math.min(leaseRenewFailures - 1, LONG_PLAY_RENEW_RETRY_DELAYS_MS.length - 1)
+        ]
+        : 5000;
+      scheduleLeaseRenew(gen, delay);
+      return;
+    }
+    leaseRenewFailures = 0;
+    const nextExpiry = finiteNumber(result && (result.leaseExpiresAt ?? result.expiresAt));
+    if (nextExpiry !== null) {
+      expiresAt = nextExpiry;
+      emit();
+      scheduleLeaseRenew(gen);
+    } else {
+      // A renewal response without an explicit expiry must not silently
+      // stop future renewals; retry on a conservative cadence.
+      emit();
+      scheduleLeaseRenew(gen, 30000);
+    }
+  }
+
+  function renewLeaseNow(gen = generation) {
+    if (!renewLease || destroyed || !heldLeaseId || !current || !isRenewableStatus()) return false;
+    const leaseId = heldLeaseId;
+    if (renewalRun && renewalRun.gen === gen && renewalRun.leaseId === leaseId) return false;
+    clearLeaseRenew();
+    void runLeaseRenew(gen, leaseId);
+    return true;
   }
 
   function renewWithTimeout(leaseId) {
@@ -739,6 +1304,8 @@ export function createAudioSession(options = {}) {
     if (!heldLeaseId || pauseTimer) return;
     pauseTimer = trackTimer(() => {
       if (destroyed || status !== 'paused') return;
+      readTimeFromAudio();
+      if (isSeekableMusic() && currentTime > 0) pendingSeek = currentTime;
       teardownMedia(false);
       const lease = heldLeaseId;
       heldLeaseId = null;
@@ -753,6 +1320,10 @@ export function createAudioSession(options = {}) {
   function chooseStreamId(item, requested) {
     const requestedId = cleanText(requested);
     if (requestedId && item.streams.some(stream => stream.id === requestedId)) return requestedId;
+    if (usesPreferences(item)) {
+      return selectPreferredMusicStream(item.streams.length ? item.streams : [{ id: 'auto' }], preferences())?.id || '';
+    }
+    if (item.type === 'music') return 'auto';
     return item.streams[0]?.id || '';
   }
 
@@ -768,20 +1339,39 @@ export function createAudioSession(options = {}) {
     clearRetryTimer();
     clearPauseTimer();
     clearLeaseRenew();
+    leaseRenewFailures = 0;
+    renewalRun = null;
     abortActive();
+    errorCode = '';
+    mediaMime = '';
+    resetPositionForItem(item);
+    if (isSeekableMusic(item)) {
+      if (currentTime > 0 && pendingSeek === null) pendingSeek = currentTime;
+    } else {
+      pendingSeek = null;
+    }
     teardownMedia();
     if (!preserveRetry) {
       retryCount = 0;
       failedStreams.clear();
+      alternateAttempted = false;
+      skippedItems.clear();
     }
     failureHandledGeneration = -1;
     reportedGeneration = -1;
     currentStreamId = chooseStreamId(item, streamId);
+    attemptedStreamId = currentStreamId;
+    if (usesPreferences(item) && !currentStreamId) {
+      skipFailedItem();
+      return;
+    }
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
+    resolvingStream = true;
     setStatus(startStatus || (preserveRetry ? 'reconnecting' : 'buffering'));
     emit();
+    if (!isActiveAttempt(gen)) return;
 
     const requestLeaseId = typeof leaseId === 'string' && leaseId ? leaseId : null;
     const controller = createAbortController();
@@ -793,6 +1383,9 @@ export function createAudioSession(options = {}) {
       }
       if (typeof opts.resolveStream !== 'function') throw new Error('resolve_unavailable');
       const resolved = await opts.resolveStream(cloneItem(item), {
+        audioType: item.type === 'music' ? 'music' : 'radio',
+        itemId: item.id,
+        quality: currentStreamId,
         streamId: currentStreamId,
         leaseId: requestLeaseId,
         signal: controller ? controller.signal : undefined,
@@ -802,6 +1395,7 @@ export function createAudioSession(options = {}) {
         if (staleLease && staleLease !== heldLeaseId) void releaseLeaseSafe(staleLease, false);
         return;
       }
+      resolvingStream = false;
       if (!resolved || typeof resolved.url !== 'string' || !resolved.url.trim()) {
         throw new Error('invalid_stream_response');
       }
@@ -823,31 +1417,36 @@ export function createAudioSession(options = {}) {
       const expiry = finiteNumber(resolved.leaseExpiresAt) ?? finiteNumber(resolved.expiresAt);
       expiresAt = expiry !== null ? expiry : null;
       emit();
+      if (!isActiveAttempt(gen)) return;
       scheduleLeaseRenew(gen);
 
+      mediaMime = normalizeMime(resolved.mime);
       bindAudio(gen);
       const stream = item.streams.find(entry => entry.id === currentStreamId) || null;
       const kind = kindFromResolution(resolved.kind, stream);
-      if (kind === 'unsupported') {
-        markUnsupported(gen);
+      const mimeSupported = kind === 'progressive' ? progressiveMimeSupport() : null;
+      if (kind === 'progressive' && mimeSupported === false) {
+        markUnsupported(gen, 'unsupported_audio_codec');
         return;
       }
       const url = resolved.url.trim();
       if (kind === 'hls') {
-        if (!mountHls(gen, url, audio)) {
-          markUnsupported(gen);
+        if (!mountHls(url, audio)) {
+          markUnsupported(gen, 'hls_unsupported');
           return;
         }
       } else {
-        audio.src = url;
         mediaReady = true;
+        audio.src = url;
       }
-      if (!isCurrent(gen)) return;
+      if (!isActiveAttempt(gen)) return;
+      applyPendingSeek(audio);
+      updatePositionState();
       await playAudio(gen);
     } catch (error) {
       if (!isCurrent(gen)) return;
-      if (isUnsupportedError(error)) markUnsupported(gen);
-      else handleFailure(gen, error);
+      resolvingStream = false;
+      handleFailure(gen, error);
     }
   }
 
@@ -876,18 +1475,18 @@ export function createAudioSession(options = {}) {
       }
     }
     const queueOpts = isObject(queueOptions) ? queueOptions : {};
+    if (Object.prototype.hasOwnProperty.call(queueOpts, 'repeat')) {
+      repeat = normalizeRepeat(queueOpts.repeat);
+    }
+    if (typeof queueOpts.shuffle === 'boolean') shuffle = queueOpts.shuffle;
     if (normalizedQueue.length === 0) {
-      await stop();
       queue = [];
       index = -1;
       current = null;
       currentStreamId = '';
-      lineIndex = null;
-      lineCount = null;
-      expiresAt = null;
-      setStatus('idle');
+      resetShuffleCycle(-1);
       updateMediaMetadata();
-      emit();
+      await stop();
       return;
     }
 
@@ -914,6 +1513,9 @@ export function createAudioSession(options = {}) {
       current = queue[targetIndex];
       currentStreamId = chooseStreamId(current, queueOpts.streamId);
       retryCount = 0;
+      resetPositionForItem(current, { restart: true });
+      clearPositionState();
+      resetShuffleCycle(index);
       updateMediaMetadata();
       await beginAttempt({
         item: current,
@@ -926,7 +1528,8 @@ export function createAudioSession(options = {}) {
 
     if (hadActive && previousCurrent) {
       index = foundPrevious;
-      emit();
+      resetShuffleCycle(index);
+      emit(queueOpts.queueEdited ? 'queue-edit' : undefined);
       return;
     }
 
@@ -934,12 +1537,59 @@ export function createAudioSession(options = {}) {
     current = queue[targetIndex];
     currentStreamId = chooseStreamId(current, queueOpts.streamId);
     retryCount = 0;
+    resetPositionForItem(current);
+    clearPositionState();
+    resetShuffleCycle(index);
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
     setStatus('idle');
     updateMediaMetadata();
-    emit();
+    emit(queueOpts.queueEdited ? 'queue-edit' : undefined);
+  }
+
+  function appendToQueue(input) {
+    const item = normalizeAudioItem(input);
+    if (destroyed || !item || queue.some(entry => entry.id === item.id)) return false;
+    if (!current) {
+      void setQueue([item], 0, { queueEdited: true });
+    } else {
+      queue = [...queue, item];
+      emit('queue-edit');
+    }
+    return true;
+  }
+
+  function updateQueueOrder(items) {
+    const visitedIds = new Set([...shuffleVisited].map(position => queue[position]?.id));
+    queue = items;
+    index = queue.findIndex(item => item.id === current?.id);
+    shuffleVisited = new Set(queue.flatMap((item, position) => visitedIds.has(item.id) ? [position] : []));
+    emit('queue-edit');
+  }
+
+  function removeQueueItem(id) {
+    const target = queue.findIndex(item => item.id === id);
+    if (destroyed || target < 0 || (current?.id === id && status !== 'idle')) return false;
+    const remaining = queue.filter(item => item.id !== id);
+    if (current?.id === id) {
+      void setQueue(remaining, target, { queueEdited: true });
+    } else {
+      updateQueueOrder(remaining);
+    }
+    return true;
+  }
+
+  function moveQueueItemNext(id) {
+    const target = queue.findIndex(item => item.id === id);
+    const currentIndex = queue.findIndex(item => item.id === current?.id);
+    if (destroyed || target < 0 || currentIndex === target || currentIndex + 1 === target) return false;
+    const reordered = queue.slice();
+    const [item] = reordered.splice(target, 1);
+    const insertion = reordered.findIndex(entry => entry.id === current?.id) + 1;
+    reordered.splice(insertion, 0, item);
+    updateQueueOrder(reordered);
+    return true;
   }
 
   async function playItem(input, itemOptions = {}) {
@@ -959,6 +1609,9 @@ export function createAudioSession(options = {}) {
     current = item;
     currentStreamId = chooseStreamId(item, itemOpts.streamId);
     retryCount = 0;
+    resetPositionForItem(item, { restart: true });
+    clearPositionState();
+    resetShuffleCycle(index);
     updateMediaMetadata();
 
     if (itemOpts.autoplay === false) {
@@ -974,6 +1627,7 @@ export function createAudioSession(options = {}) {
       lineCount = null;
       expiresAt = null;
       setStatus('idle');
+      clearPositionState();
       emit();
       await releaseLeaseSafe(lease, false);
       return;
@@ -995,11 +1649,27 @@ export function createAudioSession(options = {}) {
       current = queue[targetIndex];
       index = targetIndex;
       currentStreamId = chooseStreamId(current);
+      resetPositionForItem(current);
       updateMediaMetadata();
       emit();
     }
     if (status === 'playing' || status === 'buffering' || status === 'reconnecting') return;
     if (status === 'unsupported') return;
+
+    if (isSeekableMusic()) {
+      const durationValue = effectiveDuration();
+      if (durationValue !== null && durationValue > 0 && currentTime >= durationValue - 0.25) {
+        currentTime = 0;
+        pendingSeek = 0;
+        if (audio && mediaReady) {
+          try {
+            audio.currentTime = 0;
+          } catch {
+            /* loadedmetadata will apply the pending seek */
+          }
+        }
+      }
+    }
 
     if (status === 'paused' && mediaReady && audio) {
       clearPauseTimer();
@@ -1008,8 +1678,13 @@ export function createAudioSession(options = {}) {
       retryCount = 0;
       failureHandledGeneration = -1;
       reportedGeneration = -1;
+      if (isSeekableMusic()) {
+        applyPendingSeek(audio);
+      }
       setStatus('buffering');
+      if (isSeekableMusic()) updatePositionState();
       emit();
+      if (!isActiveAttempt(gen)) return;
       bindAudio(gen);
       await playAudio(gen);
       return;
@@ -1026,11 +1701,15 @@ export function createAudioSession(options = {}) {
   async function pause() {
     if (destroyed || !current) return;
     if (status === 'idle' || status === 'paused' || status === 'unsupported') return;
+    readTimeFromAudio();
     const wasPlaying = status === 'playing';
     generation += 1;
     abortActive();
     clearRetryTimer();
+    clearStallTimer();
     clearLeaseRenew();
+    leaseRenewFailures = 0;
+    renewalRun = null;
     if (wasPlaying && mediaReady && audio) {
       try {
         audio.pause?.();
@@ -1038,11 +1717,13 @@ export function createAudioSession(options = {}) {
         /* ignore */
       }
     } else {
+      if (isSeekableMusic() && currentTime > 0) pendingSeek = currentTime;
       teardownMedia();
     }
     setStatus('paused');
-    emit();
+    clearPositionState();
     schedulePauseRelease();
+    emit();
   }
 
   async function stop(stopOptions = {}) {
@@ -1052,14 +1733,22 @@ export function createAudioSession(options = {}) {
     clearRetryTimer();
     clearPauseTimer();
     clearLeaseRenew();
+    leaseRenewFailures = 0;
+    renewalRun = null;
     abortActive();
     teardownMedia();
+    positionItemId = current ? current.id : '';
+    currentTime = 0;
+    pendingSeek = isSeekableMusic() ? 0 : null;
+    clearPositionState();
     const lease = heldLeaseId;
     heldLeaseId = null;
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
     retryCount = 0;
+    errorCode = '';
+    mediaMime = '';
     setStatus('idle');
     emit();
     await releaseLeaseSafe(lease, stopOpts.keepalive === true);
@@ -1074,8 +1763,12 @@ export function createAudioSession(options = {}) {
     }
     let target;
     if (base < 0) target = delta > 0 ? 0 : queue.length - 1;
+    else if (shuffle && delta > 0 && queue.length > 1) {
+      target = chooseShuffleIndex(base, true);
+      if (target < 0) return;
+    }
     else target = (base + delta + queue.length) % queue.length;
-    await playItem(queue[target]);
+    await playQueueIndex(target, { preserveShuffle: shuffle, streamId: currentStreamId });
   }
 
   async function next() {
@@ -1115,12 +1808,17 @@ export function createAudioSession(options = {}) {
 
   async function suspendForVideo() {
     if (destroyed) return;
+    readTimeFromAudio();
+    if (isSeekableMusic() && currentTime > 0) pendingSeek = currentTime;
     generation += 1;
     clearRetryTimer();
     clearPauseTimer();
     clearLeaseRenew();
+    leaseRenewFailures = 0;
+    renewalRun = null;
     abortActive();
     teardownMedia();
+    clearPositionState();
     const lease = heldLeaseId;
     heldLeaseId = null;
     lineIndex = null;
@@ -1136,10 +1834,14 @@ export function createAudioSession(options = {}) {
     if (destroyPromise) return destroyPromise;
     const destroyOpts = isObject(destroyOptions) ? destroyOptions : {};
     destroyed = true;
+    unbindRecoveryListeners();
+    releaseWakeLock();
     generation += 1;
     clearRetryTimer();
     clearPauseTimer();
     clearLeaseRenew();
+    leaseRenewFailures = 0;
+    renewalRun = null;
     abortActive();
     teardownMedia();
     const lease = heldLeaseId;
@@ -1148,11 +1850,16 @@ export function createAudioSession(options = {}) {
     index = -1;
     current = null;
     currentStreamId = '';
+    positionItemId = '';
+    currentTime = 0;
+    pendingSeek = null;
+    resetShuffleCycle(-1);
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
     retryCount = 0;
     setStatus('idle');
+    clearPositionState();
     updateMediaMetadata();
     listeners.clear();
     try {
@@ -1190,10 +1897,140 @@ export function createAudioSession(options = {}) {
     emit();
   }
 
+  function seek(seconds) {
+    if (destroyed || !current || !isSeekableMusic()) return false;
+    const durationValue = effectiveDuration();
+    if (durationValue === null || durationValue <= 0) return false;
+    const number = Number(seconds);
+    if (!Number.isFinite(number)) return false;
+    const next = clampTime(number, durationValue);
+    currentTime = next;
+    if (audio && mediaReady) {
+      try {
+        audio.currentTime = next;
+        pendingSeek = null;
+      } catch {
+        pendingSeek = next;
+      }
+      if (stallTimer) {
+        clearStallTimer();
+        watchPlaybackProgress(generation, audio);
+      }
+    } else {
+      pendingSeek = next;
+    }
+    updatePositionState();
+    emit();
+    return true;
+  }
+
+  function setRepeat(value) {
+    const next = normalizeRepeat(value);
+    if (next === repeat) return repeat;
+    repeat = next;
+    emit();
+    return repeat;
+  }
+
+  function setShuffle(value) {
+    const next = value === true;
+    if (next === shuffle) return shuffle;
+    shuffle = next;
+    resetShuffleCycle(index);
+    emit();
+    return shuffle;
+  }
+
+  function setLongPlay(value) {
+    const next = value === true;
+    if (next === longPlay) {
+      syncWakeLock();
+      return longPlay;
+    }
+    longPlay = next;
+    if (longPlay && renewLease && heldLeaseId && isRenewableStatus()) {
+      scheduleLeaseRenew(generation);
+    }
+    syncWakeLock();
+    emit();
+    return longPlay;
+  }
+
+  function bindRecoveryListeners() {
+    const bind = (target, type, handler) => {
+      if (!target || typeof target.addEventListener !== 'function') return;
+      try {
+        target.addEventListener(type, handler);
+        recoveryBindings.push({ target, type, handler });
+      } catch {
+        /* page lifecycle listeners are best effort */
+      }
+    };
+    bind(win, 'online', handleOnline);
+    bind(win, 'pageshow', handlePageShow);
+    bind(doc, 'visibilitychange', handleVisibilityChange);
+  }
+
+  function unbindRecoveryListeners() {
+    while (recoveryBindings.length) {
+      const binding = recoveryBindings.pop();
+      try {
+        if (binding.target && typeof binding.target.removeEventListener === 'function') {
+          binding.target.removeEventListener(binding.type, binding.handler);
+        }
+      } catch {
+        /* ignore lifecycle listener teardown errors */
+      }
+    }
+  }
+
+  function recoverFromInterruption() {
+    if (destroyed || !longPlay || !current) return;
+    if (status === 'error') {
+      void retry();
+    } else if (status === 'reconnecting' && retryTimer) {
+      retryCurrentStream();
+    }
+  }
+
+  function handleOnline() {
+    if (destroyed || !longPlay) return;
+    recoverFromInterruption();
+  }
+
+  function recoverAfterVisible() {
+    if (destroyed || !longPlay) return;
+    syncWakeLock();
+    if (status === 'error' || status === 'reconnecting') {
+      recoverFromInterruption();
+      return;
+    }
+    if (isRenewableStatus()) renewLeaseNow(generation);
+  }
+
+  function handleVisibilityChange() {
+    if (destroyed) return;
+    if (!documentIsVisible()) {
+      releaseWakeLock();
+      return;
+    }
+    recoverAfterVisible();
+  }
+
+  function handlePageShow() {
+    if (destroyed || !longPlay) return;
+    recoverAfterVisible();
+  }
+
+  bindRecoveryListeners();
+
   return {
     subscribe,
     getState,
     setQueue,
+    appendToQueue,
+    removeQueueItem,
+    moveQueueItemNext,
     playItem,
     play,
     pause,
@@ -1206,5 +2043,9 @@ export function createAudioSession(options = {}) {
     destroy,
     setVolume,
     setMuted,
+    seek,
+    setRepeat,
+    setShuffle,
+    setLongPlay,
   };
 }

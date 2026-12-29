@@ -1,0 +1,53 @@
+{
+  "kw": {
+    "name": "晴天",
+    "singer": "周杰伦",
+    "albumName": "叶惠美",
+    "id": "MUSIC_228908",
+    "songmid": "MUSIC_228908",
+    "source": "kw",
+    "interval": "04:29",
+    "meta": { "kw": { "rid": "MUSIC_228908" } }
+  },
+  "wy": {
+    "id": "2668397359",
+    "songmid": "2668397359",
+    "name": "晴天 (原唱 周杰伦)",
+    "singer": "RyaVocal",
+    "albumName": "晴天",
+    "albumId": "260499608",
+    "source": "wy",
+    "meta": { "wy": { "id": "2668397359", "albumId": "260499608" } }
+  },
+  "tx": {
+    "songmid": "0039MnYb0qxYhV",
+    "mid": "0039MnYb0qxYhV",
+    "songId": "97773",
+    "strMediaMid": "003Qui1q2u1Zho",
+    "albumMid": "000MkMni19ClKG",
+    "name": "晴天",
+    "singer": "周杰伦",
+    "albumName": "叶惠美",
+    "source": "tx",
+    "interval": "04:29",
+    "meta": {
+      "qq": {
+        "mid": "0039MnYb0qxYhV",
+        "songid": "97773",
+        "strMediaMid": "003Qui1q2u1Zho",
+        "albumMid": "000MkMni19ClKG"
+      }
+    }
+  },
+  "kg": {
+    "hash": "B3A52A7A958BF0AED0EBFBA2E9A818B7",
+    "id": "B3A52A7A958BF0AED0EBFBA2E9A818B7",
+    "name": "晴天",
+    "singer": "周杰伦",
+    "albumName": "叶惠美",
+    "albumId": "966846",
+    "source": "kg",
+    "interval": "04:29",
+    "meta": { "kg": { "hash": "B3A52A7A958BF0AED0EBFBA2E9A818B7", "albumId": "966846" } }
+  }
+}

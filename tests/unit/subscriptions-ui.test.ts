@@ -1065,6 +1065,8 @@ describe("订阅快照中的 TVBox 能力与阻塞提示", () => {
     expect(text).toContain("另有 2 个条目运行受阻");
     expect(text).toContain("不执行外部代码");
     expect(text).toContain("HPP 1 隔离 Worker");
+    expect(text).toContain("需要兼容的 JS 规则宿主");
+    expect(text).toContain("需适配 Type 4 协议");
     expect(checkboxesIn(ui.card()!).map(box => box.getAttribute("data-entry-index"))).toEqual(["0"]);
     expect(buttonByText(ui.card()!, "填入点播表单")).toBeUndefined();
     expect(buttonByText(ui.card()!, "填入插件表单")).toBeUndefined();
@@ -1123,7 +1125,7 @@ describe("Type 4 MacCMS 与 JS rule 静态 CMS 手动检测", () => {
           results: [{
             name: "静态 CMS 候选 1",
             status: "warning",
-            message: "手动确认后已检测；未执行脚本",
+            verificationLevel: "L6", message: "手动确认后已检测；未执行脚本",
           }],
         };
       },
@@ -1148,6 +1150,7 @@ describe("Type 4 MacCMS 与 JS rule 静态 CMS 手动检测", () => {
     await settle();
 
     expect(checkCalls).toBe(1);
+    expect(findById(ui.card()!, "subscription-check-results")!.textContent).toContain("L6 已提取候选地址");
     expect(findById(ui.card()!, "subscription-check-results")!.textContent).toContain("手动确认后已检测");
   });
 });

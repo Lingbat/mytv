@@ -1,6 +1,6 @@
 name: Check MyTV and deploy main to mytv-live
 
-# B (mytv-beta) is built directly by Cloudflare Pages from dev.
+# B (mytv-beta) has a separate Pages project; its automatic deployment may be disabled. Verify the actual deployment before assuming a dev push is live.
 on:
   push:
     branches: [main, dev]
@@ -28,10 +28,34 @@ jobs:
           node-version: 24
           cache: npm
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/hghub/go.mod
+          cache-dependency-path: services/hghub/go.mod
+
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+      - name: Test HGhub Go service
+        working-directory: services/hghub
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Test HGhub bridge
+        run: node --test services/hghub/bridge/worker.test.mjs services/hghub/bridge/worker.refresh.test.mjs
+
+      - name: Test HGhub deploy helpers
+        run: |
+          python3 services/hghub/deploy/test_check_sources.py
+          python3 services/hghub/deploy/test-manifest.py
+          (cd services/hghub && sh deploy/test-preflight.sh)
+
       - run: npm run build:pages
+
+      - name: Test HGhub bridge against built Pages worker
+        run: node services/hghub/bridge/check-pages.mjs
 
       - name: Deploy to mytv-live
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
