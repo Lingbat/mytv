@@ -2,6 +2,7 @@ import { assertSafeUrl } from "../lib/safe-fetch";
 import {mediaPolicy,tsOffset} from "./vod";
 import {childPath, proxyGrant} from "../lib/resource-path";
 import { eligible, requestMedia } from "../lib/ip-media";
+import type { ProxyEgressObserver } from "../lib/ip-media";
 import type { Env } from "../env";
 import { HttpError } from "../lib/http";
 import { requireAuth } from "../lib/session";
@@ -74,11 +75,13 @@ async function fetchHppMedia(
   method: string,
   headers: Headers,
   policy: HppMediaPolicy,
+  egress?: ProxyEgressObserver | null,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HPP_MEDIA_FETCH_TIMEOUT_MS);
   try {
     let upstream: Response;
+    const hop = egress?.beginHop();
     try {
       upstream = await fetch(target.toString(), {
         method,
@@ -87,10 +90,20 @@ async function fetchHppMedia(
         signal: controller.signal,
       });
     } catch {
+      hop?.complete(null);
       if (controller.signal.aborted) {
         throw new HttpError(504, "hpp_media_timeout", "上游媒体请求超时");
       }
       throw upstreamUnavailable();
+    }
+    if (hop) {
+      if (method === "HEAD") {
+        // HEAD has no body to forward; count a normal empty response as zero,
+        // and treat any unexpected body as unobserved rather than guessing.
+        hop.complete(upstream.body ? null : 0);
+      } else {
+        upstream = hop.observeResponse(upstream);
+      }
     }
 
     const responseType = (upstream as { type?: string }).type;
@@ -213,10 +226,11 @@ function isClearlyPlaylistUrl(kind: PlaybackResourceKind, url: string): boolean 
  * Handle a `/p/<token>` request. Throws HttpError for every failure; messages
  * are readable Chinese and never contain an upstream URL.
  */
-export async function proxyRoutes(
+async function proxyRoutesInner(
   request: Request,
   env: Env,
   pathname: string,
+  egress?: ProxyEgressObserver | null,
 ): Promise<Response | null> {
   if (pathname !== "/p" && !pathname.startsWith("/p/")) return null;
   const method = request.method.toUpperCase();
@@ -384,7 +398,7 @@ export async function proxyRoutes(
   if (hppId) {
     if (!hppPolicy) throw hppPlaybackDenied();
     try {
-      upstream = await fetchHppMedia(target, method, headers, hppPolicy);
+      upstream = await fetchHppMedia(target, method, headers, hppPolicy, egress);
     } catch (error) {
       if (error instanceof HttpError) throw error;
       throw upstreamUnavailable();
@@ -402,7 +416,7 @@ export async function proxyRoutes(
     try {
       if (allowed && !allowed(target)) throw upstreamUnavailable();
       if (vod && /^[xyz]/.test(sourceKey)) await assertSafeUrl(target.href, true);
-      upstream = await requestMedia(target, method, headers, allowed);
+      upstream = await requestMedia(target, method, headers, allowed, egress);
     } catch (error) {
       if (error instanceof HttpError && error.status === 403) throw error;
       // Safe diagnostics only: source key, hostname and error class. No token,
@@ -577,4 +591,24 @@ export async function proxyRoutes(
     status: upstream.status,
     headers: out,
   });
+}
+
+export async function proxyRoutes(
+  request: Request,
+  env: Env,
+  pathname: string,
+  observer?: ProxyEgressObserver,
+): Promise<Response | null> {
+  if (pathname !== "/p" && !pathname.startsWith("/p/")) return null;
+  // Optional observer is injected only by the isolated pilot Worker. The
+  // normal Worker passes no observer, so no collector runs on this path.
+  const egress = observer ?? null;
+  try {
+    return await proxyRoutesInner(request, env, pathname, egress);
+  } catch (error) {
+    // Only record a pre-egress block when no real outbound attempt happened.
+    // Upstream 4xx/5xx, redirects and HEAD are accounted for at each fetch hop.
+    egress?.blockBeforeEgress();
+    throw error;
+  }
 }

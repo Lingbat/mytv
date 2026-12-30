@@ -1,6 +1,32 @@
 import { DEFAULT_SOURCE_M3U } from "../../data/default-source";
 import { validateSourceUrl } from "./safe-fetch";
 
+/**
+ * Optional outbound hop observer contracts for the legacy /p proxy.
+ * Types live in this module so the normal Worker build has no runtime
+ * dependency on the pilot telemetry collector.
+ */
+export interface ProxyHopObserver {
+  /** Complete one hop; non-negative integer only when the full body was read. */
+  complete(bytes: number | null): boolean;
+  /** Wrap the real outbound response body; full read counts once, cancel/error is null. */
+  observeResponse(response: Response): Response;
+}
+
+export interface ProxyEgressObserver {
+  readonly enabled: boolean;
+  readonly window: string;
+  readonly layer: "worker";
+  readonly attempted: boolean;
+  readonly blocked: boolean;
+  /** Begin one real outbound hop; each hop settles at most once. */
+  beginHop(): ProxyHopObserver;
+  /** Record one pre-egress block only when no real outbound attempt happened. */
+  blockBeforeEgress(): boolean;
+  /** Record an explicit pre-egress policy rejection (e.g. disallowed redirect). */
+  markBlocked(): boolean;
+}
+
 // Only exact public IPv4 endpoints shipped with the app. No arbitrary socket targets.
 const endpoints = new Set<string>([
   "http://173.208.155.26:82","http://173.208.155.26:88","http://173.208.179.74:82",
@@ -154,11 +180,30 @@ export async function parseMedia(stream: ReadableStream<Uint8Array>, head: boole
   return new Response(head ? null : body,{status:Number(match[1]),headers});
 }
 
-export async function fetchMedia(url: URL, method: string, headers: Headers, depth=0): Promise<Response> {
-  if (depth>3) throw Error("redirect limit");
-  if (!eligible(url)) throw Error("unsupported endpoint");
+export async function fetchMedia(
+  url: URL,
+  method: string,
+  headers: Headers,
+  depth = 0,
+  observer?: ProxyEgressObserver | null,
+): Promise<Response> {
+  if (depth > 3) {
+    observer?.markBlocked();
+    throw Error("redirect limit");
+  }
+  if (!eligible(url)) {
+    observer?.markBlocked();
+    throw Error("unsupported endpoint");
+  }
   const {connect} = await import("cloudflare:sockets");
-  const socket = connect({hostname:url.hostname,port:Number(url.port || 80)});
+  const hop = observer?.beginHop();
+  let socket;
+  try {
+    socket = connect({hostname:url.hostname,port:Number(url.port || 80)});
+  } catch (error) {
+    hop?.complete(null);
+    throw error;
+  }
   const close = () => { void socket.close().catch(()=>{}); };
   const timer = setTimeout(close, 10000);
   try {
@@ -170,24 +215,51 @@ export async function fetchMedia(url: URL, method: string, headers: Headers, dep
     writer.releaseLock();
     const response = await parseMedia(socket.readable,method === "HEAD");
     if(response.status===302){
+      // parseMedia reads only headers for redirects; the original body was not
+      // observed, so this hop must report bytes=null rather than guessing zero.
+      hop?.complete(null);
       close();
       const next=new URL(response.headers.get("location")!,url);
-      return fetchMedia(next,method,headers,depth+1);
+      return fetchMedia(next,method,headers,depth+1,observer);
     }
     Object.defineProperty(response,"url",{value:url.href});
-    return response;
+    return hop ? hop.observeResponse(response) : response;
   } catch (e) {
+    hop?.complete(null);
     close();
     throw e;
   } finally { clearTimeout(timer); }
 }
 
-export async function requestMedia(target: URL, method: string, headers: Headers, allowed?: (url:URL)=>boolean) {
+export async function requestMedia(
+  target: URL,
+  method: string,
+  headers: Headers,
+  allowed?: (url:URL)=>boolean,
+  observer?: ProxyEgressObserver | null,
+) {
   for (let attempt=0;attempt<5;attempt++) {
-    if(allowed && !allowed(target))throw Error("untrusted media host");
-    validateSourceUrl(target.href);
+    if (allowed) {
+      let permitted = false;
+      try {
+        permitted = allowed(target);
+      } catch (error) {
+        observer?.markBlocked();
+        throw error;
+      }
+      if (!permitted) {
+        observer?.markBlocked();
+        throw Error("untrusted media host");
+      }
+    }
+    try {
+      validateSourceUrl(target.href);
+    } catch (error) {
+      observer?.markBlocked();
+      throw error;
+    }
     if (eligible(target)) {
-      try { return await fetchMedia(target,method,headers); }
+      try { return await fetchMedia(target,method,headers,0,observer); }
       catch (e) {
         // Load balancers can rotate across several audited CDN endpoints.
         if (attempt<2 && e instanceof Error && e.message==="unsupported endpoint") continue;
@@ -196,14 +268,28 @@ export async function requestMedia(target: URL, method: string, headers: Headers
     }
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),10000);
+    const hop = observer?.beginHop();
     let res: Response;
     try {
       res=await fetch(target.href,{method,headers,redirect:"manual",signal:controller.signal});
+    } catch (error) {
+      hop?.complete(null);
+      throw error;
     } finally { clearTimeout(timer); }
+    if (hop) {
+      if (method === "HEAD") {
+        // HEAD responses are not forwarded as bodies. A normal null body is a
+        // measured zero; a misbehaving body would be unobserved, so use null.
+        hop.complete(res.body ? null : 0);
+      } else {
+        res = hop.observeResponse(res);
+      }
+    }
     const loc=res.headers.get("location");
     if (!loc || ![301,302,303,307,308].includes(res.status)) return res;
     void res.body?.cancel().catch(()=>{});
     target=new URL(loc,target);
   }
+  observer?.markBlocked();
   throw Error("redirect limit");
 }

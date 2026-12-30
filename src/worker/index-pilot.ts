@@ -1,7 +1,13 @@
 import worker from "./index";
 import type { Env } from "./env";
-import { assertSameOrigin, handleError } from "./lib/http";
+import { assertSameOrigin, handleError, HttpError } from "./lib/http";
+import {
+  attachWorkerControlSelfTestTelemetry,
+  createProxyEgressObserver,
+  isWorkerLegacyMediaPath,
+} from "./lib/pilot-telemetry";
 import { directPilotRoutes } from "./routes/direct-pilot";
+import { proxyRoutes } from "./routes/proxy";
 
 const V2_PATHS = new Set([
   "/api/v2/playback/plans",
@@ -24,6 +30,14 @@ const CONTRACT_403_CODES = new Set([
 
 const ROLE_ERROR_CODES = new Set(["forbidden", "admin_required", "role_required"]);
 const CODE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+
+function normalizedPath(pathname: string): string {
+  if (pathname.length > 1) {
+    const trimmed = pathname.replace(/\/+$/, "");
+    return trimmed || "/";
+  }
+  return pathname;
+}
 
 function isMutating(method: string): boolean {
   return method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
@@ -145,7 +159,31 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
-    if (!PILOT_PATHS.has(pathname)) return worker.fetch(request, env);
+    if (!PILOT_PATHS.has(pathname)) {
+      // Legacy /p media telemetry is injected only by this isolated pilot
+      // entry. Behavior mirrors index.ts: normalize trailing slashes, call
+      // proxyRoutes, and pass errors through the same handleError boundary.
+      if (isWorkerLegacyMediaPath(pathname)) {
+        const observer = createProxyEgressObserver(env);
+        if (observer) {
+          try {
+            const response = await proxyRoutes(
+              request,
+              env,
+              normalizedPath(pathname),
+              observer,
+            );
+            if (response) return response;
+            throw new HttpError(404, "not_found", "播放地址不存在");
+          } catch (error) {
+            if (!observer.attempted && !observer.blocked) observer.blockBeforeEgress();
+            return handleError(error);
+          }
+        }
+      }
+      const response = await worker.fetch(request, env);
+      return attachWorkerControlSelfTestTelemetry(response, env, pathname);
+    }
 
     let response: Response;
     try {
@@ -159,7 +197,9 @@ export default {
       response = handleError(error);
     }
 
-    if (!V2_PATHS.has(pathname)) return response;
-    return normalizeV2ErrorResponse(response);
+    const finalized = V2_PATHS.has(pathname)
+      ? await normalizeV2ErrorResponse(response)
+      : response;
+    return attachWorkerControlSelfTestTelemetry(finalized, env, pathname);
   },
 } satisfies ExportedHandler<Env>;
