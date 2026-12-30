@@ -26,4 +26,10 @@ export interface Env {
   LX_RESOLVER_URL?: string;
   /** Bearer token for the HTTPS resolver endpoint. */
   LX_RESOLVER_TOKEN?: string;
+  /** 仅当值为精确的 "1" 时开启管理员直连兼容矩阵读取。 */
+  MYTV_PILOT_MATRIX?: string;
+  /** 单一预登记真实直播条目 ID；必须命中固定五条摘要白名单之一。 */
+  MYTV_PILOT_LIVE?: string;
+  /** 仅当值为精确的 "1" 时紧急停止签发与续租，仍允许安全停止既有租约。 */
+  MYTV_PILOT_KILL?: string;
 }
