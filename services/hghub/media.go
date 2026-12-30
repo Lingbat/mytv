@@ -114,6 +114,7 @@ func selectDirect(ctx context.Context, raw obj, mediaHosts []string, parent stri
 			}
 			continue
 		}
+		emitUnknownEgress()
 		ips, err := lookup(ctx, host)
 		if err != nil || len(ips) == 0 {
 			remember(newMediaStreamFailure("dns_failed", "", err))

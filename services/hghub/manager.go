@@ -348,6 +348,7 @@ func (m *pluginManager) verify(ctx context.Context, code []byte, installOnly, ch
 	if len(code) == 0 || len(code) > hostMaxSource || strings.TrimSpace(m.binary) == "" {
 		return verifiedPlugin{}, errors.New("invalid plugin code")
 	}
+	emitUnknownEgress()
 	root, err := os.MkdirTemp(m.root, ".verify-")
 	if err != nil {
 		return verifiedPlugin{}, errors.New("host unavailable")

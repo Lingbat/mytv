@@ -160,6 +160,7 @@ func verifyApprovalHostWithProbe(ctx context.Context, host string, lookup ipLook
 	if ctx == nil || lookup == nil || probe == nil || !pendingHost(Provider{}, host) {
 		return errors.New("invalid candidate")
 	}
+	emitUnknownEgress()
 	ips, err := lookup(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return errors.New("candidate DNS check failed")
@@ -170,6 +171,7 @@ func verifyApprovalHostWithProbe(ctx context.Context, host string, lookup ipLook
 		}
 	}
 	for _, addr := range ips {
+		emitUnknownEgress()
 		if probeErr := probe(ctx, host, addr.IP); probeErr == nil {
 			return nil
 		} else if ctx.Err() != nil {

@@ -19,6 +19,161 @@ const OPERATIONS = new Set([
 ]);
 const UPSTREAM_FAILURE_STATUSES = new Set([400, 401, 403, 404, 409, 422, 429, 502, 504]);
 
+// G9 observation scope: at most one HGHUB_VPC.fetch per request; control
+// JSON events are business/control counters only and must not be mixed into
+// worker media egress. Upstream 4xx/5xx are observed requests, never inferred
+// as pre-egress blocks. DNS, TCP/TLS, headers and other Worker routes are not
+// covered, and bytes are response-body bytes only.
+const EGRESS_SCHEMA = "mytv.egress.v1";
+const EGRESS_WINDOW_RE = /^w-[0-9a-f]{12}$/;
+const EGRESS_LAYERS = Object.freeze([
+  "worker",
+  "lx_bridge",
+  "hghub_bridge",
+  "resolver",
+  "hghub",
+]);
+const MEDIA_PATH_RE = /^\/p(?:\/|$)/;
+const MEDIA_EXT_RE = /\.(?:m3u8|mpd|ism|mp3|m4a|aac|flac|wav|ogg|oga|opus|mp4|webm|mov|ts|m4s)$/i;
+const MEDIA_CONTENT_TYPE_RE = /^(?:audio\/|video\/|application\/vnd\.apple\.mpegurl\b|application\/x-mpegurl\b|application\/mpegurl\b|application\/dash\+xml\b|application\/vnd\.ms-sstr\+xml\b)/i;
+const CONTROL_CONTENT_TYPE_RE = /^(?:application\/json\b|text\/json\b|application\/[^;]+\+json\b|application\/xml\b|text\/xml\b|application\/[^;]+\+xml\b|text\/html\b|application\/xhtml\+xml\b|application\/x-www-form-urlencoded\b|text\/plain\b)/i;
+
+function readEgressWindow(env) {
+  let value;
+  try {
+    value = env && typeof env === "object" ? env.MYTV_EGRESS_WINDOW : undefined;
+  } catch {
+    return "";
+  }
+  return typeof value === "string" && EGRESS_WINDOW_RE.test(value) ? value : "";
+}
+
+function normalizeEgressKind(value) {
+  return value === "media" || value === "control" || value === "unknown" ? value : "unknown";
+}
+
+function createEgressEvent({
+  window: rawWindow,
+  layer = "hghub_bridge",
+  kind = "unknown",
+  requests = 1,
+  bytes = null,
+  blocked = 0,
+} = {}) {
+  if (typeof rawWindow !== "string" || !EGRESS_WINDOW_RE.test(rawWindow)) return null;
+  if (!EGRESS_LAYERS.includes(layer)) return null;
+  if (!Number.isSafeInteger(requests) || requests < 0) return null;
+  if (!Number.isSafeInteger(blocked) || blocked < 0) return null;
+  const normalizedBytes = Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+  return {
+    schema: EGRESS_SCHEMA,
+    window: rawWindow,
+    layer,
+    kind: normalizeEgressKind(kind),
+    requests,
+    bytes: normalizedBytes,
+    blocked,
+  };
+}
+
+function createEgressObserver({ env, layer = "hghub_bridge" } = {}) {
+  const window = readEgressWindow(env);
+  const safeLayer = EGRESS_LAYERS.includes(layer) ? layer : "";
+  const enabled = Boolean(window && safeLayer);
+
+  const emit = (observation = {}) => {
+    if (!enabled) return false;
+    const event = createEgressEvent({
+      window,
+      layer: safeLayer,
+      kind: observation.kind,
+      requests: observation.requests === undefined ? 1 : observation.requests,
+      bytes: Object.prototype.hasOwnProperty.call(observation, "bytes") ? observation.bytes : null,
+      blocked: observation.blocked === undefined ? 0 : observation.blocked,
+    });
+    if (!event) return false;
+    let line;
+    try {
+      line = JSON.stringify(event);
+    } catch {
+      return false;
+    }
+    try {
+      console.log(line);
+    } catch {
+      // Observability must never break request handling.
+    }
+    return true;
+  };
+
+  return Object.freeze({ enabled, window, layer: safeLayer, emit });
+}
+
+function responseContentType(response) {
+  if (!response || typeof response !== "object") return "";
+  const headers = response.headers;
+  if (headers && typeof headers.get === "function") {
+    const value = headers.get("content-type");
+    return value ? String(value).split(";")[0].trim().toLowerCase() : "";
+  }
+  return "";
+}
+
+function classifyBridgeRequestKind(request, operations) {
+  let pathname = "";
+  try {
+    pathname = new URL(String(request?.url || "")).pathname;
+  } catch {
+    return "unknown";
+  }
+  const match = /^\/v1\/([a-z][a-z0-9-]*)$/.exec(pathname);
+  if (match && operations && typeof operations.has === "function" && operations.has(match[1])) {
+    return "control";
+  }
+  if (MEDIA_PATH_RE.test(pathname) || MEDIA_EXT_RE.test(pathname)) return "media";
+  return "unknown";
+}
+
+function createBridgeEgressObserver({ env, layer, request, operations } = {}) {
+  const window = readEgressWindow(env);
+  if (!window || !EGRESS_LAYERS.includes(layer)) return null;
+  const observer = createEgressObserver({ env, layer });
+  if (!observer.enabled) return null;
+
+  let kind = classifyBridgeRequestKind(request, operations);
+  let egressAttempted = false;
+  let responseBytes = null;
+  let finished = false;
+
+  return Object.freeze({
+    enabled: true,
+    window,
+    layer,
+    markEgress() {
+      if (!egressAttempted) egressAttempted = true;
+    },
+    noteResponse(response) {
+      const contentType = responseContentType(response);
+      if (MEDIA_CONTENT_TYPE_RE.test(contentType)) {
+        kind = "media";
+      } else if (kind === "unknown" && CONTROL_CONTENT_TYPE_RE.test(contentType)) {
+        kind = "control";
+      }
+    },
+    setBytes(value) {
+      responseBytes = Number.isSafeInteger(value) && value >= 0 ? value : null;
+    },
+    finish() {
+      if (finished) return false;
+      finished = true;
+      if (!egressAttempted) {
+        return observer.emit({ kind, requests: 0, bytes: 0, blocked: 1 });
+      }
+      return observer.emit({ kind, requests: 1, bytes: responseBytes, blocked: 0 });
+    },
+  });
+}
+
 class BodyTooLarge extends Error {}
 
 function jsonResponse(status, code, message) {
@@ -86,7 +241,7 @@ function isTimeout(error) {
 	return error?.name === "TimeoutError" || error?.name === "AbortError";
 }
 
-export async function handleRequest(request, env) {
+async function handleBridgeRequest(request, env, observer) {
   let url;
   try {
     url = new URL(request.url);
@@ -157,6 +312,7 @@ export async function handleRequest(request, env) {
   }
   let upstream;
   try {
+    observer?.markEgress();
     upstream = await binding.fetch(`${UPSTREAM_BASE}${match[1]}`, {
       method: "POST",
       headers: {
@@ -181,6 +337,7 @@ export async function handleRequest(request, env) {
     }
     return jsonResponse(502, "upstream_unavailable", "来源服务暂不可用");
   }
+  observer?.noteResponse(upstream);
 
   if (upstream.status >= 300 && upstream.status < 400) {
     try { await upstream.body?.cancel(); } catch {}
@@ -212,10 +369,26 @@ export async function handleRequest(request, env) {
     }
     return jsonResponse(502, "upstream_invalid_response", "来源服务响应无效");
   }
+  observer?.setBytes(responseBody.byteLength);
   if (!isJsonObject(responseBody)) {
     return jsonResponse(502, "upstream_invalid_response", "来源服务响应无效");
   }
   return okJsonResponse(upstream.status, responseBody);
+}
+
+export async function handleRequest(request, env) {
+  const observer = createBridgeEgressObserver({
+    env,
+    layer: "hghub_bridge",
+    request,
+    operations: OPERATIONS,
+  });
+  if (!observer) return handleBridgeRequest(request, env, null);
+  try {
+    return await handleBridgeRequest(request, env, observer);
+  } finally {
+    observer.finish();
+  }
 }
 
 export default {

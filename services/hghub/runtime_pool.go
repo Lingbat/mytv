@@ -107,6 +107,7 @@ func (p *runtimePool) Call(ctx context.Context, user string, provider Provider, 
 	if !allowedHostMethods[method] {
 		return nil, errors.New("HGhub method not allowed")
 	}
+	emitUnknownEgress()
 
 	callCtx, cancel := context.WithTimeout(ctx, hostTimeout)
 	defer cancel()

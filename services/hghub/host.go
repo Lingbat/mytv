@@ -44,6 +44,7 @@ func callRatedHost(ctx context.Context, binary string, code []byte, id, version,
 	if ctx == nil {
 		return nil, errors.New("HGhub host request invalid")
 	}
+	emitUnknownEgress()
 
 	callCtx, cancel := context.WithTimeout(ctx, hostTimeout)
 	defer cancel()

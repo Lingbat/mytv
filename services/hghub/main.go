@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -265,7 +266,12 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if op == "health" {
-			json.NewEncoder(w).Encode(obj{"ok": true, "version": "0.11.0"})
+			var body bytes.Buffer
+			if err := json.NewEncoder(&body).Encode(obj{"ok": true, "version": "0.11.0"}); err == nil {
+				if written, err := w.Write(body.Bytes()); err == nil && written == body.Len() {
+					emitControlEgress(int64(written))
+				}
+			}
 			return
 		}
 		list := []obj{}
