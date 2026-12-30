@@ -275,3 +275,7 @@ stateDiagram-v2
 | C11 | 终端后台暂停超过租约、离线过期，或重放已撤销的计划 | 恢复时校验当前授权和代次，清除旧计划。重新申领前不恢复媒体请求。 |
 
 契约层用固定时钟、合成 Provider 和测试媒体覆盖判别联合、授权竞态、路由、缓存以及拒绝路径。另需在 Chromium、Safari/iOS 与选定的真实原生设备上检查播放器和网络出站，再按来源验收。现有 [播放基线](../playback-baseline.md) 和 [0.16.5 交接记录](../HANDOFF-2026-12-28.md) 可作为回归输入。
+
+### 0.19 R1 · 管理员插件概览（本地实现，未部署）
+
+`GET /api/admin/integrations/plugin-status` 仅管理员会话可读，`Cache-Control: no-store`，只返回 `{lx:"binding"|"https"|"loopback"|"missing"|"invalid",hghub:"binding"|"https"|"missing"|"invalid"}`。字段仅表示本地配置分类，不是健康状态；部分或无效配置（含仅空白 TOKEN）归 `invalid`。接口只读，不查询或执行插件、不探活、不返回配置值，并拒绝非 GET 方法与查询参数。

@@ -274,6 +274,51 @@ function BufferlessConcat(chunks: Uint8Array[], total: number): Uint8Array {
   return out;
 }
 
+export type HghubPluginStatus = "binding" | "https" | "missing" | "invalid";
+
+type HghubLegacyConfig =
+  | { kind: "https"; baseUrl: URL }
+  | { kind: "missing" }
+  | { kind: "incomplete" }
+  | { kind: "invalid_access" }
+  | { kind: "invalid_url" };
+
+function readHghubLegacyConfig(env: Env): HghubLegacyConfig {
+  const accessClientId = env.HGHUB_ACCESS_CLIENT_ID;
+  const accessClientSecret = env.HGHUB_ACCESS_CLIENT_SECRET;
+  const hasAccessClientId = typeof accessClientId === "string" && accessClientId.trim().length > 0;
+  const hasAccessClientSecret = typeof accessClientSecret === "string" && accessClientSecret.trim().length > 0;
+  const accessConfigured = accessClientId !== undefined || accessClientSecret !== undefined;
+  if (accessConfigured && (!hasAccessClientId || !hasAccessClientSecret)) {
+    return { kind: "invalid_access" };
+  }
+  const rawUrl = env.HGHUB_URL;
+  const token = env.HGHUB_TOKEN;
+  if (!rawUrl && !token) {
+    return accessConfigured ? { kind: "incomplete" } : { kind: "missing" };
+  }
+  if (!rawUrl || !token) return { kind: "incomplete" };
+  let baseUrl: URL;
+  try { baseUrl = validateSourceUrl(rawUrl); } catch { return { kind: "invalid_url" }; }
+  if (baseUrl.protocol !== "https:" || baseUrl.search || baseUrl.hash) {
+    return { kind: "invalid_url" };
+  }
+  return { kind: "https", baseUrl };
+}
+
+/** Local configuration classification only; never contacts HGhub or plugins. */
+export function getHghubPluginStatus(env: Env): HghubPluginStatus {
+  if (env.HGHUB_BRIDGE) return "binding";
+  const config = readHghubLegacyConfig(env);
+  if (config.kind === "https") {
+    return typeof env.HGHUB_TOKEN === "string" && env.HGHUB_TOKEN.trim().length > 0
+      ? "https"
+      : "invalid";
+  }
+  if (config.kind === "missing") return "missing";
+  return "invalid";
+}
+
 export async function hghubRoutes(request: Request, env: Env, path: string, fetcher: Fetcher = fetch): Promise<Response | null> {
   if (!path.startsWith(PREFIX)) return null;
   const op = path.slice(PREFIX.length);
@@ -314,19 +359,18 @@ export async function hghubRoutes(request: Request, env: Env, path: string, fetc
   if (privateSpace && !bridge) throw new HttpError(503, "hghub_unavailable", "隐私来源尚未配置");
   let legacyBase: URL | undefined;
   if (!bridge) {
-    const accessClientId = env.HGHUB_ACCESS_CLIENT_ID;
-    const accessClientSecret = env.HGHUB_ACCESS_CLIENT_SECRET;
-    const hasAccessClientId = typeof accessClientId === "string" && accessClientId.trim().length > 0;
-    const hasAccessClientSecret = typeof accessClientSecret === "string" && accessClientSecret.trim().length > 0;
-    if ((accessClientId !== undefined || accessClientSecret !== undefined) && (!hasAccessClientId || !hasAccessClientSecret)) {
+    const config = readHghubLegacyConfig(env);
+    if (config.kind === "invalid_access") {
       throw new HttpError(503, "hghub_unavailable", "HGhub Access 服务令牌配置不完整");
     }
-    if (!env.HGHUB_URL || !env.HGHUB_TOKEN) {
+    if (config.kind === "missing" || config.kind === "incomplete") {
       if (op === "providers") return json({ providers: [] });
       throw new HttpError(503, "hghub_unavailable", "HGhub 服务尚未配置");
     }
-    try { legacyBase = validateSourceUrl(env.HGHUB_URL); } catch { throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效"); }
-    if (legacyBase.protocol !== "https:" || legacyBase.search || legacyBase.hash) throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效");
+    if (config.kind === "invalid_url") {
+      throw new HttpError(503, "hghub_unavailable", "HGhub 服务配置无效");
+    }
+    legacyBase = config.baseUrl;
   }
   const controller = new AbortController();
   const cancel = () => controller.abort();

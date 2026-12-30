@@ -5181,6 +5181,219 @@ function renderSourcesTab(panel) {
     const button = overview?.querySelector('[data-source-section="' + section + '"]');
     if (button && byId(section, root)) button.disabled = false;
   };
+
+  const pluginStatus = byId('plugin-status', root);
+  const pluginStatusContent = byId('plugin-status-content', root);
+  const pluginStatusRefresh = byId('plugin-status-refresh', root);
+  const hppAdminRoot = byId('hpp-admin-panel', root);
+  const hppOverviewList = byId('source-overview-hpp-list', root);
+  const hppOverviewRefresh = byId('source-overview-hpp-refresh', root);
+  let disposed = false;
+  let pluginStatusSeq = 0;
+  let pluginStatusBusy = false;
+  let hppAdminAvailable = false;
+  let hppOverviewMode = 'loading';
+  let hppRefreshObserver = null;
+
+  const PLUGIN_STATUS_VALUES = {
+    lx: new Set(['binding', 'https', 'loopback', 'missing', 'invalid']),
+    hghub: new Set(['binding', 'https', 'missing', 'invalid']),
+  };
+  const PLUGIN_STATUS_COPY = {
+    lx: {
+      binding: ['已配置（服务绑定）', ''],
+      https: ['已配置（HTTPS）', ''],
+      loopback: ['已配置（本机回环）', '仅用于本机开发。'],
+      missing: ['未配置', '未设置解析服务，LX 音乐能力关闭。'],
+      invalid: ['配置无效', '入口或配套配置无效，LX 音乐能力关闭。'],
+    },
+    hghub: {
+      binding: ['已配置（服务绑定）', ''],
+      https: ['已配置（旧版 HTTPS）', '仅支持普通目录，管理和私密功能需要服务绑定。'],
+      missing: ['未配置', '未设置 HGhub 服务，HGhub 能力关闭。'],
+      invalid: ['配置无效', '入口或配套配置无效，HGhub 能力关闭。'],
+    },
+  };
+  const PLUGIN_SERVICE_CAPABILITY = {
+    lx: '音乐搜索与播放解析。',
+    hghub: '浏览目录、搜索和解析影片。',
+    cms: '普通点播源的搜索、详情和播放。',
+  };
+
+  function normalizePluginStatus(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    const lx = typeof data.lx === 'string' ? data.lx : '';
+    const hghub = typeof data.hghub === 'string' ? data.hghub : '';
+    if (!PLUGIN_STATUS_VALUES.lx.has(lx) || !PLUGIN_STATUS_VALUES.hghub.has(hghub)) return null;
+    return { lx, hghub };
+  }
+
+  function pluginStatusRow(service, title, state, capability, copy) {
+    const label = copy[0];
+    const reason = copy[1];
+    const badgeClass = state === 'missing' || state === 'invalid' ? 'badge is-off' : 'badge badge-muted';
+    const children = [
+      h('div', { class: 'plugin-status-row-head' },
+        h('h5', {}, title),
+        h('span', { class: badgeClass }, label)),
+      h('p', {}, h('strong', {}, '能力：'), capability),
+    ];
+    if (reason) children.push(h('p', {}, h('strong', {}, '配置：'), reason));
+    return h('article', {
+      class: 'plugin-status-row',
+      'data-plugin-service': service,
+      'data-plugin-state': state,
+    }, ...children);
+  }
+
+  function renderPluginStatus(data) {
+    pluginStatus.dataset.pluginStatusState = 'ready';
+    pluginStatusContent.replaceChildren(h('div', { class: 'plugin-status-list' },
+      pluginStatusRow('lx', 'LX 音乐', data.lx, PLUGIN_SERVICE_CAPABILITY.lx, PLUGIN_STATUS_COPY.lx[data.lx]),
+      pluginStatusRow('hghub', 'HGhub', data.hghub, PLUGIN_SERVICE_CAPABILITY.hghub, PLUGIN_STATUS_COPY.hghub[data.hghub]),
+      pluginStatusRow('cms', '标准 CMS', 'independent', PLUGIN_SERVICE_CAPABILITY.cms,
+        ['独立配置', '由下方「动态点播」维护来源与启停，不依赖插件或解析服务。']),
+    ));
+    setPluginStatusRefresh('ready');
+  }
+
+  function setPluginStatusRefresh(mode) {
+    if (!pluginStatusRefresh) return;
+    const labels = {
+      closed: '展开后读取',
+      loading: '读取中…',
+      error: '重试读取',
+      ready: '刷新插件与服务',
+    };
+    pluginStatusRefresh.textContent = labels[mode] || labels.closed;
+    pluginStatusRefresh.disabled = mode === 'closed' || mode === 'loading';
+  }
+
+  async function loadPluginStatus() {
+    if (disposed || pluginStatusBusy || !pluginStatus || !pluginStatus.open) return;
+    const seq = ++pluginStatusSeq;
+    pluginStatusBusy = true;
+    pluginStatus.dataset.pluginStatusState = 'loading';
+    pluginStatusContent.replaceChildren(h('p', { class: 'field-hint' }, '正在读取插件与服务配置…'));
+    setPluginStatusRefresh('loading');
+    try {
+      const data = await apiRequest('/api/admin/integrations/plugin-status');
+      if (disposed || seq !== pluginStatusSeq || !pluginStatus.open || !root.isConnected) return;
+      const status = normalizePluginStatus(data);
+      if (!status) throw new Error('invalid_plugin_status');
+      renderPluginStatus(status);
+    } catch {
+      if (disposed || seq !== pluginStatusSeq || !pluginStatus.open || !root.isConnected) return;
+      pluginStatus.dataset.pluginStatusState = 'error';
+      pluginStatusContent.replaceChildren(h('p', { class: 'form-error', role: 'alert' },
+        '读取失败，旧结果已清空，请重试。'));
+      setPluginStatusRefresh('error');
+    } finally {
+      if (seq === pluginStatusSeq) pluginStatusBusy = false;
+    }
+  }
+
+  function overviewText(value, max) {
+    if (typeof value !== 'string' && typeof value !== 'number') return '';
+    let text = String(value).replace(/\s+/g, ' ').trim();
+    if (text.length > max) text = text.slice(0, max - 1) + '…';
+    return text;
+  }
+
+  function syncHppOverviewRefresh() {
+    if (!hppOverviewRefresh) return;
+    const trigger = hppAdminRoot?.querySelector('[data-hpp-action="admin-refresh"]');
+    hppOverviewRefresh.disabled = !hppAdminAvailable || !trigger
+      || hppOverviewMode === 'loading' || hppOverviewMode === 'unavailable'
+      || trigger.disabled === true;
+  }
+
+  function setHppOverviewRefresh(mode) {
+    hppOverviewMode = mode;
+    if (!hppOverviewRefresh) return;
+    const labels = {
+      loading: '刷新中…',
+      error: '重试 HPP 概览',
+      ready: '刷新 HPP 概览',
+    };
+    hppOverviewRefresh.textContent = labels[mode] || labels.ready;
+    syncHppOverviewRefresh();
+  }
+
+  function renderHppOverview(summary) {
+    const state = summary && typeof summary === 'object' ? summary.state : 'error';
+    if (state === 'loading') {
+      showOverviewStatus('hpp', '正在读取 HPP 插件概览…');
+      hppOverviewList?.replaceChildren(h('p', { class: 'field-hint' }, '正在读取 HPP 插件概览…'));
+      setHppOverviewRefresh('loading');
+      return;
+    }
+    if (state !== 'ready') {
+      showOverviewStatus('hpp', 'HPP 插件概览读取失败');
+      hppOverviewList?.replaceChildren(h('p', { class: 'form-error', role: 'alert' },
+        'HPP 插件概览读取失败，旧摘要已清空。'));
+      setHppOverviewRefresh('error');
+      return;
+    }
+    const items = [];
+    for (const plugin of Array.isArray(summary.plugins) ? summary.plugins : []) {
+      if (!plugin || typeof plugin !== 'object') continue;
+      items.push({
+        name: overviewText(plugin.name, 120) || '未命名 HPP 插件',
+        version: overviewText(plugin.version, 80),
+        enabled: plugin.enabled === true,
+      });
+    }
+    const enabledCount = items.filter(item => item.enabled).length;
+    const disabledCount = items.length - enabledCount;
+    if (!items.length) {
+      showOverviewStatus('hpp', '暂无已审核的普通插件');
+      hppOverviewList?.replaceChildren(h('p', { class: 'field-hint' }, '暂无已审核的普通插件。'));
+    } else {
+      const parts = ['已审核普通插件 ' + items.length];
+      if (enabledCount) parts.push('已启用 ' + enabledCount);
+      if (disabledCount) parts.push('已停用 ' + disabledCount);
+      showOverviewStatus('hpp', parts.join(' · '));
+      hppOverviewList?.replaceChildren(...items.map(item => {
+        const label = item.enabled ? '已启用' : '已停用';
+        const badgeClass = 'badge ' + (item.enabled ? 'is-on' : 'is-off');
+        return h('article', { class: 'plugin-status-hpp-item' },
+          h('div', { class: 'plugin-status-hpp-main' },
+            h('strong', {}, item.name),
+            h('span', {}, item.version ? '版本：' + item.version : '版本未知')),
+          h('span', { class: badgeClass }, label));
+      }));
+    }
+    setHppOverviewRefresh('ready');
+  }
+
+  pluginStatus?.addEventListener('toggle', () => {
+    if (disposed) return;
+    if (pluginStatus.open) {
+      pluginStatusSeq += 1;
+      pluginStatusBusy = false;
+      void loadPluginStatus();
+    } else {
+      pluginStatusSeq += 1;
+      pluginStatusBusy = false;
+      pluginStatus.dataset.pluginStatusState = 'idle';
+      setPluginStatusRefresh('closed');
+    }
+  });
+  pluginStatusRefresh?.addEventListener('click', () => {
+    if (disposed || pluginStatusBusy || !pluginStatus?.open) return;
+    void loadPluginStatus();
+  });
+  hppOverviewRefresh?.addEventListener('click', () => {
+    if (disposed || !hppAdminAvailable || hppOverviewRefresh.disabled) return;
+    const trigger = hppAdminRoot?.querySelector('[data-hpp-action="admin-refresh"]');
+    if (!trigger || trigger.disabled) {
+      syncHppOverviewRefresh();
+      return;
+    }
+    trigger.click();
+  });
+
   overview?.addEventListener('click', event => {
     const button = event.target instanceof Element && event.target.closest('[data-source-section]');
     if (!button) return;
@@ -6052,19 +6265,29 @@ function renderSourcesTab(panel) {
     });
   }
 
-  const hppAdminRoot = byId('hpp-admin-panel', root);
   let hppAdminCleanup = null;
   let hppAdminDisposed = false;
   if (hppAdminRoot) {
     void loadHppCenterModule().then(({ mountHppAdmin }) => {
       if (hppAdminDisposed || !hppAdminRoot.isConnected) return;
+      hppAdminAvailable = true;
       hppAdminCleanup = mountHppAdmin(hppAdminRoot, {
-        h, apiRequest, onSummary: message => showOverviewStatus('hpp', message),
+        h, apiRequest, onSummary: summary => renderHppOverview(summary),
       });
+      const trigger = hppAdminRoot.querySelector('[data-hpp-action="admin-refresh"]');
+      if (trigger && typeof MutationObserver === 'function') {
+        hppRefreshObserver = new MutationObserver(() => syncHppOverviewRefresh());
+        hppRefreshObserver.observe(trigger, { attributes: true, attributeFilter: ['disabled'] });
+      }
+      syncHppOverviewRefresh();
       enableOverviewLink('hpp-admin-panel');
     }).catch(() => {
+      hppAdminAvailable = false;
       if (!hppAdminDisposed && hppAdminRoot.isConnected) {
-        showOverviewStatus('hpp', '模块读取失败，请刷新页面');
+        showOverviewStatus('hpp', 'HPP 模块读取失败');
+        hppOverviewList?.replaceChildren(h('p', { class: 'form-error', role: 'alert' },
+          'HPP 插件中心模块读取失败，请刷新页面后重试。'));
+        setHppOverviewRefresh('unavailable');
         hppAdminRoot.replaceChildren(h('p', { class: 'form-error', role: 'alert' },
           'HPP 插件中心暂时无法加载，请刷新页面后重试。'));
         enableOverviewLink('hpp-admin-panel');
@@ -6081,7 +6304,14 @@ function renderSourcesTab(panel) {
   updateAddButtons();
   void loadSources();
   return () => {
+    disposed = true;
+    pluginStatusSeq += 1;
+    pluginStatusBusy = false;
     hppAdminDisposed = true;
+    if (hppRefreshObserver) {
+      try { hppRefreshObserver.disconnect(); } catch { /* ignore */ }
+      hppRefreshObserver = null;
+    }
     if (typeof configSyncCleanup === 'function') {
       try { configSyncCleanup(); } catch { /* ignore */ }
     }

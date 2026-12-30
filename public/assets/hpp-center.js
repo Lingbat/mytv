@@ -768,6 +768,20 @@ export function mountHppAdmin(root, options = {}) {
 
   const alive = () => !disposed && root.isConnected !== false;
 
+  function publishSummary(state) {
+    if (typeof options.onSummary !== 'function') return;
+    const pluginsForOverview = state === 'ready'
+      ? plugins
+        .filter(plugin => plugin && plugin.reviewedRating === 'general')
+        .map(plugin => ({
+          name: textValue(plugin.name, 120) || '未命名 HPP 插件',
+          version: textValue(plugin.version, 80),
+          enabled: plugin.enabled === true,
+        }))
+      : [];
+    options.onSummary({ state, plugins: pluginsForOverview });
+  }
+
   const previewError = h('p', { class: 'form-error hpp-error', role: 'alert', 'data-hpp-role': 'preview-error' });
   const installError = h('p', { class: 'form-error hpp-error', role: 'alert', 'data-hpp-role': 'install-error' });
   const listError = h('p', { class: 'form-error hpp-error', role: 'alert', 'data-hpp-role': 'list-error' });
@@ -1110,6 +1124,7 @@ export function mountHppAdmin(root, options = {}) {
     };
     if (index >= 0) plugins[index] = { ...plugins[index], ...summary };
     else plugins.push(summary);
+    publishSummary('ready');
   }
 
   function controlsLocked() {
@@ -1793,7 +1808,9 @@ export function mountHppAdmin(root, options = {}) {
     const seq = ++listSeq;
     listBusy = true;
     setMessageNode(listError, '');
+    publishSummary('loading');
     renderAdminList();
+    let outcome = 'error';
     try {
       const data = await apiRequest('/api/admin/hpp');
       if (!alive() || seq !== listSeq) return false;
@@ -1812,13 +1829,11 @@ export function mountHppAdmin(root, options = {}) {
         revision: normalizeRevision(plugin.revision),
         reviewedRating: plugin.reviewedRating,
       })).filter((plugin) => plugin.id);
-      const enabled = plugins.filter(plugin => plugin.enabled).length;
-      options.onSummary?.('启用 ' + enabled + ' · 停用 ' + (plugins.length - enabled));
+      outcome = 'ready';
       renderAdminList();
       return true;
     } catch (error) {
       if (alive() && seq === listSeq) {
-        options.onSummary?.('读取失败，可在列表重试');
         setMessageNode(listError, errorMessage(error, '无法加载 HPP 插件列表，请稍后重试。'));
         renderAdminList();
       }
@@ -1826,7 +1841,10 @@ export function mountHppAdmin(root, options = {}) {
     } finally {
       if (seq === listSeq) {
         listBusy = false;
-        if (alive()) renderAdminList();
+        if (alive()) {
+          renderAdminList();
+          publishSummary(outcome);
+        }
       }
     }
   }

@@ -1625,3 +1625,220 @@ describe("解析器纯函数（便于 UI/后端约定）", () => {
     expect(() => parseProviderPatch([])).toThrow();
   });
 });
+
+
+/* ============================ 10. plugin status ============================ */
+
+async function callPluginStatus(
+  query = "",
+  options: RequestOptions = {},
+  target: Env = env,
+): Promise<CallResult> {
+  const request = adminRequest(`/api/admin/integrations/plugin-status${query}`, options);
+  try {
+    const response = await adminIntegrationsRoutes(
+      request,
+      target,
+      "/api/admin/integrations/plugin-status",
+    );
+    if (!response) throw new Error("plugin-status route unexpectedly returned null");
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : null, text, response };
+  } catch (error) {
+    const response = handleError(error);
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : null, text, response };
+  }
+}
+
+describe("GET /api/admin/integrations/plugin-status", () => {
+  let globalFetch: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    globalFetch = vi.fn();
+    vi.stubGlobal("fetch", globalFetch);
+  });
+
+  afterEach(() => {
+    expect(globalFetch).not.toHaveBeenCalled();
+  });
+
+  it("完全未配置时返回 missing，仅输出两个状态字段且不写审计", async () => {
+    const res = await callPluginStatus();
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ lx: "missing", hghub: "missing" });
+    expect(Object.keys(res.body).sort()).toEqual(["hghub", "lx"]);
+    expect(res.response.headers.get("cache-control")).toBe("no-store");
+    expect(db.prepare("SELECT COUNT(*) AS c FROM audit_log").get()).toEqual({ c: 0 });
+
+    const blank = envWith({
+      LX_RESOLVER_URL: "   ",
+      LX_RESOLVER_TOKEN: " ",
+      HGHUB_URL: "",
+      HGHUB_TOKEN: "",
+    });
+    const blankRes = await callPluginStatus("", {}, blank);
+    expect(blankRes.status).toBe(200);
+    expect(blankRes.body).toEqual({ lx: "missing", hghub: "missing" });
+  });
+
+  it("lx：binding 优先，https 与 loopback 复用现有端点解析且不调用绑定", async () => {
+    const bindingFetch = vi.fn();
+    const pinned = envWith({
+      LX_RESOLVER: { fetch: bindingFetch } as unknown as Fetcher,
+      LX_RESOLVER_URL: "http://remote-secret.example",
+      LX_RESOLVER_TOKEN: "ignored-lx-secret-token",
+    });
+    let res = await callPluginStatus("", {}, pinned);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ lx: "binding", hghub: "missing" });
+    expect(res.text).not.toContain("remote-secret.example");
+    expect(res.text).not.toContain("ignored-lx-secret-token");
+    expect(bindingFetch).not.toHaveBeenCalled();
+
+    res = await callPluginStatus("", {}, envWith({
+      LX_RESOLVER_URL: "https://resolver-secret.example/api/?x=1#frag",
+      LX_RESOLVER_TOKEN: "lx-secret-token",
+    }));
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ lx: "https", hghub: "missing" });
+    expect(res.text).not.toContain("resolver-secret.example");
+    expect(res.text).not.toContain("lx-secret-token");
+
+    res = await callPluginStatus("", {}, envWith({
+      LX_RESOLVER_URL: "https://127.0.0.1:8787",
+      LX_RESOLVER_TOKEN: "lx-secret-token",
+    }));
+    expect(res.body).toEqual({ lx: "https", hghub: "missing" });
+
+    for (const origin of [
+      "http://localhost:8787",
+      "http://127.0.0.1:8787",
+      "http://[::1]:8787",
+    ]) {
+      res = await callPluginStatus("", {}, envWith({
+        LX_RESOLVER_URL: origin,
+        LX_RESOLVER_TOKEN: "lx-secret-token",
+      }));
+      expect(res.status, origin).toBe(200);
+      expect(res.body, origin).toEqual({ lx: "loopback", hghub: "missing" });
+      expect(res.text, origin).not.toContain(origin);
+      expect(res.text, origin).not.toContain("lx-secret-token");
+    }
+  });
+
+  it("lx：部分或无效配置返回 invalid，且不回显 URL/token", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["仅 URL", { LX_RESOLVER_URL: "https://resolver-secret.example/path?secret=abc" }],
+      ["仅 token", { LX_RESOLVER_TOKEN: "lx-secret-token" }],
+      ["URL 非法", { LX_RESOLVER_URL: "not-a-url-resolver-secret", LX_RESOLVER_TOKEN: "lx-secret-token" }],
+      ["非回环 HTTP", { LX_RESOLVER_URL: "http://resolver-secret.example", LX_RESOLVER_TOKEN: "lx-secret-token" }],
+      ["不支持协议", { LX_RESOLVER_URL: "ftp://resolver-secret.example", LX_RESOLVER_TOKEN: "lx-secret-token" }],
+      ["回环缺 token", { LX_RESOLVER_URL: "http://localhost:8787" }],
+    ];
+    for (const [name, extra] of cases) {
+      const res = await callPluginStatus("", {}, envWith(extra));
+      expect(res.status, name).toBe(200);
+      expect(res.body, name).toEqual({ lx: "invalid", hghub: "missing" });
+      expect(res.response.headers.get("cache-control"), name).toBe("no-store");
+      expect(res.text, name).not.toMatch(/resolver-secret|lx-secret-token|secret=abc/);
+    }
+  });
+
+  it("hghub：binding 优先，识别 https 与合法 Access 配对且不调用绑定", async () => {
+    const bridgeFetch = vi.fn();
+    const pinned = envWith({
+      HGHUB_BRIDGE: { fetch: bridgeFetch } as unknown as Fetcher,
+      HGHUB_URL: "http://invalid-hghub-secret.example",
+      HGHUB_TOKEN: "hghub-secret-token",
+      HGHUB_ACCESS_CLIENT_ID: "partial-access-secret",
+    });
+    let res = await callPluginStatus("", {}, pinned);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ lx: "missing", hghub: "binding" });
+    expect(res.text).not.toContain("invalid-hghub-secret.example");
+    expect(res.text).not.toContain("partial-access-secret");
+    expect(bridgeFetch).not.toHaveBeenCalled();
+
+    res = await callPluginStatus("", {}, envWith({
+      HGHUB_URL: "https://hghub-secret.example/base",
+      HGHUB_TOKEN: "hghub-secret-token",
+    }));
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ lx: "missing", hghub: "https" });
+
+    res = await callPluginStatus("", {}, envWith({
+      HGHUB_URL: "https://hghub-secret.example/base",
+      HGHUB_TOKEN: "hghub-secret-token",
+      HGHUB_ACCESS_CLIENT_ID: "access-id-secret",
+      HGHUB_ACCESS_CLIENT_SECRET: "access-secret-value",
+    }));
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ lx: "missing", hghub: "https" });
+    expect(res.text).not.toMatch(/hghub-secret|hghub-secret-token|access-id-secret|access-secret-value/);
+  });
+
+  it("hghub：部分、无效或 Access 不配对返回 invalid，且不回显配置值", async () => {
+    const base = {
+      HGHUB_URL: "https://hghub-secret.example/base",
+      HGHUB_TOKEN: "hghub-secret-token",
+    };
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["仅 URL", { HGHUB_URL: "https://hghub-secret.example/base" }],
+      ["仅 token", { HGHUB_TOKEN: "hghub-secret-token" }],
+      ["URL 缺 token", { HGHUB_URL: "https://hghub-secret.example/base", HGHUB_TOKEN: "" }],
+      ["TOKEN 仅空白", { ...base, HGHUB_TOKEN: " \t " }],
+      ["URL 非法", { HGHUB_URL: "not-a-url-hghub-secret", HGHUB_TOKEN: "hghub-secret-token" }],
+      ["非 HTTPS", { HGHUB_URL: "http://hghub-secret.example", HGHUB_TOKEN: "hghub-secret-token" }],
+      ["带查询", { HGHUB_URL: "https://hghub-secret.example/base?x=1", HGHUB_TOKEN: "hghub-secret-token" }],
+      ["带 fragment", { HGHUB_URL: "https://hghub-secret.example/base#frag", HGHUB_TOKEN: "hghub-secret-token" }],
+      ["回环地址", { HGHUB_URL: "https://127.0.0.1", HGHUB_TOKEN: "hghub-secret-token" }],
+      ["仅 Access ID", { ...base, HGHUB_ACCESS_CLIENT_ID: "access-id-secret" }],
+      ["仅 Access secret", { ...base, HGHUB_ACCESS_CLIENT_SECRET: "access-secret-value" }],
+      ["Access 空白 ID", { ...base, HGHUB_ACCESS_CLIENT_ID: "   ", HGHUB_ACCESS_CLIENT_SECRET: "access-secret-value" }],
+      ["Access 空串配对", { ...base, HGHUB_ACCESS_CLIENT_ID: "", HGHUB_ACCESS_CLIENT_SECRET: "" }],
+      ["只有 Access 配对", { HGHUB_ACCESS_CLIENT_ID: "access-id-secret", HGHUB_ACCESS_CLIENT_SECRET: "access-secret-value" }],
+    ];
+    for (const [name, extra] of cases) {
+      const res = await callPluginStatus("", {}, envWith(extra));
+      expect(res.status, name).toBe(200);
+      expect(res.body, name).toEqual({ lx: "missing", hghub: "invalid" });
+      expect(res.response.headers.get("cache-control"), name).toBe("no-store");
+      expect(res.text, name).not.toMatch(/hghub-secret|access-id-secret|access-secret-value/);
+    }
+  });
+
+  it("要求管理员鉴权、拒绝错误方法与查询参数，并保持 no-store", async () => {
+    let res = await callPluginStatus("", { token: null });
+    expect(res.status).toBe(401);
+    expect(res.response.headers.get("cache-control")).toBe("no-store");
+
+    res = await callPluginStatus("", { token: USER_TOKEN });
+    expect(res.status).toBe(403);
+    expect(res.response.headers.get("cache-control")).toBe("no-store");
+
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      res = await callPluginStatus("", { method, token: null });
+      expect(res.status, method).toBe(405);
+      expect(res.body.error.code, method).toBe("method_not_allowed");
+      expect(res.response.headers.get("cache-control"), method).toBe("no-store");
+    }
+
+    for (const query of ["?", "?probe=1", "?refresh=1", "?a=b&c=d"]) {
+      res = await callPluginStatus(query);
+      expect(res.status, query).toBe(400);
+      expect(res.body.error.code, query).toBe("invalid_query");
+      expect(res.response.headers.get("cache-control"), query).toBe("no-store");
+    }
+    expect((await callPluginStatus("?probe=1", { token: null })).status).toBe(401);
+    expect((await callPluginStatus("?probe=1", { token: USER_TOKEN })).status).toBe(403);
+
+    expect(db.prepare("SELECT COUNT(*) AS c FROM audit_log").get()).toEqual({ c: 0 });
+    for (const path of [
+      "/api/admin/integrations/plugin-status/extra",
+      "/api/admin/integrations/plugin-statusx",
+    ]) {
+      expect(await callAdmin(env, path), path).toBeNull();
+    }
+  });
+});

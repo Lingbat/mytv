@@ -697,39 +697,61 @@ function resolverPlatform(protocol: MusicProtocol, platform?: string): string | 
   return PLATFORM_ALIASES[protocol][normalized] ?? normalized;
 }
 
-function readResolverEndpoint(env: Env): ResolverEndpoint | null {
+export type MusicResolverPluginStatus = "binding" | "https" | "loopback" | "missing" | "invalid";
+
+type ResolverEndpointState =
+  | { status: Exclude<MusicResolverPluginStatus, "missing" | "invalid">; endpoint: ResolverEndpoint }
+  | { status: "missing" | "invalid"; endpoint: null };
+
+function inspectResolverEndpoint(env: Env): ResolverEndpointState {
   const token = typeof env.LX_RESOLVER_TOKEN === "string" ? env.LX_RESOLVER_TOKEN.trim() : "";
   if (env.LX_RESOLVER) {
     return {
-      binding: env.LX_RESOLVER,
-      baseUrl: "https://lx-resolver.internal",
-      token: token || null,
-      pathPrefix: "/v1",
+      status: "binding",
+      endpoint: {
+        binding: env.LX_RESOLVER,
+        baseUrl: "https://lx-resolver.internal",
+        token: token || null,
+        pathPrefix: "/v1",
+      },
     };
   }
   const rawUrl = typeof env.LX_RESOLVER_URL === "string" ? env.LX_RESOLVER_URL.trim() : "";
-  if (!rawUrl || !token) return null;
+  if (!rawUrl && !token) return { status: "missing", endpoint: null };
+  if (!rawUrl || !token) return { status: "invalid", endpoint: null };
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return null;
+    return { status: "invalid", endpoint: null };
   }
   const loopback = parsed.hostname === "localhost"
     || parsed.hostname === "127.0.0.1"
     || parsed.hostname === "::1"
     || parsed.hostname === "[::1]";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
-    return null;
+    return { status: "invalid", endpoint: null };
   }
   parsed.search = "";
   parsed.hash = "";
   return {
-    binding: null,
-    baseUrl: parsed.toString().replace(/\/+$/, ""),
-    token,
-    pathPrefix: "",
+    status: parsed.protocol === "https:" ? "https" : "loopback",
+    endpoint: {
+      binding: null,
+      baseUrl: parsed.toString().replace(/\/+$/, ""),
+      token,
+      pathPrefix: "",
+    },
   };
+}
+
+function readResolverEndpoint(env: Env): ResolverEndpoint | null {
+  return inspectResolverEndpoint(env).endpoint;
+}
+
+/** Local configuration classification only; never contacts the resolver. */
+export function getMusicResolverPluginStatus(env: Env): MusicResolverPluginStatus {
+  return inspectResolverEndpoint(env).status;
 }
 
 function getResolverEndpoint(env: Env): ResolverEndpoint {

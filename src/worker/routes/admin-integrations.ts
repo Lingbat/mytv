@@ -29,11 +29,14 @@ import {
   encryptIntegrationSecret,
   requireConfigSecret,
 } from "../lib/integration-secrets";
+import { getMusicResolverPluginStatus } from "../lib/music-store";
+import { getHghubPluginStatus } from "./hghub";
 
 /**
  * 管理员集成配置路由（全部要求管理员会话；写操作还要 CSRF + 同源）：
  *
  *   GET    /api/admin/integrations
+ *   GET    /api/admin/integrations/plugin-status
  *   PATCH  /api/admin/integrations/tmdb
  *   POST   /api/admin/integrations/ai/providers
  *   PATCH  /api/admin/integrations/ai/providers/:id
@@ -48,12 +51,14 @@ const MAX_PROVIDER_ID_LENGTH = 200;
 
 type IntegrationMatch =
   | { kind: "status" }
+  | { kind: "plugin-status" }
   | { kind: "tmdb" }
   | { kind: "ai-providers" }
   | { kind: "ai-provider"; id: string };
 
 function matchIntegrationPath(pathname: string): IntegrationMatch | null {
   if (pathname === "/api/admin/integrations") return { kind: "status" };
+  if (pathname === "/api/admin/integrations/plugin-status") return { kind: "plugin-status" };
   if (pathname === "/api/admin/integrations/tmdb") return { kind: "tmdb" };
   if (pathname === "/api/admin/integrations/ai/providers") return { kind: "ai-providers" };
 
@@ -71,6 +76,14 @@ function matchIntegrationPath(pathname: string): IntegrationMatch | null {
     return { kind: "ai-provider", id };
   }
   return null;
+}
+
+function hasQuery(request: Request): boolean {
+  try {
+    return new URL(request.url).search.length > 0 || request.url.includes("?");
+  } catch {
+    return true;
+  }
 }
 
 function tmdbSettingKey(field: "readAccessToken" | "apiKey"): string {
@@ -329,6 +342,7 @@ export async function adminIntegrationsRoutes(
   const method = request.method.toUpperCase();
   switch (match.kind) {
     case "status":
+    case "plugin-status":
       requireMethod(request, ["GET"]);
       break;
     case "tmdb":
@@ -348,10 +362,18 @@ export async function adminIntegrationsRoutes(
     await requireCsrf(request, auth);
     assertSameOrigin(request);
   }
+  if (match.kind === "plugin-status" && hasQuery(request)) {
+    throw new HttpError(400, "invalid_query", "接口不接受查询参数");
+  }
 
   switch (match.kind) {
     case "status":
       return json(await getIntegrationsStatus(env));
+    case "plugin-status":
+      return json({
+        lx: getMusicResolverPluginStatus(env),
+        hghub: getHghubPluginStatus(env),
+      });
     case "tmdb":
       return handlePatchTmdb(request, env, auth);
     case "ai-providers":

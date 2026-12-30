@@ -12,9 +12,11 @@ from playwright.sync_api import sync_playwright
 root = Path(__file__).resolve().parents[1] / "public"
 events = []
 errors = []
+requests = []
 state = {"refresh_phase": 0, "fail_source_a": False, "fail_contributions": False,
          "hold_next_play": False, "pending_play_route": None, "old_grant_media_requested": False,
-         "force_all_play_fail": False}
+         "force_all_play_fail": False, "fail_plugin_status": False,
+         "plugin_status": {"lx": "missing", "hghub": "https"}}
 
 playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n"
 for index in range(60):
@@ -123,6 +125,12 @@ contributions = {
     ],
 }
 
+admin_hpp_plugins = [
+    {"id": "hpp-normal-a", "name": "普通甲插件", "version": "1.2.3", "enabled": True, "reviewedRating": "general"},
+    {"id": "hpp-normal-b", "name": "普通乙插件", "version": "2.0.0", "enabled": False, "reviewedRating": "general"},
+    {"id": "hpp-private", "name": "PRIVATE_HPP_ENTRY", "version": "PRIVATE_HPP_VERSION", "enabled": True, "reviewedRating": "adult"},
+]
+
 preview = {
     "format": "m3u",
     "channelCount": 318,
@@ -156,7 +164,7 @@ fixtures = {
     "/api/epg": {"programmes": []},
     "/api/health": {},
     "/api/hpp": {"plugins": []},
-    "/api/admin/hpp": {"plugins": []},
+    "/api/admin/hpp": {"plugins": admin_hpp_plugins},
     "/api/admin/vod-sources": {"sources": []},
     "/api/subscriptions": {"subscriptions": []},
     "/api/admin/users": {"users": []},
@@ -171,6 +179,7 @@ def intercept(route):
     request = route.request
     url = urlsplit(request.url)
     path = url.path
+    requests.append({"method": request.method.upper(), "host": url.hostname or "", "path": path, "query": url.query})
     if url.hostname != "localhost":
         return route.abort()
 
@@ -241,6 +250,12 @@ def intercept(route):
         return route.fulfill(json=preview)
     if path == "/api/admin/sources/inspect":
         return route.fulfill(json={"kind": "unknown", "warnings": [], "entries": []})
+    if path == "/api/admin/integrations/plugin-status":
+        if request.method.upper() != "GET":
+            return route.fulfill(status=405, json={"error": {"code": "method_not_allowed", "message": "只读状态接口不接受写入"}})
+        if state["fail_plugin_status"]:
+            return error_response(route, "PLUGIN_STATUS_RAW_ERROR https://secret.example/plugin-status?token=raw-plugin-token 失败")
+        return route.fulfill(json=state["plugin_status"])
 
     if path in fixtures:
         return route.fulfill(json=fixtures[path])
@@ -253,6 +268,29 @@ def intercept(route):
     if file.is_relative_to(root) and file.is_file():
         return route.fulfill(path=str(file))
     return route.abort()
+
+
+PLUGIN_STATUS_PATH = "/api/admin/integrations/plugin-status"
+
+
+def plugin_status_requests():
+    return [entry for entry in requests if entry["path"] == PLUGIN_STATUS_PATH]
+
+
+def assert_plugin_status_get(baseline: int):
+    tail = requests[baseline:]
+    assert all(entry["host"] == "localhost" for entry in tail), tail
+    calls = [entry for entry in tail if entry["path"].startswith(("/api/", "/p/"))]
+    expected = {"method": "GET", "host": "localhost", "path": PLUGIN_STATUS_PATH, "query": ""}
+    assert calls == [expected], calls
+
+
+def assert_overview_clean(page):
+    text = page.locator("#source-overview").text_content() or ""
+    assert not re.search(
+        r"PRIVATE_HPP|secret\.example|PLUGIN_STATUS_RAW_ERROR|raw-plugin-token|fixture_error",
+        text,
+    ), text
 
 
 def check_live(engine):
@@ -396,7 +434,10 @@ def check_live_races(engine):
     page.goto("http://localhost/live")
     page.locator('[data-action="play-channel"]').first.wait_for()
     page.locator('[data-action="play-channel"]').first.click()
-    page.wait_for_function("document.querySelector('#player-status').textContent.includes('线路均不可用')")
+    page.wait_for_function(
+        "document.querySelector('#player-status').textContent.includes('已尝试 3 条线路')"
+        " && document.querySelector('#player-status-row').dataset.state === 'error'"
+    )
     counts = {}
     for event in events:
         if event["type"] != "play":
@@ -413,6 +454,11 @@ def check_live_races(engine):
 
 
 def check_admin(engine):
+    requests.clear()
+    state.update({
+        "fail_contributions": False, "fail_plugin_status": False,
+        "plugin_status": {"lx": "missing", "hghub": "https"},
+    })
     browser = engine.chromium.launch()
     page = browser.new_page(service_workers="block")
     page.route("**/*", intercept)
@@ -421,6 +467,8 @@ def check_admin(engine):
 
     page.goto("http://localhost/admin?tab=sources")
     page.locator("#source-contributions .source-contributions-row").first.wait_for()
+    page.locator("#hpp-admin-panel article[data-plugin-id='hpp-normal-a']").wait_for()
+    page.locator("#plugin-status").wait_for()
     panel = page.locator("#source-contributions")
     panel_text = re.sub(r"\s+", "", panel.inner_text())
     assert "来源贡献" in panel_text
@@ -454,11 +502,73 @@ def check_admin(engine):
     print("PASS contribution refresh failure keeps the previous table and redacts the error")
 
     state["fail_contributions"] = False
+    assert all(entry["host"] == "localhost" for entry in requests), requests
+    assert sum(entry["path"] == "/api/admin/hpp" for entry in requests) == 1, requests
+    assert not plugin_status_requests(), plugin_status_requests()
+    assert page.locator("#plugin-status").evaluate("(node) => node.open") is False
+    assert page.locator("#plugin-status-refresh").is_disabled()
+
+    baseline = len(requests)
+    page.locator("#plugin-status summary").click()
+    lx = page.locator('#plugin-status [data-plugin-service="lx"]')
+    hghub = page.locator('#plugin-status [data-plugin-service="hghub"]')
+    page.locator('#plugin-status [data-plugin-service="lx"][data-plugin-state="missing"]').wait_for()
+    page.locator('#plugin-status [data-plugin-service="hghub"][data-plugin-state="https"]').wait_for()
+    assert "未配置" in lx.inner_text()
+    assert "已配置（旧版 HTTPS）" in hghub.inner_text()
+    assert_plugin_status_get(baseline)
+    print("PASS plugin status stays lazy until expanded and loads read-only local service states")
+
+    hpp_rows = page.locator("#source-overview-hpp-list .plugin-status-hpp-item")
+    assert hpp_rows.count() == 2
+    assert all(part in hpp_rows.nth(0).inner_text() for part in ("普通甲插件", "版本：1.2.3", "已启用"))
+    assert all(part in hpp_rows.nth(1).inner_text() for part in ("普通乙插件", "版本：2.0.0", "已停用"))
+    assert_overview_clean(page)
+    print("PASS plugin overview shows ordinary HPP versions/enabled states without private entries or raw errors")
+
+    baseline = len(requests)
+    state["plugin_status"] = {"lx": "binding", "hghub": "invalid"}
+    page.locator("#plugin-status-refresh").click()
+    page.locator('#plugin-status [data-plugin-service="lx"][data-plugin-state="binding"]').wait_for()
+    page.locator('#plugin-status [data-plugin-service="hghub"][data-plugin-state="invalid"]').wait_for()
+    assert "已配置（服务绑定）" in lx.inner_text()
+    assert "配置无效" in hghub.inner_text()
+    assert_plugin_status_get(baseline)
+    assert sum(entry["path"] == "/api/admin/hpp" for entry in requests) == 1, requests
+
+    baseline = len(requests)
+    state["fail_plugin_status"] = True
+    page.locator("#plugin-status-refresh").click()
+    page.locator('#plugin-status[data-plugin-status-state="error"]').wait_for()
+    assert "读取失败，旧结果已清空，请重试。" in page.locator("#plugin-status-content").inner_text()
+    assert page.locator("#plugin-status [data-plugin-service]").count() == 0
+    assert page.locator("#plugin-status-refresh").is_enabled()
+    assert "重试" in page.locator("#plugin-status-refresh").inner_text()
+    assert_plugin_status_get(baseline)
+    assert sum(entry["path"] == "/api/admin/hpp" for entry in requests) == 1, requests
+    assert_overview_clean(page)
+    state["fail_plugin_status"] = False
+    print("PASS plugin status refresh updates both services and failure clears old data without leaking errors")
+
+    requests.clear()
+    state.update({"plugin_status": {"lx": "missing", "hghub": "https"}})
     page.set_viewport_size({"width": 390, "height": 844})
     page.reload()
     page.locator("#source-contributions .source-contributions-row").first.wait_for()
+    page.locator("#hpp-admin-panel article[data-plugin-id='hpp-normal-a']").wait_for()
+    assert not plugin_status_requests(), plugin_status_requests()
+    assert sum(entry["path"] == "/api/admin/hpp" for entry in requests) == 1, requests
+    assert page.locator("#plugin-status").evaluate("(node) => node.open") is False
+    assert page.locator("#plugin-status-refresh").is_disabled()
+
+    baseline = len(requests)
+    page.locator("#plugin-status summary").click()
+    page.locator('#plugin-status [data-plugin-service="lx"][data-plugin-state="missing"]').wait_for()
+    page.locator('#plugin-status [data-plugin-service="hghub"][data-plugin-state="https"]').wait_for()
+    assert_plugin_status_get(baseline)
+    assert_overview_clean(page)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-    print("PASS mobile admin governance layout has no horizontal overflow")
+    print("PASS mobile expanded plugin overview has no horizontal overflow")
     assert not errors, errors
     browser.close()
 

@@ -400,9 +400,47 @@
           <button type="button" class="btn btn-soft" data-source-section="inspect-title" disabled><strong>订阅兼容性</strong><span>查看格式、运行依赖与下一步</span></button>
           <button type="button" class="btn btn-soft" data-source-section="subscription-title" disabled><strong>订阅快照</strong><span id="source-overview-subscriptions">正在读取…</span></button>
           <button type="button" class="btn btn-soft" data-source-section="vod-admin-title"><strong>动态点播</strong><span id="source-overview-vod">正在读取…</span></button>
-          <button type="button" class="btn btn-soft" data-source-section="hpp-admin-panel" disabled><strong>HPP 插件</strong><span id="source-overview-hpp">正在读取…</span></button>
+          <button type="button" class="btn btn-soft" data-source-section="hpp-admin-panel" disabled><strong>HPP 插件</strong><span id="source-overview-hpp">正在读取 HPP 插件概览…</span></button>
           <button type="button" class="btn btn-soft" data-source-section="sources-list-title"><strong>直播源</strong><span id="source-overview-live">正在读取…</span></button>
         </div>
+        <details class="plugin-status" id="plugin-status" data-plugin-status-state="idle">
+          <summary>
+            <span class="plugin-status-summary-copy">
+              <strong>插件与服务</strong>
+              <span class="plugin-status-summary-hint">展开后检查配置</span>
+            </span>
+            <span class="plugin-status-chevron" aria-hidden="true"></span>
+          </summary>
+          <div class="plugin-status-body">
+            <div class="plugin-status-head">
+              <div>
+                <h4>配置概览</h4>
+                <p class="field-hint">仅检查配置，运行状态未检测。</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="plugin-status-refresh" disabled>展开后读取</button>
+            </div>
+            <div class="plugin-status-content" id="plugin-status-content" aria-live="polite">
+              <p class="field-hint">展开后读取 LX 音乐与 HGhub 的配置状态。</p>
+            </div>
+            <section class="plugin-status-section" aria-labelledby="plugin-status-hpp-title">
+              <div class="plugin-status-section-head">
+                <div>
+                  <h4 id="plugin-status-hpp-title">HPP 插件</h4>
+                  <p class="field-hint">只列出已审核的普通插件。</p>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="source-overview-hpp-refresh" disabled>刷新 HPP 概览</button>
+              </div>
+              <div class="plugin-status-hpp-list" id="source-overview-hpp-list" aria-live="polite">
+                <p class="field-hint">正在读取 HPP 插件概览…</p>
+              </div>
+            </section>
+            <div class="plugin-status-guidance">
+              <a class="btn btn-ghost btn-sm" href="/admin?tab=hghub" data-link>前往 HGhub 插件管理</a>
+              <button type="button" class="btn btn-ghost btn-sm" data-source-section="hpp-admin-panel">前往 HPP 插件中心</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-source-section="vod-admin-title">查看动态点播</button>
+            </div>
+          </div>
+        </details>
       </section>
       <div class="feedback" id="sources-feedback" role="status" aria-live="polite" hidden></div>
       <div id="source-config-sync"></div>
