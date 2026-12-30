@@ -228,7 +228,7 @@ function makePayload(overrides = {}) {
   const rows = [
     row('pilot-r1|live|desktop-chrome|mse-script-hls', {
       status: 'unknown', stored_status: 'passed', reason_code: 'evidence_expired',
-      reason: '证据已超过本地示范有效期，当前按未知处理。', freshness: 'expired',
+      reason: '证据已超过有效期，当前按未知处理。', freshness: 'expired',
       samples: { fixed: 6, recorded: 5, passed: 5, blocked: 0, failed: 0, exited: 0, unrecorded: 1 },
       observed_at: '2026-12-30T00:00:00Z', expires_at: '2026-12-31T00:00:00Z',
       evidence: [{
@@ -262,7 +262,7 @@ function makePayload(overrides = {}) {
   return {
     view: 'admin', generated_at: '2026-12-30T04:00:00Z', key_dimensions: ['source_version', 'content_entry', 'device_family', 'playback_engine'],
     fixed_denominator: 4,
-    policy: { ttl_hours: 24, local_demo_only: true, expired_effect: 'unknown', unknown_time_effect: 'unknown', future_time_effect: 'unknown', date_only_semantics: 'utc_start_of_day' },
+    policy: { ttl_hours: null, local_demo_only: false, expired_effect: 'unknown', unknown_time_effect: 'unknown', future_time_effect: 'unknown', date_only_semantics: 'utc_start_of_day' },
     sources, terminals,
     summary: {
       fixed_denominator: 4,
@@ -273,8 +273,28 @@ function makePayload(overrides = {}) {
     filter: { source: 'all', terminal: 'all', visible_count: 4 },
     rows,
     load_errors: [],
-    notes: ['筛选不改变固定总分母。', '证据超过本地 TTL 后自动降级为未知，仅用于本地隔离示范。'],
+    notes: ['筛选不改变固定总分母。', '生产证据当前无可用采样；全部组合按未知统计。'],
     ...overrides,
+  };
+}
+
+function makeEgress(overrides = {}) {
+  const operations = {
+    plan: { requests: 1, allowed: 1, completed: 1, failed: 0, killBlocked: 0, circuitBlocked: 0 },
+    renew: { requests: 0, allowed: 0, completed: 0, failed: 0, killBlocked: 0, circuitBlocked: 0 },
+    stop: { requests: 0, allowed: 0, completed: 0, failed: 0, killBlocked: 0, circuitBlocked: 0 },
+  };
+  const guard = { killBlocked: 0, circuitBlocked: 0, serverFailures: 0, exceptions: 0, circuitOpened: 0, circuitProbes: 0 };
+  const circuit = { state: 'closed', consecutiveFailures: 0, threshold: 5, cooldownMs: 30000, openedAt: null, retryAt: null };
+  const measurement = { networkLayer: 'not-observed', mediaRequests: null, mediaBytes: null };
+  return {
+    schema: 'mytv.direct-egress.v1',
+    scope: 'control-handler-only',
+    measurement: { ...measurement, ...(overrides.measurement || {}) },
+    operations: overrides.operations || operations,
+    guard: { ...guard, ...(overrides.guard || {}) },
+    circuit: { ...circuit, ...(overrides.circuit || {}) },
+    ...Object.fromEntries(Object.entries(overrides).filter(([key]) => !['measurement', 'operations', 'guard', 'circuit'].includes(key))),
   };
 }
 
@@ -359,10 +379,17 @@ test('opens via same-origin GET and renders filters, time, limits, unknown, evid
   assert.match(summary, /未知组合/);
   assert.match(summary, /旧路径未知/);
   const meta = dialog.querySelector('#pilot-matrix-meta').textContent;
-  assert.match(meta, /证据 TTL 24 小时/);
-  assert.match(meta, /仅本地隔离示范/);
+  assert.doesNotMatch(meta, /证据 TTL/);
+  assert.doesNotMatch(meta, /本地隔离示范|本地示范口径/);
   assert.match(meta, /2026-12-30T04:00:00Z/);
   assert.match(meta, /UTC 00:00/);
+  const description = dialog.querySelector('#pilot-matrix-desc').textContent;
+  assert.match(description, /仅管理员可见/);
+  assert.doesNotMatch(description, /本地隔离证据/);
+  assert.doesNotMatch(dialog.textContent, /本地隔离证据|仅本地隔离示范|本地示范口径|检查本地服务/);
+  const absentEgress = dialog.querySelector('#pilot-matrix-egress');
+  assert.equal(absentEgress.hidden, true);
+  assert.equal(absentEgress.textContent, '');
   assert.equal(rowsOf(root).length, 4);
   const unknownRow = rowsOf(root).find((tr) => tr.getAttribute('data-row-key') === 'pilot-r1|live|desktop-chrome|mse-script-hls');
   assert.equal(unknownRow.getAttribute('data-status'), 'unknown');
@@ -413,8 +440,10 @@ test('403 rejection hides admin evidence, announces denial, and retry can recove
   let attempt = 0;
   mount(root, async () => {
     attempt += 1;
-    if (attempt === 1) return jsonResponse({ error: 'admin_required' }, 403);
-    return jsonResponse(makePayload());
+    if (attempt === 1) {
+      return jsonResponse({ error: 'admin_required', egress: makeEgress({ secret: 'denied-secret' }) }, 403);
+    }
+    return jsonResponse(makePayload({ egress: makeEgress() }));
   });
   const dialog = dialogOf(root);
   root.querySelector('#pilot-matrix-open').click();
@@ -430,6 +459,9 @@ test('403 rejection hides admin evidence, announces denial, and retry can recove
   assert.equal(dialog.querySelector('#pilot-matrix-status').hidden, true);
   assert.equal(rowsOf(root).length, 0);
   assert.equal(dialog.querySelector('#pilot-matrix-summary').textContent, '');
+  assert.equal(dialog.querySelector('#pilot-matrix-egress').hidden, true);
+  assert.equal(dialog.querySelector('#pilot-matrix-egress').textContent, '');
+  assert.doesNotMatch(dialog.textContent, /控制面观测|denied-secret/);
   assert.equal(doc.activeElement, errorText);
   assert.equal(dialog.querySelector('#pilot-matrix-retry').hidden, false);
   dialog.querySelector('#pilot-matrix-retry').click();
@@ -437,6 +469,8 @@ test('403 rejection hides admin evidence, announces denial, and retry can recove
   assert.equal(errorState.hidden, true);
   assert.equal(dialog.querySelector('#pilot-matrix-content').hidden, false);
   assert.equal(rowsOf(root).length, 4);
+  assert.equal(dialog.querySelector('#pilot-matrix-egress').hidden, false);
+  assert.match(dialog.querySelector('#pilot-matrix-egress').textContent, /控制面观测（单实例）/);
 });
 
 test('keyboard navigation keeps focus inside the dialog, Escape closes and restores focus', async () => {
@@ -575,7 +609,7 @@ test('cleanup aborts pending work and discards late success and failure', async 
 
 test('invalid payload and malformed responses are rejected without leaking admin data', async () => {
   for (const response of [
-    jsonResponse({ view: 'public', rows: [], sources: [], terminals: [] }),
+    jsonResponse({ view: 'public', rows: [], sources: [], terminals: [], egress: makeEgress({ secret: 'public-secret' }) }),
     { ok: true, status: 200, async json() { throw new Error('bad json'); } },
     jsonResponse({ error: 'server_error' }, 500),
   ]) {
@@ -588,5 +622,151 @@ test('invalid payload and malformed responses are rejected without leaking admin
     assert.equal(dialog.querySelector('#pilot-matrix-content').hidden, true);
     assert.equal(dialog.querySelector('#pilot-matrix-error-state').hidden, false);
     assert.equal(rowsOf(root).length, 0);
+    assert.equal(dialog.querySelector('#pilot-matrix-egress').hidden, true);
+    assert.doesNotMatch(dialog.textContent, /控制面观测|public-secret/);
   }
+});
+
+test('renders optional egress observation with fixed enums, numbers, single-instance scope, unknown media traffic, and no leaked extras', async () => {
+  const doc = new FakeDocument();
+  const root = createAdminRoot(doc);
+  const secret = 'https://media.example/private?token=leak';
+  const payload = makePayload({
+    egress: makeEgress({
+      measurement: { networkLayer: 'not-observed', mediaRequests: null, mediaBytes: null, raw: secret },
+      operations: {
+        plan: { requests: 3, allowed: 2, completed: 2, failed: 0, killBlocked: 1, circuitBlocked: 0, raw: secret },
+        renew: { requests: 1, allowed: 1, completed: 1, failed: 0, killBlocked: 0, circuitBlocked: 0 },
+        stop: { requests: 2, allowed: 2, completed: 2, failed: 0, killBlocked: 0, circuitBlocked: 0 },
+      },
+      guard: { killBlocked: 1, circuitBlocked: 0, serverFailures: 5, exceptions: 0, circuitOpened: 1, circuitProbes: 0, raw: secret },
+      circuit: {
+        state: 'open',
+        consecutiveFailures: 5,
+        threshold: 5,
+        cooldownMs: 30000,
+        openedAt: 1893456000000,
+        retryAt: 1893456030000,
+        raw: secret,
+      },
+      extra: secret,
+    }),
+  });
+  mount(root, async () => jsonResponse(payload));
+  root.querySelector('#pilot-matrix-open').click();
+  await flush();
+  const dialog = dialogOf(root);
+  const egress = dialog.querySelector('#pilot-matrix-egress');
+  assert.ok(egress);
+  assert.equal(egress.hidden, false);
+  assert.equal(egress.getAttribute('data-egress-state'), 'ready');
+  assert.equal(egress.getAttribute('data-circuit-state'), 'open');
+  const text = egress.textContent;
+  assert.match(text, /控制面观测（单实例）/);
+  assert.match(text, /仅统计当前单个 Worker 实例/);
+  assert.match(text, /不跨实例、不持久化/);
+  assert.match(text, /观测范围：仅单实例控制面处理器/);
+  assert.match(text, /熔断状态：已打开（熔断）/);
+  assert.match(text, /连续失败：5 \/ 阈值 5/);
+  assert.match(text, /冷却时间：30000 ms/);
+  assert.match(text, /熔断打开于：1893456000000 ms/);
+  assert.match(text, /下次可探测：1893456030000 ms/);
+  assert.match(text, /网络层媒体流量：未采集/);
+  assert.match(text, /媒体请求：未知（未采集）/);
+  assert.match(text, /媒体字节：未知（未采集）/);
+  assert.equal(egress.querySelector('[data-egress-network-layer]').getAttribute('data-egress-network-layer'), '未采集');
+  const planCells = egress.querySelector('[data-egress-operation="plan"]').querySelectorAll('td');
+  assert.deepEqual(planCells.map((cell) => cell.textContent), ['签发计划', '3', '2', '2', '0', '1', '0']);
+  const renewCells = egress.querySelector('[data-egress-operation="renew"]').querySelectorAll('td');
+  assert.deepEqual(renewCells.map((cell) => cell.textContent), ['续租', '1', '1', '1', '0', '0', '0']);
+  const stopCells = egress.querySelector('[data-egress-operation="stop"]').querySelectorAll('td');
+  assert.deepEqual(stopCells.map((cell) => cell.textContent), ['停止租约', '2', '2', '2', '0', '0', '0']);
+  assert.match(egress.querySelector('[data-egress-guard="killBlocked"]').textContent, /1/);
+  assert.match(egress.querySelector('[data-egress-guard="serverFailures"]').textContent, /5/);
+  assert.match(egress.querySelector('[data-egress-guard="circuitOpened"]').textContent, /1/);
+  assert.doesNotMatch(text, /media\.example|token=leak|private/);
+});
+
+test('handles half-open, unknown enums, and malformed egress safely', async () => {
+  const doc = new FakeDocument();
+  const root = createAdminRoot(doc);
+  let payload = makePayload({
+    egress: makeEgress({
+      circuit: { state: 'half_open', consecutiveFailures: 0, threshold: 5, cooldownMs: 30000, openedAt: 1893456000000, retryAt: 1893456030000 },
+      guard: { circuitProbes: 1, circuitOpened: 1 },
+    }),
+  });
+  const cleanup = mount(root, async () => jsonResponse(payload)).cleanup;
+  const entry = root.querySelector('#pilot-matrix-open');
+  entry.click();
+  await flush();
+  let dialog = dialogOf(root);
+  let egress = dialog.querySelector('#pilot-matrix-egress');
+  assert.equal(egress.getAttribute('data-circuit-state'), 'half_open');
+  assert.match(egress.textContent, /熔断状态：半开（等待探测）/);
+  assert.match(egress.querySelector('[data-egress-guard="circuitProbes"]').textContent, /1/);
+  cleanup();
+
+  const doc2 = new FakeDocument();
+  const root2 = createAdminRoot(doc2);
+  payload = makePayload({
+    egress: makeEgress({
+      circuit: { state: 'secret_state' },
+      measurement: { networkLayer: 'secret_layer', mediaRequests: 'secret_req', mediaBytes: 'secret_bytes' },
+      guard: { circuitBlocked: 'secret_count' },
+    }),
+  });
+  const cleanup2 = mount(root2, async () => jsonResponse(payload)).cleanup;
+  root2.querySelector('#pilot-matrix-open').click();
+  await flush();
+  dialog = dialogOf(root2);
+  egress = dialog.querySelector('#pilot-matrix-egress');
+  assert.equal(egress.getAttribute('data-circuit-state'), 'unrecognized');
+  assert.match(egress.textContent, /熔断状态：未识别/);
+  assert.match(egress.textContent, /网络层媒体流量：未识别/);
+  assert.match(egress.textContent, /媒体请求：未知（未采集）/);
+  assert.match(egress.textContent, /媒体字节：未知（未采集）/);
+  assert.match(egress.querySelector('[data-egress-guard="circuitBlocked"]').textContent, /未知/);
+  assert.doesNotMatch(egress.textContent, /secret_/);
+  cleanup2();
+
+  const doc3 = new FakeDocument();
+  const root3 = createAdminRoot(doc3);
+  const bad = { schema: 'other', scope: 'control-handler-only', secret: 'malformed-secret' };
+  mount(root3, async () => jsonResponse(makePayload({ egress: bad })));
+  root3.querySelector('#pilot-matrix-open').click();
+  await flush();
+  dialog = dialogOf(root3);
+  egress = dialog.querySelector('#pilot-matrix-egress');
+  assert.equal(egress.hidden, false);
+  assert.equal(egress.getAttribute('data-egress-state'), 'invalid');
+  assert.match(egress.textContent, /观测数据格式无法识别，未展示详情。/);
+  assert.doesNotMatch(egress.textContent, /malformed-secret|other/);
+});
+
+test('clears egress observation after authentication loss and never renders it for non-admin payloads', async () => {
+  const doc = new FakeDocument();
+  const root = createAdminRoot(doc);
+  let attempt = 0;
+  mount(root, async () => {
+    attempt += 1;
+    if (attempt === 1) return jsonResponse(makePayload({ egress: makeEgress() }));
+    return jsonResponse({ error: 'auth_required', egress: makeEgress({ secret: 'late-secret' }) }, 401);
+  });
+  const entry = root.querySelector('#pilot-matrix-open');
+  entry.click();
+  await flush();
+  const dialog = dialogOf(root);
+  let egress = dialog.querySelector('#pilot-matrix-egress');
+  assert.equal(egress.hidden, false);
+  assert.match(egress.textContent, /控制面观测（单实例）/);
+  dialog.querySelector('#pilot-matrix-refresh').click();
+  await flush();
+  assert.equal(dialog.querySelector('#pilot-matrix-content').hidden, true);
+  assert.equal(dialog.querySelector('#pilot-matrix-error-state').hidden, false);
+  assert.equal(dialog.querySelector('#pilot-matrix-error-state').getAttribute('data-error-kind'), 'unauthorized');
+  egress = dialog.querySelector('#pilot-matrix-egress');
+  assert.equal(egress.hidden, true);
+  assert.equal(egress.textContent, '');
+  assert.doesNotMatch(dialog.textContent, /控制面观测|late-secret/);
 });

@@ -1,6 +1,6 @@
-// MyTV 0.17.2 E3 — admin compatibility matrix mounted into the real admin shell.
-// Local isolated product integration only: reads same-origin
-// GET /api/admin/pilot-matrix and renders the matrix.py admin payload.
+// MyTV 0.17.2 — admin compatibility matrix mounted into the real admin shell.
+// Reads same-origin GET /api/admin/pilot-matrix and renders the matrix.py admin
+// payload plus the optional control-plane egress snapshot when present.
 
 const ENDPOINT = '/api/admin/pilot-matrix';
 const DIALOG_ID = 'pilot-matrix-dialog';
@@ -22,7 +22,7 @@ const FAILURE_TEXT = {
   unauthorized: '会话已失效，请重新登录管理员账号后重试。',
   denied: '需要管理员权限，已拒绝读取兼容矩阵。',
   invalid: '管理员兼容矩阵响应格式无效，已停止展示。',
-  network: '无法读取管理员兼容矩阵，请检查本地服务后重试。',
+  network: '无法读取管理员兼容矩阵，请稍后重试。',
 };
 
 const MATRIX_STYLE = `
@@ -45,6 +45,9 @@ const MATRIX_STYLE = `
 .pilot-matrix-dialog .audit-table td{vertical-align:top}
 .pilot-matrix-dialog .audit-table td>*{min-width:0;max-width:100%}
 .pilot-matrix-dialog .modal-actions{margin-top:0}
+.pilot-matrix-egress-note{margin:4px 0 0;color:var(--text-faint);font-size:.74rem;line-height:1.5;overflow-wrap:anywhere}
+.pilot-matrix-egress-grid{display:flex;flex-wrap:wrap;gap:6px 16px;margin:8px 0 0;padding:0;list-style:none;color:var(--text-muted);font-size:.76rem;line-height:1.5;overflow-wrap:anywhere}
+.pilot-matrix-egress-table{margin:8px 0 0;font-size:.76rem}
 @media (max-width:600px){
   .pilot-matrix-dialog{width:calc(100vw - 12px);max-width:calc(100vw - 12px);max-height:calc(100dvh - 12px)}
   .pilot-matrix-shell{padding:12px;gap:10px}
@@ -52,6 +55,28 @@ const MATRIX_STYLE = `
   .pilot-matrix-dialog .audit-table td{grid-template-columns:minmax(54px,.3fr) minmax(0,1fr)}
 }
 `;
+
+const EGRESS_SCHEMA = 'mytv.direct-egress.v1';
+const EGRESS_SCOPE = 'control-handler-only';
+const EGRESS_CIRCUIT_LABELS = { closed: '闭合（正常）', open: '已打开（熔断）', half_open: '半开（等待探测）' };
+const EGRESS_OPERATION_LABELS = { plan: '签发计划', renew: '续租', stop: '停止租约' };
+const EGRESS_OPERATION_KEYS = ['plan', 'renew', 'stop'];
+const EGRESS_COUNTERS = [
+  ['requests', '请求'],
+  ['allowed', '放行'],
+  ['completed', '完成'],
+  ['failed', '失败'],
+  ['killBlocked', '紧急停签拦截'],
+  ['circuitBlocked', '熔断拦截'],
+];
+const EGRESS_GUARD_COUNTERS = [
+  ['killBlocked', '紧急停签拦截'],
+  ['circuitBlocked', '熔断拦截'],
+  ['serverFailures', '5xx 响应'],
+  ['exceptions', '异常'],
+  ['circuitOpened', '熔断打开'],
+  ['circuitProbes', '半开探测'],
+];
 
 function str(value, fallback = '—') {
   if (typeof value === 'string' && value.trim()) return value;
@@ -66,6 +91,30 @@ function num(value, fallback = '—') {
 
 function pct(value) {
   return typeof value === 'number' && Number.isFinite(value) ? `${value}%` : '—';
+}
+
+function finiteNumText(value, fallback = '未知') {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : fallback;
+}
+
+function timestampText(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? `${value} ms` : '无';
+}
+
+function mediaFlowText(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : '未知（未采集）';
+}
+
+function isEgressSnapshot(value) {
+  return Boolean(
+    value && typeof value === 'object' && !Array.isArray(value) &&
+    value.schema === EGRESS_SCHEMA &&
+    value.scope === EGRESS_SCOPE &&
+    value.measurement && typeof value.measurement === 'object' && !Array.isArray(value.measurement) &&
+    value.operations && typeof value.operations === 'object' && !Array.isArray(value.operations) &&
+    value.guard && typeof value.guard === 'object' && !Array.isArray(value.guard) &&
+    value.circuit && typeof value.circuit === 'object' && !Array.isArray(value.circuit),
+  );
 }
 
 function statusLabel(value) {
@@ -197,8 +246,9 @@ export function mountAdminMatrix(root, options = {}) {
     rowsBody);
   const tableWrap = make(doc, 'div', { class: 'table-scroll' }, table);
   const notesBox = make(doc, 'div', { id: 'pilot-matrix-notes' });
+  const egressBox = make(doc, 'section', { id: 'pilot-matrix-egress', class: 'pilot-matrix-notes-card pilot-matrix-egress', 'aria-label': '控制面观测', hidden: true });
   const contentBox = make(doc, 'div', { id: 'pilot-matrix-content', hidden: true },
-    summaryBox, metaBox, warningBox, filters, countBox, tableWrap, notesBox);
+    summaryBox, metaBox, warningBox, filters, countBox, tableWrap, egressBox, notesBox);
   const closeButton = make(doc, 'button', { type: 'button', id: 'pilot-matrix-close', class: 'btn btn-ghost btn-sm', 'aria-label': '关闭兼容矩阵', text: '关闭' });
   const styleNode = make(doc, 'style', { id: STYLE_ID, text: MATRIX_STYLE });
   const dialog = make(doc, 'dialog', {
@@ -211,7 +261,7 @@ export function mountAdminMatrix(root, options = {}) {
         make(doc, 'div', null,
           make(doc, 'p', { class: 'eyebrow', text: 'ADMIN · 0.17.2' }),
           title,
-          make(doc, 'p', { id: 'pilot-matrix-desc', class: 'section-sub', text: '本地隔离证据：按来源与终端查看样本限制、最近结果和失效时间；过期、无时间或未来时间一律按未知处理。' })),
+          make(doc, 'p', { id: 'pilot-matrix-desc', class: 'section-sub', text: '仅管理员可见：按来源与终端查看样本限制、最近结果和失效时间；过期、无时间或未来时间一律按未知处理。' })),
         closeButton),
       statusBox, contentBox, errorState));
   root.appendChild(dialog);
@@ -235,7 +285,11 @@ export function mountAdminMatrix(root, options = {}) {
     currentPayload = null;
     clearNode(summaryBox);
     clearNode(rowsBody);
+    clearNode(egressBox);
     clearNode(notesBox);
+    egressBox.hidden = true;
+    egressBox.removeAttribute('data-egress-state');
+    egressBox.removeAttribute('data-circuit-state');
     metaBox.textContent = '';
     metaBox.removeAttribute('data-generated-at');
     warningBox.textContent = '';
@@ -293,9 +347,9 @@ export function mountAdminMatrix(root, options = {}) {
     const policy = data.policy && typeof data.policy === 'object' ? data.policy : {};
     const bits = [`生成时间 ${str(data.generated_at, '未知')}`];
     if (typeof policy.ttl_hours === 'number' && Number.isFinite(policy.ttl_hours)) {
-      bits.push(`证据 TTL ${policy.ttl_hours} 小时（仅本地隔离示范）`);
+      bits.push(`证据 TTL ${policy.ttl_hours} 小时`);
     }
-    if (policy.local_demo_only) bits.push('本地示范口径');
+    if (policy.local_demo_only === true) bits.push('非生产样本，不计入生产统计');
     bits.push('过期、无时间或未来时间一律按未知处理');
     if (policy.date_only_semantics === 'utc_start_of_day') bits.push('仅日期按 UTC 00:00 保守起算');
     metaBox.textContent = `${bits.join('；')}。`;
@@ -434,6 +488,78 @@ export function mountAdminMatrix(root, options = {}) {
     countBox.setAttribute('data-unknown-count', String(unknown));
   }
 
+  function egressScopeText(scope) {
+    return scope === EGRESS_SCOPE ? '仅单实例控制面处理器' : '未识别';
+  }
+
+  function networkLayerText(value) {
+    return value === 'not-observed' ? '未采集' : '未识别';
+  }
+
+  function renderEgress(egress) {
+    clearNode(egressBox);
+    egressBox.removeAttribute('data-egress-state');
+    egressBox.removeAttribute('data-circuit-state');
+    if (egress === undefined || egress === null) {
+      egressBox.hidden = true;
+      return;
+    }
+    egressBox.hidden = false;
+    if (!isEgressSnapshot(egress)) {
+      egressBox.setAttribute('data-egress-state', 'invalid');
+      egressBox.appendChild(make(doc, 'h3', { class: 'pilot-matrix-notes-title', text: '控制面观测' }));
+      egressBox.appendChild(make(doc, 'p', { class: 'pilot-matrix-muted', text: '观测数据格式无法识别，未展示详情。' }));
+      return;
+    }
+    const measurement = egress.measurement;
+    const operations = egress.operations;
+    const guard = egress.guard;
+    const circuit = egress.circuit;
+    const circuitState = typeof circuit.state === 'string' &&
+      Object.prototype.hasOwnProperty.call(EGRESS_CIRCUIT_LABELS, circuit.state)
+      ? circuit.state : 'unrecognized';
+    egressBox.setAttribute('data-egress-state', 'ready');
+    egressBox.setAttribute('data-circuit-state', circuitState);
+    egressBox.appendChild(make(doc, 'h3', { class: 'pilot-matrix-notes-title', text: '控制面观测（单实例）' }));
+    egressBox.appendChild(make(doc, 'p', {
+      class: 'pilot-matrix-egress-note',
+      text: '仅统计当前单个 Worker 实例内存中经过控制面守卫的调用，不跨实例、不持久化，重启后归零；不代表网络层或其他组件。媒体传输层流量未采集，显示为未知。',
+    }));
+    const overview = make(doc, 'ul', { class: 'pilot-matrix-egress-grid' },
+      make(doc, 'li', { 'data-egress-scope': '1' }, `观测范围：${egressScopeText(egress.scope)}`),
+      make(doc, 'li', { 'data-egress-circuit': circuitState }, `熔断状态：${EGRESS_CIRCUIT_LABELS[circuitState] || '未识别'}`),
+      make(doc, 'li', null, `连续失败：${finiteNumText(circuit.consecutiveFailures)} / 阈值 ${finiteNumText(circuit.threshold)}`),
+      make(doc, 'li', null, `冷却时间：${finiteNumText(circuit.cooldownMs)} ms`),
+      make(doc, 'li', null, `熔断打开于：${timestampText(circuit.openedAt)}`),
+      make(doc, 'li', null, `下次可探测：${timestampText(circuit.retryAt)}`),
+      make(doc, 'li', { 'data-egress-network-layer': networkLayerText(measurement.networkLayer) }, `网络层媒体流量：${networkLayerText(measurement.networkLayer)}`),
+      make(doc, 'li', { 'data-egress-media-requests': '1' }, `媒体请求：${mediaFlowText(measurement.mediaRequests)}`),
+      make(doc, 'li', { 'data-egress-media-bytes': '1' }, `媒体字节：${mediaFlowText(measurement.mediaBytes)}`));
+    egressBox.appendChild(overview);
+    const opTable = make(doc, 'table', {
+      class: 'data-table audit-table pilot-matrix-egress-table',
+      'aria-label': '控制面操作计数（单实例）',
+    },
+      make(doc, 'thead', null, make(doc, 'tr', null,
+        make(doc, 'th', { scope: 'col', text: '控制面操作' }),
+        ...EGRESS_COUNTERS.map(([, label]) => make(doc, 'th', { scope: 'col', text: label })))),
+      make(doc, 'tbody', null, ...EGRESS_OPERATION_KEYS.map((operation) => {
+        const counters = operations[operation] && typeof operations[operation] === 'object'
+          ? operations[operation] : {};
+        return make(doc, 'tr', { 'data-egress-operation': operation },
+          make(doc, 'td', { text: EGRESS_OPERATION_LABELS[operation] }),
+          ...EGRESS_COUNTERS.map(([key]) => make(doc, 'td', {
+            'data-egress-counter': key,
+            text: finiteNumText(counters[key]),
+          })));
+      })));
+    egressBox.appendChild(opTable);
+    const guardList = make(doc, 'ul', { class: 'pilot-matrix-egress-grid' },
+      ...EGRESS_GUARD_COUNTERS.map(([key, label]) =>
+        make(doc, 'li', { 'data-egress-guard': key }, `${label}：${finiteNumText(guard[key])}`)));
+    egressBox.appendChild(guardList);
+  }
+
   function renderPayload(data) {
     currentPayload = data;
     statusBox.hidden = true;
@@ -443,6 +569,7 @@ export function mountAdminMatrix(root, options = {}) {
     renderSummary(data, denominator);
     renderMeta(data);
     renderWarning(data.load_errors);
+    renderEgress(data.egress);
     renderFilters(data);
     renderNotes(data.notes);
     renderRows();
