@@ -207,6 +207,18 @@ Web 路由要求会话认证、CSRF 和 JSON，仅接受 `POST`，错误和成�
 
 错误体为 `{version:2,error:{code,message,requestId?}}`，`requestId` 仅在已作格式验证且可安全回显时出现。媒体 Origin 的 401、403、404、CORS、解码和网络错误，由终端映射为固定类别。例如 `origin_auth_failed`、`media_unreachable` 和 `decode_failed`。浏览器不能分辨 CORS、DNS 和其他网络失败时，显示通用的直连失败。上游响应正文和完整 URL 不回传。
 
+### 4.1 0.17.2 独立试点实施注记（本地集成，未部署）
+
+本注记记录当前共享 `dev` 工作树的本地试点实现，不改变上文 v2 契约定义、错误语义和正式基线口径。当前仍处 L1 离线阶段，未部署、未采集生产证据，整体 NO-GO。运行与回滚细节见 [直连试点说明](../../scripts/direct-pilot/README.md)，历史 E6 评审与当前差异见 [BETA_READINESS.md](../../scripts/direct-pilot/BETA_READINESS.md)。
+
+- **入口与隔离。** 普通构建保持 `dist/pages` 与 `src/worker/index.ts`。仅显式执行 `node scripts/build-pages.mjs --beta --direct-pilot` 生成 `dist/pages-pilot`，使用 `src/worker/index-pilot.ts` 包装原 `index.ts`，并且只对固定 5 个试点路径接管，其余请求回落原 Worker。`public/` 与默认构建产物保持原状。
+- **开关。** `MYTV_PILOT_MATRIX` 仅精确等于 `"1"` 开启矩阵，`MYTV_PILOT_LIVE` 仅接受固定五条预登记直播条目及其摘要白名单，`MYTV_PILOT_KILL` 仅精确等于 `"1"` 紧急停签，默认全部关闭。
+- **管理员读取。** `GET /api/admin/pilot-config` 返回 `{adminMatrix:boolean,live:null|{itemId,mediaOrigin,urlSha256}}`，`live` 仅在未紧急停签且固定条目摘要校验通过时非空。`GET /api/admin/pilot-matrix` 返回 matrix.py 管理员 payload 形状，固定 40 行，生产证据无采样且全部为 `unknown`。两者仅管理员可读，拒绝查询参数，响应 `no-store`。`MYTV_PILOT_MATRIX` 未精确开启且 `MYTV_PILOT_LIVE` 未命中固定条目时配置接口返回 404，矩阵开关未精确开启时矩阵接口返回 404。
+- **矩阵实例快照。** `/api/admin/pilot-matrix` 顶层附带 `egress` 字段，取值为 `readDirectEgressSnapshot()` 返回的当前 Worker 模块实例控制面快照。`schema` 为 `mytv.direct-egress.v1`，`scope` 为 `control-handler-only`。`operations.plan/renew/stop` 各含 `requests`、`allowed`、`completed`、`failed`、`killBlocked`、`circuitBlocked`，`guard` 含 `killBlocked`、`circuitBlocked`、`serverFailures`、`exceptions`、`circuitOpened`、`circuitProbes`，`circuit` 含 `state`（`closed/open/half_open`）、`consecutiveFailures`、`threshold`、`cooldownMs`、`openedAt`、`retryAt`。`measurement.networkLayer` 为 `not-observed`，`mediaRequests` 与 `mediaBytes` 为 `null`，表示网络层未观测，不能计作零流量证据。未授权或权限拒绝响应不返回该快照，状态只属于当前 isolate 的模块内存，不写入 D1，也不跨实例汇总。
+- **写入接口。** `POST /api/v2/playback/plans`、`POST /api/v2/playback/leases/renew`、`POST /api/v2/playback/leases/stop` 沿用 v2 请求形状，额外要求管理员会话、CSRF、同源和无查询参数，响应 `no-store`。`MYTV_PILOT_LIVE` 关闭或未命中固定条目时，plan 与 renew 返回 404，stop 保留用于清理既有租约。旧 `/api/play`、`/p/` 路径及其原有逻辑保持不变，拒绝、关闭或故障均不得自动回退到代理。
+- **紧急停签与熔断。** 三个 POST 调用经 `guardDirectEgress(env, operation, run)` 包裹 `createPilotHandler`。`MYTV_PILOT_KILL === "1"` 时在处理器前拒绝 plan/renew 并返回 503 `strict_direct_unavailable`，stop 仍可执行。plan/renew 连续 5 次 5xx 或异常打开 30 秒熔断，冷却后仅放行一个半开探测，成功关闭、失败立即重新打开，4xx 不计故障，stop 不受熔断阻断。
+- **迁移与验收。** `migrations/0019_pilot_leases.sql` 增量新增 `pilot_leases`、`pilot_lease_requests`、索引与触发器，不保存媒体 URL、Origin、Header、凭据或序列化计划。本地 Worker 与 D1 验收见 [WORKER_ACCEPTANCE.md](../../scripts/direct-pilot/WORKER_ACCEPTANCE.md)，正式编译页面的客户端与 UI 验收见 [FORMAL_UI.md](../../scripts/direct-pilot/FORMAL_UI.md)。本地结果不等同 B 站部署或现场零媒体流量验收。
+
 ## 5. 租约、时序与撤销
 
 1. **申请。** 用户选定资源，终端提交当前目录修订和能力。控制面校验会话、CSRF、来源权限、作用域、修订和私密授权，再调用允许的元数据解析能力。候选回传后、签发前重新检查并发额度和当前授权，避免解析期间撤销仍签出计划。

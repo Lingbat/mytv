@@ -89,6 +89,17 @@ A 与 B 使用独立项目、D1、服务绑定、进程身份、密钥、插件�
 4. 回滚优先关停对应能力、撤销插件权限或还原已验证的应用、Worker、Bridge 与解析器版本，按其兼容顺序回退。回滚后重新核查绑定、进程/哈希、SW 新旧缓存、拒绝路径和媒体零流量。若回退的旧版本默认代理，保留 strict 的独立网络拒绝，受影响来源降级不可播。数据库恢复属于独立授权动作，先确认不会覆盖新数据。
 5. A 正式环境沿用 `main` 发布边界，正式站、ECS 与 D1 的运行变更分别授权。本文仅定义运维设计，线上状态以交接记录及获准的现场核验为准。
 
+## 0.17.2 独立试点实施与回滚注记（未部署）
+
+本节记录当前共享 `dev` 工作树的本地集成状态，不改变上文部署边界、验收门槛与回滚原则。当前仍处 L1 离线阶段，未部署、未采集生产证据，整体 NO-GO。
+
+- **构建隔离。** 普通 `npm run build:pages:beta` 继续生成 `dist/pages`。仅显式执行 `node scripts/build-pages.mjs --beta --direct-pilot` 时生成独立目录 `dist/pages-pilot`，入口为 `src/worker/index-pilot.ts`。试点构建仅在输出副本打包 `src/client/direct-pilot.js`、向 `assets/app.js` 末尾追加试点引导、为 `sw.js` 设置独立 `mytv-shell-pilot-` 缓存命名空间和内容摘要版本，并在 `_headers` 中为两个试点脚本添加 `no-store`、把固定摘要校验得到的精确 HTTPS Origin 加入 `media-src` 和 `connect-src`。仓库 `public/` 与默认产物不变。
+- **开关与接口。** `MYTV_PILOT_MATRIX`（精确 `"1"`）、`MYTV_PILOT_LIVE`（固定预登记条目）与 `MYTV_PILOT_KILL`（精确 `"1"`）默认关闭。管理员可读取 `/api/admin/pilot-config` 与 `/api/admin/pilot-matrix`，矩阵按 matrix.py 管理员形状返回固定 40 行且生产证据全部 `unknown`，并附带 `egress` 当前实例控制面快照（`scope=control-handler-only`，`networkLayer=not-observed`，`mediaRequests/mediaBytes=null`）。三个 `POST /api/v2/playback/...` 路由要求管理员、CSRF、同源、无查询参数和 `no-store`。关闭或未命中返回 404，旧路径不变，禁止自动回退到 `/p/` 或代理。
+- **紧急停签与熔断。** `guardDirectEgress` 包裹 `createPilotHandler`。`MYTV_PILOT_KILL === "1"` 在处理器前阻止 plan/renew 并返回 503 `strict_direct_unavailable`，stop 保留用于清理租约。plan/renew 连续 5 次 5xx 或异常打开 30 秒熔断，冷却后仅放行一个半开探测，成功关闭、失败立即重新打开，4xx 不计故障。熔断计数只在当前 Worker 模块实例内存中，不跨 isolate 汇总，也不持久化到 D1，不能替代网络层零媒体计量。
+- **迁移。** `migrations/0019_pilot_leases.sql` 为增量 DDL，新增 `pilot_leases`、`pilot_lease_requests`、索引与触发器，保存租约和幂等绑定，不保存媒体 URL、Origin、Header、凭据或序列化计划。触发器在写入时复核会话与账号状态，并在注销、禁用、删除和过期时清理。构建不会自动应用 D1 迁移，远端应用与数据库恢复均需单独授权。
+- **回滚。** 优先关闭 `MYTV_PILOT_LIVE`、`MYTV_PILOT_MATRIX` 或设置 `MYTV_PILOT_KILL="1"` 停止新签与续租，保留已认证的 stop 清理既有租约，必要时切回已验证的普通 `dist/pages` 产物。增量表可被旧代码忽略，回滚不自动删表或恢复 D1。若回退版本默认代理，仍须保留 strict 环境的独立网络禁转约束。回滚后按上文要求核对绑定、SW 缓存、拒绝路径和六层零媒体证据。当前只有本地离线验收，尚无 B 站回滚演练与生产采样。
+- **证据链接。** 本地 Worker 与 D1 验收见 [WORKER_ACCEPTANCE.md](../../scripts/direct-pilot/WORKER_ACCEPTANCE.md)，正式编译页面的客户端与 UI 验收见 [FORMAL_UI.md](../../scripts/direct-pilot/FORMAL_UI.md)，运行说明与历史评审差异见 [README.md](../../scripts/direct-pilot/README.md) 和 [BETA_READINESS.md](../../scripts/direct-pilot/BETA_READINESS.md)。
+
 ## 持续风险
 
 | 风险 | 放行条件 |

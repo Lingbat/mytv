@@ -104,12 +104,26 @@ MYTV_PILOT_CHANNELS=live,vod,music,radio MYTV_PILOT_MAX_CONCURRENT=2 \
 
 ### 2.4 0.17.2 本地增补导航
 
-0.17.2 增补继续保持 L1 本地隔离验证，不进入 L2/L3/L4，不切换默认播放或旧路径。以下仅作导航，具体结果、计数与缺口以各报告为准，不在本文预写结果。
+0.17.2 增补继续保持在 L1 本地与离线阶段，整体 NO-GO，不进入 L2/L3/L4，不切换默认播放或旧路径。下列早期报告按各阶段口径保留，正式试点源码与独立 Beta 构建见 2.5 节，具体结果、计数与缺口以对应报告为准。
 
 - [APP_DEMO.md](APP_DEMO.md)：本地真实产品页集成夹具，使用隔离真实 Chrome、临时回环 HTTPS 与合成直播；`admin`/`user` 身份和普通用户 403 属 L1 夹具模拟权限，不等同真实账号、真实权限、授权撤销或生产角色。[app_renewal.py](app_renewal.py) 由 Playwright 本地拦截续租并注入 403 `lease_invalid`，属于本地故障注入，不代表真实后台续租失败。
 - [COVERAGE_COMPARE.md](COVERAGE_COMPARE.md)：固定 40 行的严格直连/旧路径离线对照；旧路径无真实采样，旧路径可比 0/40，合成对照不代表真实覆盖或现场结论。
-- [BETA_READINESS.md](BETA_READINESS.md)：B 站受控试点就绪评审与放行边界；继续 L1，不进入 L2，不切换默认路径。
+- [WORKER_ACCEPTANCE.md](WORKER_ACCEPTANCE.md)：正式试点 Worker 与 D1 的独立验收，覆盖默认入口隔离、开关、管理员鉴权、矩阵 `egress` 快照、租约生命周期、kill、注销与禁号清理、0019 增量迁移和零外联。结果为本地 Miniflare 与合成账号证据，不代表 B 站现场。
+- [FORMAL_UI.md](FORMAL_UI.md)：正式编译页面的客户端与 UI 验收，使用本地 API 模拟覆盖管理员矩阵、直播同意、拒绝文案、SPA 清理与隔离，不代表真实 Worker 或生产验收。
+- [BETA_READINESS.md](BETA_READINESS.md)：保留 E6 历史评审与放行边界，并记录与当前本地正式试点实现的差异；继续 L1，整体 NO-GO，不进入 L2。
 - 其他 0.17.2 本地报告：[MATRIX.md](MATRIX.md)、[ENDURANCE.md](ENDURANCE.md)、[TERMINALS.md](TERMINALS.md)、[METADATA_COMPAT.md](METADATA_COMPAT.md)、[EGRESS_GATE.md](EGRESS_GATE.md)；结果与缺口只看对应文件。
+
+### 2.5 0.17.2 正式试点源码与独立 Beta 构建（未部署）
+
+本节记录当前共享 `dev` 工作树中的正式试点源码，仍处 L1 离线与本地验证，未部署、未采集生产证据，整体 NO-GO。默认构建、`public/` 和旧路径保持原状，以下行为只存在于显式生成的独立试点产物或默认关闭的开关之后。
+
+- **构建隔离。** 常规 `npm run build:pages:beta` 继续生成 `dist/pages`，入口为 `src/worker/index.ts`。显式执行 `node scripts/build-pages.mjs --beta --direct-pilot`（缺少 `--beta` 会拒绝）才生成 `dist/pages-pilot`，入口为 `src/worker/index-pilot.ts`。包装入口只接管 5 个固定试点路径，其余请求原样回落原 Worker。
+- **试点产物。** 试点构建将 `src/client/direct-pilot.js` 打包为 `dist/pages-pilot/assets/direct-pilot.js`，仅在输出副本的 `assets/app.js` 末尾追加 `import {installDirectPilot} from './direct-pilot.js'; installDirectPilot({getAuth:()=>authState,Hls:window.Hls});`。输出副本的 `sw.js` 使用独立 `mytv-shell-pilot-` 缓存前缀和内容摘要版本，`_headers` 仅对 `assets/app.js` 与 `assets/direct-pilot.js` 添加 `no-store`，并把固定摘要校验得到的精确 HTTPS Origin 加入 `media-src` 和 `connect-src`。仓库 `public/`、`dist/pages` 和普通构建行为不变。
+- **开关与接口。** `MYTV_PILOT_MATRIX` 仅精确等于 `"1"` 开启矩阵，`MYTV_PILOT_LIVE` 仅接受固定五条预登记直播条目及其摘要白名单，`MYTV_PILOT_KILL` 仅精确等于 `"1"` 紧急停签，未配置时默认关闭。管理员可读取 `GET /api/admin/pilot-config`（返回 `{adminMatrix, live}`，`live` 为 `null` 或 `{itemId, mediaOrigin, urlSha256}`）与 `GET /api/admin/pilot-matrix`（matrix.py 管理员 payload 形状，固定 40 行且生产证据全部 `unknown`，顶层附带 `egress` 当前实例快照）。写入沿用 v2 三接口 `POST /api/v2/playback/plans`、`POST /api/v2/playback/leases/renew`、`POST /api/v2/playback/leases/stop`，要求管理员会话、CSRF、同源、POST 和无查询参数，响应均为 `no-store`。`MYTV_PILOT_MATRIX` 未开启且 `MYTV_PILOT_LIVE` 未命中固定条目时配置接口为 404，矩阵未开启时矩阵接口为 404，未启用直播时 plan/renew 为 404，旧路径不改变，禁止自动回落到 `/p/` 或任何代理。
+- **矩阵 `egress` 与熔断。** `/api/admin/pilot-matrix` 的 `egress` 字段来自 `readDirectEgressSnapshot()`，仅展示当前 Worker 模块实例经控制面的 `plan/renew/stop` 请求、放行、完成、失败、kill 与熔断阻止计数，以及 `closed/open/half_open` 熔断状态。`scope` 为 `control-handler-only`，`measurement.networkLayer` 为 `not-observed`，`mediaRequests` 与 `mediaBytes` 均为 `null`，表示网络层未观测，不能当作云端零媒体证据。`guardDirectEgress` 包住 `createPilotHandler` 调用，`MYTV_PILOT_KILL="1"` 时在处理器前阻止 plan/renew 并返回 503 `strict_direct_unavailable`，stop 保留用于清理租约。plan/renew 连续 5 次 5xx 或异常打开 30 秒熔断，冷却后仅放行一个半开探测，成功关闭、失败立即重新打开，4xx 不计故障，stop 不受熔断阻断。状态只属于当前 isolate 的模块内存，不写入 D1，也不跨实例汇总。
+- **迁移。** `migrations/0019_pilot_leases.sql` 仅增量新增 `pilot_leases`、`pilot_lease_requests`、索引与触发器，不保存媒体 URL、Origin、Header、凭据或序列化计划。触发器在写入时复核会话与账号状态，并在注销、禁用、删除和过期时清理。构建不会自动应用 D1 迁移，远端应用需单独授权。
+- **回滚。** 优先关闭 `MYTV_PILOT_LIVE`、`MYTV_PILOT_MATRIX` 或设置 `MYTV_PILOT_KILL="1"` 停止新签与续租，保留已认证的 stop 清理既有租约，必要时切回已验证的普通 `dist/pages` 产物。增量表可被旧代码忽略，回滚不自动删表或恢复 D1，数据库恢复仍属独立授权动作。若回退版本默认代理，仍须保留 strict 环境的网络侧禁转约束。回滚后核对绑定、SW 缓存、拒绝路径与六层零媒体证据。当前只有本地离线验收，尚无 B 站回滚演练与生产采样。
+- **验收入口。** Worker 与 D1 本地验收见 [WORKER_ACCEPTANCE.md](WORKER_ACCEPTANCE.md)，正式编译页面的客户端与 UI 验收见 [FORMAL_UI.md](FORMAL_UI.md)，就绪评审与当前差异见 [BETA_READINESS.md](BETA_READINESS.md)，离线证据门禁见 [EGRESS_GATE.md](EGRESS_GATE.md)。这些本地结果不等同 B 站部署、真实账号权限或生产零媒体流量验收。
 
 ## 3. 依赖
 
@@ -125,7 +139,7 @@ MYTV_PILOT_CHANNELS=live,vod,music,radio MYTV_PILOT_MAX_CONCURRENT=2 \
 
 ## 4. 隔离边界
 
-- 生产入口隔离：v2 路由、目录和租约实现仅由 `scripts/direct-pilot/server-entry.ts` 组合到本地夹具，未挂到 Worker、Pages、Service Worker 或默认播放器，`leases.sql` 不进入 `migrations/`。
+- 生产入口隔离：历史 0.17.1 本地夹具仅由 `scripts/direct-pilot/server-entry.ts` 组合本地路由，`leases.sql` 为夹具结构。0.17.2 正式试点源码新增独立 `src/worker/index-pilot.ts`、`dist/pages-pilot` 构建与 `migrations/0019_pilot_leases.sql`，默认 `src/worker/index.ts`、`dist/pages`、`public/` 与旧播放路径保持原状，详见 2.5 节。
 - 网络隔离：站点/API、媒体和禁止访问陷阱绑定 `127.0.0.1` 的不同临时端口，构成三个 HTTPS Origin。页面 CSP 仅允许站点、注入的媒体 Origin 与 MSE `blob:`。
 - 身份与数据隔离：使用随机 D1 名称、临时目录、合成用户、内存会话、随机 Cookie/CSRF，不读取真实账号、生产 D1、远端 KV、R2 或真实服务绑定。
 - 控制面隔离：`server.mjs` 以仅含 `DB` 绑定的 Miniflare 运行，`globalThis.fetch` 被替换为阻断并计数函数，`/__pilot_counts` 仅由本机 QA 直读，对浏览器隐藏。
@@ -168,4 +182,4 @@ MYTV_PILOT_CHANNELS=live,vod,music,radio MYTV_PILOT_MAX_CONCURRENT=2 \
 - 超时、取消或页面直接销毁后的迟到计划只能依靠短租约 TTL 收敛，该窗口内可能出现并发限制。
 - 租约内存态与 D1 队列只适合单进程短时试点，不等价于跨 isolate 分布式锁或生产并发实现。
 - 本地合成通过不等于线上零媒体流量验收，生产环境仍需实际网络监测、平台限流和权限验证。
-- 本试点未提交、未推送、未合并、未部署，未改 A/B 站入口、默认行为或真实凭据。
+- 历史 0.17.1 夹具与当前 0.17.2 试点均未推送、未合并、未部署，未改 A/B 站入口、默认行为或真实凭据；0.17.2 正式试点仅完成本地集成与离线验证，未采生产证据，仍为 L1 NO-GO。

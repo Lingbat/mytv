@@ -38,6 +38,8 @@ flowchart TD
 | 0.21 桌面试验 | Tauri 2 最小壳，验证一项 Web 无法稳定覆盖的协议或系统集成 | 对比 PWA 的实播覆盖、冷启、资源、签名和升级成本。无足够收益则保留 PWA |
 | 0.22 手机试验 | 同壳真机验证，必要时对比 Capacitor；验证原生媒体会话 | iOS 和 Android 锁屏、来电中断、耳机、后台恢复、隐私及分发成本均有结论，再决定正式客户端 |
 
+> **0.17.2 本地实施注记（不改变放行条件）。** 当前共享 `dev` 工作树已本地集成独立试点构建（`node scripts/build-pages.mjs --beta --direct-pilot` 生成 `dist/pages-pilot`）、包装入口、管理员配置与矩阵接口、三接口控制面、隔离熔断及增量迁移 `migrations/0019_pilot_leases.sql`。默认构建、`public/` 和旧路径保持原状，开关默认关闭，失败禁止自动回退。该阶段仍处 L1 离线验证，未部署、未采生产证据，整体 NO-GO，不进入 L2。上表交付窗口、L0–L4 定义与退出规则保持不变。详见 [直连试点说明](../../scripts/direct-pilot/README.md)、[BETA_READINESS.md](../../scripts/direct-pilot/BETA_READINESS.md)、[WORKER_ACCEPTANCE.md](../../scripts/direct-pilot/WORKER_ACCEPTANCE.md) 与 [FORMAL_UI.md](../../scripts/direct-pilot/FORMAL_UI.md)。
+
 ## 3. 可以直接拆分的 0.17.0 工作包
 
 | 编号 / 责任 | 文件起点与任务 | 可交付证据 |

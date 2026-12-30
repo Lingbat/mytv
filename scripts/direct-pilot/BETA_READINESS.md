@@ -1,10 +1,14 @@
 # MyTV 0.17.2 E6 · B 站受控直连试点就绪评审
 
-**当前决定：NO-GO。** 本次只做静态核对和离线门禁测试，没有执行 B 站试点、联网、部署、回滚、提交或真实账号验证。当前停在 L1 离线准备，不进入 L2 自愿试点。解除 NO-GO 前，必须完成第 5 节准入项并取得对应环境的明确授权。
+> **阶段说明。** 第 1–6 节保留 `dev 5785918`（0.16.6.4）时期的 E6 历史评审与离线门禁记录。当前共享 `dev` 工作树（本文件更新时 HEAD `69a4ba5`，另含并行任务本地改动）已新增正式试点源码与独立 Beta 构建，但仍未部署、未采集生产证据，继续停留在 L1 离线准备，整体 NO-GO，不进入 L2 自愿试点。当前实现与历史评审的差异见第 7 节，运行细节见 [README.md](README.md) 2.5 节。
+
+**当前及历史决定：NO-GO。** E6 阶段只做静态核对和离线门禁测试，没有执行 B 站试点、联网、部署、回滚或真实账号验证。当前阶段仍保持 NO-GO，解除前必须完成第 5 节准入项并取得对应环境的明确授权。正式编译页面的客户端与 UI 验收见 [FORMAL_UI.md](FORMAL_UI.md)，Worker 与 D1 本地验收见 [WORKER_ACCEPTANCE.md](WORKER_ACCEPTANCE.md)。
 
 依据为 [roadmap.md](../../docs/architecture/roadmap.md) 的 L0 至 L4、[contracts.md](../../docs/architecture/contracts.md) 的 `strict-direct` 契约、[operations.md](../../docs/architecture/operations.md) 的验收与回滚边界、[deploy-beta-runbook.md](../../docs/deploy-beta-runbook.md) 以及 [EGRESS_GATE.md](EGRESS_GATE.md)。
 
-## 1. 基线与部署源码边界
+## 1. 基线（E6 历史评审：`dev 5785918`）
+
+本节按 E6 评审时的 `dev 5785918` 工作树记录，不代表当前并行集成后的源码状态，差异见第 7 节。
 
 - **仓库基线。** 当前分支为 `dev`，跟踪基线 `5785918`，`package.json` 版本为 `0.16.6.4`。工作树已有并行未提交改动，严格试点相关的 `src/worker/routes/playback-v2.ts`、租约与目录实现以及 `scripts/direct-pilot/` 仍为未跟踪文件，不能视为已进入可部署基线。
 - **B 构建入口。** `npm run build:pages:beta` 依次执行 [prepare-beta-build.mjs](../../scripts/prepare-beta-build.mjs) 与 [build-pages.mjs](../../scripts/build-pages.mjs) 的 `--beta` 分支。前者核对 A/B 使用不同 D1，只有 Cloudflare Pages 的 `dev` 分支构建才把 beta 配置复制为根配置，本地 beta 构建只校验并保持根配置不变。
@@ -65,10 +69,12 @@
 | 现有页面与本地组件 | 现有页面可验证当前 `/api/play` 到 `/p/` 行为、SW 绕过规则、页面内存播放基线和客户端线路健康上报。隔离 v2 夹具与矩阵页可验证协议、失败原因、替代操作和页面可访问性。 | 现有页面未接入未跟踪的 v2 路由，不能证明 B 站严格直连。矩阵页和基线聚合也不能证明真实上游、真实账号、Safari/iOS、Android 真机或生产零媒体流量。 |
 | 真实权限与现场环境 | 只有在明确授权后，使用专用测试账号、真实 B 站角色与会话、适用的私密授权、撤销与跨账号负例，并由获准的现场计量产生窗口证据，才能签收该范围。 | 本次未读取账号或私密配置，未进行登录、授权、撤销和跨账号测试。历史本地公开来源报告也不能替代 B 站现场权限验收。 |
 
+E6 评审后，当前阶段新增了独立的 `dist/pages-pilot` 构建和正式试点客户端入口，默认 `dist/pages` 与现有页面仍未切换。该差异不改变上表对真实权限、真实设备和生产零流量的限制。
+
 ## 5. 放行前必须具备
 
 - [ ] 已取得 B 站试点范围、参与者、发布与各服务变更的分别授权，并确认不影响 A 站。
-- [ ] 可部署严格构建已包含 v2 路由与默认关闭的分组开关，旧路径与新路径有独立开关，严格失败禁止自动回退。beta 构建产物、绑定和版本已在获准环境核对。
+- [ ] 可部署严格构建已包含 v2 路由与默认关闭的分组开关，旧路径与新路径有独立开关，严格失败禁止自动回退。beta 构建产物、绑定和版本已在获准环境核对。（当前仅在本地新增独立试点源码与构建，尚未在 B 站核对产物、绑定、版本或取得发布授权，因此仍保持未勾选。）
 - [ ] Worker、Bridge 聚合层、Resolver、HGhub 与 ECS 机器层均具备可对账的窗口计数、发包前阻止计数、控制面自检和覆盖说明，真实权限隔离与撤销可用。
 - [ ] 获准公开匿名 HTTPS 来源已由隔离真实 Chrome 在 B 站完成持续播放，六层严格窗口与独立旧路径窗口均通过离线门禁，原始地址、凭据、正文、媒体和 HAR 未进入仓库或共享证据。
 - [ ] 已完成隔离环境回滚演练，证明停签、禁止自动回退、网络禁转保留、拒绝探针、缓存版本、绑定与六层零流量。
@@ -76,6 +82,18 @@
 
 ## 6. 本次离线自检与缺口
 
-本次只新增本文件，已运行 `PYTHONDONTWRITEBYTECODE=1 python3 scripts/direct-pilot/egress_gate_test.py`，32 项离线测试通过。另检查本文件相对链接、脱敏模式与空白格式。测试证明门禁对合成证据和缺测的拒绝逻辑，不能产生任何 B 站现场指标。
+E6 阶段只新增本文件，已运行 `PYTHONDONTWRITEBYTECODE=1 python3 scripts/direct-pilot/egress_gate_test.py`，32 项离线测试通过，并检查了相对链接、脱敏模式与空白格式。测试证明门禁对合成证据和缺测的拒绝逻辑，不能产生任何 B 站现场指标。
 
-当前缺口集中在可部署严格路由尚未进入跟踪基线、六层现场计量未建立、真实账号权限与撤销未验证、真实回滚未演练、真机矩阵不完整，以及本次按要求未联网和未读取私密部署配置导致线上状态未知。因此该试点继续保持 NO-GO。
+E6 阶段缺口集中在可部署严格路由尚未进入跟踪基线、六层现场计量未建立、真实账号权限与撤销未验证、真实回滚未演练、真机矩阵不完整，以及未联网和未读取私密部署配置导致线上状态未知。当前阶段的新增实现与仍未关闭的缺口见第 7 节，试点继续保持 NO-GO。
+
+## 7. 当前阶段差异（0.17.2 本地正式试点集成，未部署）
+
+本阶段在共享 `dev` 工作树中合入正式试点源码和独立构建，仍未部署到 A/B 站，未采集生产数据，整体保持 L1 NO-GO。以下差异不撤销 E6 的历史评审结论，也不改变第 5 节放行项。
+
+| 范围 | E6 历史评审状态 | 当前本地实现与边界 |
+| --- | --- | --- |
+| 构建与入口 | 只有普通 `dist/pages` 构建，严格路由未进入可部署入口 | 普通构建与 `public/` 保持原状。仅 `node scripts/build-pages.mjs --beta --direct-pilot` 生成 `dist/pages-pilot`，入口为 `src/worker/index-pilot.ts`，包装原 `index.ts` 并只接管 5 个固定试点路径。试点产物打包 `assets/direct-pilot.js`、在副本 `assets/app.js` 末尾追加引导、隔离 SW 缓存命名空间并修改副本 `_headers`。未部署。 |
+| 开关与接口 | 无正式试点接口 | `MYTV_PILOT_MATRIX` 精确 `"1"`、`MYTV_PILOT_LIVE` 固定五条预登记条目、`MYTV_PILOT_KILL` 精确 `"1"` 均默认关闭。管理员 `GET /api/admin/pilot-config` 返回 `{adminMatrix, live}`，`GET /api/admin/pilot-matrix` 返回 matrix.py 管理员形状的 40 行全 `unknown` 矩阵并附带 `egress` 当前实例快照。三个 v2 `POST` 路由要求管理员、CSRF、同源和无查询参数。关闭或未命中返回 404，旧路径不变，禁止自动回退。 |
+| 矩阵 `egress` 与熔断 | 仅有本地矩阵原型与合成证据门禁 | 矩阵 `egress` 为 `readDirectEgressSnapshot()` 的当前 Worker 模块实例快照，`scope=control-handler-only`，覆盖 `plan/renew/stop` 控制面计数和 `closed/open/half_open` 状态。`measurement.networkLayer=not-observed`，`mediaRequests` 与 `mediaBytes` 为 `null`，不表示云端零媒体。`guardDirectEgress` 包住 `createPilotHandler`，kill 在处理器前阻断 plan/renew 并返回 503，stop 保留清理租约。plan/renew 连续 5 次 5xx 或异常打开 30 秒熔断，冷却后单个半开探测，状态仅在模块内存。 |
+| 迁移与回滚 | 无正式迁移，仅有离线门禁与合成回滚规则 | `migrations/0019_pilot_leases.sql` 增量新增两张表、索引与清理触发器，不保存媒体 URL、Origin、Header、凭据或序列化计划。构建不自动应用迁移，远端应用需单独授权。回滚先关闭开关或设置 kill 停止新签与续租，保留 stop，必要时切回普通 `dist/pages`，不自动删表或恢复 D1。若旧版本默认代理，仍须保留 strict 网络禁转。尚无 B 站回滚演练。 |
+| 证据与放行 | 仅本地静态核对与 32 项离线门禁 | 本地 Worker/D1 验收见 [WORKER_ACCEPTANCE.md](WORKER_ACCEPTANCE.md)，正式编译页面的客户端与 UI 验收见 [FORMAL_UI.md](FORMAL_UI.md)，运行与回滚细节见 [README.md](README.md) 2.5 节。以上均为本地验证，六层现场计量、真实 B 站账号与权限撤销、真机矩阵、B 站构建与绑定核对、回滚演练和发布授权仍未完成，整体继续 NO-GO。 |
