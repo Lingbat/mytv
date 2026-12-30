@@ -2039,7 +2039,8 @@ function createPlaybackController(options) {
   picker.addEventListener('change',()=>{
     if(!channel || disposed)return;
     const [source,index]=picker.value.split(':').map(Number);
-    if(channel.variants?.[source] && index>=0 && index<channel.variants[source].lineCount)
+    const variants=pickerVariants();
+    if(variants[source] && index>=0 && index<Number(variants[source].lineCount))
       void playChannel(channel,source,index);
   });
   function pickerVariants() {
@@ -2145,6 +2146,8 @@ function createPlaybackController(options) {
   let switching = false;
   let unsupportedFailures = 0;
   let otherFailures = 0;
+  let networkFailures = 0;
+  let mediaFailures = 0;
   let linePass = 0;
   const attemptedLines = new Set();
   let hasPlayed = false;
@@ -2194,6 +2197,78 @@ function createPlaybackController(options) {
 
   function displayName() {
     return channel ? (channel.title || channel.name || '未命名频道') : '未命名频道';
+  }
+
+  function lineSwitchAvailable() {
+    const variants = pickerVariants();
+    const seen = new Set();
+    for (let i = 0; i < variants.length; i += 1) {
+      const count = Math.max(0, Number(variants[i]?.lineCount) || 0);
+      for (let j = 0; j < count; j += 1) {
+        const key = lineKeyFor(i, j);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (seen.size > 1) return true;
+      }
+    }
+    return false;
+  }
+
+  function retryHint() {
+    const switchHint = lineSwitchAvailable() ? '，或在“直播源与线路”中选择其他线路' : '';
+    return '点击“播放”重试' + switchHint + '。';
+  }
+
+  function formatFailureText() {
+    const action = lineSwitchAvailable()
+      ? '请更换浏览器，或在“直播源与线路”中选择其他线路后重试。'
+      : '请更换浏览器或切换频道。';
+    return '该频道暂不支持播放：当前浏览器无法播放该频道的线路格式。' + action;
+  }
+
+  function noLineFailureText() {
+    return '该频道暂不支持播放（目录中没有可用线路）。请选择其他频道。';
+  }
+
+  function requestFailureText(err) {
+    const status = err instanceof ApiError ? Number(err.status) || 0 : 0;
+    const code = err instanceof ApiError && typeof err.code === 'string' ? err.code : '';
+    if (code === 'concurrency_limit') {
+      return '同时播放数已达上限。请关闭其他正在播放的页面后重试。';
+    }
+    if (code === 'daily_limit') {
+      return '今日播放额度已用完。请稍后再试或联系管理员。';
+    }
+    if (code === 'proxy_disabled') {
+      return '代理播放已被管理员关闭，请联系管理员。';
+    }
+    if (code === 'channel_not_found') {
+      return '频道不存在或已下线，请选择其他频道。';
+    }
+    if (code === 'line_not_found' || code === 'line_unavailable') {
+      return '当前线路不可用，' + retryHint();
+    }
+    if (status === 401) {
+      return '登录已失效，请重新登录后重试。';
+    }
+    if (status === 403) {
+      return '没有播放权限或播放授权已失效，请确认权限后重试。';
+    }
+    if (status === 429) {
+      return '请求过于频繁，请稍后重试。';
+    }
+    if (status === 404) {
+      return lineSwitchAvailable()
+        ? '频道或线路不存在，请选择其他频道或线路后重试。'
+        : '频道或线路不存在，请选择其他频道后重试。';
+    }
+    if (status === 0) {
+      return '网络连接失败，请检查网络后' + retryHint();
+    }
+    if (status >= 500 || status === 408) {
+      return '播放服务暂时不可用，请稍后' + retryHint();
+    }
+    return '暂时无法获取播放地址，请稍后' + retryHint();
   }
 
   function lineLabel(index=lineIndex) {
@@ -2416,11 +2491,6 @@ function createPlaybackController(options) {
     return true;
   }
 
-  function readablePlayRequestError(err, targetLine) {
-    const message = err && err.message ? err.message : '无法获取播放地址，请稍后重试。';
-    return '无法播放（' + lineLabel(targetLine) + '）：' + message;
-  }
-
   function finishFailure(g, message) {
     if (g !== gen || disposed) return;
     attempt += 1;
@@ -2447,7 +2517,7 @@ function createPlaybackController(options) {
   async function resolveAndStart(g, token) {
     if (g !== gen || disposed || token !== attempt || !channel) return;
     if (lineCount <= 0) {
-      finishFailure(g, '该频道暂不支持播放（目录中没有可用线路）。');
+      finishFailure(g, noLineFailureText());
       return;
     }
     const targetLine = lineIndex;
@@ -2480,14 +2550,14 @@ function createPlaybackController(options) {
       if (err instanceof ApiError && err.status === 401) return;
       if (mapping !== mappingVersion) return resolveAndStart(g, token);
       if (err instanceof ApiError && (['line_unavailable','line_not_found'].includes(err.code) || [502, 504].includes(err.status))) {
-        lastError = readablePlayRequestError(err, targetLine);
+        lastError = '';
         failCurrentLine(g, token, 'network');
         return;
       }
       await dropLeaseSilently();
       if (g !== gen || disposed || token !== attempt) return;
       if (mapping !== mappingVersion) return resolveAndStart(g, token);
-      finishFailure(g, readablePlayRequestError(err, targetLine));
+      finishFailure(g, requestFailureText(err));
       return;
     }
     keepGrantLease(resp, epoch, effectiveLease);
@@ -2499,7 +2569,7 @@ function createPlaybackController(options) {
       return resolveAndStart(g, token);
     }
     if (!applyGrant(resp)) {
-      finishFailure(g, '播放地址无效：服务端返回了无法识别的播放信息，请稍后重试。');
+      finishFailure(g, '播放地址无效，暂时无法开始播放。' + retryHint());
       return;
     }
     startMedia(g, token);
@@ -2534,7 +2604,7 @@ function createPlaybackController(options) {
       failCurrentLine(g, a, 'unsupported');
       return;
     }
-    setStatus('无法开始播放：' + ((err && err.message) || '未知错误'), 'error');
+    setStatus('无法开始播放，' + retryHint(), 'error');
   }
 
   function startMedia(g, a) {
@@ -2627,9 +2697,23 @@ function createPlaybackController(options) {
     }
     if (data.fatal) {
       const code = Number(data.response?.code);
-      const stage = /^frag/.test(data.details) ? '视频分片' : /^manifest|^level/.test(data.details) ? '播放列表' : data.type === mediaType ? '音视频解码' : '媒体加载';
-      lastError = stage + '失败' + (code > 0 ? '（HTTP ' + code + '）' : '');
-      if([401,402,403,407,429].includes(code)){finishFailure(g,lastError);return}
+      if (code === 401) {
+        finishFailure(g, '播放授权已失效，请重新登录或重试。');
+        return;
+      }
+      if (code === 402 || code === 403) {
+        finishFailure(g, '没有播放权限或播放功能受限，请确认权限后重试。');
+        return;
+      }
+      if (code === 407) {
+        finishFailure(g, '网络需要认证，请检查网络设置后重试。');
+        return;
+      }
+      if (code === 429) {
+        // Media responses carry no API error code; do not assume concurrency_limit.
+        finishFailure(g, '请求过于频繁，请稍后重试。');
+        return;
+      }
       failCurrentLine(g, a, data.type === networkType ? 'network' : data.type === mediaType ? 'media' : 'other');
       return;
     }
@@ -2642,10 +2726,11 @@ function createPlaybackController(options) {
     if (g !== gen || a !== attempt || finished || disposed || !channel) return;
     attempt += 1; // 使本次线路的其它事件回调失效
     if (reason === 'timeout') lastError = '缓冲超时';
-    else if (reason === 'media' && !lastError) lastError = '音视频解码失败';
     const failedLabel = lineLabel();
     if (reason === 'unsupported') unsupportedFailures += 1;
     else otherFailures += 1;
+    if (reason === 'network' || reason === 'timeout') networkFailures += 1;
+    if (reason === 'media' || reason === 'unsupported') mediaFailures += 1;
     clearRenewTimer();
     if (!holdingMedia) destroyMedia();
     attemptedLines.add(lineIndex);
@@ -2687,13 +2772,14 @@ function createPlaybackController(options) {
       }, 800);
       return;
     }
-    let message;
-    if (otherFailures === 0 && unsupportedFailures > 0) {
-      message = '该频道暂不支持播放：当前浏览器无法播放该频道的线路格式。';
-    } else {
-      message = '线路均不可用：已尝试 ' + channel.lineCount + ' 条线路，请稍后重试或切换频道。';
+    const tried = Math.max(1, Number(channel.lineCount) || lineCount || 1);
+    if (networkFailures === 0 && (unsupportedFailures > 0 || mediaFailures > 0)) {
+      finishFailure(g, formatFailureText());
+      return;
     }
-    finishFailure(g, lastError ? lastError + '。' + message : message);
+    const finalReason = lastError === '直播信号中断' ? '直播信号中断'
+      : lastError === '缓冲超时' ? '加载超时' : '网络或线路暂时不可用';
+    finishFailure(g, finalReason + '（已尝试 ' + tried + ' 条线路）。' + retryHint());
   }
 
   /* ----------------------------- 续期 ----------------------------- */
@@ -2746,7 +2832,7 @@ function createPlaybackController(options) {
       }, delay);
       return;
     }
-    finishFailure(g, '播放授权续期失败：' + ((err && err.message) || '请重新点击频道重试') + '。');
+    finishFailure(g, '播放授权续期失败：' + requestFailureText(err));
   }
 
   function renewLease(g) {
@@ -2790,13 +2876,13 @@ function createPlaybackController(options) {
       }
       const previousStrategy = strategy;
       if (!applyGrant(resp)) {
-        finishFailure(g, '播放授权续期失败：服务端返回了无效的播放信息，请重新点击频道。');
+        finishFailure(g, '播放授权续期失败：播放信息无效，请' + retryHint());
         return;
       }
       if (!mediaActive || finished) return;
       const desired = desiredStrategyFor(kind);
       if (desired === 'none') {
-        finishFailure(g, '该频道暂不支持播放。');
+        finishFailure(g, formatFailureText());
         return;
       }
       if (desired === 'hls' && previousStrategy === 'hls' && hls) {
@@ -2914,6 +3000,8 @@ function createPlaybackController(options) {
     wantPlaying = true;
     unsupportedFailures = 0;
     otherFailures = 0;
+    networkFailures = 0;
+    mediaFailures = 0;
     linePass = 0;
     hasPlayed = false;
     attemptedLines.clear();
@@ -2938,7 +3026,7 @@ function createPlaybackController(options) {
     setStatus('正在请求播放地址 · ' + lineLabel() + '…', 'loading');
     if (onActiveChannel) onActiveChannel(channel.id);
     if (lineCount <= 0) {
-      finishFailure(g, '该频道暂不支持播放（目录中没有可用线路）。');
+      finishFailure(g, noLineFailureText());
       return;
     }
     const token = attempt;
@@ -2997,6 +3085,8 @@ function createPlaybackController(options) {
     expiresAt = 0;
     unsupportedFailures = 0;
     otherFailures = 0;
+    networkFailures = 0;
+    mediaFailures = 0;
     linePass = 0;
     if (oldLease && resetOptions?.keepLease !== true) void releaseLeaseById(oldLease);
     if (onActiveChannel) onActiveChannel(null);
