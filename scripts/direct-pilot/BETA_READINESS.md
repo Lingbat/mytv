@@ -1,10 +1,13 @@
-# MyTV 0.17.2 E6 · B 站受控直连试点就绪评审
+# MyTV 0.17.2 G15 · B 站受控直连试点准备与就绪评审
 
-> **阶段说明。** 第 1–6 节保留 `dev 5785918`（0.16.6.4）时期的 E6 历史评审与离线门禁记录。当前共享 `dev` 为 `d50d92a`，已推送且 CI `52693847820` 成功。B 生产仍为 `5785918`，自动部署关闭，beta 三项绑定已核对匹配，远端迁移仅 `0019_pilot_leases.sql` 未应用。正式试点代码尚未上线，未采集生产证据，继续停留在 L1 离线准备，整体 NO-GO，不进入 L2 自愿试点。用户同意开展 B 站试点准备不等同 L2 放行或部署授权。当前实现与历史评审的差异见第 7 节，运行细节见 [README.md](README.md) 2.5 节。
-
-**当前及历史决定：NO-GO。** E6 阶段只做静态核对和离线门禁测试，没有执行 B 站试点、联网、部署、回滚或真实账号验证。当前阶段仍保持 NO-GO，解除前必须完成第 5 节准入项并取得对应环境的明确授权。正式编译页面的客户端与 UI 验收见 [FORMAL_UI.md](FORMAL_UI.md)，Worker 与 D1 本地验收见 [WORKER_ACCEPTANCE.md](WORKER_ACCEPTANCE.md)，正式后端与端到端链路见 [FORMAL_SERVER.md](FORMAL_SERVER.md)、[FORMAL_CHAIN.md](FORMAL_CHAIN.md)，窗口采集边界见 [EGRESS_WINDOW.md](EGRESS_WINDOW.md)。
-
-依据为 [roadmap.md](../../docs/architecture/roadmap.md) 的 L0 至 L4、[contracts.md](../../docs/architecture/contracts.md) 的 `strict-direct` 契约、[operations.md](../../docs/architecture/operations.md) 的验收与回滚边界、[deploy-beta-runbook.md](../../docs/deploy-beta-runbook.md) 以及 [EGRESS_GATE.md](EGRESS_GATE.md)。
+> **当前唯一决策（第四阶段 B 站试点准备，整体 NO-GO）。** 用户同意开展第四阶段 B 站试点准备，仅为准备，不等同 L2 放行、部署或上线授权；代码尚未上线，未采集生产证据，整体保持 **NO-GO**，不进入 L2。
+>
+> - **冻结范围与隔离。** 仅冻结 [FORMAL_CHAIN.md](FORMAL_CHAIN.md) 的五条 `pilot / r1 / general` 管理员自愿、桌面 Chrome、MSE、HLS 试点；终端直连登记源，B 仅控制，不承载媒体。旧代理、Bridge、ECS、插件及其余路径须隔离禁用；**未证明隔离即 NO-GO**，不宣称线上已关。
+> - **唯一权威证据。** 仅认可可归属该组、版本与窗口、覆盖全部出站的 **B 平台网络记录**，包含 HEAD 探测请求与字节；无此证据即 NO-GO。应用采集与健康自检仅作诊断，停止扩展；旧全量清单（[SOURCE_INVENTORY.md](SOURCE_INVENTORY.md)）仅留作历史与扩围参考。
+> - **有限本地证据与独立复核。** `d50d92a` 隔离产物本地 5/5 为有限证据。独立复核已完成：按脱敏报告重算 5/5，25 次媒体请求（5+3+17），临时原件 105/105 指纹匹配；未重播，无原始浏览器跟踪。该结果仅限 `d50d92a` 隔离产物，**不能外推至 `27152e8` 或 B 站**。
+> - **仍必需项与边界。** 真实账号撤销与回滚仍为必需项；无接口变更，默认关闭、保留原业务、无代理回退。真实 B 平台网络记录、隔离证明、真实账号撤销与回滚演练及发布授权均未完成。
+>
+> 运行现状：共享 `dev` 为 `d50d92a`，已推送且 CI `52693847820` 成功。B 生产仍为 `5785918`，自动部署关闭，beta 三项绑定已核对匹配，远端迁移仅 `0019_pilot_leases.sql` 未应用。第 1–6 节保留 `dev 5785918`（0.16.6.4）时期 E6 历史评审与离线门禁记录，第 7 节记录 0.17.2 本地正式试点实现差异；运行细节见 [README.md](README.md) 2.5 节，验收与边界见 [FORMAL_CHAIN.md](FORMAL_CHAIN.md)、[EGRESS_WINDOW.md](EGRESS_WINDOW.md)、[WORKER_ACCEPTANCE.md](WORKER_ACCEPTANCE.md)、[FORMAL_SERVER.md](FORMAL_SERVER.md)、[FORMAL_UI.md](FORMAL_UI.md) 与 [EGRESS_GATE.md](EGRESS_GATE.md)。
 
 ## 1. 基线（E6 历史评审：`dev 5785918`）
 
