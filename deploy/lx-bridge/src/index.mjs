@@ -1,3 +1,5 @@
+import { createBridgeEgressObserver } from "./egress-telemetry.mjs";
+
 const INGRESS_HOST = "lx-resolver.internal";
 const UPSTREAM_ORIGIN = "http://localhost:17895";
 const MAX_REQUEST_BYTES = 1024 * 1024;
@@ -103,7 +105,7 @@ function hasRequestBody(request) {
   return request.body !== null;
 }
 
-export async function handleRequest(request, env) {
+async function handleBridgeRequest(request, env, observer) {
   let url;
   try {
     url = new URL(request.url);
@@ -178,6 +180,7 @@ export async function handleRequest(request, env) {
 
   let upstream;
   try {
+    observer?.markEgress();
     upstream = await vpc.fetch(`${UPSTREAM_ORIGIN}${route.upstream}`, {
       method: route.method,
       headers,
@@ -189,6 +192,7 @@ export async function handleRequest(request, env) {
     if (isTimeout(error)) return errorResponse(504, "timeout", "音乐解析服务超时");
     return errorResponse(502, "resolver_unavailable", "音乐解析服务暂不可用");
   }
+  observer?.noteResponse(upstream);
 
   if (upstream.status >= 300 && upstream.status < 400) {
     try { await upstream.body?.cancel(); } catch {}
@@ -223,10 +227,26 @@ export async function handleRequest(request, env) {
     if (isTimeout(error)) return errorResponse(504, "timeout", "音乐解析服务超时");
     return errorResponse(502, "upstream_invalid_response", "音乐解析服务响应无效");
   }
+  observer?.setBytes(responseBody.byteLength);
   if (!isJsonObject(responseBody)) {
     return errorResponse(502, "upstream_invalid_response", "音乐解析服务响应无效");
   }
   return jsonResponse(upstream.status, responseBody);
+}
+
+export async function handleRequest(request, env) {
+  const observer = createBridgeEgressObserver({
+    env,
+    layer: "lx_bridge",
+    request,
+    operations: ROUTES,
+  });
+  if (!observer) return handleBridgeRequest(request, env, null);
+  try {
+    return await handleBridgeRequest(request, env, observer);
+  } finally {
+    observer.finish();
+  }
 }
 
 export default {

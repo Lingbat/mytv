@@ -21,6 +21,16 @@ import {
   randomBytes,
 } from "node:crypto";
 import { deflateSync, inflateSync } from "node:zlib";
+import {
+  classifyEgressKind,
+  createEgressByteMeter,
+  createEgressObserver,
+  markEgressBytesUnknown,
+  markEgressReadIncomplete,
+  noteEgressReadFailure,
+  readEgressByteMeter,
+  recordEgressBytes,
+} from "./egress-observer.mjs";
 
 export const LX_HOST_VERSION = "2.0.0";
 export const LX_HOST_ENV = "desktop";
@@ -227,13 +237,37 @@ export async function fetchWithValidatedRedirects({
   dnsLookup,
   maxRedirects = 3,
   signal,
+  egressTrace = null,
+  egressMeter = null,
 }) {
-  let current = validateHostUrl(url, allowHosts);
+  const trace = egressTrace && typeof egressTrace === "object" ? egressTrace : null;
+  const noteBlocked = (targetUrl) => {
+    if (!trace) return;
+    trace.blocked = (Number.isSafeInteger(trace.blocked) && trace.blocked >= 0 ? trace.blocked : 0) + 1;
+    if (!trace.blockedKind && targetUrl) {
+      trace.blockedKind = classifyEgressKind({ url: targetUrl });
+    }
+  };
+  let current;
+  try {
+    current = validateHostUrl(url, allowHosts);
+  } catch (error) {
+    noteBlocked(url);
+    throw error;
+  }
   let currentMethod = String(method || "GET").toUpperCase();
   let currentHeaders = { ...(headers || {}) };
   let currentBody = body;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    await assertPublicDns(current, dnsLookup);
+    try {
+      await assertPublicDns(current, dnsLookup);
+    } catch (error) {
+      noteBlocked(current.href);
+      throw error;
+    }
+    if (trace) {
+      trace.requests = (Number.isSafeInteger(trace.requests) && trace.requests >= 0 ? trace.requests : 0) + 1;
+    }
     const response = await fetchImpl(current.href, {
       method: currentMethod,
       headers: currentHeaders,
@@ -246,8 +280,10 @@ export async function fetchWithValidatedRedirects({
     }
     const location = response.headers.get("location") || "";
     if (!location) return { response, url: current };
+    markEgressReadIncomplete(egressMeter);
     try { await response.body?.cancel?.(); } catch { /* ignore cancellation */ }
     if (hop >= maxRedirects) {
+      noteBlocked(current.href);
       throw new LxHostError("too_many_redirects", "上游请求重定向次数过多");
     }
     let next;
@@ -256,7 +292,12 @@ export async function fetchWithValidatedRedirects({
     } catch {
       throw new LxHostError("invalid_redirect", "上游重定向地址无效");
     }
-    validateHostUrl(next.href, allowHosts);
+    try {
+      validateHostUrl(next.href, allowHosts);
+    } catch (error) {
+      noteBlocked(next.href);
+      throw error;
+    }
     if (
       response.status === 303
       || ((response.status === 301 || response.status === 302) && currentMethod !== "GET" && currentMethod !== "HEAD")
@@ -343,11 +384,25 @@ function normalizeRequestOptions(raw) {
   };
 }
 
-async function readResponseBytes(response, maxBytes) {
-  const reader = response.body?.getReader?.();
+async function readResponseBytes(response, maxBytes, meter = null) {
+  let reader;
+  try {
+    reader = response.body?.getReader?.();
+  } catch (error) {
+    markEgressBytesUnknown(meter);
+    throw error;
+  }
   if (!reader) {
-    const arrayBuffer = await response.arrayBuffer();
+    let arrayBuffer;
+    try {
+      arrayBuffer = await response.arrayBuffer();
+    } catch (error) {
+      markEgressBytesUnknown(meter);
+      throw error;
+    }
+    recordEgressBytes(meter, arrayBuffer.byteLength);
     if (arrayBuffer.byteLength > maxBytes) {
+      markEgressReadIncomplete(meter);
       throw new LxHostError("response_too_large", "上游响应超过大小上限");
     }
     return new Uint8Array(arrayBuffer);
@@ -355,10 +410,26 @@ async function readResponseBytes(response, maxBytes) {
   const chunks = [];
   let total = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    let next;
+    try {
+      next = await reader.read();
+    } catch (error) {
+      noteEgressReadFailure(meter);
+      throw error;
+    }
+    const { done, value } = next;
     if (done) break;
-    total += value.byteLength;
+    let chunkBytes;
+    try {
+      chunkBytes = value.byteLength;
+    } catch (error) {
+      markEgressBytesUnknown(meter);
+      throw error;
+    }
+    recordEgressBytes(meter, chunkBytes);
+    total += chunkBytes;
     if (total > maxBytes) {
+      markEgressReadIncomplete(meter);
       try { await reader.cancel(); } catch { /* ignore */ }
       throw new LxHostError("response_too_large", "上游响应超过大小上限");
     }
@@ -400,6 +471,12 @@ export async function createLxHost(options = {}) {
   const allowHosts = Array.isArray(options.allowHosts) ? options.allowHosts : null;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const dnsLookup = typeof options.dnsLookup === "function" ? options.dnsLookup : null;
+  const egressObserver = options.egressObserver || createEgressObserver({
+    env: options.env,
+    layer: "resolver",
+    logger: options.logger,
+    ...(typeof options.egressWrite === "function" ? { write: options.egressWrite } : {}),
+  });
   if (typeof fetchImpl !== "function") {
     throw new LxHostError("fetch_unavailable", "宿主缺少 fetch 实现");
   }
@@ -501,11 +578,50 @@ export async function createLxHost(options = {}) {
   };
 
   const hostFetch = async (rawUrl, rawOptions) => {
+    const observation = { requests: 0, bytes: 0, blocked: 0, blockedKind: "" };
+    const meter = createEgressByteMeter();
+    let emitted = false;
+    let target = null;
+    let responseForKind = null;
+    let bodyForKind = null;
+    const flush = (fallbackUrl = "") => {
+      if (emitted) return;
+      emitted = true;
+      let kind = "unknown";
+      try {
+        kind = observation.blockedKind || classifyEgressKind({
+          url: target?.href || fallbackUrl,
+          response: responseForKind,
+          bodyBytes: bodyForKind,
+        });
+      } catch {
+        kind = "unknown";
+      }
+      try {
+        egressObserver?.emit?.({
+          kind,
+          requests: observation.requests,
+          bytes: readEgressByteMeter(meter),
+          blocked: observation.blocked,
+        });
+      } catch {
+        /* observability must never mask request errors */
+      }
+    };
     if (requestCount >= limits.maxRequestsPerCall) {
+      observation.blocked += 1;
+      flush(rawUrl);
       throw new LxHostError("request_budget_exceeded", "音源单次调用请求次数超限");
     }
     requestCount += 1;
-    let target = validateHostUrl(rawUrl, allowHosts);
+    try {
+      target = validateHostUrl(rawUrl, allowHosts);
+    } catch (error) {
+      observation.blocked += 1;
+      observation.blockedKind = classifyEgressKind({ url: rawUrl });
+      flush(rawUrl);
+      throw error;
+    }
     const requestOptions = normalizeRequestOptions(rawOptions);
     const timeoutMs = Math.min(
       limits.requestTimeoutMs,
@@ -525,10 +641,14 @@ export async function createLxHost(options = {}) {
         dnsLookup,
         maxRedirects: limits.maxRedirects || 3,
         signal: controller.signal,
+        egressTrace: observation,
+        egressMeter: meter,
       });
       const response = fetched.response;
       target = fetched.url;
-      const bytes = await readResponseBytes(response, limits.maxResponseBytes);
+      responseForKind = response;
+      const bytes = await readResponseBytes(response, limits.maxResponseBytes, meter);
+      bodyForKind = bytes;
       const raw = Buffer.from(bytes).toString("utf8");
       let body = raw;
       const contentType = response.headers.get("content-type") || "";
@@ -556,6 +676,7 @@ export async function createLxHost(options = {}) {
       });
       return result;
     } catch (error) {
+      markEgressReadIncomplete(meter);
       requestLog.push({
         host: target.hostname,
         path: target.pathname,
@@ -570,6 +691,7 @@ export async function createLxHost(options = {}) {
       throw new LxHostError("request_failed", String(error?.message || error));
     } finally {
       clearTimeout(timer);
+      flush();
     }
   };
 

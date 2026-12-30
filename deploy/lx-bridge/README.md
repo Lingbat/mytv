@@ -7,8 +7,9 @@
 | 文件 | 说明 |
 |---|---|
 | `wrangler.beta.example.jsonc` | Worker 配置示例：`workers_dev=false`、`preview_urls=false`、VPC service 占位绑定 `LX_VPC` |
-| `src/index.mjs` | Worker 入口：路径白名单、用户校验、请求/响应上限、20 秒超时、Bearer token 注入 |
-| 仓库内 `tests/unit/lx-bridge.test.ts` | 纯本地 fetch mock 单测，不访问网络 |
+| `src/index.mjs` | Worker 入口：路径白名单、用户校验、请求/响应上限、20 秒超时、Bearer token 注入，并调用同目录出站观察器 |
+| `src/egress-telemetry.mjs` | 默认关闭的 `mytv.egress.v1` 单行事件观察器，仅 `MYTV_EGRESS_WINDOW` 格式合法时输出顶层字段 |
+| 仓库内 `tests/unit/lx-bridge.test.ts`、`tests/unit/lx-bridge-egress-telemetry.test.ts` | 纯本地 fetch mock 单测，不访问网络 |
 
 ## 2. 请求契约与安全边界
 
@@ -30,7 +31,7 @@
 - Bridge 自己注入 `Authorization: Bearer ${env.LX_TOKEN}`；忽略调用方传入的 `Authorization` 和 `Cookie`，不把它们转发给 ECS。
 - ECS 请求超时 `20 s`；响应体上限 `4 MiB`；只透传 `200/400/404/413/502` 的安全 JSON 响应（502 用于保留解析失败码以触发跨协议回退），其他上游状态（重定向、401/403、其它 5xx）统一转换为脱敏错误。
 - 错误响应统一为 `{ "ok": false, "code": "...", "message": "..." }`；不把上游详情、token 或直链返回给调用方。
-- Worker 不写日志，不记录直链、查询串、请求正文或 token。Cloudflare 侧不要为它额外开启会泄露请求正文的日志。
+- Worker 默认不写日志。仅当 `MYTV_EGRESS_WINDOW` 精确匹配 `^w-[0-9a-f]{12}$` 时，`src/egress-telemetry.mjs` 输出固定七字段 `mytv.egress.v1` 单行 JSON，未设置或非法值保持静默。该观察点只记录固定计数，不记录直链、查询串、请求头、响应头、请求正文、用户数据或 token，且不能证明整个网络侧零媒体。采集边界见 [EGRESS_WINDOW.md](../../scripts/direct-pilot/EGRESS_WINDOW.md)。Cloudflare 侧不要额外开启会泄露请求正文的日志。
 
 > 说明：当前 ECS 服务自身的 JSON 请求体上限是 `256 KiB`，超过时 ECS 会返回 `413`。Bridge 的 `1 MiB` 是外层硬上限，实际业务请求以较小值为准。
 
@@ -58,10 +59,13 @@ cp /tmp/mytv-lx-bridge-beta/wrangler.beta.example.jsonc /tmp/mytv-lx-bridge-beta
 cd /tmp/mytv-lx-bridge-beta
 ```
 
+`src/index.mjs` 通过相对 ESM 导入 `./egress-telemetry.mjs`，未新增 npm 包。复制模板时必须保留整个 `src/`，或至少同时复制 `src/index.mjs` 与 `src/egress-telemetry.mjs`。Wrangler 以 `main=src/index.mjs` 为入口解析本地相对模块，只复制入口文件会导致模块缺失，`deploy --dry-run` 应确认没有缺模块错误。若获准在采集窗口启用 `MYTV_EGRESS_WINDOW`，只设置合规窗口代号且不写入仓库，未配置时保持关闭。
+
 编辑 `wrangler.beta.jsonc`，把 `REPLACE_WITH_BETA_LX_VPC_SERVICE_ID` 替换成上面的 `service_id`。保留 `name=mytv-lx-bridge-beta`、`workers_dev=false`、`preview_urls=false`，并确认 `vpc_services` 使用绑定名 `LX_VPC`。
 
 ```bash
 node --check src/index.mjs
+node --check src/egress-telemetry.mjs
 npx wrangler deploy --dry-run --config wrangler.beta.jsonc
 npx wrangler deploy --config wrangler.beta.jsonc
 npx wrangler secret put LX_TOKEN --config wrangler.beta.jsonc
@@ -82,10 +86,11 @@ npx wrangler deployments list --name mytv-lx-bridge-beta
 
 ```bash
 node --check deploy/lx-bridge/src/index.mjs
-npx vitest run tests/unit/lx-bridge.test.ts
+node --check deploy/lx-bridge/src/egress-telemetry.mjs
+npx vitest run tests/unit/lx-bridge.test.ts tests/unit/lx-bridge-egress-telemetry.test.ts
 ```
 
-测试覆盖：路径/主机/方法白名单、查询串拒绝、`x-mytv-user` 校验、`/v1/*` 到 ECS 路径映射、Authorization/Cookie 隔离、1 MiB 请求上限、20 秒超时错误映射、4 MiB 响应上限及非 JSON 响应拒绝。
+测试覆盖：路径/主机/方法白名单、查询串拒绝、`x-mytv-user` 校验、`/v1/*` 到 ECS 路径映射、Authorization/Cookie 隔离、1 MiB 请求上限、20 秒超时错误映射、4 MiB 响应上限及非 JSON 响应拒绝。出站观察测试另覆盖默认关闭、固定七字段、发包前阻止与上游拒绝的区分、不可测字节保持 `null`、日志异常不影响业务及不输出敏感字段。
 
 ## 5. Pages B 绑定时机
 
@@ -100,6 +105,8 @@ npx vitest run tests/unit/lx-bridge.test.ts
 Pages B 侧调用契约必须是 `https://lx-resolver.internal/v1/<op>` 并带 `x-mytv-user`；当前本地 0.15.1 客户端已按此实现，发布前仍需复核构建产物中的 Worker 调用。
 
 ## 6. 回滚
+
+`MYTV_EGRESS_WINDOW` 默认关闭，可先移除该变量停止采集，不影响旧业务。需要回退 Worker 时再执行以下步骤。
 
 1. 先从 B Pages 的 `wrangler.beta.jsonc` 移除 `LX_RESOLVER` 并重新部署 B Pages；确认 `/api/music/*` 返回 `503 music_resolver_unavailable`。
 2. 在独立部署目录查看版本并回退：

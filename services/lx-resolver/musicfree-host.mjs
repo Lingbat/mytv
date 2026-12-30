@@ -16,6 +16,16 @@ import {
   fetchWithValidatedRedirects,
   isHostAllowed,
 } from "./lx-host.mjs";
+import {
+  classifyEgressKind,
+  createEgressByteMeter,
+  createEgressObserver,
+  markEgressBytesUnknown,
+  markEgressReadIncomplete,
+  noteEgressReadFailure,
+  readEgressByteMeter,
+  recordEgressBytes,
+} from "./egress-observer.mjs";
 
 export const MUSICFREE_HOST_VERSION = "1.0.0";
 export const MUSICFREE_ACTIONS = Object.freeze([
@@ -226,11 +236,25 @@ function normalizeRequestOptions(raw) {
   };
 }
 
-async function readResponseBytes(response, maxBytes) {
-  const reader = response.body?.getReader?.();
+async function readResponseBytes(response, maxBytes, meter = null) {
+  let reader;
+  try {
+    reader = response.body?.getReader?.();
+  } catch (error) {
+    markEgressBytesUnknown(meter);
+    throw error;
+  }
   if (!reader) {
-    const arrayBuffer = await response.arrayBuffer();
+    let arrayBuffer;
+    try {
+      arrayBuffer = await response.arrayBuffer();
+    } catch (error) {
+      markEgressBytesUnknown(meter);
+      throw error;
+    }
+    recordEgressBytes(meter, arrayBuffer.byteLength);
     if (arrayBuffer.byteLength > maxBytes) {
+      markEgressReadIncomplete(meter);
       throw new MusicFreeHostError("response_too_large", "上游响应超过大小上限");
     }
     return new Uint8Array(arrayBuffer);
@@ -238,10 +262,26 @@ async function readResponseBytes(response, maxBytes) {
   const chunks = [];
   let total = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    let next;
+    try {
+      next = await reader.read();
+    } catch (error) {
+      noteEgressReadFailure(meter);
+      throw error;
+    }
+    const { done, value } = next;
     if (done) break;
-    total += value.byteLength;
+    let chunkBytes;
+    try {
+      chunkBytes = value.byteLength;
+    } catch (error) {
+      markEgressBytesUnknown(meter);
+      throw error;
+    }
+    recordEgressBytes(meter, chunkBytes);
+    total += chunkBytes;
     if (total > maxBytes) {
+      markEgressReadIncomplete(meter);
       try { await reader.cancel(); } catch { /* ignore */ }
       throw new MusicFreeHostError("response_too_large", "上游响应超过大小上限");
     }
@@ -329,6 +369,12 @@ export async function createMusicFreeHost(options = {}) {
   const allowHosts = Array.isArray(options.allowHosts) ? options.allowHosts : null;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const dnsLookup = typeof options.dnsLookup === "function" ? options.dnsLookup : null;
+  const egressObserver = options.egressObserver || createEgressObserver({
+    env: options.env,
+    layer: "resolver",
+    logger: options.logger,
+    ...(typeof options.egressWrite === "function" ? { write: options.egressWrite } : {}),
+  });
   if (typeof fetchImpl !== "function") {
     throw new MusicFreeHostError("fetch_unavailable", "宿主缺少 fetch 实现");
   }
@@ -426,24 +472,62 @@ export async function createMusicFreeHost(options = {}) {
   };
 
   const hostFetch = async (rawUrl, rawOptions) => {
+    const observation = { requests: 0, bytes: 0, blocked: 0, blockedKind: "" };
+    const meter = createEgressByteMeter();
+    let emitted = false;
+    let target = null;
+    let responseForKind = null;
+    let bodyForKind = null;
+    const flush = (fallbackUrl = "") => {
+      if (emitted) return;
+      emitted = true;
+      let kind = "unknown";
+      try {
+        kind = observation.blockedKind || classifyEgressKind({
+          url: target?.href || fallbackUrl,
+          response: responseForKind,
+          bodyBytes: bodyForKind,
+        });
+      } catch {
+        kind = "unknown";
+      }
+      try {
+        egressObserver?.emit?.({
+          kind,
+          requests: observation.requests,
+          bytes: readEgressByteMeter(meter),
+          blocked: observation.blocked,
+        });
+      } catch {
+        /* observability must never mask request errors */
+      }
+    };
     if (requestCount >= limits.maxRequestsPerCall) {
+      observation.blocked += 1;
+      flush(rawUrl);
       throw new MusicFreeHostError("request_budget_exceeded", "插件单次调用请求次数超限");
     }
     requestCount += 1;
-    let target;
     try {
-      target = new URL(String(rawUrl));
-    } catch {
-      throw new MusicFreeHostError("invalid_url", "无效的请求地址");
-    }
-    if (target.protocol !== "https:" && target.protocol !== "http:") {
-      throw new MusicFreeHostError("unsupported_protocol", "仅允许 http/https 请求");
-    }
-    if (target.username || target.password) {
-      throw new MusicFreeHostError("invalid_url", "请求地址不能包含用户凭据");
-    }
-    if (!isHostAllowed(target.hostname, allowHosts)) {
-      throw new MusicFreeHostError("host_not_allowed", "请求域名不在白名单：" + target.hostname);
+      try {
+        target = new URL(String(rawUrl));
+      } catch {
+        throw new MusicFreeHostError("invalid_url", "无效的请求地址");
+      }
+      if (target.protocol !== "https:" && target.protocol !== "http:") {
+        throw new MusicFreeHostError("unsupported_protocol", "仅允许 http/https 请求");
+      }
+      if (target.username || target.password) {
+        throw new MusicFreeHostError("invalid_url", "请求地址不能包含用户凭据");
+      }
+      if (!isHostAllowed(target.hostname, allowHosts)) {
+        throw new MusicFreeHostError("host_not_allowed", "请求域名不在白名单：" + target.hostname);
+      }
+    } catch (error) {
+      observation.blocked += 1;
+      observation.blockedKind = classifyEgressKind({ url: rawUrl });
+      flush(rawUrl);
+      throw error;
     }
     const requestOptions = normalizeRequestOptions(rawOptions);
     const timeoutMs = Math.min(
@@ -464,10 +548,14 @@ export async function createMusicFreeHost(options = {}) {
         dnsLookup,
         maxRedirects: limits.maxRedirects || 3,
         signal: controller.signal,
+        egressTrace: observation,
+        egressMeter: meter,
       });
       const response = fetched.response;
       target = fetched.url;
-      const bytes = await readResponseBytes(response, limits.maxResponseBytes);
+      responseForKind = response;
+      const bytes = await readResponseBytes(response, limits.maxResponseBytes, meter);
+      bodyForKind = bytes;
       const contentType = response.headers.get("content-type") || "";
       const raw = decodeResponseText(bytes, contentType);
       let body = raw;
@@ -495,6 +583,7 @@ export async function createMusicFreeHost(options = {}) {
         rawBase64: Buffer.from(bytes).toString("base64"),
       };
     } catch (error) {
+      markEgressReadIncomplete(meter);
       requestLog.push({
         host: target.hostname,
         path: target.pathname,
@@ -510,6 +599,7 @@ export async function createMusicFreeHost(options = {}) {
       throw new MusicFreeHostError("request_failed", String(error?.message || error));
     } finally {
       clearTimeout(timer);
+      flush();
     }
   };
 
