@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -67,9 +68,12 @@ func TestBaselineL0ResolveSelectDirectPerformsDNSLookupOnlyAndReturnsDirect(t *t
 // net.DefaultResolver（diagnose.go:224）对候选媒体主机做 DNS 查询；不读媒体字节。
 func TestBaselineL0DiagnoseUsesDefaultResolverDNSProbeForStreamSelection(t *testing.T) {
 	dialTargets := []string{}
+	var dialTargetsMu sync.Mutex
 	oldResolver := net.DefaultResolver
 	net.DefaultResolver = &net.Resolver{PreferGo: true, StrictErrors: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialTargetsMu.Lock()
 		dialTargets = append(dialTargets, address)
+		dialTargetsMu.Unlock()
 		return fakeDNSDial(ctx, network, address)
 	}}
 	t.Cleanup(func() { net.DefaultResolver = oldResolver })
@@ -102,10 +106,13 @@ func TestBaselineL0DiagnoseUsesDefaultResolverDNSProbeForStreamSelection(t *test
 		t.Fatalf("diagnose reply=%s err=%v", w.Body.String(), err)
 	}
 	// L0 现状：诊断在选流阶段产生了真实 DNS 拨号出站（经合成 resolver 记录）。
-	if len(dialTargets) == 0 {
+	dialTargetsMu.Lock()
+	observedDialTargets := append([]string(nil), dialTargets...)
+	dialTargetsMu.Unlock()
+	if len(observedDialTargets) == 0 {
 		t.Fatal("expected at least one DNS dial during diagnose stream selection")
 	}
-	for _, target := range dialTargets {
+	for _, target := range observedDialTargets {
 		host := target
 		if idx := strings.LastIndex(host, ":"); idx > 0 {
 			host = host[:idx]
