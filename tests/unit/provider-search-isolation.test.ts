@@ -384,4 +384,172 @@ describe("provider search isolation at existing business routes", () => {
 
     await expectCmsKeywordSearch();
   });
+
+  it("keeps core Web flows isolated without optional services or an Engine", async () => {
+    // Satisfy ensureDefaultSource's fast path so the bundled real playlist is not loaded.
+    db.prepare(
+      `INSERT INTO sources
+         (id, type, name, adapter, input_kind, remote_url, enabled, priority, is_default,
+          active_version_id, created_by, created_at, updated_at, last_status, last_error)
+       VALUES ('src_default', 'live', '隔离直播夹具', 'm3u', 'builtin', NULL, 1, 10, 1,
+               'ver_default_v1', NULL, 1, 1, 'ok', NULL)`,
+    ).run();
+    db.prepare(
+      `INSERT INTO source_versions
+         (id, source_id, format, sha256, channel_count, url_count, created_at, created_by)
+       VALUES ('ver_default_v1', 'src_default', 'm3u', 'fixture-sha', 1, 1, 1, NULL)`,
+    ).run();
+    db.prepare(
+      "INSERT INTO source_contents (version_id, content) VALUES ('ver_default_v1', '#EXTM3U')",
+    ).run();
+    db.prepare(
+      `INSERT INTO source_channels
+         (id, version_id, channel_index, source_group, group_name, name, title, logo,
+          line_count, lines_json)
+       VALUES ('ver_default_v1:0', 'ver_default_v1', 0, '测试分组', '测试分组', '测试直播频道',
+               '测试直播频道', '', 1, ?)`,
+    ).run(JSON.stringify([{ url: "https://live.example/stream.m3u8", headers: {}, kind: "hls" }]));
+
+    for (const key of [
+      "LX_RESOLVER", "LX_RESOLVER_URL", "LX_RESOLVER_TOKEN",
+      "HGHUB_BRIDGE", "HGHUB_URL", "HGHUB_TOKEN",
+      "HGHUB_ACCESS_CLIENT_ID", "HGHUB_ACCESS_CLIENT_SECRET",
+    ]) {
+      expect(env).not.toHaveProperty(key);
+    }
+    expect(Object.keys(env).some(key => /engine/i.test(key))).toBe(false);
+
+    const protectedRequests: Array<[string, { method?: string; token?: string | null; body?: unknown }]> = [
+      ["/api/me", { token: null }],
+      ["/api/music/search?q=lighthouse&protocol=lx", { token: null }],
+      ["/api/hghub/search", { token: null, body: { provider: "fixture", query: "fixture" } }],
+      ["/api/live/catalog", { token: null }],
+      ["/api/v1/sources/xa/search?q=fixture", { token: null }],
+      ["/api/v1/sources/xa/detail/xa-201", { token: null }],
+      ["/api/play", { token: null, body: { channelId: "vod:xa-201", lineIndex: 0 } }],
+      ["/api/play/stop", { token: null, body: { leaseId: "missing-lease" } }],
+    ];
+    for (const [path, options] of protectedRequests) {
+      const response = await api(path, options);
+      expect(response.status).toBe(401);
+      expect((await jsonOf(response)).error.code).toBe("unauthorized");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    const meResponse = await api("/api/me");
+    expect(meResponse.status).toBe(200);
+    expect(await jsonOf(meResponse)).toMatchObject({
+      user: { id: "member", username: "member", role: "user" },
+      csrfToken: USER_CSRF,
+    });
+
+    const lx = await api("/api/music/search?q=lighthouse&protocol=lx");
+    expect(lx.status).toBe(503);
+    expect((await jsonOf(lx)).error.code).toBe("music_resolver_unavailable");
+    const hghub = await api("/api/hghub/search", {
+      body: { provider: "fixture", query: "fixture" },
+    });
+    expect(hghub.status).toBe(503);
+    expect((await jsonOf(hghub)).error.code).toBe("hghub_unavailable");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(resolverFetch).not.toHaveBeenCalled();
+
+    const liveCatalogResponse = await api("/api/live/catalog");
+    expect(liveCatalogResponse.status).toBe(200);
+    const liveCatalog = await jsonOf(liveCatalogResponse);
+    expect(liveCatalog.source).toMatchObject({
+      id: "src_default",
+      name: "隔离直播夹具",
+      versionId: "ver_default_v1",
+      channelCount: 1,
+    });
+    expect(liveCatalog.channels).toHaveLength(1);
+    expect(liveCatalog.channels[0]).toMatchObject({
+      id: "ver_default_v1:0",
+      name: "测试直播频道",
+      lineCount: 1,
+      lineKinds: ["hls"],
+    });
+    const liveCatalogRaw = JSON.stringify(liveCatalog);
+    expect(liveCatalogRaw).not.toContain("live.example");
+    expect(liveCatalogRaw).not.toContain(".m3u8");
+    expect(liveCatalogRaw).not.toContain(USER_TOKEN);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await expectCmsKeywordSearch();
+
+    const detailResponse = await api("/api/v1/sources/xa/detail/xa-201");
+    expect(detailResponse.status).toBe(200);
+    const detail = await jsonOf(detailResponse);
+    expect(detail).toMatchObject({
+      id: "xa-201",
+      sourceId: "xa",
+      name: CMS_KEYWORD,
+      episodes: ["正片"],
+      episodesCount: 1,
+    });
+    const detailRaw = JSON.stringify(detail);
+    expect(detailRaw).not.toContain(CMS_HOST);
+    expect(detailRaw).not.toContain("media.example");
+    expect(detailRaw).not.toContain(".m3u8");
+
+    const vodResponse = await api("/api/play", {
+      body: { channelId: "vod:xa-201", lineIndex: 0 },
+    });
+    expect(vodResponse.status).toBe(200);
+    const vod = await jsonOf(vodResponse);
+    expect(vod).toMatchObject({ lineIndex: 0, lineCount: 1, kind: "hls" });
+    expect(vod.url).toMatch(/^\/p\//);
+    expect(typeof vod.leaseId).toBe("string");
+    expect(JSON.stringify(vod)).not.toContain("media.example");
+
+    const livePlayResponse = await api("/api/play", {
+      body: { channelId: liveCatalog.channels[0].id, lineIndex: 0 },
+    });
+    expect(livePlayResponse.status).toBe(200);
+    const livePlay = await jsonOf(livePlayResponse);
+    expect(livePlay).toMatchObject({ lineIndex: 0, lineCount: 1, kind: "hls" });
+    expect(livePlay.url).toMatch(/^\/p\//);
+    expect(typeof livePlay.leaseId).toBe("string");
+    expect(JSON.stringify(livePlay)).not.toContain("live.example");
+
+    const expectedSessionHash = await sha256Hex(USER_TOKEN);
+    const leases = db.prepare(
+      "SELECT id, user_id, session_hash, version_id, channel_index, line_index FROM playback_leases",
+    ).all() as Array<Record<string, unknown>>;
+    expect(leases).toHaveLength(2);
+    expect(new Set(leases.map(lease => lease.version_id))).toEqual(
+      new Set(["vod:xa-201", liveCatalog.source.versionId]),
+    );
+    for (const lease of leases) {
+      expect(lease).toMatchObject({
+        user_id: "member",
+        session_hash: expectedSessionHash,
+        channel_index: 0,
+        line_index: 0,
+      });
+    }
+
+    for (const leaseId of [vod.leaseId, livePlay.leaseId]) {
+      const stopResponse = await api("/api/play/stop", { body: { leaseId } });
+      expect(stopResponse.status).toBe(200);
+      expect(await jsonOf(stopResponse)).toEqual({ ok: true });
+    }
+    expect(db.prepare("SELECT COUNT(*) AS count FROM playback_leases").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM sources").get()).toEqual({ count: 1 });
+
+    expect(resolverFetch).not.toHaveBeenCalled();
+    const upstreamHosts = fetchMock.mock.calls.map(([input]) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      return url.hostname;
+    });
+    expect(upstreamHosts.length).toBeGreaterThan(0);
+    expect(upstreamHosts.every(host => host === CMS_HOST || host === "cloudflare-dns.com")).toBe(true);
+    expect(cmsCalls.length).toBeGreaterThanOrEqual(4);
+    for (const call of cmsCalls) {
+      expect(call.url.hostname).toBe(CMS_HOST);
+      expectNoClientSession(call.url, call.init);
+    }
+  });
 });
