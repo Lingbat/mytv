@@ -10,6 +10,12 @@ import { disabledSources } from "../lib/provider-settings";
 
 import { providers, sources, type Source } from "../lib/vod-builtins";
 import { getDynamic, listDynamic, type DynamicSource } from "../lib/vod-registry";
+import {
+  createProviderSearchDescriptor,
+  runProviderSearch,
+  type ProviderSearchContract,
+  type ProviderSearchInput,
+} from "../lib/provider-search";
 import { assertSafeUrl } from "../lib/safe-fetch";
 import {
   PRIVATE_IMAGE_PATH,
@@ -261,6 +267,15 @@ async function load(src:Catalogue,params:Record<string,string>){
     throw e;
   }finally{clearTimeout(timer)}
 }
+const MACCMS_SEARCH_DESCRIPTOR = createProviderSearchDescriptor("maccms", "maccms", "maccms-search-v1");
+function searchMacCms(source:Catalogue,input:ProviderSearchInput){
+  const provider:ProviderSearchContract<Awaited<ReturnType<typeof load>>>={
+    descriptor:MACCMS_SEARCH_DESCRIPTOR,
+    configuration:"configured",
+    search:({keyword,page})=>load(source,{wd:keyword,pg:String(page)}),
+  };
+  return runProviderSearch(provider,input);
+}
 // Public metadata only. Never cache playback grants, sessions or provider permissions.
 const details=new Map<string,{expires:number,item:Film}>();
 export async function one(id:string,env:Env,privateMode=false){
@@ -341,7 +356,7 @@ async function browseSource(env: Env, source: Catalogue, params: URLSearchParams
   const query: Record<string, string> = { pg: String(page) };
   if (keyword) query.wd = keyword;
   else if (category) query.t = category;
-  const result = await load(source, query).catch(() => null);
+  const result = await (keyword && !privateMode ? searchMacCms(source, { keyword, page }) : load(source, query)).catch(() => null);
   if (!result) {
     if (keyword) throw unavailable();
     // Keep other categories usable if only the selected listing fails.
@@ -440,10 +455,10 @@ export async function vodRoutes(request:Request,env:Env,path:string){
   const dynamic = q ? await availableDynamic(env) : [];
   const healthy=active.filter(src=>stats[src].retryAt<=Date.now());
   const jobs = (healthy.length ? healthy : active).map(src => () =>
-    load(src, q ? {wd:q, pg:String(page)} : {t:String(providers[src].genres[cat][sub]), pg:String(page)}));
+    q ? searchMacCms(src, {keyword:q, page}) : load(src, {t:String(providers[src].genres[cat][sub]), pg:String(page)}));
   const healthyDynamic = dynamic.filter(source => (stats[source.id]?.retryAt ?? 0) <= Date.now());
   for (const source of (healthyDynamic.length ? healthyDynamic : dynamic)) {
-    jobs.push(() => load(source, {wd:q, pg:String(page)}));
+    jobs.push(() => searchMacCms(source, {keyword:q, page}));
   }
   // Start each upstream timeout only once a slot is available. Preserve ranking
   // even when the upstream responses arrive in a different order.

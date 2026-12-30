@@ -69,6 +69,8 @@ interface CreatePlanV2 {
 - 设备能力由终端本地获取。Web 结合 `canPlayType()`、MSE 可用性及当前播放引擎，原生端使用播放器支持矩阵。空 `codecs` 表示未确认，不能支持声明必须使用的编解码器。缺少所需能力时返回明确原因，已声明的支持仅用于候选筛选。设备声明不参与授权、来源准入或域名审批。
 - Web 优先。只有匹配当前终端的内置播放方式参与自动选择。`preferredKind` 有值时只求该种方式。官方播放器需要设备声明 `user-gesture-launch`，并由用户明确选取和触发打开。原生终端通过自己的认证会话申领自己的计划。Web 端的“在原生端打开”只交接由目标端兑换的短期、不含地址的句柄，后续单独设计传输协议。
 
+**0.18.0 E1 本地接入注记（无公共接口变更，未部署）。** `src/worker/lib/provider-search.ts` 以 `ProviderDescriptor` 定义统一内部搜索契约：仅声明 `search` 操作，`revision` 记录适配器版本，`delivery` 与 `mediaPolicies` 为空；`configured`/`unconfigured` 只反映本地配置，不是在线探活。当前仅接入 `searchMusicCatalog` 的 LX 协议分支，以及标准非私密 MacCMS 的单源和聚合关键词搜索，输入仅 `keyword`/`page`，各适配器保留原强类型结果与标准条目标识；凭据和用户身份仍留在原适配层。未覆盖音乐实体搜索、私密 MacCMS、其他来源、播放与插件/Engine 动态加载，原路由、缓存、排序、授权及回退语义不变。
+
 ## 3. PlaybackPlan v2
 
 ```ts

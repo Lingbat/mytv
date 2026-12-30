@@ -1,6 +1,13 @@
 import type { Env } from "../env";
 import { sha256Hex } from "./crypto";
 import { HttpError } from "./http";
+import {
+  ProviderSearchUnavailableError,
+  createProviderSearchDescriptor,
+  runProviderSearch,
+  type ProviderSearchContract,
+  type ProviderSearchInput,
+} from "./provider-search";
 import { validateSourceUrl } from "./safe-fetch";
 import type { PlaybackResource, PlaybackResourceKind } from "./token";
 import { sanitizeUpstreamHeaders } from "./upstream";
@@ -403,6 +410,12 @@ interface ResolverReply {
   body: Record<string, unknown> | null;
 }
 
+const LX_SEARCH_DESCRIPTOR = createProviderSearchDescriptor(
+  "lx",
+  "lx-resolver",
+  "lx-search-v1",
+);
+
 const TRACK_COLUMNS = `id, protocol, platform, platform_id, script_id, title, artist,
   album, album_id, artwork, duration_ms, qualities_json, meta_json, created_at, updated_at`;
 const ENTITY_COLUMNS = `id, entity_type, protocol, platform, platform_id, script_id,
@@ -684,7 +697,7 @@ function resolverPlatform(protocol: MusicProtocol, platform?: string): string | 
   return PLATFORM_ALIASES[protocol][normalized] ?? normalized;
 }
 
-function getResolverEndpoint(env: Env): ResolverEndpoint {
+function readResolverEndpoint(env: Env): ResolverEndpoint | null {
   const token = typeof env.LX_RESOLVER_TOKEN === "string" ? env.LX_RESOLVER_TOKEN.trim() : "";
   if (env.LX_RESOLVER) {
     return {
@@ -695,19 +708,19 @@ function getResolverEndpoint(env: Env): ResolverEndpoint {
     };
   }
   const rawUrl = typeof env.LX_RESOLVER_URL === "string" ? env.LX_RESOLVER_URL.trim() : "";
-  if (!rawUrl || !token) throw resolverUnavailable();
+  if (!rawUrl || !token) return null;
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw resolverUnavailable();
+    return null;
   }
   const loopback = parsed.hostname === "localhost"
     || parsed.hostname === "127.0.0.1"
     || parsed.hostname === "::1"
     || parsed.hostname === "[::1]";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
-    throw resolverUnavailable();
+    return null;
   }
   parsed.search = "";
   parsed.hash = "";
@@ -717,6 +730,17 @@ function getResolverEndpoint(env: Env): ResolverEndpoint {
     token,
     pathPrefix: "",
   };
+}
+
+function getResolverEndpoint(env: Env): ResolverEndpoint {
+  const endpoint = readResolverEndpoint(env);
+  if (!endpoint) throw resolverUnavailable();
+  return endpoint;
+}
+
+/** Local configuration check only; never contacts the resolver. */
+function isMusicResolverConfigured(env: Env): boolean {
+  return readResolverEndpoint(env) !== null;
 }
 
 async function readBoundedResolverText(response: Response): Promise<string> {
@@ -1082,14 +1106,28 @@ export async function searchMusicCatalog(
     const platform = resolverPlatform(protocol, options.platform);
     let reply: ResolverReply;
     try {
-      reply = await postResolver(env, "/search", {
+      const search = ({ keyword, page }: ProviderSearchInput) => postResolver(env, "/search", {
         protocol,
         ...(platform ? { platform } : {}),
-        keyword: options.keyword,
-        page: options.page,
+        keyword,
+        page,
         type: "music",
       }, options.userId);
+      if (protocol === "lx") {
+        const provider: ProviderSearchContract<ResolverReply> = {
+          descriptor: LX_SEARCH_DESCRIPTOR,
+          configuration: isMusicResolverConfigured(env) ? "configured" : "unconfigured",
+          search,
+        };
+        reply = await runProviderSearch(provider, {
+          keyword: options.keyword,
+          page: options.page,
+        });
+      } else {
+        reply = await search({ keyword: options.keyword, page: options.page });
+      }
     } catch (error) {
+      if (error instanceof ProviderSearchUnavailableError) throw resolverUnavailable();
       const failure = error instanceof HttpError
         ? error
         : new HttpError(503, "music_resolver_unavailable", "音乐解析服务暂不可用");
