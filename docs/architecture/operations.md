@@ -89,9 +89,9 @@ A 与 B 使用独立项目、D1、服务绑定、进程身份、密钥、插件�
 4. 回滚优先关停对应能力、撤销插件权限或还原已验证的应用、Worker、Bridge 与解析器版本，按其兼容顺序回退。回滚后重新核查绑定、进程/哈希、SW 新旧缓存、拒绝路径和媒体零流量。若回退的旧版本默认代理，保留 strict 的独立网络拒绝，受影响来源降级不可播。数据库恢复属于独立授权动作，先确认不会覆盖新数据。
 5. A 正式环境沿用 `main` 发布边界，正式站、ECS 与 D1 的运行变更分别授权。本文仅定义运维设计，线上状态以交接记录及获准的现场核验为准。
 
-## 2026-12-31 固定入口 strict-direct 本地实现注记（未上线）
+## 2026-12-31 固定入口 strict-direct 实现注记（beta 已部署，A/main 未动）
 
-- **数据迁移。** `migrations/0020_vod_source_playback_modes.sql` 增加播放模式表，`migrations/0021_vod_source_media_hosts.sql` 增加每来源最多 4 个精确媒体主机表；两者均为增量 DDL，不保存 URL、路径、查询参数或凭据。当前仅在本地和测试库验证，**尚未应用到 A/B 远端 D1**；应用和部署需要单独授权。
+- **数据迁移。** `migrations/0020_vod_source_playback_modes.sql` 增加播放模式表，`migrations/0021_vod_source_media_hosts.sql` 增加每来源最多 4 个精确媒体主机表；两者均为增量 DDL，不保存 URL、路径、查询参数或凭据。2026-12-31 已按顺序在 beta D1 应用 `0019`、`0020`、`0021` 并核对无待应用迁移；A D1 未触碰，应用和发布仍分别需要授权。
 - **HTML 运行时 CSP。** `public/_routes.json` 现在让 `/*` 进入 Pages Worker，并排除 `/assets/*`、`/icons/*`、`/examples/*`、`/plugins/*`、`/favicon.svg`、`/site.webmanifest`、`/sw.js`、`/quickjs-LICENSE.txt`。这样 `/` 和所有 SPA HTML 导航会由 Worker 读取启用的 strict-direct 来源并注入精确 `media-src`/`connect-src`，静态资源仍直出。完整页面导航因此会计入 Pages Functions 请求，客户端 SPA 内切换不额外触发；容量估算需包含这部分。
 - **直连与隔离。** strict-direct 不生成 `/p/`、不依赖播放代理密钥、不计代理日预算；私密模式、`mediaPolicy()` 和旧 `/p/` 路径均拒绝 strict-direct，禁止故障回退。浏览器直连仍要求媒体 HTTPS 默认端口、精确媒体主机、CORS/编解码可用；CSP 只能限制到启用来源主机的全局集合，逐来源 HLS loader 隔离尚未实现。
 - **已验证与边界。** 本地 `196` 个测试文件、`2833` 项通过，beta 构建通过；本地 `wrangler pages dev` 用真实 `_worker.js` + 本地 D1 验证了启用/停用来源时两个精确 Origin 的动态注入与移除；真实 C09 媒体在 Chromium 中通过 MyTV 前端播放约 7 秒、零 `/p/`、零 CSP violation。该媒体验收的登录/目录/授权接口为本地 mock，**不等同于已部署线上全链路验收**，也没有生产网络流量证据。

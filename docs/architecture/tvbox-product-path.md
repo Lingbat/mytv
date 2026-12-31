@@ -1,6 +1,6 @@
 # MyTV 产品定位与 TVBox / 影视仓实施路径
 
-2026-12-31 · [MYTV-SAD-001](README.md) 产品决策补充 · [路线图](roadmap.md) · 代码基点 `dev e678230`，以下本轮实现仍在本地工作树，未提交、未部署
+2026-12-31 · [MYTV-SAD-001](README.md) 产品决策补充 · [路线图](roadmap.md) · 代码基点 `dev e678230`；本轮实现已提交 `b3d150c`、推送 `dev` 并部署 beta（`ced44a3e`），未合并或部署 `main` / A 站
 
 **MyTV 是一个打开网址就能用的个人媒体播放器。** Web/PWA 优先，统一直播、点播、电台、音乐。用户应该能粘贴一个订阅地址，选好线路，搜到想看的节目，点开就播。下次打开时保留来源、收藏和播放进度。桌面端和手机端以后沿用相同的来源与播放接口。
 
@@ -18,10 +18,10 @@
 
 ## 当前证据与缺口
 
-| 范围 | 已有证据（本地工作树） | 仍需验证 / 未完成 |
+| 范围 | 已有证据（beta 已部署） | 仍需验证 / 未完成 |
 | --- | --- | --- |
 | 订阅与固定入口 | [配置分析](../../src/worker/lib/source-inspect.ts) 识别 sites、lives、urls、storeHouse；[订阅存储](../../src/worker/lib/subscriptions.ts) 与[界面](../../public/assets/subscriptions.js) 支持公开 HTTP/HTTPS 配置读取、JSONC/BOM、中文域名/无后缀、HTTP 子仓展开、保存、版本快照和手动刷新；[固定入口注册表](../../src/worker/lib/subscription-presets.ts) 已接入 5 个品牌的 7 个固定入口；刷新失败保留上一版本 | 自动更新、业务同步和后续通用 TVBox 自定义配置仍需逐项验证 |
-| 标准 CMS 直连 | 快照只允许导入标准 HTTPS MacCMS 条目；`0020` 保存播放模式，`0021` 保存每来源最多 4 个精确 `mediaHosts`。`/api/play` 对 strict-direct 返回 `mode: "direct"`，不接受私有 headers，不生成 `/p/`；前端用 hls.js/原生视频直连并每 45 秒续租。Worker 将启用来源的精确 HTTPS 主机注入 HTML 的 `media-src`/`connect-src`。[运行时 CSP](../../src/worker/lib/runtime-csp.ts) | 生产部署后的真实账号、完整 Worker+D1+真实 CMS 全链路仍需验收；Safari/iOS、Android Chrome 和 45 秒续租实测未做；跨源 HLS 子资源目前由全局白名单 CSP 约束，不是逐来源 loader 隔离 |
+| 标准 CMS 直连 | 快照只允许导入标准 HTTPS MacCMS 条目；`0020` 保存播放模式，`0021` 保存每来源最多 4 个精确 `mediaHosts`。`/api/play` 对 strict-direct 返回 `mode: "direct"`，不接受私有 headers，不生成 `/p/`；前端用 hls.js/原生视频直连并每 45 秒续租。Worker 将启用来源的精确 HTTPS 主机注入 HTML 的 `media-src`/`connect-src`。[运行时 CSP](../../src/worker/lib/runtime-csp.ts) | beta 已部署并核对 HTML/API/SW，但尚无真实管理员导入与真实媒体全链路线上验收；Safari/iOS、Android Chrome 和 45 秒续租实测未做；跨源 HLS 子资源目前由全局白名单 CSP 约束，不是逐来源 loader 隔离 |
 | Spider | [兼容边界](../tvbox-compatibility-boundary.md) 记录静态分类，[本地原型](../spider-local-prototype.md) 使用合成夹具 | 配置可读、识别 csp_*、运行真实插件、浏览器持续播放分别验收；本轮不执行 JS/JAR/DEX/csp_* |
 | 兔小贝 | B 站用户报告《小星星(新)》在 Clash 系统代理开启时出现 ERR_CONNECTION_RESET，关闭后可播。此前同一 MP4 的首段和后续 Range 请求均返回 206 | 具体 Clash 规则未确认。[专用适配器](../../src/worker/routes/tuxiaobei.ts) 可作为直连对照，不能证明通用 Spider 已打通 |
 | 旧代理与其他播放 | [普通播放授权](../../src/worker/routes/playback.ts) 中直播、既有 MacCMS 点播、电台、音乐的 legacy 代理路径保留；strict-direct 动态来源在私密模式和 `/p/` 策略上均被明确拒绝 | 未逐模块抓包。不得声称所有媒体已直连或云端媒体流量为零 |
@@ -48,7 +48,7 @@
 - 使用 C09（老刘备/小马的“百度” CMS 来源，清单与分片均为 HTTPS 443、CORS 正常、无加密）在现有 `dist/pages` 前端中完成**搜索 → 详情 → 选集 → 点击播放**：正对照 8/8 次采样 `currentTime` 严格递增，最终达到 7.047 秒、`readyState=4`；媒体只直连两个媒体主机，`/p/` 请求 0，CSP violation 0，致命 HLS 错误 0。负对照只允许清单主机时，分片主机被 CSP 拦截且无法起播。
 - 同轮本地真实无头 Chromium 验证中，XHZ4K-04（小盒子 4K/老刘备重复项）在清单请求被源站 Nginx 返回 HTTP 444，且分片使用端口 65，因此不作为直连验收样本。
 
-**证据边界：** 上述 C09 页面验证使用真实 `dist/pages` 前端、真实 C09 CMS 元数据和真实 Chromium 媒体请求；登录/目录/授权接口在该浏览器夹具中使用本地 mock。运行时 CSP 注入另在 `wrangler pages dev` 本地 Pages 运行时用真实 `_worker.js`、本地 D1 迁移和合成来源验证，覆盖启用、停用与动态消失。当前没有部署到任何线上环境，也没有把完整线上 Worker+D1 链路宣称为已验收。
+**证据边界：** 上述 C09 页面验证使用真实 `dist/pages` 前端、真实 C09 CMS 元数据和真实 Chromium 媒体请求；登录/目录/授权接口在该浏览器夹具中使用本地 mock。运行时 CSP 注入另在 `wrangler pages dev` 本地 Pages 运行时用真实 `_worker.js`、本地 D1 迁移和合成来源验证，覆盖启用、停用与动态消失。2026-12-31 已将 `b3d150c` 部署到 beta（`ced44a3e`），线上 `/`、`/vod`、`/assets/direct-media.js`、`/sw.js`、`/api/auth/setup-status` 均已核对；**未向 beta 写入真实来源，也未在 beta 完成真实管理员导入与媒体播放验收**，不得把本地浏览器夹具结果等同于线上完整链路已验收。
 
 ## 用户路径与实现顺序
 
@@ -62,8 +62,8 @@
 
 **下一步最短路径：**
 
-1. 先完成本地差异审查、测试和构建签收；当前不提交、不推送、不部署。
-2. 经用户明确授权后，提交 `dev` 并在 beta 应用 `0020`/`0021` 增量迁移与部署；部署后核对 HTML 响应 CSP 是否含导入来源主机，再在真实账号下复验固定入口导入、搜索、详情、选集和直连播放。
+1. 本地审查、测试、构建和 beta 部署已完成：`b3d150c` 已在 beta 应用迁移并上线，A/main 未动。
+2. 下一步由管理员在 beta 真实导入 C09（老刘备或小马的百度来源，精确媒体主机 `b3.bdzybf22.com`、`tsb3.bdzybf22.com`），复验固定入口刷新、搜索、详情、选集、直连播放及 45 秒续租；这一步目前尚未执行。
 3. 对真实试用中暴露的媒体主机提示/选择摩擦做小步改进（例如仅读取 CMS 元数据提取候选媒体主机，不探测媒体）；自动更新与通用 TVBox 自定义配置继续后置。
 4. 标准 CMS 直连稳定后，再另立任务验证一个高覆盖 JS/DRPY 或 Android Spider 宿主，不能用本阶段的 CMS 播放结果推断插件兼容。
 
