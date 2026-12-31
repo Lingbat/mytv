@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -10,7 +10,7 @@ vi.mock("../../src/worker/routes/direct-pilot", () => ({
 }));
 
 // @ts-expect-error JavaScript build helper has no generated TypeScript declaration.
-import { buildPages, parseBuildArgs, resolvePilotMediaOrigins, withDirectPilotCacheIsolation, withDirectPilotMediaOrigins, withDirectPilotServiceWorker } from "../../scripts/build-pages.mjs";
+import { buildPages, parseBuildArgs, resolvePilotMediaOrigins, withDirectPilotCacheIsolation, withDirectPilotMediaOrigins, withDirectPilotServiceWorker, withTuxiaobeiDocument, withTuxiaobeiMediaOrigin } from "../../scripts/build-pages.mjs";
 // @ts-expect-error JavaScript build helper has no generated TypeScript declaration.
 import { withBetaMediaHosts } from "../../scripts/hghub-csp.mjs";
 import type { Env } from "../../src/worker/env";
@@ -26,6 +26,10 @@ const ROOT = process.cwd();
 const PUBLIC_APP = readFileSync(resolve(ROOT, "public/assets/app.js"), "utf8");
 const PUBLIC_SW = readFileSync(resolve(ROOT, "public/sw.js"), "utf8");
 const PUBLIC_HEADERS = readFileSync(resolve(ROOT, "public/_headers"), "utf8");
+const PUBLIC_HTML = readFileSync(resolve(ROOT, "public/index.html"), "utf8");
+const TUXIAOBEI_MEDIA_ORIGIN = "https://resource-cdn.tuxiaobei.com";
+const TUXIAOBEI_PROBE = "TUXIAOBEI_ISOLATED_ENTRY_PROBE";
+const TUXIAOBEI_API_PATH = "/api/vod/tuxiaobei";
 const APP_BOOTSTRAP =
   "import {installDirectPilot} from './direct-pilot.js'; installDirectPilot({getAuth:()=>authState,Hls:window.Hls});\n";
 
@@ -47,12 +51,28 @@ function cspTokens(headers: string, directive: string): string[] {
   return rule!.split(/\s+/).slice(1);
 }
 
-function createBuildFixture() {
+function cspDirectives(headers: string): string[] {
+  const line = headers
+    .split(/\r?\n/)
+    .find((value) => /^\s*Content-Security-Policy:/i.test(value));
+  expect(line).toBeDefined();
+  return line!.slice(line!.indexOf(":") + 1).split(";").map((value) => value.trim()).filter(Boolean);
+}
+
+function createBuildFixture(options: { probeTuxiaobei?: boolean } = {}) {
   const tempRoot = mkdtempSync(join(tmpdir(), "mytv-direct-build-test-"));
   try {
     const linkType = process.platform === "win32" ? "junction" : "dir";
-    for (const name of ["src", "scripts", "node_modules"]) {
+    for (const name of ["scripts", "node_modules"]) {
       symlinkSync(resolve(ROOT, name), join(tempRoot, name), linkType);
+    }
+    if (options.probeTuxiaobei) {
+      cpSync(resolve(ROOT, "src"), join(tempRoot, "src"), { recursive: true, dereference: true });
+      const probe = `\nif (__MYTV_TUXIAOBEI__) { console.log("${TUXIAOBEI_PROBE}"); }\n`;
+      appendFileSync(join(tempRoot, "src", "worker", "index.ts"), probe);
+      appendFileSync(join(tempRoot, "src", "worker", "index-pilot.ts"), probe);
+    } else {
+      symlinkSync(resolve(ROOT, "src"), join(tempRoot, "src"), linkType);
     }
     cpSync(resolve(ROOT, "public"), join(tempRoot, "public"), {
       recursive: true,
@@ -109,6 +129,39 @@ describe("direct pilot build flags and CSP", () => {
         ["https://media-a.example"],
       ),
     ).toThrow();
+  });
+
+  it("appends only the exact Tuxiaobei origin to normal beta media-src", () => {
+    const betaHeaders = withBetaMediaHosts(PUBLIC_HEADERS);
+    const updated = withTuxiaobeiMediaOrigin(betaHeaders);
+    const betaDirectives = cspDirectives(betaHeaders);
+    const updatedDirectives = cspDirectives(updated);
+    expect(updatedDirectives.filter((directive) => !directive.startsWith("media-src "))).toEqual(
+      betaDirectives.filter((directive) => !directive.startsWith("media-src ")),
+    );
+    expect(cspTokens(updated, "media-src")).toEqual([
+      ...cspTokens(betaHeaders, "media-src"),
+      TUXIAOBEI_MEDIA_ORIGIN,
+    ]);
+    expect(cspTokens(updated, "connect-src")).toEqual(cspTokens(betaHeaders, "connect-src"));
+    expect(cspTokens(updated, "connect-src")).not.toContain(TUXIAOBEI_MEDIA_ORIGIN);
+    expect(updated.split(TUXIAOBEI_MEDIA_ORIGIN)).toHaveLength(2);
+    expect(withTuxiaobeiMediaOrigin(updated)).toBe(updated);
+    expect(() => withTuxiaobeiMediaOrigin(betaHeaders.replace("media-src", "missing"))).toThrow(/media-src/);
+    expect(() =>
+      withTuxiaobeiMediaOrigin(betaHeaders.replace("Content-Security-Policy:", "X-Policy:")),
+    ).toThrow(/beta CSP/);
+  });
+
+  it("marks only the built index.html root for normal beta", () => {
+    const updated = withTuxiaobeiDocument(PUBLIC_HTML);
+    expect(updated).toBe(
+      PUBLIC_HTML.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-tuxiaobei="1">'),
+    );
+    expect(updated.match(/data-tuxiaobei="1"/g)).toHaveLength(1);
+    expect(() => withTuxiaobeiDocument(updated)).toThrow(/existing tuxiaobei marker/);
+    expect(() => withTuxiaobeiDocument("<!doctype html><body></body>")).toThrow(/html root/);
+    expect(() => withTuxiaobeiDocument("<html><html></html>")).toThrow(/html root/);
   });
 
   it("adds no-store only for the two pilot-modified scripts", () => {
@@ -354,12 +407,30 @@ describe("direct pilot Service Worker cache isolation", () => {
 });
 
 describe("direct pilot build outputs", () => {
-  it("keeps the normal beta build unchanged and isolates every pilot artifact in a private temp root", async () => {
-    const fixtureRoot = createBuildFixture();
+  it("applies beta-only Tuxiaobei markers and isolates formal and pilot artifacts", async () => {
+    const fixtureRoot = createBuildFixture({ probeTuxiaobei: true });
     try {
       await expect(
         buildPages({ rootDir: fixtureRoot, beta: false, directPilot: true, env: {} }),
       ).rejects.toThrow(/requires --beta/);
+
+      const formalDir = (await buildPages({
+        rootDir: fixtureRoot,
+        beta: false,
+        directPilot: false,
+        env: {},
+      })) as string;
+      expect(formalDir).toBe(join(fixtureRoot, "dist", "pages"));
+      expect(existsSync(join(fixtureRoot, "dist", "pages-pilot"))).toBe(false);
+      expect(readFileSync(resolve(formalDir, "assets/app.js"), "utf8")).toBe(PUBLIC_APP);
+      expect(readFileSync(resolve(formalDir, "sw.js"), "utf8")).toBe(PUBLIC_SW);
+      expect(readFileSync(resolve(formalDir, "_headers"), "utf8")).toBe(PUBLIC_HEADERS);
+      expect(readFileSync(resolve(formalDir, "index.html"), "utf8")).toBe(PUBLIC_HTML);
+      const formalWorker = readFileSync(resolve(formalDir, "_worker.js"), "utf8");
+      expect(formalWorker).not.toContain(TUXIAOBEI_PROBE);
+      expect(formalWorker).not.toContain("__MYTV_TUXIAOBEI__");
+      expect(formalWorker).not.toContain(TUXIAOBEI_API_PATH);
+      expect(existsSync(resolve(formalDir, "assets/direct-pilot.js"))).toBe(false);
 
       const normalDir = (await buildPages({
         rootDir: fixtureRoot,
@@ -371,11 +442,21 @@ describe("direct pilot build outputs", () => {
       expect(existsSync(join(fixtureRoot, "dist", "pages-pilot"))).toBe(false);
       expect(readFileSync(resolve(normalDir, "assets/app.js"), "utf8")).toBe(PUBLIC_APP);
       expect(readFileSync(resolve(normalDir, "sw.js"), "utf8")).toBe(PUBLIC_SW);
-      expect(readFileSync(resolve(normalDir, "_headers"), "utf8")).toBe(
-        withBetaMediaHosts(PUBLIC_HEADERS),
+      const betaHeaders = withBetaMediaHosts(PUBLIC_HEADERS);
+      const normalHeaders = readFileSync(resolve(normalDir, "_headers"), "utf8");
+      expect(normalHeaders).toBe(withTuxiaobeiMediaOrigin(betaHeaders));
+      expect(cspTokens(normalHeaders, "media-src").filter((token) => token === TUXIAOBEI_MEDIA_ORIGIN)).toHaveLength(1);
+      expect(cspTokens(normalHeaders, "connect-src")).toEqual(cspTokens(betaHeaders, "connect-src"));
+      expect(cspTokens(normalHeaders, "connect-src")).not.toContain(TUXIAOBEI_MEDIA_ORIGIN);
+      expect(normalHeaders.split(TUXIAOBEI_MEDIA_ORIGIN)).toHaveLength(2);
+      expect(readFileSync(resolve(normalDir, "index.html"), "utf8")).toBe(
+        withTuxiaobeiDocument(PUBLIC_HTML),
       );
       expect(existsSync(resolve(normalDir, "assets/direct-pilot.js"))).toBe(false);
       const normalWorker = readFileSync(resolve(normalDir, "_worker.js"), "utf8");
+      expect(normalWorker).toContain(TUXIAOBEI_PROBE);
+      expect(normalWorker).not.toContain("__MYTV_TUXIAOBEI__");
+      expect(normalWorker).toContain(TUXIAOBEI_API_PATH);
       for (const marker of [
         "/api/admin/pilot-config",
         "/api/admin/pilot-matrix",
@@ -409,6 +490,9 @@ describe("direct pilot build outputs", () => {
       const pilotSw = readFileSync(resolve(pilotDir, "sw.js"), "utf8");
       expect(pilotSw).toBe(withDirectPilotServiceWorker(PUBLIC_SW, revision));
       const pilotWorker = readFileSync(resolve(pilotDir, "_worker.js"), "utf8");
+      expect(pilotWorker).not.toContain(TUXIAOBEI_PROBE);
+      expect(pilotWorker).not.toContain("__MYTV_TUXIAOBEI__");
+      expect(pilotWorker).not.toContain(TUXIAOBEI_API_PATH);
       for (const marker of [
         "/api/admin/pilot-config",
         "/api/admin/pilot-matrix",
@@ -420,6 +504,8 @@ describe("direct pilot build outputs", () => {
       }
 
       const headers = readFileSync(resolve(pilotDir, "_headers"), "utf8");
+      expect(readFileSync(resolve(pilotDir, "index.html"), "utf8")).toBe(PUBLIC_HTML);
+      expect(headers).not.toContain(TUXIAOBEI_MEDIA_ORIGIN);
       expect(headers).toMatch(/\/assets\/app\.js\n  Cache-Control: no-store/);
       expect(headers).toMatch(/\/assets\/direct-pilot\.js\n  Cache-Control: no-store/);
       const pilotOrigins = await resolvePilotMediaOrigins(ROOT);
@@ -438,9 +524,11 @@ describe("direct pilot build outputs", () => {
       expect(readFileSync(resolve(fixtureRoot, "public/assets/app.js"), "utf8")).toBe(PUBLIC_APP);
       expect(readFileSync(resolve(fixtureRoot, "public/sw.js"), "utf8")).toBe(PUBLIC_SW);
       expect(readFileSync(resolve(fixtureRoot, "public/_headers"), "utf8")).toBe(PUBLIC_HEADERS);
+      expect(readFileSync(resolve(fixtureRoot, "public/index.html"), "utf8")).toBe(PUBLIC_HTML);
       expect(readFileSync(resolve(ROOT, "public/assets/app.js"), "utf8")).toBe(PUBLIC_APP);
       expect(readFileSync(resolve(ROOT, "public/sw.js"), "utf8")).toBe(PUBLIC_SW);
       expect(readFileSync(resolve(ROOT, "public/_headers"), "utf8")).toBe(PUBLIC_HEADERS);
+      expect(readFileSync(resolve(ROOT, "public/index.html"), "utf8")).toBe(PUBLIC_HTML);
     } finally {
       rmSync(fixtureRoot, { recursive: true, force: true });
     }

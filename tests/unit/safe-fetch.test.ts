@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { HttpError } from "../../src/worker/lib/http";
 import { assertSafeUrl, safeFetchText } from "../../src/worker/lib/safe-fetch";
 import { decodeRemoteText } from "../../src/worker/lib/text-encoding";
 
@@ -142,6 +143,55 @@ describe("fail-closed DNS/SSRF protection", () => {
       finalUrl: target,
     });
     expect(fetcher.mock.calls.some(([input]) => String(input) === target)).toBe(true);
+  });
+});
+
+describe("caller URL validation before fetch", () => {
+  it("validates the initial URL and every redirect hop before fetching", async () => {
+    const initial = "https://93.184.216.34/list.txt";
+    const next = "https://93.184.216.35/redirected.txt";
+    const events: string[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      events.push(`fetch:${url}`);
+      if (url === initial) return Response.redirect(next, 302);
+      if (url === next) return new Response("ok", { status: 200 });
+      throw new Error("unexpected target");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const validateUrl = vi.fn((url: URL) => {
+      events.push(`validate:${url.href}`);
+    });
+
+    await expect(safeFetchText(initial, { httpsOnly: true, validateUrl })).resolves.toMatchObject({
+      text: "ok",
+      finalUrl: next,
+    });
+    expect(events).toEqual([
+      `validate:${initial}`,
+      `fetch:${initial}`,
+      `validate:${next}`,
+      `fetch:${next}`,
+    ]);
+  });
+
+  it("stops before fetching a redirect hop rejected by URL validation", async () => {
+    const initial = "https://93.184.216.34/list.txt";
+    const media = "https://93.184.216.35/video/a.mp4";
+    const fetcher = vi.fn(async () => Response.redirect(media, 302));
+    vi.stubGlobal("fetch", fetcher);
+    const validateUrl = vi.fn((url: URL) => {
+      if (url.hostname !== "93.184.216.34") {
+        throw new HttpError(502, "blocked_hop", "重定向目标不被允许");
+      }
+    });
+
+    await expect(safeFetchText(initial, { httpsOnly: true, validateUrl })).rejects.toMatchObject({
+      status: 502,
+      code: "blocked_hop",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(validateUrl.mock.calls.map(([url]) => url.href)).toEqual([initial, media]);
   });
 });
 

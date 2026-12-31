@@ -24,6 +24,7 @@ const NORMAL_SHELL_CACHE_ASSIGNMENT =
 const DIRECT_PILOT_APP_BOOTSTRAP =
   "import {installDirectPilot} from './direct-pilot.js'; installDirectPilot({getAuth:()=>authState,Hls:window.Hls});\n";
 const MAX_CSP_LINE_LENGTH = 4096;
+const TUXIAOBEI_MEDIA_ORIGIN = "https://resource-cdn.tuxiaobei.com";
 
 function normalizePilotOrigin(raw) {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048 || raw !== raw.trim()) {
@@ -96,6 +97,55 @@ export function withDirectPilotMediaOrigins(headers, origins) {
   if (rebuilt.length > MAX_CSP_LINE_LENGTH) throw new Error("Direct pilot CSP line is too long");
   lines[index] = rebuilt;
   return lines.join(eol);
+}
+
+/**
+ * Append the exact Tuxiaobei media origin to media-src only.
+ * Every other CSP directive, including connect-src, stays untouched.
+ */
+export function withTuxiaobeiMediaOrigin(headers) {
+  if (typeof headers !== "string") throw new TypeError("Invalid headers content");
+  const eol = headers.includes("\r\n") ? "\r\n" : "\n";
+  const lines = headers.split(/\r?\n/);
+  const cspIndexes = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    if (/^\s*Content-Security-Policy:/i.test(lines[index])) cspIndexes.push(index);
+  }
+  if (cspIndexes.length !== 1) throw new Error("Expected one beta CSP for tuxiaobei");
+
+  const index = cspIndexes[0];
+  const match = /^(\s*Content-Security-Policy:\s*)(.*)$/i.exec(lines[index]);
+  if (!match) throw new Error("Unexpected beta CSP for tuxiaobei");
+  const mediaMatches = [
+    ...match[2].matchAll(/(^|;\s*)(media-src)(\s+[^;]*)?(?=;|$)/gi),
+  ];
+  if (mediaMatches.length !== 1) throw new Error("Unexpected beta CSP directive: media-src");
+  const [media] = mediaMatches;
+  const tokens = (media[3] || "").trim().split(/\s+/).filter(Boolean);
+  if (!tokens.includes(TUXIAOBEI_MEDIA_ORIGIN)) tokens.push(TUXIAOBEI_MEDIA_ORIGIN);
+  const policy =
+    match[2].slice(0, media.index) +
+    `${media[1]}${media[2]} ${tokens.join(" ")}` +
+    match[2].slice(media.index + media[0].length);
+  const rebuilt = match[1] + policy;
+  if (rebuilt.length > MAX_CSP_LINE_LENGTH) throw new Error("Beta CSP line is too long");
+  lines[index] = rebuilt;
+  return lines.join(eol);
+}
+
+/**
+ * Mark the built index.html root so the client enables the beta-only source.
+ */
+export function withTuxiaobeiDocument(html) {
+  if (typeof html !== "string") throw new TypeError("Invalid HTML content");
+  const roots = [...html.matchAll(/<html\b[^>]*>/gi)];
+  if (roots.length !== 1) throw new Error("Expected one html root for tuxiaobei");
+  const [root] = roots;
+  if (/\bdata-tuxiaobei\b/i.test(root[0])) {
+    throw new Error("Unexpected existing tuxiaobei marker");
+  }
+  const tagged = root[0].replace(/\s*>$/, ' data-tuxiaobei="1">');
+  return html.slice(0, root.index) + tagged + html.slice(root.index + root[0].length);
 }
 
 /**
@@ -223,11 +273,18 @@ export async function buildPages({
   }
 
   const outDir = path.join(rootDir, "dist", directPilot ? "pages-pilot" : "pages");
+  const tuxiaobeiEnabled = beta && !directPilot;
   const pilotOrigins = directPilot ? await resolvePilotMediaOrigins(rootDir) : null;
 
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
   await cp(path.join(rootDir, "public"), outDir, { recursive: true });
+
+  if (tuxiaobeiEnabled) {
+    const indexFile = path.join(outDir, "index.html");
+    const html = await readFile(indexFile, "utf8");
+    await writeFile(indexFile, withTuxiaobeiDocument(html));
+  }
 
   // Direct playback needs explicit origins for both HLS fetches and native media.
   if (directPilot || beta || env.HGHUB_MEDIA_HOSTS) {
@@ -239,7 +296,7 @@ export async function buildPages({
         withDirectPilotMediaOrigins(withBetaMediaHosts(headers), pilotOrigins),
       );
     } else if (beta) {
-      updated = withBetaMediaHosts(headers);
+      updated = withTuxiaobeiMediaOrigin(withBetaMediaHosts(headers));
     } else {
       updated = withHghubMediaHosts(headers, env.HGHUB_MEDIA_HOSTS);
     }
@@ -292,6 +349,9 @@ export async function buildPages({
     minify: true,
     legalComments: "none",
     logLevel: "info",
+    define: {
+      __MYTV_TUXIAOBEI__: JSON.stringify(tuxiaobeiEnabled),
+    },
   });
 
   console.log(`Pages output ready: ${path.relative(rootDir, outDir)}/`);

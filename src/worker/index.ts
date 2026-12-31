@@ -1,3 +1,4 @@
+import { tuxiaobeiRoutes } from "./routes/tuxiaobei";
 import { hghubDistributionRoutes } from "./routes/hghub-distribution";
 import { hghubFrameRoutes } from "./routes/hghub-frame";
 import { hghubCoverRoutes } from "./routes/hghub-cover";
@@ -32,6 +33,8 @@ import { sourceConfigSyncRoutes } from "./routes/source-config-sync";
 import { playbackRoutes } from "./routes/playback";
 import { proxyRoutes } from "./routes/proxy";
 
+declare const __MYTV_TUXIAOBEI__: boolean;
+
 type RouteHandler = (
   request: Request,
   env: Env,
@@ -63,6 +66,7 @@ const API_ROUTES: RouteHandler[] = [
   radioRoutes,
   musicRoutes,
   vodRoutes,
+  ...(typeof __MYTV_TUXIAOBEI__ !== "undefined" && __MYTV_TUXIAOBEI__ ? [tuxiaobeiRoutes] : []),
   vodMetaRoutes,
   aiRoutes,
   vodPeopleRoutes,

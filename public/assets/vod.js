@@ -23,6 +23,23 @@ const tabs = ['推荐',...genres,'榜单','追剧','收藏','历史'];
 const clock = t => [Math.floor(t/3600),Math.floor(t/60)%60,Math.floor(t)%60].map(n=>String(n).padStart(2,'0')).join(':').replace(/^00:/,'');
 const H='vodHistory',F='vodFav',G='vodGroup',Q='vodSearch',L='vodLine';
 const text=x=>typeof x==='string';
+const TUXIAOBEI_SOURCE='tuxiaobei';
+const TUXIAOBEI_ORIGIN='https://resource-cdn.tuxiaobei.com';
+const tuxiaobeiEnabled=()=>typeof document!=='undefined'&&document.documentElement?.dataset?.tuxiaobei==='1';
+const tuxiaobeiDirectUrl=value=>{
+  if(!text(value))return '';
+  try{
+    const url=new URL(value);
+    if(url.protocol!=='https:'||url.origin!==TUXIAOBEI_ORIGIN||url.username||url.password||
+      url.port||url.search||url.hash||!url.pathname.startsWith('/video/'))return '';
+    const segments=url.pathname.slice('/video/'.length).split('/');
+    if(!segments.length||segments.some(segment=>!segment||segment==='.'||segment==='..'||
+      !/^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(segment)))return '';
+    const file=segments[segments.length-1]||'';
+    if(file.length<=4||!/\.mp4$/i.test(file))return '';
+    return url.href;
+  }catch{return ''}
+};
 const sourceIdOf=value=>{
   if(value&&text(value.sourceId)&&value.sourceId)return value.sourceId;
   const id=text(value)?value:(value&&typeof value==='object'?value.id:'');
@@ -3079,6 +3096,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
   const groups=()=>sync.list(G).filter(g=>text(g.name));
   const searches=()=>sync.list(Q).filter(r=>text(r.name));
   let active='推荐',sub=0,page=1,query='',seq=0,playing=0,lease=null,player=null,save=null,closed=false,cleanupPlayback=null;
+  let tuxiaobeiAbort=null,tuxiaobeiDetailAbort=null,tuxiaobeiListSeq=0,tuxiaobeiDetailSeq=0,tuxiaobeiVideo=null;
   // Next-episode prefetch state. `prefetch` only ever holds a completed result
   // for the episode after the one currently playing; `playingCache` is the
   // cache bound to the live hls.js instance and is released on the next play.
@@ -3643,8 +3661,117 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     old?.cache?.clear?.();
     return null;
   }
+  function destroyTuxiaobeiMedia(){
+    tuxiaobeiDetailSeq++;
+    tuxiaobeiDetailAbort?.abort();
+    tuxiaobeiDetailAbort=null;
+    const video=tuxiaobeiVideo;
+    tuxiaobeiVideo=null;
+    if(video){
+      try{video.pause()}catch{}
+      try{video.removeAttribute('src')}catch{}
+      try{video.load()}catch{}
+    }
+  }
+  function destroyTuxiaobei(){
+    tuxiaobeiListSeq++;
+    tuxiaobeiAbort?.abort();
+    tuxiaobeiAbort=null;
+    destroyTuxiaobeiMedia();
+  }
+  async function openTuxiaobei(item,id,stage){
+    if(closed||privateView?.isActive()||id!==seq||scope!==TUXIAOBEI_SOURCE||
+      !item||!/^\d+$/.test(String(item.id||'')))return;
+    destroyTuxiaobeiMedia();
+    const request=++tuxiaobeiDetailSeq;
+    const controller=new AbortController();
+    tuxiaobeiDetailAbort=controller;
+    const fallbackName=text(item.name)&&item.name.trim()?item.name.trim().slice(0,160):'兔小贝影片';
+    stage.hidden=false;
+    stage.replaceChildren(note('正在解析 '+fallbackName+'…'));
+    try{stage.scrollIntoView?.({block:'start'})}catch{}
+    try{
+      const data=await api('/api/vod/tuxiaobei?id='+encodeURIComponent(String(item.id)),{signal:controller.signal});
+      if(closed||privateView?.isActive()||id!==seq||scope!==TUXIAOBEI_SOURCE||
+        request!==tuxiaobeiDetailSeq||controller.signal.aborted)return;
+      const url=tuxiaobeiDirectUrl(data?.url);
+      if(!url){
+        stage.replaceChildren(note('播放地址不符合兔小贝 HTTPS MP4 直连限制。'),
+          button('重试',()=>{void openTuxiaobei(item,id,stage)}));
+        return;
+      }
+      const name=text(data?.name)&&data.name.trim()?data.name.trim().slice(0,160):fallbackName;
+      const video=h('video',{controls:true,playsinline:true,preload:'metadata'});
+      video.dataset.tuxiaobeiId=String(item.id);
+      const tip=note('正在直连兔小贝媒体…');
+      video.onloadedmetadata=()=>{tip.textContent='媒体已就绪，点击播放。'};
+      video.onplaying=()=>{tip.textContent='正在播放 · '+name};
+      video.onerror=()=>{tip.textContent='视频加载失败，请重试或切换影片。'};
+      tuxiaobeiVideo=video;
+      stage.replaceChildren(h('h2',{},name),video,tip);
+      try{stage.scrollIntoView?.({block:'start'})}catch{}
+      video.src=url;
+      try{const started=video.play();if(started&&typeof started.catch==='function')started.catch(()=>{})}catch{}
+    }catch{
+      if(closed||privateView?.isActive()||id!==seq||scope!==TUXIAOBEI_SOURCE||
+        request!==tuxiaobeiDetailSeq||controller.signal.aborted)return;
+      stage.replaceChildren(note('兔小贝影片暂时无法加载，请重试。'),
+        button('重试',()=>{void openTuxiaobei(item,id,stage)}));
+    }
+  }
+  function renderTuxiaobei(id){
+    if(closed||id!==seq||scope!==TUXIAOBEI_SOURCE)return Promise.resolve();
+    destroyTuxiaobeiMedia();
+    tuxiaobeiAbort?.abort();
+    const controller=new AbortController();
+    tuxiaobeiAbort=controller;
+    const request=++tuxiaobeiListSeq;
+    const q=query.trim();
+    const title=h('h2',{},q?'“'+q+'” 的搜索结果':'兔小贝推荐');
+    const info=note('正在加载兔小贝内容…');
+    const grid=box('vgrid');
+    const stage=box('vstage');
+    stage.hidden=true;
+    let retryButton=null;
+    const section=box('vsection',box('vtitle',title,button('刷新',()=>{
+      if(!closed&&id===seq&&scope===TUXIAOBEI_SOURCE)void renderTuxiaobei(id);
+    })),info,stage,grid);
+    body.replaceChildren(section);
+    const current=()=>!closed&&id===seq&&request===tuxiaobeiListSeq&&
+      scope===TUXIAOBEI_SOURCE&&!controller.signal.aborted&&!privateView?.isActive();
+    const fail=message=>{
+      if(!current())return;
+      info.setAttribute('role','alert');
+      info.textContent=message;
+      grid.replaceChildren();
+      retryButton?.remove();
+      retryButton=button('重试',()=>{if(current())void renderTuxiaobei(id)},'vprimary');
+      section.append(retryButton);
+    };
+    return Promise.resolve().then(()=>api('/api/vod/tuxiaobei?q='+encodeURIComponent(q),{signal:controller.signal})).then(data=>{
+      if(!current())return;
+      if(!data||!Array.isArray(data.list))throw new Error('invalid');
+      const rows=[],seen=new Set();
+      for(const raw of data.list){
+        if(!raw||typeof raw!=='object')continue;
+        const rawId=String(raw.id??''),name=text(raw.name)?raw.name.trim():'';
+        if(!/^\d{1,12}$/.test(rawId)||!name||seen.has(rawId))continue;
+        seen.add(rawId);
+        rows.push({id:rawId,name:name.slice(0,160)});
+      }
+      grid.replaceChildren(...rows.map(item=>button([
+        poster({name:item.name}),
+        h('strong',{},item.name),
+        h('span',{class:'vhint'},'兔小贝 · TVBox'),
+      ],()=>{void openTuxiaobei(item,id,stage)},'vcard',{vodId:'tuxiaobei-'+item.id})));
+      info.removeAttribute('role');
+      info.textContent=rows.length?'共 '+rows.length+' 部':'没有找到内容，换个关键词试试。';
+      retryButton?.remove();retryButton=null;
+    }).catch(()=>fail('兔小贝内容暂时无法加载，请重试。'));
+  }
   function stop({keepalive=false,keepPlayer=false,keepLease=false}={}){
     aggregate.stop();
+    destroyTuxiaobei();
     ++playing;cleanupPlayback?.();cleanupPlayback=null;
     if(!keepPlayer){detachPlayer?.();detachPlayer=null}
     changeEpisode=null;
@@ -4132,6 +4259,15 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     if(catalog.active)return Promise.resolve();
     stop();inDetail=false;detailContext=null;const id=++seq;
     paintNav();
+    if(scope===TUXIAOBEI_SOURCE){
+      if(!tuxiaobeiEnabled()){
+        scope='';category='';query='';search.value='';active='推荐';
+        if(typeof picker.restoreSelection==='function')picker.restoreSelection('');
+        else picker.reset();
+        return render();
+      }
+      return renderTuxiaobei(id);
+    }
     if(scope){
       const slot=box('vsection',note('正在加载所选片源…'));
       body.replaceChildren(slot);

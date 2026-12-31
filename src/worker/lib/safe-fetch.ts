@@ -35,6 +35,8 @@ export interface SafeFetchOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   userAgent?: string;
+  /** Caller policy checked after SSRF checks and immediately before every real fetch. */
+  validateUrl?: (url: URL) => void;
 }
 
 export interface SafeFetchResult {
@@ -530,6 +532,7 @@ export async function safeFetchText(
     let redirects = 0;
     for (;;) {
       if (isAborted(controller.signal)) throw timeoutError();
+      options.validateUrl?.(new URL(current.href));
       let response: Response;
       try {
         response = await fetch(current.toString(), {

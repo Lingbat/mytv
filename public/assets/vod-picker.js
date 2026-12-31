@@ -21,11 +21,18 @@ import {
 
 const ALL_SOURCES = '';
 const ALL_CATEGORIES = '';
+const TUXIAOBEI_SOURCE = 'tuxiaobei';
+const TUXIAOBEI_NAME = '兔小贝（TVBox）';
 const SOURCE_GROUPS = [
   { builtin: true, label: '内置片源' },
   { builtin: false, label: '自定义片源' },
 ];
 let pickerSequence = 0;
+
+function tuxiaobeiEnabled() {
+  return typeof document !== 'undefined'
+    && document.documentElement?.dataset?.tuxiaobei === '1';
+}
 
 function cleanLabel(value, fallback) {
   if (typeof value !== 'string') return fallback;
@@ -679,7 +686,9 @@ export function createVodPicker(h, api, onChange, options = {}) {
   }
 
   function currentSettingsSources() {
-    const sources = rows.map(row => ({ id: row.id, kind: 'vod', name: row.name }));
+    const sources = rows
+      .filter(row => row.id !== TUXIAOBEI_SOURCE)
+      .map(row => ({ id: row.id, kind: 'vod', name: row.name }));
     for (const plugin of plugins) {
       sources.push({
         id: plugin.id,
@@ -1069,7 +1078,16 @@ export function createVodPicker(h, api, onChange, options = {}) {
       if (typeof api !== 'function') throw new Error('缺少请求接口');
       const payload = await api('/api/vod/sources');
       if (destroyed || sequence !== loadSequence) return;
-      const nextRows = normalizeSources(payload);
+      const nextRows = normalizeSources(payload).filter(row => row.id !== TUXIAOBEI_SOURCE);
+      if (tuxiaobeiEnabled()) {
+        nextRows.push({
+          id: TUXIAOBEI_SOURCE,
+          name: TUXIAOBEI_NAME,
+          builtin: false,
+          adapter: 'TVBox',
+          capabilities: null,
+        });
+      }
       rows = nextRows;
       known = new Set(rows.map(row => row.id));
       rowsResolved = true;
