@@ -360,14 +360,43 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
   const statusText = plugin => plugin.enabled ? '已启用' : '已停用';
   const healthCodeLabels = { ok: '通过', timeout: '超时', busy: '繁忙，稍后重试', empty: '无内容', unsupported: '不支持', host_not_allowed: '主机未允许', unsafe_address: '地址不安全', dns_failed: 'DNS 失败', source_failed: '来源失败', no_home: '无首页', stale: '结果过期' };
   const healthStageLabels = { home: '首页', categories: '分类', list: '列表', detail: '详情', resolve: '线路解析', ready: '线路解析' };
+  const healthCodeAdvice = new Map([
+    ['timeout', '稍后重试检测，或检查来源响应速度与网络状况。'],
+    ['busy', '稍后重试检测。'],
+    ['empty', '核对来源是否仍有可用内容，或更换来源版本后重试。'],
+    ['unsupported', '确认来源方法与当前检测项是否匹配，或更换兼容版本。'],
+    ['host_not_allowed', '核对入口域名是否属于该来源，以及现有精确域名权限是否匹配。'],
+    ['unsafe_address', '检查来源解析出的地址是否指向受限网络，并确认来源可信。'],
+    ['dns_failed', '检查媒体域名拼写与 DNS 解析配置后重试检测。'],
+    ['source_failed', '稍后重试检测，并检查来源服务状态或当前版本。'],
+    ['no_home', '确认来源是否仍提供首页分区，或更换来源版本后重试。'],
+    ['stale', '重新执行一次健康检测以获取最新结果。'],
+  ]);
+  const healthRequestAdvice = new Map([
+    ['network_error', '网络连接失败，请检查网络后重试。'],
+    ['hghub_health_unavailable', '健康检测服务暂时不可用，请稍后重试或检查服务状态。'],
+    ['hghub_health_invalid_response', '检测服务返回数据异常，请确认服务版本一致后重试。'],
+    ['invalid_hghub_health_request', '健康检测请求无效，请刷新插件列表后重试。'],
+    ['unauthorized', '登录状态已失效，请重新登录后重试。'],
+    ['forbidden', '需要管理员权限，请确认当前账户后重试。'],
+    ['csrf_failed', '页面校验已过期，请刷新页面后重试。'],
+    ['privacy_locked', '私密目录已锁定，请重新输入 PIN 解锁后重试。'],
+    ['privacy_grant_stale', '私密目录授权已失效，请重新输入 PIN 解锁后重试。'],
+  ]);
   const healthPhase = result => ['resolve', 'ready'].includes(result?.stage) ? '线路解析' : '目录检测';
   const healthText = result => {
     if (!result) return '未检测';
     if (result.pending) return '检测中 · 未实播';
+    if (result.code === 'request_failed') return '检测请求失败 · 未实播';
     const outcome = healthCodeLabels[result.code] || '检测失败';
     return (result.code === 'ok' ? healthPhase(result) + '完成' : healthPhase(result) + ' · ' + outcome) + ' · 未实播';
   };
-  const healthStageText = result => result ? (healthStageLabels[result.stage] || result.stage) : '—';
+  const healthStageText = result => result ? (result.code === 'request_failed' ? '—' : (healthStageLabels[result.stage] || result.stage)) : '—';
+  const healthAdvice = result => {
+    if (!result || result.pending) return '';
+    if (result.code === 'request_failed') return healthRequestAdvice.get(result.issue) || '健康检测请求失败，请稍后重试或刷新页面。';
+    return result.code === 'ok' ? '' : (healthCodeAdvice.get(result.code) || '');
+  };
   const healthSummary = result => {
     if (!result || result.pending) return result?.pending ? '检测中…' : '—';
     const data = [];
@@ -396,7 +425,10 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
       if (!controller.signal.aborted && privateMode && (error?.status===401||error?.status===403)) {
         privateAuthorized=false; clearPrivateState(); return;
       }
-      if (!controller.signal.aborted && alive()) health.set(plugin.id, { revision:plugin.revision, stage: 'home', code: error?.code || 'source_failed', elapsedMs: undefined, items: undefined, playlists: undefined, steps: [], candidates: [] });
+      if (!controller.signal.aborted && alive()) {
+        const requestCode = error?.code;
+        health.set(plugin.id, { revision: plugin.revision, stage: 'request', code: 'request_failed', issue: typeof requestCode === 'string' && healthRequestAdvice.has(requestCode) ? requestCode : 'unknown', elapsedMs: undefined, items: undefined, playlists: undefined, steps: [], candidates: [] });
+      }
     } finally {
       if (healthControllers.get(plugin.id)===controller) healthControllers.delete(plugin.id);
       if (!healthControllers.size && !healthBulk) { healthStop.disabled = true; healthAll.disabled = false; }
@@ -456,6 +488,7 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
     if (!rows.length) { list.append(h('p', { class: 'hghub-admin-muted' }, plugins.length ? '没有符合当前筛选条件的插件。' : '暂无插件。')); return; }
     for (const plugin of rows) {
       const result = health.get(plugin.id);
+      const advice = healthAdvice(result);
       const pendingCandidates = plugin.candidates.length + plugin.segmentCandidates.length;
       const detect = h('button', { type: 'button', 'data-hghub-admin-action': 'health', 'data-id': plugin.id, disabled: !plugin.enabled }, result?.pending ? '检测中…' : '检测');
       const healthBadge = h('span', { class: 'hghub-admin-health-status', 'data-health-code': result?.code || '' }, healthText(result));
@@ -473,7 +506,8 @@ export function mountHgHubAdmin(root, { h, apiRequest } = {}) {
         h('div', { class: 'hghub-admin-plugin-health' },
           h('span', {}, result?.pending ? '检测进行中' : healthStageText(result)),
           h('span', {}, result?.elapsedMs !== undefined && !result.pending ? result.elapsedMs + ' ms' : '未实播'),
-          h('span', {}, '待核候选 ' + pendingCandidates)),
+          h('span', {}, '待核候选 ' + pendingCandidates),
+          advice ? h('p', { class: 'hghub-admin-plugin-meta', 'data-hghub-health-advice': '1' }, advice) : null),
         h('div', { class: 'hghub-admin-plugin-actions' },
           detect,
           h('button', { type: 'button', 'data-hghub-admin-action': plugin.enabled ? 'disable' : 'enable', 'data-id': plugin.id }, plugin.enabled ? '停用' : '启用'),
