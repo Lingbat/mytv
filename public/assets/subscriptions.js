@@ -2,7 +2,6 @@ const MAX_INPUT_BYTES = 1024 * 1024;
 const MAX_NAME_LENGTH = 80;
 const MAX_KEYWORD_LENGTH = 80;
 const MAX_CHECKS = 5;
-const MAX_MEDIA_HOSTS = 4;
 const PAGE_SIZE = 25;
 
 const FORMAT_LABELS = {
@@ -66,32 +65,6 @@ function subscriptionInputPayload(value) {
     return { inputKind: 'url', remoteUrl: text };
   }
   return { inputKind: 'text', text };
-}
-
-const MEDIA_HOST_NAME = /^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-const MEDIA_HOST_IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-
-export function parseMediaHostsInput(value) {
-  const raw = String(value || '').trim();
-  if (!raw) return { hosts: [], error: '请填写媒体主机。' };
-  const parts = raw.split(/[\s,，]+/).map(part => part.trim()).filter(Boolean);
-  if (!parts.length) return { hosts: [], error: '请填写媒体主机。' };
-  const hosts = [];
-  for (const part of parts) {
-    const host = part.toLowerCase().replace(/\.$/, '').replace(/:443$/, '');
-    if (!host || host.includes('*') || /[\/@?#\\[\]\s:]/.test(host)
-        || (!MEDIA_HOST_NAME.test(host) && !MEDIA_HOST_IPV4.test(host))) {
-      return {
-        hosts: [],
-        error: '媒体主机格式无效，请填写精确域名或公网 IPv4，用逗号或空格分隔。',
-      };
-    }
-    if (!hosts.includes(host)) hosts.push(host);
-  }
-  if (hosts.length > MAX_MEDIA_HOSTS) {
-    return { hosts: [], error: '媒体主机最多填写 ' + MAX_MEDIA_HOSTS + ' 个。' };
-  }
-  return { hosts, error: '' };
 }
 
 function finiteNumber(value, fallback = 0) {
@@ -754,27 +727,28 @@ export function mountSubscriptions(root, options = {}) {
     }
   }
 
-  async function importVodSource(summary, entry, index, mediaHostInput, button) {
+  function setImportResult(resultElement, text) {
+    if (!resultElement) return;
+    resultElement.textContent = text;
+    resultElement.hidden = !text;
+  }
+
+  async function importVodSource(summary, entry, index, resultElement, button) {
     const key = summary.id + ':' + index;
     if (importBusyKeys.has(key)) return;
-    const parsedHosts = parseMediaHostsInput(stringValue(mediaHostInput));
-    if (parsedHosts.error) {
-      setError('导入点播源失败：' + parsedHosts.error);
-      return;
-    }
     clearMessages();
     importBusyKeys.add(key);
     if (button) {
       button.disabled = true;
       button.textContent = '导入中…';
     }
+    setImportResult(resultElement, '正在解析媒体主机并导入…');
     try {
       const response = await apiRequest('/api/admin/vod-sources/import', {
         method: 'POST',
         body: {
           subscriptionId: summary.id,
           entryIndex: index,
-          mediaHosts: parsedHosts.hosts,
           name: entry.name,
         },
       });
@@ -785,9 +759,27 @@ export function mountSubscriptions(root, options = {}) {
           || typeof source.name !== 'string' || !source.name.trim()) {
         throw new Error('导入结果响应格式不正确。');
       }
+      let mediaHosts = [];
+      if (Object.prototype.hasOwnProperty.call(source, 'mediaHosts')
+          && source.mediaHosts !== undefined) {
+        if (!Array.isArray(source.mediaHosts)
+            || source.mediaHosts.some(host => typeof host !== 'string')) {
+          throw new Error('导入结果响应格式不正确。');
+        }
+        mediaHosts = source.mediaHosts.map(host => safeSourceText(host)).filter(Boolean);
+      }
+      const hostHint = mediaHosts.length ? '，媒体主机：' + mediaHosts.join('、') : '';
+      setImportResult(
+        resultElement,
+        '已导入点播源“' + safeSourceText(source.name) + '”' + hostHint + '。请刷新点播页后选择该来源（浏览器直连）。',
+      );
       setNotice('已导入点播源‘' + safeSourceText(source.name) + '’，可在点播页来源中选择（浏览器直连）；当前已打开页面需刷新后才能使用新增直连媒体白名单。');
     } catch (error) {
-      if (current()) setError('导入点播源失败：' + errorText(error, '请稍后重试。'));
+      if (current()) {
+        const message = '导入点播源失败：' + errorText(error, '请稍后重试。');
+        setImportResult(resultElement, message);
+        setError(message);
+      }
     } finally {
       importBusyKeys.delete(key);
       if (button) {
@@ -854,14 +846,13 @@ export function mountSubscriptions(root, options = {}) {
     infoChildren.push(h('p', { class: 'field-hint' }, sourceNextStep(entry)));
     if (flags.length) infoChildren.push(h('div', { class: 'preview-chips' }, ...flags));
     if (entry.kind === 'cms' && isHttpsUrl(entry.url)) {
-      const hostInput = h('input', {
-        type: 'text',
-        name: 'mediaHosts',
-        placeholder: 'cdn.example.com, cdn2.example.com',
-        autocomplete: 'off',
+      const importResult = h('span', {
+        class: 'field-hint',
+        role: 'status',
+        'aria-live': 'polite',
         'data-entry-index': String(index),
-        'data-import-media-host': 'true',
-        'aria-label': '媒体主机（最多 4 个）：' + displayName,
+        'data-import-result': 'true',
+        hidden: true,
       });
       let importButton;
       importButton = createButton(
@@ -873,7 +864,7 @@ export function mountSubscriptions(root, options = {}) {
           'data-import-vod-source': 'true',
           'aria-label': '导入为点播源：' + displayName,
         },
-        () => { void importVodSource(summary, entry, index, hostInput, importButton); },
+        () => { void importVodSource(summary, entry, index, importResult, importButton); },
       );
       const importForm = h('form', {
         class: 'subscription-import-form',
@@ -883,16 +874,14 @@ export function mountSubscriptions(root, options = {}) {
         on: {
           submit: event => {
             safePreventDefault(event);
-            void importVodSource(summary, entry, index, hostInput, importButton);
+            void importVodSource(summary, entry, index, importResult, importButton);
           },
         },
-      }, hostInput, importButton);
+      }, importButton, importResult);
       infoChildren.push(h('div', {
         class: 'subscription-import',
         'data-entry-index': String(index),
-      },
-        h('p', { class: 'field-hint' }, '最多填写 4 个媒体域名，用逗号或空格分隔，例如 cdn.example.com, cdn2.example.com；仅 HTTPS，导入后浏览器直连，不走 /p/ 代理'),
-        importForm));
+      }, importForm));
     }
     const info = h('div', { class: 'inspection-info' }, ...infoChildren);
     const rowChildren = [];

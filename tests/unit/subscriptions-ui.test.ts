@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { mountSubscriptions, parseMediaHostsInput } = await import(
+const { mountSubscriptions } = await import(
   pathToFileURL(resolve("public/assets/subscriptions.js")).href
 );
 const { mountSourceInspector } = await import(
@@ -299,32 +299,6 @@ function apiRouter(handlers: Record<string, (options?: any) => any>) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
-});
-
-describe("媒体主机输入解析", () => {
-  it("按逗号或空白拆分、去重保序并限制 1–4 个精确主机", () => {
-    expect(parseMediaHostsInput("cdn.example, CDN2.Example cdn.example")).toEqual({
-      hosts: ["cdn.example", "cdn2.example"],
-      error: "",
-    });
-    expect(parseMediaHostsInput("cdn.example:443  cdn2.example.")).toEqual({
-      hosts: ["cdn.example", "cdn2.example"],
-      error: "",
-    });
-    expect(parseMediaHostsInput(" ")).toMatchObject({
-      hosts: [],
-      error: expect.stringContaining("请填写媒体主机"),
-    });
-    expect(parseMediaHostsInput("a.example b.example c.example d.example e.example"))
-      .toMatchObject({
-        hosts: [],
-        error: expect.stringContaining("最多填写 4 个"),
-      });
-    expect(parseMediaHostsInput("*.example.com")).toMatchObject({
-      hosts: [],
-      error: expect.stringContaining("格式无效"),
-    });
-  });
 });
 
 describe("saved subscription UI", () => {
@@ -1273,7 +1247,15 @@ describe("saved subscription UI", () => {
     expect(routes).toContain("return json({ subscription }, 201);");
     expect(routes).toContain("return json(detail);");
     expect(routes).toContain("return json({ ok: true });");
-    expect(routes).toContain("return json({ subscription: result.summary, inspection: result.inspection });");
+    expect(routes).toContain(
+      [
+        "return json({",
+        "    subscription: result.summary,",
+        "    inspection: result.inspection,",
+        "    sources: result.sources,",
+        "  });",
+      ].join("\n"),
+    );
     expect(routes).toContain("return json({ subscription });");
     expect(routes).toContain("return json({ results });");
   });
@@ -1326,29 +1308,17 @@ describe("saved subscription UI", () => {
     const importButtons = findAll(ui.card()!, node =>
       node.tagName === "BUTTON" && node.textContent === "导入为点播源");
     expect(importButtons).toHaveLength(1);
-    expect(ui.card()!.textContent).toContain(
-      "最多填写 4 个媒体域名，用逗号或空格分隔，例如 cdn.example.com, cdn2.example.com；仅 HTTPS，导入后浏览器直连，不走 /p/ 代理",
-    );
-    const hostInput = findAll(ui.card()!, node =>
-      node.tagName === "INPUT" && node.getAttribute("data-import-media-host") === "true")[0];
-    expect(hostInput).toBeTruthy();
-    expect(hostInput.getAttribute("data-entry-index")).toBe("1");
+    expect(findAll(ui.card()!, node =>
+      node.tagName === "INPUT" && node.getAttribute("data-import-media-host") === "true")).toHaveLength(0);
+    expect(ui.card()!.textContent).not.toContain("最多填写 4 个媒体域名");
+    const importResult = findAll(ui.card()!, node =>
+      node.getAttribute("data-import-result") === "true")[0];
+    expect(importResult).toBeTruthy();
+    expect(importResult.hidden).toBe(true);
 
     importButtons[0].dispatchEvent(new Event("click"));
     await settle();
     const importCalls = () => apiRequest.mock.calls.filter(([path]) => path === "/api/admin/vod-sources/import");
-    expect(importCalls()).toHaveLength(0);
-    expect(findById(ui.card()!, "subscription-error")!.textContent).toContain("导入点播源失败：请填写媒体主机");
-
-    hostInput.value = "a.example b.example c.example d.example e.example";
-    importButtons[0].dispatchEvent(new Event("click"));
-    await settle();
-    expect(importCalls()).toHaveLength(0);
-    expect(findById(ui.card()!, "subscription-error")!.textContent).toContain("最多填写 4 个");
-
-    hostInput.value = "  cdn.example, cdn2.example cdn.example  ";
-    importButtons[0].dispatchEvent(new Event("click"));
-    await settle();
     expect(importCalls()).toHaveLength(1);
     expect(importCalls()[0]).toEqual([
       "/api/admin/vod-sources/import",
@@ -1357,11 +1327,12 @@ describe("saved subscription UI", () => {
         body: {
           subscriptionId: "sub_import",
           entryIndex: 1,
-          mediaHosts: ["cdn.example", "cdn2.example"],
           name: "可导入点播",
         },
       },
     ]);
+    expect(importResult.hidden).toBe(false);
+    expect(importResult.textContent).toBe("已导入点播源“可导入点播”，媒体主机：cdn.example、cdn2.example。请刷新点播页后选择该来源（浏览器直连）。");
     const notice = findById(ui.card()!, "subscription-feedback")!;
     expect(notice.hidden).toBe(false);
     expect(notice.textContent).toBe("已导入点播源‘可导入点播’，可在点播页来源中选择（浏览器直连）；当前已打开页面需刷新后才能使用新增直连媒体白名单。");
@@ -1369,7 +1340,7 @@ describe("saved subscription UI", () => {
     expect(itemById(ui.card()!, "sub_import")).toBeTruthy();
   });
 
-  it("shows vod-source import failures in the error area without clearing the list", async () => {
+  it("shows vod-source import failures inline and in the error area without clearing the list", async () => {
     const summary = makeSummary({ id: "sub_import_fail", name: "导入失败订阅", count: 1 });
     const detail = makeDetail({
       name: "导入失败订阅",
@@ -1392,17 +1363,64 @@ describe("saved subscription UI", () => {
     await settle();
     buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
     await settle();
-    const hostInput = findAll(ui.card()!, node =>
-      node.tagName === "INPUT" && node.getAttribute("data-import-media-host") === "true")[0];
-    hostInput.value = "cdn.example";
     buttonByText(ui.card()!, "导入为点播源")!.dispatchEvent(new Event("click"));
     await settle();
 
+    const inlineResult = findAll(ui.card()!, node =>
+      node.getAttribute("data-import-result") === "true")[0];
+    expect(inlineResult.hidden).toBe(false);
+    expect(inlineResult.textContent).toContain("导入点播源失败：来源已存在");
     const error = findById(ui.card()!, "subscription-error")!;
     expect(error.hidden).toBe(false);
     expect(error.textContent).toContain("导入点播源失败：来源已存在");
     expect(findById(ui.card()!, "subscription-feedback")!.hidden).toBe(true);
     expect(itemById(ui.card()!, "sub_import_fail")).toBeTruthy();
+    expect(buttonByText(ui.card()!, "导入为点播源")!.disabled).toBe(false);
+  });
+
+  it.each([
+    ["非数组", "cdn.example"],
+    ["包含非字符串元素", ["cdn.example", 42]],
+  ])("treats malformed mediaHosts (%s) as an import response error", async (_label, mediaHosts) => {
+    const summary = makeSummary({ id: "sub_import_bad_response", name: "异常响应订阅", count: 1 });
+    const detail = makeDetail({
+      name: "异常响应订阅",
+      inspection: makeInspection({
+        entries: [{
+          kind: "cms",
+          name: "异常响应点播",
+          url: "https://cms.example/api.php/provide/vod/",
+          reason: "MacCMS JSON 候选",
+        }],
+        warnings: [],
+      }),
+    });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_import_bad_response": () => detail,
+      "POST /api/admin/vod-sources/import": () => ({
+        source: {
+          id: "vod_bad",
+          name: "异常响应点播",
+          mediaHosts,
+        },
+      }),
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+    buttonByText(ui.card()!, "导入为点播源")!.dispatchEvent(new Event("click"));
+    await settle();
+
+    const inlineResult = findAll(ui.card()!, node =>
+      node.getAttribute("data-import-result") === "true")[0];
+    expect(inlineResult.hidden).toBe(false);
+    expect(inlineResult.textContent).toBe("导入点播源失败：导入结果响应格式不正确。");
+    const error = findById(ui.card()!, "subscription-error")!;
+    expect(error.hidden).toBe(false);
+    expect(error.textContent).toBe("导入点播源失败：导入结果响应格式不正确。");
+    expect(itemById(ui.card()!, "sub_import_bad_response")).toBeTruthy();
     expect(buttonByText(ui.card()!, "导入为点播源")!.disabled).toBe(false);
   });
 
@@ -1431,9 +1449,8 @@ describe("saved subscription UI", () => {
     await settle();
     buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
     await settle();
-    const hostInput = findAll(ui.card()!, node =>
-      node.tagName === "INPUT" && node.getAttribute("data-import-media-host") === "true")[0];
-    hostInput.value = "cdn.example";
+    const importResult = findAll(ui.card()!, node =>
+      node.getAttribute("data-import-result") === "true")[0];
     const importButton = buttonByText(ui.card()!, "导入为点播源")!;
     importButton.dispatchEvent(new Event("click"));
     importButton.dispatchEvent(new Event("click"));
@@ -1441,15 +1458,26 @@ describe("saved subscription UI", () => {
 
     const importCalls = () => apiRequest.mock.calls.filter(([path]) => path === "/api/admin/vod-sources/import");
     expect(importCalls()).toHaveLength(1);
+    expect(importCalls()[0]).toEqual([
+      "/api/admin/vod-sources/import",
+      {
+        method: "POST",
+        body: {
+          subscriptionId: "sub_import_busy",
+          entryIndex: 0,
+          name: "导入中条目",
+        },
+      },
+    ]);
     expect(importButton.disabled).toBe(true);
     expect(importButton.textContent).toBe("导入中…");
+    expect(importResult.hidden).toBe(false);
+    expect(importResult.textContent).toBe("正在解析媒体主机并导入…");
 
     resolveImport({
       source: {
         id: "vod_2",
         name: "导入中条目",
-        mediaHost: "cdn.example",
-        mediaHosts: ["cdn.example"],
         rating: "general",
         enabled: true,
         privateEnabled: false,
@@ -1459,6 +1487,7 @@ describe("saved subscription UI", () => {
     await settle();
     expect(importButton.disabled).toBe(false);
     expect(importButton.textContent).toBe("导入为点播源");
+    expect(importResult.textContent).toBe("已导入点播源“导入中条目”。请刷新点播页后选择该来源（浏览器直连）。");
     expect(findById(ui.card()!, "subscription-feedback")!.textContent).toContain("浏览器直连");
     expect(findById(ui.card()!, "subscription-feedback")!.textContent).toContain("刷新后才能使用新增直连媒体白名单");
   });

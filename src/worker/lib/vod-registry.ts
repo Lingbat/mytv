@@ -34,6 +34,12 @@ export interface DynamicSourceInput {
   rating: SourceRating;
   playbackMode?: VodPlaybackMode;
   enabled?: boolean;
+  /** Optional stable link to the subscription entry this source was imported from. */
+  link?: {
+    subscriptionId: string;
+    entryKey: string;
+    entryIndex: number;
+  };
 }
 
 export interface DynamicSourceAudit {
@@ -100,6 +106,24 @@ function missingMediaHostsTable(error: unknown): boolean {
   return /no such table:[\s\S]*\bvod_source_media_hosts\b/i.test(
     error instanceof Error ? error.message : String(error),
   );
+}
+
+function missingVodSourceLinksTable(error: unknown): boolean {
+  return /no such table:[\s\S]*\bvod_source_links\b/i.test(
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+async function vodSourceLinksAvailable(env: Env): Promise<boolean> {
+  try {
+    await env.DB.prepare("SELECT 1 AS present FROM vod_source_links LIMIT 1").all();
+    return true;
+  } catch (error) {
+    // Migration 0022 owns this table. Linked imports fail closed instead of
+    // silently creating a source that a refresh job cannot find.
+    if (missingVodSourceLinksTable(error)) return false;
+    throw error;
+  }
 }
 
 async function playbackModeState(
@@ -328,6 +352,19 @@ export function catalogUrlKey(raw: string): string {
 
 const BUILTIN_KEYS = new Set(BUILTIN_VOD_ENDPOINTS.map(url => catalogUrlKey(url)));
 
+/** Return the built-in source ID whose canonical catalogue endpoint matches rawUrl. */
+export function builtinSourceKeyForCatalogUrl(rawUrl: string): string | null {
+  try {
+    const key = catalogUrlKey(rawUrl);
+    for (const [id, source] of Object.entries(providers)) {
+      if (catalogUrlKey(source.base) === key) return id;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 type DynamicRow = {
   id: string;
   name: string;
@@ -425,6 +462,30 @@ export async function getDynamic(env: Env, id: string): Promise<DynamicSource | 
   }
 }
 
+function normalizeSourceLink(
+  link: NonNullable<DynamicSourceInput["link"]>,
+): NonNullable<DynamicSourceInput["link"]> {
+  if (!link || typeof link !== "object" || Array.isArray(link)) {
+    throw invalid("来源关联信息格式错误", "invalid_vod_source_link");
+  }
+  const subscriptionId = typeof link.subscriptionId === "string" ? link.subscriptionId.trim() : "";
+  if (!subscriptionId || subscriptionId.length > 100 || /[\u0000-\u001f\u007f]/.test(subscriptionId)) {
+    throw invalid("订阅编号无效", "invalid_vod_source_link");
+  }
+  const entryKey = typeof link.entryKey === "string" ? link.entryKey.trim() : "";
+  if (!entryKey || entryKey.length > 4096 || /[\u0000-\u001f\u007f]/.test(entryKey)) {
+    throw invalid("订阅条目地址无效", "invalid_vod_source_link");
+  }
+  if (
+    typeof link.entryIndex !== "number" ||
+    !Number.isSafeInteger(link.entryIndex) ||
+    link.entryIndex < -1
+  ) {
+    throw invalid("订阅条目序号无效", "invalid_vod_source_link");
+  }
+  return { subscriptionId, entryKey, entryIndex: link.entryIndex };
+}
+
 export async function createDynamic(
   env: Env,
   input: DynamicSourceInput,
@@ -448,6 +509,9 @@ export async function createDynamic(
   if (enabled && input.rating !== "general") {
     throw invalid("非普通分级来源不能直接启用", "vod_source_not_general");
   }
+  const link = input.link === undefined || input.link === null
+    ? null
+    : normalizeSourceLink(input.link);
 
   const existing = await listDynamic(env);
   if (existing.length >= MAX_DYNAMIC_SOURCES) {
@@ -459,10 +523,20 @@ export async function createDynamic(
   } catch {
     throw invalid("点播源接口地址无效", "invalid_vod_source_url");
   }
-  if (BUILTIN_KEYS.has(key) || existing.some(source => {
+  if (existing.some(source => {
     try { return catalogUrlKey(source.url) === key; } catch { return false; }
   })) {
     throw new HttpError(409, "vod_source_duplicate", "该点播源地址已存在（包含内置源）");
+  }
+  // A built-in endpoint may be explicitly upgraded to a strict-direct dynamic
+  // source. Legacy proxy sources keep rejecting it: proxying would silently
+  // answer for the built-in instead of the imported snapshot entry.
+  if (BUILTIN_KEYS.has(key) && playbackMode !== "strict-direct") {
+    throw new HttpError(
+      409,
+      "vod_source_duplicate",
+      "该点播源与内置源地址相同；如需覆盖内置源，请使用浏览器直连（strict-direct）模式升级启用",
+    );
   }
 
   if (playbackMode === "strict-direct") {
@@ -492,6 +566,14 @@ export async function createDynamic(
         "媒体主机数据表尚未迁移，请先完成数据库升级",
       );
     }
+  }
+
+  if (link && !(await vodSourceLinksAvailable(env))) {
+    throw new HttpError(
+      503,
+      "vod_registry_unavailable",
+      "来源关联数据表尚未迁移，请先完成数据库升级",
+    );
   }
 
   const used = new Set(existing.map(source => source.id));
@@ -566,6 +648,22 @@ export async function createDynamic(
           ).bind(id, host, now, now, id, now, now, mediaHost));
         }
       }
+      let linkIndex = -1;
+      if (link) {
+        linkIndex = statements.length;
+        statements.push(env.DB.prepare(
+          `INSERT INTO vod_source_links
+             (source_id, subscription_id, entry_key, entry_index, last_status, created_at, updated_at)
+           SELECT ?, ?, ?, ?, 'pending', ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM vod_sources
+              WHERE id = ? AND created_at = ? AND updated_at = ?
+           )`,
+        ).bind(
+          id, link.subscriptionId, link.entryKey, link.entryIndex, now, now,
+          id, now, now,
+        ));
+      }
       let auditIndex = -1;
       if (audit) {
         auditIndex = statements.length;
@@ -584,6 +682,12 @@ export async function createDynamic(
             "(SELECT COUNT(*) FROM vod_source_media_hosts WHERE source_id = ? AND created_at = ? AND updated_at = ?) = ?",
           );
           guardParams.push(id, now, now, mediaHosts.length);
+        }
+        if (link) {
+          guardParts.push(
+            "EXISTS (SELECT 1 FROM vod_source_links WHERE source_id = ? AND subscription_id = ? AND entry_key = ? AND created_at = ? AND updated_at = ?)",
+          );
+          guardParams.push(id, link.subscriptionId, link.entryKey, now, now);
         }
         statements.push(auditStatement(
           env,
@@ -623,6 +727,14 @@ export async function createDynamic(
           );
         }
       }
+      if (linkIndex >= 0 && Number(results[linkIndex]?.meta?.changes ?? 0) !== 1) {
+        await cleanupSource();
+        throw new HttpError(
+          503,
+          "vod_registry_unavailable",
+          "来源关联数据表写入失败，请先完成数据库升级",
+        );
+      }
       if (auditIndex >= 0 && Number(results[auditIndex]?.meta?.changes ?? 0) !== 1) {
         await cleanupSource();
         throw new HttpError(500, "vod_source_audit_failed", "点播源审计写入失败，请重试");
@@ -635,6 +747,13 @@ export async function createDynamic(
           503,
           "vod_registry_unavailable",
           "媒体主机数据表尚未迁移，请先完成数据库升级",
+        );
+      }
+      if (missingVodSourceLinksTable(error)) {
+        throw new HttpError(
+          503,
+          "vod_registry_unavailable",
+          "来源关联数据表尚未迁移，请先完成数据库升级",
         );
       }
       if (missingPlaybackModeTable(error)) {
@@ -656,6 +775,109 @@ export async function createDynamic(
     }
   }
   throw new HttpError(409, "vod_source_limit", `最多添加 ${MAX_DYNAMIC_SOURCES} 个自定义点播源`);
+}
+
+export async function replaceDynamicMediaHosts(
+  env: Env,
+  id: string,
+  hosts: readonly string[],
+  audit?: { actorId: string | null; action: string; detail?: (s: DynamicSource) => unknown },
+): Promise<DynamicSource> {
+  const mediaHosts = normalizeMediaHosts(hosts);
+  const current = await getDynamic(env, id);
+  if (!current) throw new HttpError(404, "vod_source_not_found", "点播源不存在");
+  const hostTable = await mediaHostsState(env);
+  if (!hostTable.available) {
+    throw new HttpError(
+      503,
+      "vod_registry_unavailable",
+      "媒体主机数据表尚未迁移，请先完成数据库升级",
+    );
+  }
+  const sameHosts = current.mediaHosts.length === mediaHosts.length &&
+    current.mediaHosts.every((host, index) => host === mediaHosts[index]);
+  if (sameHosts) return current;
+
+  const now = Date.now();
+  const mediaHost = mediaHosts[0];
+  const next: DynamicSource = { ...current, mediaHost, mediaHosts };
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare(
+      "UPDATE vod_sources SET media_host = ?, updated_at = ? WHERE id = ?",
+    ).bind(mediaHost, now, id),
+    env.DB.prepare(
+      "DELETE FROM vod_source_media_hosts WHERE source_id = ?",
+    ).bind(id),
+  ];
+  const hostIndexes: number[] = [];
+  for (const host of mediaHosts) {
+    hostIndexes.push(statements.length);
+    statements.push(env.DB.prepare(
+      `INSERT INTO vod_source_media_hosts
+         (source_id, host, created_at, updated_at)
+       SELECT ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM vod_sources
+          WHERE id = ? AND updated_at = ? AND media_host = ?
+       )`,
+    ).bind(id, host, now, now, id, now, mediaHost));
+  }
+  let auditIndex = -1;
+  if (audit) {
+    auditIndex = statements.length;
+    const guardParts = [
+      "EXISTS (SELECT 1 FROM vod_sources WHERE id = ? AND media_host = ? AND updated_at = ?)",
+      "(SELECT COUNT(*) FROM vod_source_media_hosts WHERE source_id = ? AND created_at = ? AND updated_at = ?) = ?",
+    ];
+    const guardParams: unknown[] = [id, mediaHost, now, id, now, now, mediaHosts.length];
+    statements.push(auditStatement(
+      env,
+      audit.actorId,
+      audit.action,
+      "vod_source",
+      id,
+      audit.detail ? audit.detail(next) : undefined,
+      { sql: guardParts.join(" AND "), params: guardParams },
+    ));
+  }
+
+  let results: D1Result<unknown>[];
+  try {
+    results = statements.length === 1
+      ? [await statements[0].run()]
+      : await env.DB.batch(statements);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    if (missingMediaHostsTable(error)) {
+      throw new HttpError(
+        503,
+        "vod_registry_unavailable",
+        "媒体主机数据表尚未迁移，请先完成数据库升级",
+      );
+    }
+    if (missingTable(error)) {
+      throw new HttpError(503, "vod_registry_unavailable", "点播源数据表尚未迁移，请先完成数据库升级");
+    }
+    throw error;
+  }
+  if (Number(results[0]?.meta?.changes ?? 0) !== 1) {
+    throw new HttpError(404, "vod_source_not_found", "点播源不存在");
+  }
+  for (const hostIndex of hostIndexes) {
+    if (Number(results[hostIndex]?.meta?.changes ?? 0) !== 1) {
+      throw new HttpError(
+        503,
+        "vod_registry_unavailable",
+        "媒体主机数据表写入失败，请先完成数据库升级",
+      );
+    }
+  }
+  if (auditIndex >= 0 && Number(results[auditIndex]?.meta?.changes ?? 0) !== 1) {
+    throw new HttpError(500, "vod_source_audit_failed", "点播源审计写入失败，请重试");
+  }
+  const updated = await getDynamic(env, id);
+  if (!updated) throw new HttpError(404, "vod_source_not_found", "点播源不存在");
+  return updated;
 }
 
 export function assertStrictDirectPatchAllowed(

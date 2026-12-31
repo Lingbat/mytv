@@ -10,7 +10,7 @@ import { parseCms } from "../lib/cms-format";
 import { disabledSources } from "../lib/provider-settings";
 
 import { providers, sources, type Source } from "../lib/vod-builtins";
-import { getDynamic, listDynamic, type DynamicSource } from "../lib/vod-registry";
+import { builtinSourceKeyForCatalogUrl, getDynamic, listDynamic, type DynamicSource } from "../lib/vod-registry";
 import {
   createProviderSearchDescriptor,
   runProviderSearch,
@@ -36,6 +36,16 @@ export async function availableDynamic(env: Env) {
 export async function availablePrivateDynamic(env: Env) {
   return (await listDynamic(env)).filter(row =>
     row.privateEnabled === true && (row.rating === "adult" || row.rating === "mixed"));
+}
+
+/** Built-in IDs explicitly upgraded by an enabled strict-direct dynamic source. */
+function overriddenBuiltins(custom: readonly DynamicSource[]): Set<string> {
+  const overridden = new Set<string>();
+  for (const source of custom) {
+    const key = builtinSourceKeyForCatalogUrl(source.url);
+    if (key) overridden.add(key);
+  }
+  return overridden;
 }
 
 // Resolve permissions per request, including already issued media grants.
@@ -359,8 +369,11 @@ async function sourceDirectory(env: Env, privateMode = false) {
     });
   }
   const [disabled, custom] = await Promise.all([disabledSources(env), availableDynamic(env)]);
+  const overridden = overriddenBuiltins(custom);
   const entries = [
-    ...sources.filter(id => !disabled.includes(id)).map(id => ({id, name: providers[id].label, builtin: true})),
+    ...sources
+      .filter(id => !disabled.includes(id) && !overridden.has(id))
+      .map(id => ({id, name: providers[id].label, builtin: true})),
     ...custom.map(({id, name, playbackMode}) => ({id, name, builtin: false, playbackMode})),
   ];
   return json({sources: entries.map(row => ({...row, adapter: "maccms", capabilities}))});
@@ -480,9 +493,10 @@ export async function vodRoutes(request:Request,env:Env,path:string){
   const cat=Number(p.get("cat")||0),sub=Number(p.get("sub")||0),page=Number(p.get("page")||1);
   if(![cat,sub,page].every(Number.isInteger)||cat<0||cat>4||sub<0||sub>=providers.iq.genres[cat].length||page<1||page>200)
     throw new HttpError(400,"bad_category","分类或页码无效");
-  const disabled=await disabledSources(env);
-  const active=sources.filter(src=>!disabled.includes(src)&&(q||providers[src].genres[cat][sub])).sort((a,b)=>rank(a)-rank(b));
-  const dynamic = q ? await availableDynamic(env) : [];
+  const [disabled, dynamicAll] = await Promise.all([disabledSources(env), availableDynamic(env)]);
+  const overridden = overriddenBuiltins(dynamicAll);
+  const active=sources.filter(src=>!disabled.includes(src)&&!overridden.has(src)&&(q||providers[src].genres[cat][sub])).sort((a,b)=>rank(a)-rank(b));
+  const dynamic = q ? dynamicAll : [];
   const healthy=active.filter(src=>stats[src].retryAt<=Date.now());
   const jobs = (healthy.length ? healthy : active).map(src => () =>
     q ? searchMacCms(src, {keyword:q, page}) : load(src, {t:String(providers[src].genres[cat][sub]), pg:String(page)}));

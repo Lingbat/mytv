@@ -1,8 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+
+const { safeFetchTextMock } = vi.hoisted(() => ({ safeFetchTextMock: vi.fn() }));
+vi.mock("../../src/worker/lib/safe-fetch", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/worker/lib/safe-fetch")>();
+  return { ...actual, safeFetchText: safeFetchTextMock };
+});
+
 import type { Env } from "../../src/worker/env";
 import { sha256Hex } from "../../src/worker/lib/crypto";
+import { providers } from "../../src/worker/lib/vod-builtins";
+import { catalogUrlKey, normalizeCatalogUrl } from "../../src/worker/lib/vod-registry";
 import { vodAdminRoutes } from "../../src/worker/routes/vod-admin";
 
 let db: DatabaseSync;
@@ -142,9 +151,12 @@ beforeEach(async () => {
     "0010_subscriptions.sql",
     "0020_vod_source_playback_modes.sql",
     "0021_vod_source_media_hosts.sql",
+    "0022_vod_source_links_and_refresh.sql",
   ]) {
     db.exec(readFileSync(`migrations/${file}`, "utf8"));
   }
+  safeFetchTextMock.mockReset();
+  safeFetchTextMock.mockRejectedValue(new Error("unexpected safeFetchText call"));
   await addUser("admin", "admin");
   await addUser("member", "user");
   await addSession("admin", "admin-token", "csrf");
@@ -215,6 +227,8 @@ describe("固定订阅 CMS 条目导入", () => {
       name: "导入片库",
       playbackMode: "strict-direct",
       enabled: true,
+      discovery: "manual",
+      hostCount: 1,
     });
     expect(audit.detail).not.toContain("cms.example");
     expect(audit.detail).not.toContain("evil.example");
@@ -251,8 +265,161 @@ describe("固定订阅 CMS 条目导入", () => {
     const audit = db.prepare(
       "SELECT detail FROM audit_log WHERE action = 'vod_source.import'",
     ).get() as { detail: string };
+    expect(JSON.parse(audit.detail)).toMatchObject({
+      discovery: "manual",
+      hostCount: 2,
+    });
     expect(audit.detail).not.toContain("cdn1.example");
     expect(audit.detail).not.toContain("cdn2.example");
+  });
+
+  it("自动解析 CMS 与 HLS 清单主机后导入并写入稳定来源关联", async () => {
+    addSubscription("sub-auto", [
+      {
+        kind: "cms",
+        name: "自动发现片库",
+        url: "https://CMS.Example:443/api.php/provide/vod/",
+      },
+    ]);
+    safeFetchTextMock.mockImplementation(async (rawUrl: string) => {
+      const parsed = new URL(rawUrl);
+      if (parsed.hostname === "cms.example" && parsed.searchParams.get("ac") === "detail") {
+        return {
+          text: JSON.stringify({
+            code: 1,
+            list: [{ vod_play_url: "正片$https://b3.example/live/index.m3u8" }],
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      if (parsed.hostname === "b3.example") {
+        return {
+          text: [
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:6",
+            "#EXTINF:6,",
+            "https://tsb3.example/seg/one.ts",
+          ].join("\n"),
+          finalUrl: rawUrl,
+        };
+      }
+      throw new Error("unexpected request");
+    });
+
+    const response = await callAdmin(IMPORT_PATH, "POST", {
+      subscriptionId: "sub-auto",
+      entryIndex: 0,
+      name: "自动导入片库",
+    });
+    expect(response?.status).toBe(201);
+    const body = await response!.json() as {
+      source: {
+        id: string;
+        url: string;
+        mediaHost: string;
+        mediaHosts: string[];
+        playbackMode: string;
+      };
+    };
+    expect(body.source).toMatchObject({
+      id: "xa",
+      url: "https://cms.example/api.php/provide/vod/",
+      mediaHost: "b3.example",
+      mediaHosts: ["b3.example", "tsb3.example"],
+      playbackMode: "strict-direct",
+    });
+    expect(db.prepare(
+      `SELECT subscription_id, entry_key, entry_index, last_status
+         FROM vod_source_links WHERE source_id = 'xa'`,
+    ).get()).toEqual({
+      subscription_id: "sub-auto",
+      entry_key: catalogUrlKey("https://cms.example/api.php/provide/vod/"),
+      entry_index: 0,
+      last_status: "pending",
+    });
+    const audit = db.prepare(
+      "SELECT detail FROM audit_log WHERE action = 'vod_source.import'",
+    ).get() as { detail: string };
+    expect(JSON.parse(audit.detail)).toEqual({
+      subscriptionId: "sub-auto",
+      entryIndex: 0,
+      sourceId: "xa",
+      name: "自动导入片库",
+      playbackMode: "strict-direct",
+      enabled: true,
+      discovery: "auto",
+      hostCount: 2,
+    });
+    expect(audit.detail).not.toContain("b3.example");
+    expect(audit.detail).not.toContain("tsb3.example");
+    expect(audit.detail).not.toContain("/api.php/provide/vod/");
+  });
+
+  it("允许与内置 bd 同地址的条目自动解析并升级为 strict-direct 来源", async () => {
+    const builtinUrl = providers.bd.base;
+    addSubscription("sub-bd", [
+      { kind: "cms", name: "百度", url: builtinUrl },
+    ]);
+    safeFetchTextMock.mockImplementation(async (rawUrl: string) => {
+      const parsed = new URL(rawUrl);
+      if (parsed.searchParams.get("ac") === "detail") {
+        return {
+          text: JSON.stringify({
+            code: 1,
+            list: [{ vod_play_url: "正片$https://media.example/video.mp4" }],
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      throw new Error("unexpected request");
+    });
+
+    const response = await callAdmin(IMPORT_PATH, "POST", {
+      subscriptionId: "sub-bd",
+      entryIndex: 0,
+    });
+    expect(response?.status).toBe(201);
+    await expect(response!.json()).resolves.toMatchObject({
+      source: {
+        id: "xa",
+        url: normalizeCatalogUrl(builtinUrl),
+        mediaHost: "media.example",
+        mediaHosts: ["media.example"],
+        playbackMode: "strict-direct",
+        rating: "general",
+        enabled: true,
+      },
+    });
+    expect(db.prepare(
+      "SELECT COUNT(*) AS count FROM vod_source_links WHERE subscription_id = 'sub-bd'",
+    ).get()).toEqual({ count: 1 });
+  });
+
+  it("自动发现失败时返回 422 且不创建来源、关联或审计", async () => {
+    addSubscription("sub-unresolved", [
+      { kind: "cms", name: "无法解析片库", url: "https://cms.example/provide/vod/" },
+    ]);
+    safeFetchTextMock.mockResolvedValue({
+      text: JSON.stringify({
+        code: 1,
+        list: [{ vod_play_url: "正片$http://insecure.example/video.mp4" }],
+      }),
+      finalUrl: "https://cms.example/provide/vod/?ac=detail&pg=1",
+    });
+
+    await expect(callAdmin(IMPORT_PATH, "POST", {
+      subscriptionId: "sub-unresolved",
+      entryIndex: 0,
+    })).rejects.toMatchObject({
+      status: 422,
+      code: "vod_media_host_unresolved",
+    });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_sources").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_source_media_hosts").get())
+      .toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_source_links").get())
+      .toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM audit_log").get()).toEqual({ count: 0 });
   });
 
   it("显式 enabled=false 与默认名称均按契约处理", async () => {

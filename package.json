@@ -12,6 +12,7 @@
     "deploy": "node scripts/require-main.mjs && npm run build:pages && wrangler pages deploy dist/pages --project-name mytv-live --branch main",
     "deploy:worker": "wrangler deploy --config wrangler.worker.jsonc",
     "deploy:worker:temporary": "wrangler deploy --temporary --config wrangler.worker.jsonc",
+    "deploy:cron:beta": "wrangler deploy --config wrangler.beta-cron.jsonc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

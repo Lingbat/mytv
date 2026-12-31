@@ -5,12 +5,15 @@ import { writeAudit } from "../lib/audit";
 import { requireAdmin, requireCsrf } from "../lib/session";
 import { requirePrivateGrant } from "../lib/privacy";
 import { getSubscription } from "../lib/subscriptions";
+import { discoverVodMediaHosts } from "../lib/vod-host-discovery";
 import {
   assertStrictDirectPatchAllowed,
+  catalogUrlKey,
   createDynamic,
   getDynamic,
   listDynamic,
-  normalizeCandidate,
+  normalizeCatalogUrl,
+  normalizeMediaHosts,
   normalizeRating,
   normalizeVodSourceName,
   patchDynamic,
@@ -133,20 +136,28 @@ async function importSource(request: Request, env: Env, auth: AuthContext) {
 
   // The snapshot is the only source of the CMS URL. A client-provided URL is
   // never read, so it cannot redirect the import to another catalogue.
-  const candidate = normalizeCandidate({
-    url: entry.url,
-    mediaHost: body.mediaHost,
-    mediaHosts: body.mediaHosts,
-  });
+  const catalogUrl = normalizeCatalogUrl(entry.url);
+  const manualHostsProvided = body.mediaHosts !== undefined || body.mediaHost !== undefined;
+  const discoveryMode = manualHostsProvided ? "manual" : "auto";
+  const mediaHosts = manualHostsProvided
+    ? normalizeMediaHosts(
+      body.mediaHosts !== undefined ? body.mediaHosts : body.mediaHost,
+    )
+    : (await discoverVodMediaHosts({ url: catalogUrl })).mediaHosts;
   const name = normalizeVodSourceName(body.name !== undefined ? body.name : entry.name);
   const source = await createDynamic(env, {
     name,
-    url: candidate.url,
-    mediaHost: candidate.mediaHost,
-    mediaHosts: candidate.mediaHosts,
+    url: catalogUrl,
+    mediaHost: mediaHosts[0],
+    mediaHosts,
     rating: "general",
     playbackMode: "strict-direct",
     enabled: body.enabled === undefined ? true : body.enabled,
+    link: {
+      subscriptionId,
+      entryKey: catalogUrlKey(catalogUrl),
+      entryIndex,
+    },
   }, {
     actorId: auth.user.id,
     action: "vod_source.import",
@@ -158,6 +169,8 @@ async function importSource(request: Request, env: Env, auth: AuthContext) {
       name: created.name,
       playbackMode: created.playbackMode,
       enabled: created.enabled,
+      discovery: discoveryMode,
+      hostCount: created.mediaHosts.length,
     }),
   });
   return json({ source }, 201);

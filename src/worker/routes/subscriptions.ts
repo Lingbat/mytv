@@ -21,12 +21,15 @@ import {
   MAX_SUBSCRIPTION_KEYWORD,
   MAX_SUBSCRIPTION_PAGE_SIZE,
   MAX_SUBSCRIPTION_NAME,
-  refreshSubscription,
   rollbackSubscription,
   type MutableSubscriptionOptions,
   type SubscriptionDetail,
   type SubscriptionInputKind,
 } from "../lib/subscriptions";
+import {
+  refreshSubscriptionAndSources,
+  runDailySubscriptionRefresh,
+} from "../lib/vod-refresh";
 
 const PREFIX = "/api/admin/subscriptions";
 const MAX_CREATE_BODY_BYTES = 2_500_000;
@@ -35,6 +38,7 @@ const MAX_ACTION_BODY_BYTES = 32_768;
 type RouteMatch =
   | { kind: "list"; allowed: string[] }
   | { kind: "presets"; allowed: string[] }
+  | { kind: "refreshDue"; allowed: string[] }
   | { kind: "item"; id: string; allowed: string[] }
   | { kind: "refresh"; id: string; allowed: string[] }
   | { kind: "rollback"; id: string; allowed: string[] }
@@ -45,6 +49,7 @@ function matchRoute(pathname: string): RouteMatch | null {
   const rest = pathname.slice(PREFIX.length);
   if (rest === "") return { kind: "list", allowed: ["GET", "POST"] };
   if (rest === "/presets") return { kind: "presets", allowed: ["GET"] };
+  if (rest === "/refresh-due") return { kind: "refreshDue", allowed: ["POST"] };
   const match = /^\/([^/]+)(?:\/(refresh|rollback|check))?$/.exec(rest);
   if (!match) return null;
   let id: string;
@@ -253,8 +258,12 @@ async function handleRefresh(
     expectedVersion: parseOptionalExpectedVersion(body.expectedVersion),
     createdBy: auth.user.id,
   };
-  const result = await refreshSubscription(env, id, options);
-  return json({ subscription: result.summary, inspection: result.inspection });
+  const result = await refreshSubscriptionAndSources(env, id, options);
+  return json({
+    subscription: result.summary,
+    inspection: result.inspection,
+    sources: result.sources,
+  });
 }
 
 async function handleRollback(
@@ -309,6 +318,7 @@ async function handleCheck(
  *
  *   GET    /api/admin/subscriptions
  *   GET    /api/admin/subscriptions/presets
+ *   POST   /api/admin/subscriptions/refresh-due
  *   POST   /api/admin/subscriptions
  *   GET    /api/admin/subscriptions/:id
  *   POST   /api/admin/subscriptions/:id/refresh
@@ -334,6 +344,9 @@ export async function subscriptionsRoutes(
 
   if (match.kind === "presets") {
     return json({ presets: listSubscriptionPresets() });
+  }
+  if (match.kind === "refreshDue") {
+    return json(await runDailySubscriptionRefresh(env, { actorId: auth.user.id }));
   }
 
   if (match.kind === "list") {
