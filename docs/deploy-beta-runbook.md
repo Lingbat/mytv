@@ -81,22 +81,28 @@ rm -rf "$TMP"
    - 页面登录后实际调用 `/api/music/charts?platform=tx` 与 HGhub 接口，确认绑定可用。
 4. 不要用 `npm run deploy` 部署 B；该命令是 A/main 的发布链路。
 
-## 2026-12-31 第二轮：beta D1 0022 与每日刷新 Worker（本地实现，待部署验收）
+## 2026-12-31 第二轮：beta D1 0022、每日刷新 Worker 与自动主机发现部署记录
 
-第一轮 `b3d150c` 已部署 beta（`ced44a3e`），beta D1 已应用 `0019`–`0021`；本轮 `0022`、`mytv-beta-cron` 与自动主机发现/关联刷新代码目前按工作树核对为本地实现和测试，**beta 部署与验收待完成，A/main 未触碰**。建议顺序：先应用 `0022`，再部署 `mytv-beta-cron` 并按上文临时目录流程部署/核对 beta Pages。
+第一轮 `b3d150c` 已部署 beta（`ced44a3e`），beta D1 已应用 `0019`–`0021`。本轮提交 `3b674bdc67b0c811a1b9b8d36e0eb1507dd51fe9` 已推送 `origin/dev` 并部署 beta；A/main、A 站与 A D1 未触碰，Pages 自动部署保持关闭。以下命令保留为同环境复核/重放步骤。
 
-### 1. 应用 beta D1 0022（需单独授权）
+### 已部署事实（只读核对）
 
-先确认目标仍是 beta 配置与 beta D1，再只读查看并应用迁移；不要对 A 站或 main 执行：
+- **beta D1：** 已应用 `migrations/0022_vod_source_links_and_refresh.sql`；`vod_source_links` 与 `subscription_refresh_runs` 两表存在，`d1_migrations` 最新三条为 `0022`/`0021`/`0020`，迁移后提示 `No migrations to apply!`。
+- **beta Pages（`mytv-beta`）：** 部署 `3e0797fb-5917-4e84-acd6-c4ae259c3131`，commit `3b674bd`、`branch=dev`、production，URL `https://3e0797fb.mytv-beta.pages.dev` / 正式域名 `https://mytv-beta.pages.dev`；D1 仍为 `4b6473f2-7b24-43cd-8604-6ebf3e114d13`，服务绑定 `HGHUB_BRIDGE`/`LX_RESOLVER`，自动部署保持关闭。
+- **cron Worker：** `mytv-beta-cron` 已部署（version `67bba4da-b887-4e77-b909-123998436216`，100% 流量），绑定 beta D1，cron `23 3 * * *` UTC，Observability 开启、handlers=`["scheduled"]`；未手动触发真实刷新。
+- **线上只读核对：** `GET /vod` 返回 200 `text/html` 且 HTTP CSP 含 `media-src`/`connect-src`；`/assets/subscriptions.js` 含“正在解析媒体主机并导入”且不含 `data-import-media-host`；`/api/auth/setup-status` 返回 200 `{"setupRequired":false}`；匿名 `POST /api/admin/subscriptions/refresh-due` 返回 401；`/sw.js` 返回 200。
+
+### 1. 复核 beta D1 0022
+
+先确认目标仍是 beta 配置与 beta D1，再只读查看；不要对 A 站或 main 执行：
 
 ```sh
 npx wrangler d1 migrations list DB --remote --config wrangler.beta.jsonc
-npx wrangler d1 migrations apply DB --remote --config wrangler.beta.jsonc
 ```
 
-等价命令为 `wrangler d1 migrations apply DB --remote --config wrangler.beta.jsonc`。执行前确认 `wrangler.beta.jsonc` 的 `d1_databases[0].database_id` 为 `4b6473f2-7b24-43cd-8604-6ebf3e114d13`（`mytv-cloudflare-beta`）；`0022_vod_source_links_and_refresh.sql` 仅新增 `vod_source_links`、`subscription_refresh_runs` 及索引，不回填订阅正文或媒体地址。迁移完成后再次 `migrations list`，确认 `0022` 已应用且无待应用项。
+如需在另一环境重放迁移，等价命令为 `wrangler d1 migrations apply DB --remote --config wrangler.beta.jsonc`。执行前确认 `wrangler.beta.jsonc` 的 `d1_databases[0].database_id` 为 `4b6473f2-7b24-43cd-8604-6ebf3e114d13`（`mytv-cloudflare-beta`）；`0022_vod_source_links_and_refresh.sql` 仅新增 `vod_source_links`、`subscription_refresh_runs` 及索引，不回填订阅正文或媒体地址。迁移完成后再次 `migrations list`，确认 `0022` 已应用且无待应用项。
 
-### 2. 部署并核对 cron Worker
+### 2. cron Worker 复核
 
 ```sh
 npm run deploy:cron:beta
@@ -111,14 +117,15 @@ npm run deploy:cron:beta
 - 不使用根 `wrangler.jsonc`，不运行 `npm run deploy`，不触碰 A/main 或 A D1；
 - 查看 Worker 部署记录、触发器与 Observability 日志，确认首次调度或手动触发能写入 `subscription_refresh_runs` 及审计。
 
-### 3. 部署后核对与真实边界
+### 3. 已核对范围与待验收边界
 
-1. 以 beta 管理员会话和 CSRF 调用 `POST /api/admin/subscriptions/refresh-due`（仅管理员；GET 返回 405），确认同一 UTC 日重复调用会跳过已完成订阅；检查 `subscription_refresh_runs` 与 `audit_log` 中的 `subscription.daily_refresh` / `vod_source.sync`（日志不得含媒体 URL、token、Cookie 或订阅正文）。
-2. 在 beta 管理端真实导入老刘备或小马“百度”，不填写媒体主机；确认自动解析公开主机 `b3.bdzybf22.com`、`tsb3.bdzybf22.com`，`/vod` 来源可见且不重复显示内置 `bd`，再验证搜索→详情→选集→直连播放。
-3. 验证一次主机变更刷新：重新发现并原子更新来源白名单，下一次完整加载 `/vod` 时运行时 CSP 注入新主机；若订阅抓取/解析失败，旧快照和旧主机保留；若快照成功但清单发现或写入失败，旧主机保留并记失败，不自动放宽白名单或回退 `/p/`。
-4. 以上真实管理员导入、媒体播放、CSP 更新与每日 cron 调度均为 **beta 待验收项**，本地单元测试和 mock 结果不能替代线上验收。
+1. **待验收：管理员刷新。** 以 beta 管理员会话和 CSRF 调用 `POST /api/admin/subscriptions/refresh-due`（仅管理员；GET 返回 405），确认同一 UTC 日重复调用会跳过已完成订阅；检查 `subscription_refresh_runs` 与 `audit_log` 中的 `subscription.daily_refresh` / `vod_source.sync`（日志不得含媒体 URL、token、Cookie 或订阅正文）。
+2. **待验收：真实导入与播放。** 在 beta 管理端真实导入老刘备或小马“百度”，不填写媒体主机；确认自动解析并保存公开主机，`/vod` 来源可见且不重复显示内置 `bd`，再验证搜索→详情→选集→直接播放及 45 秒续租。
+3. **待验收：主机变更。** 验证一次主机变更刷新：重新发现并原子更新来源白名单，下一次完整加载 `/vod` 时运行时 CSP 注入新主机；若订阅抓取/解析失败，旧快照和旧主机保留；若快照成功但清单发现或写入失败，旧主机保留并记失败，不自动放宽白名单或回退 `/p/`。
+4. **待验收：每日调度。** 确认每日 cron 实际调度执行并产生幂等、失败保旧与可查询审计；本地单元测试、mock 与本次只读核对均不能替代线上验收。
+5. **本地真实上游探测口径。** 2026-12-31 本地公开百度 CMS 探测在将读取上限提高到 3 MiB 后曾成功解析出 `b3.bdzybf22.com`、`tsb3.bdzybf22.com` 及元数据中的 `b2.bdzybf22.com`、`vod6.bdzybf11.com`，但本地 DoH 不稳定，后续复跑返回 502 `vod_media_host_unresolved`（错误已脱敏）；这是**本地真实上游探测有成功与失败两种记录，beta 真实链路待验收**。
 
-> 若 beta D1 尚未应用 `0022`，新代码中的关联导入与每日刷新会 fail-closed 返回 503；应先完成迁移，再部署/验收新 Pages 与 cron。
+以上真实管理员导入、自动解析/保存、`/vod` 选择、搜索→详情→选集→播放、主机变更后的白名单/CSP 自动更新与每日 cron 实际调度仍是待验收项。迁移未应用时，新代码中的关联导入与每日刷新会 fail-closed 返回 503；本次 beta 已应用 `0022` 并核对无待应用迁移。
 
 ## 2026-12-27 错绑事件记录与防止复发
 

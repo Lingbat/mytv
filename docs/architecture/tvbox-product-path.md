@@ -1,6 +1,6 @@
 # MyTV 产品定位与 TVBox / 影视仓实施路径
 
-2026-12-31 · [MYTV-SAD-001](README.md) 产品决策补充 · [路线图](roadmap.md) · 代码基点 `dev e678230`；首轮实现 `b3d150c` 已推送 `dev` 并部署 beta（`ced44a3e`），第二轮见下方，本地实现、beta 待部署验收；未合并或部署 `main` / A 站
+2026-12-31 · [MYTV-SAD-001](README.md) 产品决策补充 · [路线图](roadmap.md) · 代码基点 `dev e678230`；首轮实现 `b3d150c` 已推送 `dev` 并部署 beta（`ced44a3e`），第二轮 `3b674bd` 已推送 `dev` 并部署 beta（Pages `3e0797fb`），真实管理员导入与全链路播放仍待验收；未合并或部署 `main` / A 站
 
 **MyTV 是一个打开网址就能用的个人媒体播放器。** Web/PWA 优先，统一直播、点播、电台、音乐。用户应该能粘贴一个订阅地址，选好线路，搜到想看的节目，点开就播。下次打开时保留来源、收藏和播放进度。桌面端和手机端以后沿用相同的来源与播放接口。
 
@@ -8,7 +8,7 @@
 
 > **2026-12-31 执行调整（用户确认）** 当前阶段不继续扩展通用插件宿主或自动兼容适配。保留插件源的静态分析、能力/依赖说明和可能的接入路径；先在代码中接入饭太硬、老刘备、小盒子（多仓/4K/单仓）、小马、肥猫七个固定入口，形成配置读取、解析、快照显示和手动刷新能力。通用 TVBox 自定义配置与插件运行时放到后续阶段。
 
-> **2026-12-31 第二轮（本地实现，beta 待部署验收；A/main 未动）** 管理员导入 strict-direct 动态点播源时由系统自动解析并保存媒体主机，不再手工填写；发现仅限导入/刷新时有界读取 CMS 元数据和 HLS 清单文本（不读分片/媒体，保持精确主机白名单与无代理回退）。strict-direct 可与内置源同 URL 作显式升级，启用后隐藏被覆盖的内置源并保留旧 `bd` legacy 解析。`0022` 增加来源—订阅关联和 UTC 日刷新记录，手动刷新、`POST /api/admin/subscriptions/refresh-due` 与 beta 每日 cron 同步主机并原子更新；抓取失败保留旧快照/旧主机，来源同步失败保留旧主机。该轮 beta 部署与真实管理员导入、搜索→详情→选集→播放及每日刷新验收均待完成；TVBox Spider 仍不可运行。
+> **2026-12-31 第二轮（已部署 beta：`3b674bd` / `3e0797fb`；A/main 未动）** 管理员导入 strict-direct 动态点播源时由系统自动解析并保存媒体主机，不再手工填写；发现仅限导入/刷新时有界读取 CMS 元数据和 HLS 清单文本（不读分片/媒体，保持精确主机白名单与无代理回退）。strict-direct 可与内置源同 URL 作显式升级，启用后隐藏被覆盖的内置源并保留旧 `bd` legacy 解析。`0022` 增加来源—订阅关联和 UTC 日刷新记录，手动刷新、`POST /api/admin/subscriptions/refresh-due` 与 beta 每日 cron 同步主机并原子更新；抓取失败保留旧快照/旧主机，来源同步失败保留旧主机。该轮 beta D1 `0022`、`mytv-beta-cron` 与 Pages 已部署并完成只读核对；真实管理员导入、搜索→详情→选集→直接播放、主机变更后的白名单/CSP 自动更新与每日 cron 实际调度仍待验收；TVBox Spider 仍不可运行。
 
 ## 已决定的取舍
 
@@ -20,10 +20,10 @@
 
 ## 当前证据与缺口
 
-| 范围 | 已有证据（第一轮 beta 已部署；第二轮本地实现另注） | 仍需验证 / 未完成 |
+| 范围 | 已有证据（第一轮 `b3d150c` 与第二轮 `3b674bd` 均已部署 beta；真实全链路待验收） | 仍需验证 / 未完成 |
 | --- | --- | --- |
-| 订阅与固定入口 | [配置分析](../../src/worker/lib/source-inspect.ts) 识别 sites、lives、urls、storeHouse；[订阅存储](../../src/worker/lib/subscriptions.ts) 与[界面](../../public/assets/subscriptions.js) 支持公开 HTTP/HTTPS 配置读取、JSONC/BOM、中文域名/无后缀、HTTP 子仓展开、保存、版本快照和手动刷新；[固定入口注册表](../../src/worker/lib/subscription-presets.ts) 已接入 5 个品牌的 7 个固定入口；刷新失败保留上一版本 | 每日自动刷新与来源主机同步已在本地实现（`0022` + cron），beta 待部署/验收；后续通用 TVBox 自定义配置仍需逐项验证 |
-| 标准 CMS 直连 | 快照只允许导入标准 HTTPS MacCMS 条目；`0020` 保存播放模式，`0021` 保存每来源最多 4 个精确 `mediaHosts`。`/api/play` 对 strict-direct 返回 `mode: "direct"`，不接受私有 headers，不生成 `/p/`；前端用 hls.js/原生视频直连并每 45 秒续租。Worker 将启用来源的精确 HTTPS 主机注入 HTML 的 `media-src`/`connect-src`。[运行时 CSP](../../src/worker/lib/runtime-csp.ts) | 第一轮 beta 已部署并核对 HTML/API/SW；第二轮自动主机发现、内置源升级和关联刷新已在本地实现，待 beta 部署验收。尚无真实管理员导入与真实媒体全链路线上验收；Safari/iOS、Android Chrome 和 45 秒续租实测未做；跨源 HLS 子资源目前由全局白名单 CSP 约束，不是逐来源 loader 隔离 |
+| 订阅与固定入口 | [配置分析](../../src/worker/lib/source-inspect.ts) 识别 sites、lives、urls、storeHouse；[订阅存储](../../src/worker/lib/subscriptions.ts) 与[界面](../../public/assets/subscriptions.js) 支持公开 HTTP/HTTPS 配置读取、JSONC/BOM、中文域名/无后缀、HTTP 子仓展开、保存、版本快照和手动刷新；[固定入口注册表](../../src/worker/lib/subscription-presets.ts) 已接入 5 个品牌的 7 个固定入口；刷新失败保留上一版本 | 每日自动刷新与来源主机同步已部署 beta（`0022` + `mytv-beta-cron` + `3b674bd`），真实 cron 调度、关联刷新与失败回滚仍待验收；后续通用 TVBox 自定义配置仍需逐项验证 |
+| 标准 CMS 直连 | 快照只允许导入标准 HTTPS MacCMS 条目；`0020` 保存播放模式，`0021` 保存每来源最多 4 个精确 `mediaHosts`。`/api/play` 对 strict-direct 返回 `mode: "direct"`，不接受私有 headers，不生成 `/p/`；前端用 hls.js/原生视频直连并每 45 秒续租。Worker 将启用来源的精确 HTTPS 主机注入 HTML 的 `media-src`/`connect-src`。[运行时 CSP](../../src/worker/lib/runtime-csp.ts) | 第一轮 beta 已部署并核对 HTML/API/SW；第二轮自动主机发现、内置源升级和关联刷新已部署 beta（`3b674bd` / `3e0797fb`），线上 `/vod` HTML/CSP、前端脚本与匿名管理员接口拒绝已只读核对。尚无真实管理员导入与真实媒体全链路线上验收；Safari/iOS、Android Chrome 和 45 秒续租实测未做；跨源 HLS 子资源目前由全局白名单 CSP 约束，不是逐来源 loader 隔离 |
 | Spider | [兼容边界](../tvbox-compatibility-boundary.md) 记录静态分类，[本地原型](../spider-local-prototype.md) 使用合成夹具 | 配置可读、识别 csp_*、运行真实插件、浏览器持续播放分别验收；本轮不执行 JS/JAR/DEX/csp_* |
 | 兔小贝 | B 站用户报告《小星星(新)》在 Clash 系统代理开启时出现 ERR_CONNECTION_RESET，关闭后可播。此前同一 MP4 的首段和后续 Range 请求均返回 206 | 具体 Clash 规则未确认。[专用适配器](../../src/worker/routes/tuxiaobei.ts) 可作为直连对照，不能证明通用 Spider 已打通 |
 | 旧代理与其他播放 | [普通播放授权](../../src/worker/routes/playback.ts) 中直播、既有 MacCMS 点播、电台、音乐的 legacy 代理路径保留；strict-direct 动态来源在私密模式和 `/p/` 策略上均被明确拒绝 | 未逐模块抓包。不得声称所有媒体已直连或云端媒体流量为零 |
@@ -59,14 +59,14 @@
 | 1. 真实配置 | 复用订阅保存和刷新，支持公开 HTTP、HTTPS、中文域名及无后缀入口；按内容识别格式；多仓先列出子配置 | **本地已实现**：7 个固定入口、解析器、快照、手动刷新与失败保留已有测试和真实配置读取证据 |
 | 2. 最小闭环 | 先接入一条真实订阅中的标准 CMS，沿用搜索、详情、选线和播放器 | **本地已实现并完成浏览器媒体验证**：C09 直连播放 7.047 秒；线上部署与完整真实 Worker/D1 端到端验收待授权后进行 |
 | 3. 验证生态复用 | 从样本中按重复出现次数选一个真实插件入口，优先复用已有宿主；单独验证 JS/DRPY 或 Android Spider | **后置**：本轮只静态识别并保留阻塞原因，不下载运行插件；不能被标准 CMS 直连成功替代 |
-| 4. 日常订阅 | 自动同步兼容来源，保留手动刷新；保留人工禁用、收藏、历史和上次可用快照 | **本地已实现并待 beta 验收**：`0022`、来源关联、手动刷新同步与 UTC 日幂等每日刷新/cron 已实现，抓取失败保旧快照/旧主机，来源同步失败保旧主机并记录审计；beta 部署/真实验收及超过 100 条 URL 订阅分页等边界待完成 |
+| 4. 日常订阅 | 自动同步兼容来源，保留手动刷新；保留人工禁用、收藏、历史和上次可用快照 | **已部署 beta，真实每日刷新与完整链路待验收**：`0022`、来源关联、手动刷新同步与 UTC 日幂等每日刷新/cron 已部署 beta（`3b674bd` / `3e0797fb`），抓取失败保旧快照/旧主机，来源同步失败保旧主机并记录审计；beta 真实管理员导入、搜索→详情→选集→播放、CSP 自动更新与 cron 真实调度仍待验收；超过 100 条 URL 订阅分页等边界待完成 |
 | 5. 扩大覆盖 | 按实际失败分布补协议和规则，验证切源、弱网恢复、续播与缓存 | **后置**：等第 2 步线上闭环稳定后按失败分布推进 |
 
 **下一步最短路径：**
 
 1. 第一轮 `b3d150c` 已部署 beta（`ced44a3e`），`0019`–`0021` 已应用，A/main 未动。
-2. 本轮先按 [B 站发布手册](../deploy-beta-runbook.md) 完成 beta D1 `0022` 迁移、部署 `mytv-beta-cron` 与 beta Pages，再由管理员真实导入老刘备/小马“百度”：确认无需手填主机，自动解析 `b3.bdzybf22.com`、`tsb3.bdzybf22.com`，`/vod` 无重复 `bd`，并复验搜索→详情→选集→直连播放及 45 秒续租。
-3. 复验每日/到期刷新幂等、失败保旧、主机变更后运行时 CSP 更新与审计；本地测试通过不等于 beta 真实验收。
+2. beta D1 `0022`、`mytv-beta-cron` 与 `3b674bd` Pages（`3e0797fb`）已部署并完成只读核对；下一步由管理员真实导入老刘备/小马“百度”：确认无需手填主机，自动解析 `b3.bdzybf22.com`、`tsb3.bdzybf22.com`，`/vod` 无重复 `bd`，并复验搜索→详情→选集→直连播放及 45 秒续租。
+3. 复验每日/到期刷新幂等、失败保旧、主机变更后运行时 CSP 更新与审计；本地测试与只读核对通过不等于 beta 真实验收。
 4. 标准 CMS 直连稳定后，再另立任务验证一个高覆盖 JS/DRPY 或 Android Spider 宿主，不能用本阶段的 CMS 播放结果推断插件兼容。
 
 ## 播放器如何适配插件
