@@ -83,12 +83,12 @@ rm -rf "$TMP"
 
 ## 2026-12-31 第二轮：beta D1 0022、每日刷新 Worker 与自动主机发现部署记录
 
-第一轮 `b3d150c` 已部署 beta（`ced44a3e`），beta D1 已应用 `0019`–`0021`。本轮提交 `3b674bdc67b0c811a1b9b8d36e0eb1507dd51fe9` 已推送 `origin/dev` 并部署 beta；A/main、A 站与 A D1 未触碰，Pages 自动部署保持关闭。以下命令保留为同环境复核/重放步骤。
+第一轮 `b3d150c` 已部署 beta（`ced44a3e`），beta D1 已应用 `0019`–`0021`。本轮提交 `3b674bdc67b0c811a1b9b8d36e0eb1507dd51fe9` 已推送 `origin/dev` 并部署 beta（功能部署）；随后 `1deac675ec9481ccf00bc673304b2d5acf3ab9d3` 将 `public/sw.js` 的 `SHELL_CACHE` 由 r45 bump 到 r46 并同步 PWA 测试，重新部署 beta Pages 为最终版本 `e751b96f-78d6-47fd-82e2-8c1d87965262`。A/main、A 站与 A D1 未触碰，Pages 自动部署保持关闭。以下命令保留为同环境复核/重放步骤。
 
 ### 已部署事实（只读核对）
 
 - **beta D1：** 已应用 `migrations/0022_vod_source_links_and_refresh.sql`；`vod_source_links` 与 `subscription_refresh_runs` 两表存在，`d1_migrations` 最新三条为 `0022`/`0021`/`0020`，迁移后提示 `No migrations to apply!`。
-- **beta Pages（`mytv-beta`）：** 部署 `3e0797fb-5917-4e84-acd6-c4ae259c3131`，commit `3b674bd`、`branch=dev`、production，URL `https://3e0797fb.mytv-beta.pages.dev` / 正式域名 `https://mytv-beta.pages.dev`；D1 仍为 `4b6473f2-7b24-43cd-8604-6ebf3e114d13`，服务绑定 `HGHUB_BRIDGE`/`LX_RESOLVER`，自动部署保持关闭。
+- **beta Pages（`mytv-beta`）：** 最终部署 `e751b96f-78d6-47fd-82e2-8c1d87965262`，commit `1deac67`、`branch=dev`、production，URL `https://e751b96f.mytv-beta.pages.dev` / 正式域名 `https://mytv-beta.pages.dev`（含 `public/sw.js` r46 壳缓存 bump 与 PWA 测试同步）；此前功能部署为 `3e0797fb-5917-4e84-acd6-c4ae259c3131`，commit `3b674bd`。D1 仍为 `4b6473f2-7b24-43cd-8604-6ebf3e114d13`，服务绑定 `HGHUB_BRIDGE`/`LX_RESOLVER`，自动部署保持关闭。
 - **cron Worker：** `mytv-beta-cron` 已部署（version `67bba4da-b887-4e77-b909-123998436216`，100% 流量），绑定 beta D1，cron `23 3 * * *` UTC，Observability 开启、handlers=`["scheduled"]`；未手动触发真实刷新。
 - **线上只读核对：** `GET /vod` 返回 200 `text/html` 且 HTTP CSP 含 `media-src`/`connect-src`；`/assets/subscriptions.js` 含“正在解析媒体主机并导入”且不含 `data-import-media-host`；`/api/auth/setup-status` 返回 200 `{"setupRequired":false}`；匿名 `POST /api/admin/subscriptions/refresh-due` 返回 401；`/sw.js` 返回 200。
 
