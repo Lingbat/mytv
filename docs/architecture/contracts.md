@@ -15,6 +15,8 @@
 | 音乐解析 | Worker 调用 Resolver，Resolver 的现有 `resolve` 路径可探测媒体。另有通过媒体读取补充音频信息的接口。[music-store.ts](../../src/worker/lib/music-store.ts) · [server.mjs](../../services/lx-resolver/server.mjs) | 元数据解析和媒体探测须在能力及出站边界上拆分。依赖探测的路径暂留旧模式或返回不支持。 |
 | PWA 与遥控 | Service Worker 对私有 API 与代理路径绕过缓存。遥控根据登录态配对，传递受限命令与目录 ID。[sw.js](../../public/sw.js) · [remote.ts](../../src/worker/routes/remote.ts) | v2 扩展敏感路径绕过测试。目标终端经自己的会话请求计划。 |
 
+> **2026-12-31 固定入口 P0 过渡注记（本地工作树，未部署）。** 既有 `/api/play` 对普通 legacy 来源保持原行为。为先在浏览器打通固定入口中的标准 CMS，`strict-direct` 动态源使用 `/api/play` 的过渡直连响应：返回 `mode:"direct"`、`leaseId`、`kind`/`format`、精确 HTTPS 媒体 `url` 和 `leaseExpiresAt`，不生成 `/p/`。每来源只允许 1–4 个精确 `mediaHosts`、HTTPS 默认端口、无凭据和私有 headers；私密模式与代理策略均明确拒绝，不能自动回退。该响应不等同于下方 v2 `PlaybackPlanV2`；v2 仍是长期接口目标，正式上线前需记录迁移、CSP 和真实浏览器验收证据。
+
 `strict-direct` 允许控制面读取经批准的目录、权益和解析接口，返回短期播放参数。Worker、Bridge、Resolver、HGhub、后台任务及其插件均不得对媒体入口、清单、分片、密钥、字幕、重定向目标或其他媒体资源执行 `HEAD`、`GET`、`Range`、预热、转码、改写、缓存或中继。DNS/地址策略校验属于出站治理，不能替代设备上的实际验证。目录接口若混合返回媒体数据，须拆分或停用该适配路径。适配器须具有可约束的网络能力，单凭插件自报无法开通严格模式。
 
 `legacy-proxy` 只在迁移期由旧路由提供。由环境配置和来源准入独立放行，并有独立开关、计量、出站策略和下线验收。v2 不接受此策略。超时、格式受限、设备能力不足、关闭开关、版本协商失败以及 Service Worker 仍运行旧前端，都不能自动回到 `/p/`、云端探测或其他代理。官方播放器也须由设备直接打开经审核的官方地址。

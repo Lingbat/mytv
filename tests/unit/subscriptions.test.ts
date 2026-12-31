@@ -5,6 +5,7 @@ import type { Env } from "../../src/worker/env";
 import { sha256Hex } from "../../src/worker/lib/crypto";
 import { handleError } from "../../src/worker/lib/http";
 import { createSubscription, refreshSubscription } from "../../src/worker/lib/subscriptions";
+import { getSubscriptionPreset, listSubscriptionPresets } from "../../src/worker/lib/subscription-presets";
 import { subscriptionsRoutes } from "../../src/worker/routes/subscriptions";
 
 const { checkVodMock } = vi.hoisted(() => ({ checkVodMock: vi.fn() }));
@@ -119,6 +120,50 @@ function siteJson(name: string, extra: Record<string, unknown> = {}): string {
   });
 }
 
+const ascii = (value: string): Uint8Array => new TextEncoder().encode(value);
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const output = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const part of parts) {
+    output.set(part, offset);
+    offset += part.length;
+  }
+  return output;
+}
+
+function base64Utf8(value: string): string {
+  return Buffer.from(value, "utf8").toString("base64");
+}
+
+function jpegImage(): Uint8Array<ArrayBuffer> {
+  return new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
+}
+
+function jpegWithTail(config: string): Uint8Array<ArrayBuffer> {
+  return concatBytes(jpegImage(), ascii(" \n**"), ascii(base64Utf8(config)));
+}
+
+function gifWithTail(config: string): Uint8Array<ArrayBuffer> {
+  const header = ascii("GIF89a");
+  const logicalScreen = new Uint8Array([1, 0, 1, 0, 0x00, 0x00, 0x00]);
+  const descriptor = new Uint8Array([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+  const lzwMinCodeSize = new Uint8Array([0x02]);
+  // Fake 0x3B bytes live inside a length-delimited image sub-block.
+  const imageData = new Uint8Array([0x02, 0x3b, 0x3b, 0x00]);
+  return concatBytes(
+    header,
+    logicalScreen,
+    descriptor,
+    lzwMinCodeSize,
+    imageData,
+    new Uint8Array([0x3b]),
+    ascii(" **"),
+    ascii(base64Utf8(config)),
+  );
+}
+
 function mockPublicFetch(handler: (url: URL) => Response | Promise<Response>) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
@@ -203,7 +248,10 @@ describe("订阅管理路由边界", () => {
     expect(created.subscription.id).toMatch(/^sub_/);
 
     const list = await call("/api/admin/subscriptions");
-    expect(await list.json()).toEqual({ subscriptions: [created.subscription] });
+    expect(await list.json()).toEqual({
+      subscriptions: [created.subscription],
+      presets: listSubscriptionPresets(),
+    });
 
     const detail = await call(`/api/admin/subscriptions/${created.subscription.id}`);
     expect(await detail.json()).toMatchObject({
@@ -240,6 +288,18 @@ describe("订阅管理路由边界", () => {
       method: "POST",
       body: { name: "x", inputKind: "text", text: '"bad"' },
     })).status).toBe(422);
+  });
+
+  it("通过管理员专用 no-store 接口返回固定入口列表", async () => {
+    expect((await call("/api/admin/subscriptions/presets", { token: null })).status).toBe(401);
+    expect((await call("/api/admin/subscriptions/presets", { token: "member-token" })).status).toBe(403);
+    expect((await call("/api/admin/subscriptions/presets", { method: "POST" })).status).toBe(405);
+    const response = await call("/api/admin/subscriptions/presets");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ presets: listSubscriptionPresets() });
+    expect(db.prepare("SELECT count(*) AS n FROM subscriptions").get()).toEqual({ n: 0 });
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 
@@ -287,9 +347,9 @@ describe("远程订阅与 HPP 静态快照", () => {
     expect(actualFetchUrls).toEqual([raw]);
   });
 
-  it("拒绝非 HTTPS、受限网络和 GitHub 仓库目录，且不发起请求", async () => {
+  it("拒绝受限网络和 GitHub 仓库目录，且不发起请求", async () => {
     for (const remoteUrl of [
-      "http://1.1.1.1/list.json",
+      "http://127.0.0.1/list.json",
       "https://127.0.0.1/list.json",
       "https://github.com/example/repo/tree/main",
     ]) {
@@ -302,6 +362,211 @@ describe("远程订阅与 HPP 静态快照", () => {
     }
     expect(fetch).not.toHaveBeenCalled();
     expect(db.prepare("SELECT count(*) AS n FROM subscriptions").get()).toEqual({ n: 0 });
+  });
+
+  it("读取公开 HTTP/JSONC 多仓配置并展开 HTTP 与相对子仓", async () => {
+    const remoteUrl = "http://1.1.1.1/release/config";
+    const body = [
+      "\uFEFF// 配置文件顶部注释",
+      "{",
+      '  "name": "HTTP 多仓",',
+      '  "urls": [',
+      '    {"name": "相对子仓", "url": "./sub/config"}, // 行内注释',
+      '    {"name": "HTTP 子仓", "url": "http://8.8.8.8/child"}',
+      "  ],",
+      "}",
+    ].join("\n");
+    mockPublicFetch((url) => {
+      if (url.href === remoteUrl) return new Response(body, { headers: { "content-type": "application/json" } });
+      throw new Error("unexpected " + url.href);
+    });
+
+    const response = await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { name: "HTTP 多仓", inputKind: "url", remoteUrl },
+    });
+    expect(response.status).toBe(201);
+    const created = await response.json() as {
+      subscription: { id: string; remote: boolean; format: string; count: number };
+    };
+    expect(created.subscription).toMatchObject({ remote: true, format: "multi", count: 2 });
+    const detail = await call(`/api/admin/subscriptions/${created.subscription.id}`);
+    expect(await detail.json()).toMatchObject({
+      inspection: {
+        name: "HTTP 多仓",
+        format: "multi",
+        entries: [
+          { kind: "subscription", name: "相对子仓", url: "http://1.1.1.1/release/sub/config" },
+          { kind: "subscription", name: "HTTP 子仓", url: "http://8.8.8.8/child" },
+        ],
+      },
+    });
+    expect(db.prepare("SELECT remote_url, input_kind FROM subscriptions").get()).toEqual({
+      remote_url: remoteUrl,
+      input_kind: "url",
+    });
+  });
+
+  it("从固定入口创建订阅时使用默认名称、保存固定 URL 与 preset 元数据", async () => {
+    const preset = getSubscriptionPreset("fantaiying")!;
+    const marker = "PRESET_CONFIG_BODY_MARKER_DO_NOT_STORE";
+    const config = [
+      "// 饭太硬路由夹具",
+      JSON.stringify({
+        name: "饭太硬固定入口",
+        raw_secret: marker,
+        sites: [{ name: "CMS", type: 1, api: "https://1.1.1.1/provide/vod/" }],
+      }),
+    ].join("\n");
+    mockPublicFetch((url) => {
+      if (url.href === new URL(preset.url).href) {
+        return new Response(jpegWithTail(config), {
+          headers: { "content-type": "image/x-ms-bmp" },
+        });
+      }
+      throw new Error("unexpected " + url.href);
+    });
+
+    const response = await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { inputKind: "preset", presetKey: "fantaiying", idempotencyKey: "preset-fantai" },
+    });
+    expect(response.status).toBe(201);
+    const created = await response.json() as {
+      subscription: { id: string; name: string; remote: boolean; format: string; count: number };
+    };
+    expect(created.subscription).toMatchObject({
+      name: "饭太硬",
+      remote: true,
+      format: "tvbox",
+      count: 1,
+    });
+    expect(db.prepare("SELECT input_kind, remote_url FROM subscriptions").get()).toEqual({
+      input_kind: "url",
+      remote_url: preset.url,
+    });
+    const detail = await call(`/api/admin/subscriptions/${created.subscription.id}`);
+    expect(await detail.json()).toMatchObject({
+      inspection: {
+        name: "饭太硬固定入口",
+        format: "tvbox",
+        preset: {
+          key: "fantaiying",
+          group: "饭太硬",
+          name: "饭太硬",
+          parser: "image-tail-base64-jsonc",
+        },
+        entries: [{ kind: "cms", name: "CMS" }],
+      },
+    });
+    const rows = JSON.stringify([
+      ...db.prepare("SELECT * FROM subscriptions").all(),
+      ...db.prepare("SELECT * FROM subscription_versions").all(),
+    ]);
+    expect(rows).not.toContain(marker);
+
+    expect((await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { inputKind: "preset" },
+    })).status).toBe(400);
+    expect((await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { inputKind: "preset", presetKey: "missing" },
+    })).status).toBe(400);
+  });
+
+  it("刷新固定入口时按 remote_url 复用 preset 解析器，失败不覆盖旧版本", async () => {
+    const preset = getSubscriptionPreset("fantaiying")!;
+    let payload = jpegWithTail(JSON.stringify({
+      name: "固定入口 V1",
+      sites: [{ name: "V1", type: 1, api: "https://1.1.1.1/provide/vod/" }],
+    }));
+    mockPublicFetch((url) => {
+      if (url.href === new URL(preset.url).href) {
+        return new Response(payload, { headers: { "content-type": "image/x-ms-bmp" } });
+      }
+      throw new Error("unexpected " + url.href);
+    });
+    const created = await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { inputKind: "preset", presetKey: "fantaiying" },
+    });
+    const id = (await created.json() as { subscription: { id: string } }).subscription.id;
+    const v1Before = db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 1",
+    ).get(id);
+
+    payload = jpegWithTail(JSON.stringify({
+      name: "固定入口 V2",
+      sites: [
+        { name: "V2A", type: 1, api: "https://1.1.1.1/provide/vod/" },
+        { name: "V2B", type: 1, api: "https://8.8.8.8/provide/vod/" },
+      ],
+    }));
+    const refreshed = await call(`/api/admin/subscriptions/${id}/refresh`, {
+      method: "POST",
+      body: {},
+    });
+    expect(refreshed.status).toBe(200);
+    expect(await refreshed.json()).toMatchObject({
+      subscription: { id, version: 2, count: 2, remote: true },
+      inspection: {
+        name: "固定入口 V2",
+        preset: { key: "fantaiying", parser: "image-tail-base64-jsonc" },
+        entries: [{ name: "V2A" }, { name: "V2B" }],
+      },
+    });
+    const v2Before = db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 2",
+    ).get(id);
+
+    payload = concatBytes(jpegImage(), ascii("  no marker"));
+    const failed = await call(`/api/admin/subscriptions/${id}/refresh`, {
+      method: "POST",
+      body: {},
+    });
+    expect(failed.status).toBe(422);
+    expect(db.prepare("SELECT current_version FROM subscriptions WHERE id = ?").get(id))
+      .toEqual({ current_version: 2 });
+    expect(db.prepare(
+      "SELECT count(*) AS n FROM subscription_versions WHERE subscription_id = ?",
+    ).get(id)).toEqual({ n: 2 });
+    expect(db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 1",
+    ).get(id)).toEqual(v1Before);
+    expect(db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 2",
+    ).get(id)).toEqual(v2Before);
+  });
+
+  it("直接读取肥猫备用 GIF 尾载荷配置，但不对门户入口自动递归", async () => {
+    const remoteUrl = "http://1.1.1.1/fatcat-backup.gif";
+    const config = JSON.stringify({
+      name: "肥猫备用直读",
+      sites: [{ name: "备用站点", type: 1, api: "https://1.1.1.1/provide/vod/" }],
+    });
+    mockPublicFetch((url) => {
+      if (url.href === remoteUrl) {
+        return new Response(gifWithTail(config), { headers: { "content-type": "image/gif" } });
+      }
+      throw new Error("unexpected " + url.href);
+    });
+    const response = await call("/api/admin/subscriptions", {
+      method: "POST",
+      body: { name: "肥猫备用", inputKind: "url", remoteUrl },
+    });
+    expect(response.status).toBe(201);
+    const created = await response.json() as {
+      subscription: { id: string; format: string; count: number };
+    };
+    expect(created.subscription).toMatchObject({ format: "tvbox", count: 1 });
+    const detail = await call(`/api/admin/subscriptions/${created.subscription.id}`);
+    expect(await detail.json()).toMatchObject({
+      inspection: {
+        name: "肥猫备用直读",
+        entries: [{ kind: "cms", name: "备用站点" }],
+      },
+    });
   });
 });
 
@@ -321,7 +586,7 @@ describe("不可变版本、刷新、回滚与并发保护", () => {
 
     const createdResponse = await call("/api/admin/subscriptions", {
       method: "POST",
-      body: { name: "远程 TVBox", inputKind: "url", remoteUrl: "https://1.1.1.1/list.json" },
+      body: { name: "远程 TVBox", inputKind: "url", remoteUrl: "http://1.1.1.1/list" },
     });
     const { subscription } = await createdResponse.json() as { subscription: { id: string } };
     const id = subscription.id;
@@ -404,9 +669,12 @@ describe("不可变版本、刷新、回滚与并发保护", () => {
     mockPublicFetch(() => new Response(siteJson("远程"), { status: 200 }));
     const remoteCreated = await call("/api/admin/subscriptions", {
       method: "POST",
-      body: { name: "远程", inputKind: "url", remoteUrl: "https://1.1.1.1/remote.json" },
+      body: { name: "远程", inputKind: "url", remoteUrl: "http://1.1.1.1/remote" },
     });
     const remoteId = (await remoteCreated.json() as { subscription: { id: string } }).subscription.id;
+    const snapshotBefore = db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 1",
+    ).get(remoteId) as { inspection_json: string };
 
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("network down"); }));
     const failed = await call(`/api/admin/subscriptions/${remoteId}/refresh`, {
@@ -420,6 +688,9 @@ describe("不可变版本、刷新、回滚与并发保护", () => {
     expect(db.prepare(
       "SELECT count(*) AS n FROM subscription_versions WHERE subscription_id = ?",
     ).get(remoteId)).toEqual({ n: 1 });
+    expect(db.prepare(
+      "SELECT inspection_json FROM subscription_versions WHERE subscription_id = ? AND version = 1",
+    ).get(remoteId)).toEqual(snapshotBefore);
   });
 
   it("并发刷新只允许一个提交，另一个返回冲突且不丢失版本", async () => {

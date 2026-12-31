@@ -29,7 +29,10 @@ const DNS_CACHE_MAX_ENTRIES = 200;
 const DEFAULT_USER_AGENT = "MyTV-Cloudflare/1.0 (live playlist importer)";
 
 export interface SafeFetchOptions {
-  /** Enforce HTTPS on the initial URL and every redirect, before DNS lookup. */
+  /**
+   * Enforce HTTPS on the initial URL and every redirect, before DNS lookup.
+   * Omit only for subscription-config reads; media/plugin paths keep this set.
+   */
   httpsOnly?: boolean;
   maxBytes?: number;
   timeoutMs?: number;
@@ -45,6 +48,12 @@ export interface SafeFetchResult {
   contentType?: string;
   /** Concrete encoding selected by BOM / XML declaration / Content-Type. */
   encoding?: RemoteTextEncoding;
+}
+
+export interface SafeFetchBytesResult {
+  bytes: Uint8Array;
+  finalUrl?: string;
+  contentType?: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -440,7 +449,7 @@ export async function assertSafeUrl(
   options: SafeUrlOptions = {},
 ): Promise<URL> {
   const url = validateSourceUrl(raw);
-  if (httpsOnly && url.protocol !== "https:") throw unsafeUrl("订阅地址和重定向仅支持 HTTPS");
+  if (httpsOnly && url.protocol !== "https:") throw unsafeUrl("该地址和重定向仅支持 HTTPS");
   const classified = classifyHost(url.hostname);
   if (classified.kind === "name") {
     const blocked = await hostnameResolvesToBlocked(classified.host, !options.freshDns);
@@ -459,13 +468,12 @@ function isAborted(signal: AbortSignal): boolean {
   return signal.aborted;
 }
 
-async function readTextBounded(
+async function readBytesBounded(
   response: Response,
   maxBytes: number,
   signal: AbortSignal,
-  contentType?: string,
-): Promise<{ text: string; encoding: RemoteTextEncoding }> {
-  if (!response.body) return decodeRemoteText(new Uint8Array(), contentType);
+): Promise<Uint8Array> {
+  if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -504,7 +512,7 @@ async function readTextBounded(
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return decodeRemoteText(merged, contentType);
+  return merged;
 }
 
 function timeoutError(): HttpError {
@@ -512,15 +520,17 @@ function timeoutError(): HttpError {
 }
 
 /**
- * Fetch a remote playlist text with SSRF protection, manual redirect
- * validation, an overall timeout (12s by default) and a 1 MiB body cap.
+ * Fetch remote bytes with SSRF protection, manual redirect validation, an
+ * overall timeout (12s by default) and a 1 MiB body cap. Callers that expect
+ * images or other binary payloads should use this instead of safeFetchText so
+ * decoding only happens after the appropriate payload extraction.
  * Throws HttpError with a readable Chinese message; never includes the
  * upstream URL in the message.
  */
-export async function safeFetchText(
+export async function safeFetchBytes(
   input: string,
   options: SafeFetchOptions = {},
-): Promise<SafeFetchResult> {
+): Promise<SafeFetchBytesResult> {
   const maxBytes = options.maxBytes ?? MAX_FETCH_BYTES;
   const timeoutMs = options.timeoutMs ?? SAFE_FETCH_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? SAFE_FETCH_MAX_REDIRECTS;
@@ -594,11 +604,10 @@ export async function safeFetchText(
         }
       }
       const contentType = response.headers.get("content-type") || undefined;
-      const decoded = await readTextBounded(response, maxBytes, controller.signal, contentType);
-      const result: SafeFetchResult = {
-        text: decoded.text,
+      const bytes = await readBytesBounded(response, maxBytes, controller.signal);
+      const result: SafeFetchBytesResult = {
+        bytes,
         finalUrl: current.toString(),
-        encoding: decoded.encoding,
       };
       if (contentType) result.contentType = contentType;
       return result;
@@ -610,6 +619,27 @@ export async function safeFetchText(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Fetch a remote playlist text with SSRF protection, manual redirect
+ * validation, an overall timeout (12s by default) and a 1 MiB body cap.
+ * Throws HttpError with a readable Chinese message; never includes the
+ * upstream URL in the message.
+ */
+export async function safeFetchText(
+  input: string,
+  options: SafeFetchOptions = {},
+): Promise<SafeFetchResult> {
+  const fetched = await safeFetchBytes(input, options);
+  const decoded = decodeRemoteText(fetched.bytes, fetched.contentType);
+  const result: SafeFetchResult = {
+    text: decoded.text,
+    finalUrl: fetched.finalUrl,
+    encoding: decoded.encoding,
+  };
+  if (fetched.contentType) result.contentType = fetched.contentType;
+  return result;
 }
 
 /** Convenience alias. */

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { mountSubscriptions } = await import(
+const { mountSubscriptions, parseMediaHostsInput } = await import(
   pathToFileURL(resolve("public/assets/subscriptions.js")).href
 );
 const { mountSourceInspector } = await import(
@@ -301,6 +301,32 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("媒体主机输入解析", () => {
+  it("按逗号或空白拆分、去重保序并限制 1–4 个精确主机", () => {
+    expect(parseMediaHostsInput("cdn.example, CDN2.Example cdn.example")).toEqual({
+      hosts: ["cdn.example", "cdn2.example"],
+      error: "",
+    });
+    expect(parseMediaHostsInput("cdn.example:443  cdn2.example.")).toEqual({
+      hosts: ["cdn.example", "cdn2.example"],
+      error: "",
+    });
+    expect(parseMediaHostsInput(" ")).toMatchObject({
+      hosts: [],
+      error: expect.stringContaining("请填写媒体主机"),
+    });
+    expect(parseMediaHostsInput("a.example b.example c.example d.example e.example"))
+      .toMatchObject({
+        hosts: [],
+        error: expect.stringContaining("最多填写 4 个"),
+      });
+    expect(parseMediaHostsInput("*.example.com")).toMatchObject({
+      hosts: [],
+      error: expect.stringContaining("格式无效"),
+    });
+  });
+});
+
 describe("saved subscription UI", () => {
   it("degrades on old templates and creates/reuses one card directly after the inspector", async () => {
     const noRequest = vi.fn();
@@ -340,6 +366,220 @@ describe("saved subscription UI", () => {
     expect(apiRequest).toHaveBeenCalledTimes(2);
   });
 
+  it("renders fixed presets from the list response and hides them for old responses", async () => {
+    const legacyApi = vi.fn().mockResolvedValue({ subscriptions: [] });
+    const legacy = createUi(legacyApi);
+    await settle();
+    const legacySection = findById(legacy.card()!, "subscription-presets")!;
+    expect(legacySection.hidden).toBe(true);
+    expect(findAll(legacySection, node => node.tagName === "BUTTON")).toHaveLength(0);
+    expect(legacy.card()!.textContent).not.toContain("固定订阅入口");
+    expect(legacyApi).toHaveBeenCalledTimes(1);
+
+    const presets = [
+      { key: "fan-tai-ying", group: "饭太硬", name: "饭太硬 · 主仓", description: "读取饭太硬固定配置" },
+      { key: "xiaohezi-4k", group: "小盒子", name: "小盒子 · 4K", description: "读取 4K 固定入口" },
+      { key: "xiaohezi-multi", group: "小盒子", name: "小盒子 · 多仓", description: "读取多仓固定入口" },
+    ];
+    const listingApi = vi.fn().mockResolvedValue({ subscriptions: [], presets });
+    const ui = createUi(listingApi);
+    await settle();
+
+    expect(listingApi).toHaveBeenCalledTimes(1);
+    const section = findById(ui.card()!, "subscription-presets")!;
+    expect(section.hidden).toBe(false);
+    const buttons = findAll(section, node => node.tagName === "BUTTON");
+    expect(buttons.map(button => button.textContent)).toEqual(presets.map(preset => preset.name));
+    expect(buttons[0].getAttribute("title")).toBe(presets[0].description);
+    expect(buttons[1].getAttribute("title")).toBe(presets[1].description);
+    expect(section.textContent).toContain("饭太硬");
+    expect(section.textContent).toContain("小盒子");
+    expect(section.textContent).toContain("读取 4K 固定入口");
+  });
+
+  it("connects fixed presets, upserts summaries and expands their snapshots", async () => {
+    const presets = [
+      { key: "fan-tai-ying", group: "饭太硬", name: "饭太硬 · 主仓", description: "读取固定入口" },
+      { key: "xiaohezi-4k", group: "小盒子", name: "小盒子 · 4K", description: "读取 4K 入口" },
+    ];
+    const existingXiao = makeSummary({ id: "sub_xiao", name: "小盒子 · 4K", version: 1, format: "multi" });
+    const fanSummary = makeSummary({ id: "sub_fan", name: "饭太硬 · 主仓", version: 1, format: "tvbox", remote: true });
+    const xiaoSummary = makeSummary({ id: "sub_xiao", name: "小盒子 · 4K", version: 2, format: "multi", remote: true });
+    const fanDetail = makeDetail({
+      name: "饭太硬 · 主仓",
+      version: 1,
+      versions: [{ version: 1, createdAt: 1760000001000 }],
+      inspection: makeInspection({
+        name: "饭太硬 · 主仓",
+        preset: { key: "fan-tai-ying", group: "饭太硬", name: "饭太硬 · 主仓", parser: "tvbox" },
+        entries: [{ kind: "cms", name: "饭太硬点播", url: "https://cms.example/fan", reason: "只读解析" }],
+      }),
+    });
+    const xiaoDetail = makeDetail({
+      name: "小盒子 · 4K",
+      version: 2,
+      versions: [
+        { version: 2, createdAt: 1760000002000 },
+        { version: 1, createdAt: 1760000001000 },
+      ],
+      inspection: makeInspection({
+        name: "小盒子 · 4K",
+        preset: { key: "xiaohezi-4k", group: "小盒子", name: "小盒子 · 4K", parser: "tvbox" },
+        entries: [{ kind: "cms", name: "小盒子点播", url: "https://cms.example/xiao", reason: "只读解析" }],
+      }),
+    });
+    const posts: unknown[] = [];
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [existingXiao], presets }),
+      "POST /api/admin/subscriptions": options => {
+        posts.push(options?.body);
+        return { subscription: options.body.presetKey === "fan-tai-ying" ? fanSummary : xiaoSummary };
+      },
+      "GET /api/admin/subscriptions/sub_fan": () => fanDetail,
+      "GET /api/admin/subscriptions/sub_xiao": () => xiaoDetail,
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    const section = () => findById(ui.card()!, "subscription-presets")!;
+
+    buttonByText(section(), "饭太硬 · 主仓")!.dispatchEvent(new Event("click"));
+    await settle();
+    expect(posts[0]).toEqual({
+      name: "饭太硬 · 主仓",
+      inputKind: "preset",
+      presetKey: "fan-tai-ying",
+      idempotencyKey: "preset:fan-tai-ying",
+    });
+    expect(apiRequest).toHaveBeenCalledWith("/api/admin/subscriptions", {
+      method: "POST",
+      body: {
+        name: "饭太硬 · 主仓",
+        inputKind: "preset",
+        presetKey: "fan-tai-ying",
+        idempotencyKey: "preset:fan-tai-ying",
+      },
+    });
+    expect(itemById(ui.card()!, "sub_fan")!.textContent).toContain("饭太硬点播");
+    expect(ui.card()!.textContent).toContain("固定入口 · 饭太硬 · 主仓");
+
+    buttonByText(section(), "小盒子 · 4K")!.dispatchEvent(new Event("click"));
+    await settle();
+    expect(posts[1]).toEqual({
+      name: "小盒子 · 4K",
+      inputKind: "preset",
+      presetKey: "xiaohezi-4k",
+      idempotencyKey: "preset:xiaohezi-4k",
+    });
+    expect(apiRequest).toHaveBeenCalledWith("/api/admin/subscriptions", {
+      method: "POST",
+      body: {
+        name: "小盒子 · 4K",
+        inputKind: "preset",
+        presetKey: "xiaohezi-4k",
+        idempotencyKey: "preset:xiaohezi-4k",
+      },
+    });
+    expect(findAll(ui.card()!, node =>
+      node.tagName === "ARTICLE" && node.getAttribute("data-subscription-id") === "sub_xiao")).toHaveLength(1);
+    expect(itemById(ui.card()!, "sub_xiao")!.textContent).toContain("v2");
+    expect(ui.card()!.textContent).toContain("小盒子点播");
+    expect(ui.card()!.textContent).toContain("固定入口 · 小盒子 · 4K");
+  });
+
+  it("shows fixed-entry errors, restores buttons and ignores concurrent clicks", async () => {
+    let rejectPost!: (error: Error) => void;
+    const pending = new Promise((_, reject) => { rejectPost = reject; });
+    const existing = makeSummary({ id: "sub_keep", name: "保留的快照" });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({
+        subscriptions: [existing],
+        presets: [{ key: "fan-tai-ying", group: "饭太硬", name: "饭太硬 · 主仓", description: "固定入口" }],
+      }),
+      "POST /api/admin/subscriptions": () => pending,
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    const section = findById(ui.card()!, "subscription-presets")!;
+    const first = buttonByText(section, "饭太硬 · 主仓")!;
+    first.dispatchEvent(new Event("click"));
+    expect(first.textContent).toBe("接入中…");
+    expect(first.disabled).toBe(true);
+    const busy = buttonByText(section, "接入中…")!;
+    expect(busy).toBeTruthy();
+    expect(findAll(section, node => node.tagName === "BUTTON").every(button => button.disabled)).toBe(true);
+    first.dispatchEvent(new Event("click"));
+    busy.dispatchEvent(new Event("click"));
+    await settle();
+    const postCalls = apiRequest.mock.calls.filter(([, options]) => options?.method === "POST");
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0][1]).toEqual({
+      method: "POST",
+      body: {
+        name: "饭太硬 · 主仓",
+        inputKind: "preset",
+        presetKey: "fan-tai-ying",
+        idempotencyKey: "preset:fan-tai-ying",
+      },
+    });
+
+    rejectPost(new Error("服务暂不可用"));
+    await settle();
+    const error = findById(ui.card()!, "subscription-error")!;
+    expect(error.hidden).toBe(false);
+    expect(error.textContent).toContain("接入固定入口失败：服务暂不可用");
+    expect(buttonByText(section, "饭太硬 · 主仓")!.disabled).toBe(false);
+    expect(ui.card()!.textContent).toContain("保留的快照");
+    expect(itemById(ui.card()!, "fan-tai-ying")).toBeUndefined();
+  });
+
+  it("reports malformed preset responses without replacing the existing list", async () => {
+    const existing = makeSummary({ id: "sub_keep", name: "已有快照" });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({
+        subscriptions: [existing],
+        presets: [{ key: "fan-tai-ying", group: "饭太硬", name: "饭太硬 · 主仓", description: "固定入口" }],
+      }),
+      "POST /api/admin/subscriptions": () => ({
+        subscription: makeSummary({ id: "sub_empty_name", name: "" }),
+      }),
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(findById(ui.card()!, "subscription-presets")!, "饭太硬 · 主仓")!
+      .dispatchEvent(new Event("click"));
+    await settle();
+    const error = findById(ui.card()!, "subscription-error")!;
+    expect(error.hidden).toBe(false);
+    expect(error.textContent).toContain("接入固定入口失败：");
+    expect(error.textContent).toContain("名称");
+    expect(ui.card()!.textContent).toContain("已有快照");
+    expect(itemById(ui.card()!, "sub_empty_name")).toBeUndefined();
+    expect(buttonByText(findById(ui.card()!, "subscription-presets")!, "饭太硬 · 主仓")!.disabled).toBe(false);
+  });
+
+  it("shows the fixed-entry badge from saved inspection.preset", async () => {
+    const summary = makeSummary({ id: "sub_preset_badge", format: "multi" });
+    const detail = makeDetail({
+      inspection: makeInspection({
+        preset: {
+          key: "xiaohezi-4k", group: "小盒子", name: "小盒子 · 4K", parser: "tvbox", ignored: "不应显示",
+        },
+        entries: [{ kind: "cms", name: "固定入口条目", url: "https://cms.example/preset", reason: "固定入口解析" }],
+      }),
+    });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_preset_badge": () => detail,
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+    expect(ui.card()!.textContent).toContain("固定入口 · 小盒子 · 4K");
+    expect(ui.card()!.textContent).toContain("固定入口条目");
+    expect(ui.card()!.textContent).not.toContain("不应显示");
+  });
+
   it("mountSourceInspector mounts the manager and passes root, renderer and fill callbacks", async () => {
     const root = new FakeNode("div");
     const ids = Object.fromEntries([
@@ -351,7 +591,7 @@ describe("saved subscription UI", () => {
     }
     const inspection = makeInspection({
       entries: [
-        { kind: "subscription", name: "内层", url: "https://child.example/list.json", reason: "子订阅" },
+        { kind: "subscription", name: "内层", url: "http://child.example/config", reason: "子订阅" },
         { kind: "cms", name: "接线点播", url: "https://cms.example/provide/vod/at/xml/", reason: "MacCMS XML 候选" },
         { kind: "live", name: "接线路由", url: "https://live.example/list.m3u", reason: "直播列表候选" },
       ],
@@ -392,9 +632,30 @@ describe("saved subscription UI", () => {
     child.dispatchEvent(new Event("click"));
     await settle();
     expect(apiRequest).toHaveBeenCalledWith("/api/admin/sources/inspect", {
-      method: "POST", body: {inputKind: "url", remoteUrl: "https://child.example/list.json"},
+      method: "POST", body: {inputKind: "url", remoteUrl: "http://child.example/config"},
     });
-    expect(ids["inspect-input"].value).toBe("https://child.example/list.json");
+    expect(ids["inspect-input"].value).toBe("http://child.example/config");
+  });
+
+  it("shows 分析此仓 for an HTTP child config stored in a saved snapshot", async () => {
+    const inspection = makeInspection({
+      entries: [{ kind: "subscription", name: "HTTP 子仓", url: "http://child.example/config", reason: "子订阅" }],
+    });
+    const summary = makeSummary({ id: "sub_http_child", format: "multi" });
+    const detail = makeDetail({ inspection });
+    const inspectSaved = vi.fn();
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_http_child": () => detail,
+    });
+    const ui = createUi(apiRequest, { inspectSaved });
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+    const child = buttonByText(ui.card()!, "分析此仓")!;
+    expect(child).toBeTruthy();
+    child.dispatchEvent(new Event("click"));
+    expect(inspectSaved).toHaveBeenCalledWith("http://child.example/config");
   });
 
   it("saves named URL or text snapshots with the backend payload and validates locally", async () => {
@@ -404,10 +665,14 @@ describe("saved subscription UI", () => {
     const textSummary = makeSummary({
       id: "sub_text", name: "文本仓", version: 1, count: 1, format: "txt", remote: false,
     });
+    const httpSummary = makeSummary({
+      id: "sub_http", name: "HTTP远程仓", version: 1, count: 1, format: "multi", remote: true,
+    });
     const apiRequest = vi.fn()
       .mockResolvedValueOnce({ subscriptions: [] })
       .mockResolvedValueOnce({ subscription: remoteSummary })
-      .mockResolvedValueOnce({ subscription: textSummary });
+      .mockResolvedValueOnce({ subscription: textSummary })
+      .mockResolvedValueOnce({ subscription: httpSummary });
     const ui = createUi(apiRequest);
     await settle();
 
@@ -456,18 +721,26 @@ describe("saved subscription UI", () => {
     });
     expect(ui.card()!.textContent).toContain("文本仓");
 
-    nameInput.value = "错误地址";
+    nameInput.value = "HTTP远程仓";
     ui.input.value = "http://repo.example/list.json";
     saveButton.dispatchEvent(new Event("click"));
     await settle();
-    expect(apiRequest).toHaveBeenCalledTimes(3);
-    expect(error.hidden).toBe(false);
-    expect(error.textContent).toContain("HTTPS");
+    expect(apiRequest).toHaveBeenNthCalledWith(4, "/api/admin/subscriptions", {
+      method: "POST",
+      body: {
+        name: "HTTP远程仓",
+        inputKind: "url",
+        remoteUrl: "http://repo.example/list.json",
+        idempotencyKey: expect.stringMatching(/^[a-z0-9-]{16,64}$/),
+      },
+    });
+    expect(ui.card()!.textContent).toContain("HTTP远程仓");
 
+    nameInput.value = "超限内容";
     ui.input.value = "影".repeat(350000);
     saveButton.dispatchEvent(new Event("click"));
     await settle();
-    expect(apiRequest).toHaveBeenCalledTimes(3);
+    expect(apiRequest).toHaveBeenCalledTimes(4);
     expect(error.textContent).toContain("1 MiB");
   });
 
@@ -1003,6 +1276,191 @@ describe("saved subscription UI", () => {
     expect(routes).toContain("return json({ subscription: result.summary, inspection: result.inspection });");
     expect(routes).toContain("return json({ subscription });");
     expect(routes).toContain("return json({ results });");
+  });
+
+  it("shows import controls only for HTTPS CMS entries and submits the exact import payload", async () => {
+    const summary = makeSummary({ id: "sub_import", name: "待导入订阅", count: 4 });
+    const detail = makeDetail({
+      name: "待导入订阅",
+      inspection: makeInspection({
+        entries: [
+          { kind: "live", name: "直播入口", url: "https://live.example/list.m3u", reason: "直播列表候选" },
+          {
+            kind: "cms",
+            name: "可导入点播",
+            url: "https://cms.example/api.php/provide/vod/",
+            reason: "MacCMS JSON 候选",
+          },
+          {
+            kind: "cms",
+            name: "HTTP 点播",
+            url: "http://cms.example/api.php/provide/vod/",
+            reason: "MacCMS JSON 候选",
+          },
+          { kind: "hpp", name: "插件入口", url: "https://raw.example/plugin.js", reason: "HPP 清单" },
+        ],
+        warnings: [],
+      }),
+    });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_import": () => detail,
+      "POST /api/admin/vod-sources/import": () => ({
+        source: {
+          id: "vod_1",
+          name: "可导入点播",
+          mediaHost: "cdn.example",
+          mediaHosts: ["cdn.example", "cdn2.example"],
+          rating: "general",
+          enabled: true,
+          privateEnabled: false,
+          playbackMode: "strict-direct",
+        },
+      }),
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+
+    const importButtons = findAll(ui.card()!, node =>
+      node.tagName === "BUTTON" && node.textContent === "导入为点播源");
+    expect(importButtons).toHaveLength(1);
+    expect(ui.card()!.textContent).toContain(
+      "最多填写 4 个媒体域名，用逗号或空格分隔，例如 cdn.example.com, cdn2.example.com；仅 HTTPS，导入后浏览器直连，不走 /p/ 代理",
+    );
+    const hostInput = findAll(ui.card()!, node =>
+      node.tagName === "INPUT" && node.getAttribute("data-import-media-host") === "true")[0];
+    expect(hostInput).toBeTruthy();
+    expect(hostInput.getAttribute("data-entry-index")).toBe("1");
+
+    importButtons[0].dispatchEvent(new Event("click"));
+    await settle();
+    const importCalls = () => apiRequest.mock.calls.filter(([path]) => path === "/api/admin/vod-sources/import");
+    expect(importCalls()).toHaveLength(0);
+    expect(findById(ui.card()!, "subscription-error")!.textContent).toContain("导入点播源失败：请填写媒体主机");
+
+    hostInput.value = "a.example b.example c.example d.example e.example";
+    importButtons[0].dispatchEvent(new Event("click"));
+    await settle();
+    expect(importCalls()).toHaveLength(0);
+    expect(findById(ui.card()!, "subscription-error")!.textContent).toContain("最多填写 4 个");
+
+    hostInput.value = "  cdn.example, cdn2.example cdn.example  ";
+    importButtons[0].dispatchEvent(new Event("click"));
+    await settle();
+    expect(importCalls()).toHaveLength(1);
+    expect(importCalls()[0]).toEqual([
+      "/api/admin/vod-sources/import",
+      {
+        method: "POST",
+        body: {
+          subscriptionId: "sub_import",
+          entryIndex: 1,
+          mediaHosts: ["cdn.example", "cdn2.example"],
+          name: "可导入点播",
+        },
+      },
+    ]);
+    const notice = findById(ui.card()!, "subscription-feedback")!;
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toBe("已导入点播源‘可导入点播’，可在点播页来源中选择（浏览器直连）；当前已打开页面需刷新后才能使用新增直连媒体白名单。");
+    expect(findById(ui.card()!, "subscription-error")!.hidden).toBe(true);
+    expect(itemById(ui.card()!, "sub_import")).toBeTruthy();
+  });
+
+  it("shows vod-source import failures in the error area without clearing the list", async () => {
+    const summary = makeSummary({ id: "sub_import_fail", name: "导入失败订阅", count: 1 });
+    const detail = makeDetail({
+      name: "导入失败订阅",
+      inspection: makeInspection({
+        entries: [{
+          kind: "cms",
+          name: "重复点播",
+          url: "https://cms.example/api.php/provide/vod/",
+          reason: "MacCMS JSON 候选",
+        }],
+        warnings: [],
+      }),
+    });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_import_fail": () => detail,
+      "POST /api/admin/vod-sources/import": () => { throw new Error("来源已存在"); },
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+    const hostInput = findAll(ui.card()!, node =>
+      node.tagName === "INPUT" && node.getAttribute("data-import-media-host") === "true")[0];
+    hostInput.value = "cdn.example";
+    buttonByText(ui.card()!, "导入为点播源")!.dispatchEvent(new Event("click"));
+    await settle();
+
+    const error = findById(ui.card()!, "subscription-error")!;
+    expect(error.hidden).toBe(false);
+    expect(error.textContent).toContain("导入点播源失败：来源已存在");
+    expect(findById(ui.card()!, "subscription-feedback")!.hidden).toBe(true);
+    expect(itemById(ui.card()!, "sub_import_fail")).toBeTruthy();
+    expect(buttonByText(ui.card()!, "导入为点播源")!.disabled).toBe(false);
+  });
+
+  it("prevents duplicate vod-source import requests while one is pending", async () => {
+    const summary = makeSummary({ id: "sub_import_busy", name: "导入中订阅", count: 1 });
+    const detail = makeDetail({
+      name: "导入中订阅",
+      inspection: makeInspection({
+        entries: [{
+          kind: "cms",
+          name: "导入中条目",
+          url: "https://cms.example/api.php/provide/vod/",
+          reason: "MacCMS JSON 候选",
+        }],
+        warnings: [],
+      }),
+    });
+    let resolveImport!: (value: unknown) => void;
+    const pendingImport = new Promise(resolve => { resolveImport = resolve; });
+    const apiRequest = apiRouter({
+      "GET /api/admin/subscriptions": () => ({ subscriptions: [summary] }),
+      "GET /api/admin/subscriptions/sub_import_busy": () => detail,
+      "POST /api/admin/vod-sources/import": () => pendingImport,
+    });
+    const ui = createUi(apiRequest);
+    await settle();
+    buttonByText(ui.card()!, "展开快照")!.dispatchEvent(new Event("click"));
+    await settle();
+    const hostInput = findAll(ui.card()!, node =>
+      node.tagName === "INPUT" && node.getAttribute("data-import-media-host") === "true")[0];
+    hostInput.value = "cdn.example";
+    const importButton = buttonByText(ui.card()!, "导入为点播源")!;
+    importButton.dispatchEvent(new Event("click"));
+    importButton.dispatchEvent(new Event("click"));
+    await settle();
+
+    const importCalls = () => apiRequest.mock.calls.filter(([path]) => path === "/api/admin/vod-sources/import");
+    expect(importCalls()).toHaveLength(1);
+    expect(importButton.disabled).toBe(true);
+    expect(importButton.textContent).toBe("导入中…");
+
+    resolveImport({
+      source: {
+        id: "vod_2",
+        name: "导入中条目",
+        mediaHost: "cdn.example",
+        mediaHosts: ["cdn.example"],
+        rating: "general",
+        enabled: true,
+        privateEnabled: false,
+        playbackMode: "strict-direct",
+      },
+    });
+    await settle();
+    expect(importButton.disabled).toBe(false);
+    expect(importButton.textContent).toBe("导入为点播源");
+    expect(findById(ui.card()!, "subscription-feedback")!.textContent).toContain("浏览器直连");
+    expect(findById(ui.card()!, "subscription-feedback")!.textContent).toContain("刷新后才能使用新增直连媒体白名单");
   });
 });
 

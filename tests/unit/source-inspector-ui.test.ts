@@ -126,8 +126,13 @@ describe("admin source inspector", () => {
     const text = "新闻,#genre#\n早报,https://tv.example/news.m3u8";
     const url = "https://tv.example/dir/list.json";
     expect(inspectionInput("  " + url + "\n")).toEqual({ inputKind: "url", remoteUrl: url });
+    expect(inspectionInput("http://tv.example/list.json")).toEqual({
+      inputKind: "url", remoteUrl: "http://tv.example/list.json",
+    });
+    expect(inspectionInput("http://中文.example/config")).toEqual({
+      inputKind: "url", remoteUrl: "http://中文.example/config",
+    });
     expect(inspectionInput(text)).toEqual({ inputKind: "text", text });
-    expect(() => inspectionInput("http://tv.example/list.json")).toThrow(/HTTPS/);
     expect(() => inspectionInput("影".repeat(350000))).toThrow(/1 MiB/);
   });
 
@@ -138,9 +143,15 @@ describe("admin source inspector", () => {
     const html = readFileSync("public/index.html", "utf8");
     expect(html).toMatch(/id="inspect-panel" hidden/);
     expect(html).toContain("GitHub blob / raw");
+    expect(html).toContain("公开 HTTP/HTTPS 读取订阅配置");
+    expect(html).toContain("固定订阅入口只读取配置、不执行插件脚本");
+    expect(html).toContain("HTTP 媒体仍不支持");
+    expect(html).toContain("HTTP 媒体、HTTP MacCMS 点播接口和插件仍不支持");
     expect(html).toContain("plugins/_index.json");
     expect(html).toContain("单个 HGhub JS");
     expect(html).toContain("不安装或保存插件");
+    expect(readFileSync("public/assets/source-inspector.js", "utf8"))
+      .toContain("HTTP 媒体、HTTP MacCMS 点播接口、插件和脚本仍不支持");
     expect(html).not.toContain("vod-source-form");
     expect(readFileSync("public/assets/app.js", "utf8")).toContain("import('./source-inspector.js')");
     expect(readFileSync("public/assets/source-inspector.js", "utf8")).not.toMatch(/innerHTML|insertAdjacentHTML/);
@@ -233,6 +244,40 @@ describe("admin source inspector", () => {
     ui.back.dispatchEvent(new Event("click"));
     expect(ui.input.value).toBe(indexPath);
     expect(ui.result.textContent).toContain("示例插件索引");
+  });
+
+  it("shows a fixed-entry badge for preset previews without creating script nodes", async () => {
+    const hostilePresetName = '<img src=x onerror="alert(1)">';
+    const apiRequest = vi.fn().mockResolvedValue({
+      format: "tvbox",
+      name: "固定入口预览",
+      preset: {
+        key: "xiaohezi-4k",
+        group: "小盒子",
+        name: hostilePresetName,
+        parser: "tvbox",
+        ignored: "<script>alert(2)</script>",
+      },
+      entries: [{
+        kind: "cms",
+        name: "固定入口点播",
+        url: "https://cms.example/preset",
+        reason: "固定入口只读解析，未执行脚本",
+      }],
+      warnings: [],
+    });
+    const ui = createInspector(apiRequest);
+    ui.input.value = "https://presets.example/list.json";
+    ui.form.dispatchEvent(new Event("submit"));
+    await settle();
+
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(ui.result.textContent).toContain("固定入口 · " + hostilePresetName);
+    expect(ui.result.textContent).toContain("固定入口点播");
+    expect(ui.result.textContent).toContain("只读预览：不执行插件脚本，不安装或保存");
+    expect(ui.result.textContent).not.toContain("<script>alert(2)</script>");
+    expect(findAll(ui.result, node =>
+      node.tagName === "IMG" || node.tagName === "SCRIPT")).toEqual([]);
   });
 
   it("fills a live form with the converted Raw URL instead of a GitHub blob page", async () => {

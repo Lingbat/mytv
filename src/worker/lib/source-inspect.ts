@@ -21,6 +21,12 @@ export type SourceCapabilityRuntime =
   | "unknown";
 export type SourceCapabilityHost = ProviderHost;
 export type SourceCapability = ProviderCapability<SourceCapabilityRuntime>;
+export interface SourceInspectionPreset {
+  key: string;
+  group: string;
+  name: string;
+  parser: string;
+}
 export interface SourceInspection {
   format: "cms" | "multi" | "tvbox" | "hpp" | "m3u" | "txt";
   name: string;
@@ -34,7 +40,19 @@ export interface SourceInspection {
   }>;
   singlePlugin?: boolean;
   rawUrl?: string;
+  /** Fixed-entry metadata when this snapshot came from a built-in preset. */
+  preset?: SourceInspectionPreset;
   warnings: string[];
+}
+
+export interface SourceInspectOptions {
+  /** `strict` disables JSONC comment/trailing-comma tolerance for a preset. */
+  jsonMode?: "jsonc" | "strict";
+  /**
+   * Repair literal LF/CR/TAB characters inside JSON string literals before
+   * parsing. This tolerance is deliberately opt-in for xiaohezi-4k only.
+   */
+  repairRawStringControls?: boolean;
 }
 
 const CAPABILITY_RUNTIMES = new Set<SourceCapabilityRuntime>([
@@ -161,20 +179,45 @@ function label(value: unknown, fallback: string): string {
     : fallback;
 }
 
-function httpsUrl(value: string, base?: URL): URL {
-  if (!value || value.length > 4096 || /[\u0000-\u001f\\]/.test(value)) {
+function parseUrlValue(value: string, base?: URL): URL {
+  const candidate = value.trim();
+  if (!candidate || candidate.length > 4096 || /[\u0000-\u001f\\]/.test(candidate)) {
     throw invalid("地址无效");
   }
   let parsed: URL;
   try {
-    parsed = new URL(value, base);
+    parsed = new URL(candidate, base);
   } catch {
-    throw invalid("地址无效，相对路径需要 HTTPS 订阅地址");
+    throw invalid("地址无效，相对路径需要有效的 HTTP(S) 订阅配置地址");
   }
-  const url = validateSourceUrl(parsed.href);
-  if (url.protocol !== "https:") throw invalid("只接受 HTTPS 订阅和接口地址");
+  return validateSourceUrl(parsed.href);
+}
+
+/**
+ * Validate one public subscription-config URL. HTTP is allowed only for
+ * reading config documents; HTTP MacCMS API URLs remain outside this policy.
+ */
+function configUrl(value: string, base?: URL): URL {
+  const url = parseUrlValue(value, base);
+  if (url.protocol === "http:" && cmsPathInfo(url.pathname)) {
+    throw invalid("HTTP 仅支持读取订阅配置，HTTP MacCMS 点播接口仍不支持；请改用 HTTPS");
+  }
   url.hash = "";
   return url;
+}
+
+function httpsUrl(value: string, base?: URL): URL {
+  const url = parseUrlValue(value, base);
+  if (url.protocol !== "https:") {
+    throw invalid("站点、直播、插件和 MacCMS 接口仅支持 HTTPS（HTTP 仅用于读取订阅配置）");
+  }
+  url.hash = "";
+  return url;
+}
+
+/** Validate an administrator-supplied HTTP(S) subscription config URL. */
+export function validateSubscriptionConfigUrl(raw: string): URL {
+  return configUrl(raw);
 }
 
 /** Resolve public GitHub file pages only. Never forward page queries or fragments. */
@@ -471,7 +514,9 @@ function inspectEntry(
   if (!address || address.startsWith("#")) return unavailable("缺少直接地址");
   let target: URL;
   try {
-    target = httpsUrl(address, base);
+    target = section === "urls" || section === "storeHouse"
+      ? configUrl(address, base)
+      : httpsUrl(address, base);
     if (section === "plugins") target = inspectionUrl(target);
   } catch (error) {
     if (error instanceof HttpError) return unavailable(error.message);
@@ -530,12 +575,143 @@ function inspectEntry(
   }
 }
 
-function inspectJson(text: string, base?: URL): SourceInspection {
+function stripJsoncComments(input: string): string | null {
+  let output = "";
+  let index = input.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let inString = false;
+  let escaped = false;
+  while (index < input.length) {
+    const ch = input[index];
+    const next = input[index + 1];
+    if (inString) {
+      output += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      index += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      output += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      // Keep a separator so adjacent tokens cannot accidentally merge.
+      index += 2;
+      while (index < input.length && input[index] !== "\n" && input[index] !== "\r") index += 1;
+      output += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      index += 2;
+      let closed = false;
+      while (index < input.length) {
+        if (input[index] === "*" && input[index + 1] === "/") {
+          index += 2;
+          closed = true;
+          break;
+        }
+        index += 1;
+      }
+      if (!closed) return null;
+      output += " ";
+      continue;
+    }
+    output += ch;
+    index += 1;
+  }
+  return output;
+}
+
+function repairJsonStringControls(input: string): string {
+  let output = "";
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index];
+    if (!inString) {
+      output += ch;
+      if (ch === '"') inString = true;
+      continue;
+    }
+    if (escaped) {
+      // A raw control character after a backslash still indicates a broken
+      // JSON escape; turn it into the matching escape suffix.
+      if (ch === "\n") output += "n";
+      else if (ch === "\r") output += "r";
+      else if (ch === "\t") output += "t";
+      else output += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      output += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      output += ch;
+      inString = false;
+      continue;
+    }
+    if (ch === "\n") output += "\\n";
+    else if (ch === "\r") output += "\\r";
+    else if (ch === "\t") output += "\\t";
+    else output += ch;
+  }
+  return output;
+}
+
+function stripJsonTrailingCommas(input: string): string {
+  let output = "";
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index];
+    if (inString) {
+      output += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      output += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let next = index + 1;
+      while (next < input.length && /\s/.test(input[next])) next += 1;
+      if (input[next] === "}" || input[next] === "]") continue;
+    }
+    output += ch;
+  }
+  return output;
+}
+
+function normalizeJsonc(input: string, repairRawStringControls = false): string | null {
+  const withoutComments = stripJsoncComments(input);
+  if (withoutComments === null) return null;
+  const withoutTrailingCommas = stripJsonTrailingCommas(withoutComments);
+  // Comment quotes are already gone at this point. Repair raw controls only
+  // after the string-aware comment/trailing-comma passes so a quote in a
+  // // or /* */ comment cannot flip the string scanner for later lines.
+  return repairRawStringControls
+    ? repairJsonStringControls(withoutTrailingCommas)
+    : withoutTrailingCommas;
+}
+
+function inspectJson(text: string, base?: URL, strict = false): SourceInspection {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw invalid("订阅 JSON 格式错误，请检查内容");
+    throw invalid(strict
+      ? "严格 JSON 格式错误，请检查内容"
+      : "订阅 JSON 格式错误，请检查注释、引号或逗号是否有效");
   }
   let data = record(parsed);
   if (Array.isArray(parsed)) {
@@ -912,19 +1088,39 @@ function inspectTvBoxJsDocument(input: string): SourceInspection | null {
 }
 
 /** Inspect one document only. No network, script execution, or persistence. */
-export function inspectSource(text: string, baseUrl?: string): SourceInspection {
+export function inspectSource(
+  text: string,
+  baseUrl?: string,
+  options: SourceInspectOptions = {},
+): SourceInspection {
   if (typeof text !== "string") throw invalid("请提供订阅内容");
   if (text.length > MAX_PLAYLIST_BYTES || new TextEncoder().encode(text).byteLength > MAX_PLAYLIST_BYTES) {
     throw new HttpError(413, "subscription_too_large", "订阅内容超过 1 MiB 限制");
   }
   const input = text.trim();
   if (!input) throw invalid("请提供订阅内容");
-  const base = baseUrl === undefined ? undefined : httpsUrl(baseUrl.trim());
-  if (input.startsWith("{") || (input.startsWith("[") && input.endsWith("]"))) return inspectJson(input, base);
+  const base = baseUrl === undefined ? undefined : configUrl(baseUrl.trim());
+  if (options.jsonMode === "strict") {
+    if (input.startsWith("{") || (input.startsWith("[") && input.endsWith("]"))) {
+      return inspectJson(input, base, true);
+    }
+  } else {
+    const jsonc = normalizeJsonc(input, options.repairRawStringControls === true);
+    if (jsonc !== null) {
+      const candidate = jsonc.trim();
+      if (candidate.startsWith("{") || (candidate.startsWith("[") && candidate.endsWith("]"))) {
+        return inspectJson(candidate, base);
+      }
+    } else if (input.startsWith("{") || (input.startsWith("[") && input.endsWith("]"))) {
+      throw invalid("订阅 JSON 注释未闭合，请检查内容");
+    }
+  }
   if (/^https?:\/\//i.test(input) && !/[\r\n]/.test(input)) {
-    const target = httpsUrl(input);
+    const target = configUrl(input);
     const endpoint = resolveCmsEndpoint(target);
-    if (!endpoint) throw invalid("未识别到可保存的 MacCMS JSON 或 XML 接口（仅支持 HTTPS 默认端口与 /provide/vod/ 路径）");
+    if (!endpoint) {
+      throw invalid("未识别到可保存的 MacCMS JSON 或 XML 接口（MacCMS 仍仅支持 HTTPS 默认端口与 /provide/vod/ 路径；HTTP 地址可作为远程订阅 URL 读取）");
+    }
     const name = target.hostname;
     return {
       format: "cms",

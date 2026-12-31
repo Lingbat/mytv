@@ -9,15 +9,25 @@ const readJson = (file: string): unknown =>
   JSON.parse(readFileSync(resolve(ROOT, file), "utf8"));
 
 describe("MyTV 部署配置", () => {
-  it("只让 /api/* 与 /p/* 进入 Pages Functions，静态资源不计入 Workers 请求", () => {
+  it("让 HTML 导航进入 Pages Worker 以注入运行时 CSP，同时排除静态资源", () => {
     const routes = readJson("public/_routes.json") as {
       version?: number;
       include?: string[];
       exclude?: string[];
     };
+    const excludedStaticPaths = [
+      "/assets/*",
+      "/icons/*",
+      "/examples/*",
+      "/plugins/*",
+      "/favicon.svg",
+      "/site.webmanifest",
+      "/sw.js",
+      "/quickjs-LICENSE.txt",
+    ];
     expect(routes.version).toBe(1);
-    expect(routes.include?.slice().sort()).toEqual(["/api/*", "/p/*"]);
-    expect(routes.exclude ?? []).toEqual([]);
+    expect(routes.include).toEqual(["/*"]);
+    expect(routes.exclude?.slice().sort()).toEqual(excludedStaticPaths.slice().sort());
   });
 
   it("A 与 B 使用不同 D1，DB binding 名保持一致", () => {

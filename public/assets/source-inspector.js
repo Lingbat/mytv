@@ -11,7 +11,7 @@ import {
 } from './vod.js';
 import { createPinEntry } from './pin-entry.js';
 import {
-  formatLabel, hostOf, mountSubscriptions, normalizeCapability, safeSourceText,
+  formatLabel, hostOf, mountSubscriptions, normalizeCapability, normalizePreset, safeSourceText,
   sourceCategory, SOURCE_KIND_LABELS, sourceNextStep, sourceState,
 } from './subscriptions.js';
 
@@ -28,7 +28,6 @@ export function inspectionInput(value) {
   if (!text) throw new Error('请填写订阅地址或粘贴内容。');
   if (new TextEncoder().encode(text).length > 1024 * 1024) throw new Error('内容超过 1 MiB，请拆分后再分析。');
   if (/^https?:\/\//i.test(text) && !/[\r\n]/.test(text)) {
-    if (!/^https:\/\//i.test(text)) throw new Error('远程订阅只接受 HTTPS 地址。');
     return { inputKind: 'url', remoteUrl: text };
   }
   return { inputKind: 'text', text };
@@ -180,11 +179,16 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
       counts.has('unsupported') && '其他不支持项请按原因检查格式和地址。',
     ].filter(Boolean).join(' ');
     const note = '只读预览：不执行插件脚本，不安装或保存。仅检查格式，未测试播放'
+      + ' 公网 HTTP/HTTPS 订阅配置可读取；HTTP 媒体、HTTP MacCMS 点播接口、插件和脚本仍不支持。'
       + (hasLive ? '；直播源填入后仍需预览并确认保存。' : '。')
-      + (hasCms ? ' MacCMS 候选仅展示识别结果；新增点播源入口已关闭，已添加来源仍可管理。' : '')
+      + (hasCms ? ' MacCMS 候选仅展示识别结果；新增点播源入口已关闭，可保存订阅快照后从快照导入，已添加来源仍可管理。' : '')
       + (hasBlocked ? ' 运行受阻条目仅展示能力与阻塞原因，主页面不会执行外部代码。' : '');
+    const presetBadge = data.preset && data.preset.name
+      ? h('span', { class: 'badge badge-muted' }, '固定入口 · ' + safeSourceText(data.preset.name))
+      : null;
     result.replaceChildren(
       h('div', { class: 'preview-head' }, h('h4', { class: 'preview-title' }, safeSourceText(data.name)),
+        presetBadge,
         h('span', { class: 'badge badge-muted' }, formatLabel(data.format) + (data.verificationLevel === 'L2' ? ' · L2 配置已解析' : ''))),
       h('p', { class: 'field-hint' }, tips),
       filters, ...data.warnings.map(warning => h('p', { class: 'field-hint' }, safeSourceText(warning))), rows,
@@ -207,7 +211,11 @@ function mountInspectorPanel(root, { h, apiRequest, fillLive, fillPlugin }) {
       if (!Array.isArray(data?.entries) || !Array.isArray(data.warnings)) throw new Error('无法读取分析结果，请重试。');
       const entries = data.entries.filter(entry => entry && typeof entry === 'object')
         .map(entry => ({ ...entry, capability: normalizeCapability(entry.capability) }));
-      trail.push({ value, data: { ...data, entries } });
+      const normalized = { ...data, entries };
+      const preset = normalizePreset(data.preset);
+      if (preset) normalized.preset = preset;
+      else delete normalized.preset;
+      trail.push({ value, data: normalized });
       render();
     } catch (err) {
       if (root.isConnected && current === revision) message(safeSourceText(err?.message) || '无法分析，请检查输入。');

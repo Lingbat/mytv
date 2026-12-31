@@ -641,6 +641,39 @@ describe("隐私播放授权与顶层/子令牌重验", () => {
     expect(calls).toHaveLength(beforeRemoved);
   });
 
+  it("privateMode + strict-direct 直接 403，不创建租约或代理 token", async () => {
+    db.exec(readFileSync("migrations/0020_vod_source_playback_modes.sql", "utf8"));
+    db.prepare(
+      `INSERT INTO vod_sources
+         (id, name, url, media_host, rating, enabled, created_at, updated_at)
+       VALUES ('xc', '直连私密源', 'https://cms.example/api.php/provide/vod/private/', 'cdn.example', 'adult', 0, 1, 1)`,
+    ).run();
+    db.prepare("INSERT INTO private_vod_sources (source_id) VALUES ('xc')").run();
+    db.prepare(
+      `INSERT INTO vod_source_playback_modes (source_id, playback_mode, created_at, updated_at)
+       VALUES ('xc', 'strict-direct', 1, 1)`,
+    ).run();
+    privacyState.grant = "grant-1";
+    const calls = installUpstreamStub();
+    const noPlaybackSecrets = { DB: env.DB } as Env;
+
+    await expect(playbackRoutes(
+      memberRequest("/api/play", {
+        method: "POST",
+        body: { channelId: "vod:xc-7", private: true },
+      }),
+      noPlaybackSecrets,
+      "/api/play",
+    )).rejects.toMatchObject({ status: 403, code: "strict_direct_unavailable" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM playback_leases").get()).toEqual({ n: 0 });
+    expect(calls).toEqual([]);
+
+    await expect(mediaPolicy("xc", env, true)).rejects.toMatchObject({
+      status: 403,
+      code: "strict_direct_unavailable",
+    });
+  });
+
   it("真实 M3U8Parser 只看到同源 content-steering 地址，代理层对关联 JSON 一律 502 拒绝", async () => {
     privacyState.grant = "grant-1";
     const jsonVariants = [

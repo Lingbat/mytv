@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../src/worker/lib/http";
-import { assertSafeUrl, safeFetchText } from "../../src/worker/lib/safe-fetch";
+import { assertSafeUrl, safeFetchBytes, safeFetchText, validateSourceUrl } from "../../src/worker/lib/safe-fetch";
 import { decodeRemoteText } from "../../src/worker/lib/text-encoding";
 
 const PUBLIC_V4 = "93.184.216.34";
@@ -144,6 +144,12 @@ describe("fail-closed DNS/SSRF protection", () => {
     });
     expect(fetcher.mock.calls.some(([input]) => String(input) === target)).toBe(true);
   });
+
+  it("rejects private IP literals for HTTP config reads too", async () => {
+    for (const target of ["http://127.0.0.1/config", "http://[::1]/config", "http://10.0.0.8/config"]) {
+      await expect(assertSafeUrl(target)).rejects.toMatchObject({ status: 400, code: "unsafe_source_url" });
+    }
+  });
 });
 
 describe("caller URL validation before fetch", () => {
@@ -192,6 +198,39 @@ describe("caller URL validation before fetch", () => {
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(validateUrl.mock.calls.map(([url]) => url.href)).toEqual([initial, media]);
+  });
+
+  it("reads public HTTP config URLs with an IDN host and no file suffix", async () => {
+    const input = "http://中文.example/config";
+    const normalized = new URL(input).href;
+    expect(validateSourceUrl(input).href).toBe(normalized);
+    const fetcher = vi.fn(async (request: RequestInfo | URL) => {
+      const url = new URL(String(request));
+      if (url.hostname === "cloudflare-dns.com") {
+        return dohJson(url.searchParams.get("type") as "A" | "AAAA");
+      }
+      if (url.href === normalized) return new Response("ok", { status: 200 });
+      throw new Error("unexpected target " + url.href);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(safeFetchText(input)).resolves.toMatchObject({ text: "ok", finalUrl: normalized });
+  });
+
+  it("allows an HTTP config redirect but rejects the next private-IP hop before fetching it", async () => {
+    const initial = "http://1.1.1.1/config";
+    const blocked = "http://127.0.0.1/secret";
+    const fetcher = vi.fn(async (request: RequestInfo | URL) => {
+      if (String(request) === initial) return Response.redirect(blocked, 302);
+      throw new Error("blocked hop must not be fetched");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(safeFetchText(initial)).rejects.toMatchObject({ status: 400, code: "unsafe_source_url" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps httpsOnly strict for media and plugin callers", async () => {
+    await expect(safeFetchText("http://1.1.1.1/list", { httpsOnly: true }))
+      .rejects.toMatchObject({ status: 400, code: "unsafe_source_url" });
   });
 });
 
@@ -271,5 +310,33 @@ describe("explicit remote text decoding", () => {
         text: '<?xml version="1.0" encoding="utf-16"?><rss><name>中文</name></rss>',
         encoding: "utf-16le",
       });
+  });
+});
+
+describe("binary-safe fetch", () => {
+  it("safeFetchBytes preserves raw binary bytes and does not pre-decode UTF-8", async () => {
+    const target = "https://1.1.1.1/config-image";
+    const raw = new Uint8Array([0xff, 0xd8, 0x00, 0xc3, 0xfe]);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === target) {
+        return new Response(raw, { headers: { "content-type": "image/x-ms-bmp" } });
+      }
+      throw new Error("unexpected target " + String(input));
+    }));
+    const fetched = await safeFetchBytes(target, { maxBytes: 1024 * 1024 });
+    expect(Array.from(fetched.bytes)).toEqual(Array.from(raw));
+    expect(fetched).toMatchObject({ finalUrl: target, contentType: "image/x-ms-bmp" });
+    await expect(safeFetchText(target)).rejects.toMatchObject({ status: 422, code: "text_decode_failed" });
+  });
+
+  it("safeFetchBytes rejects a private redirect hop before fetching it", async () => {
+    const initial = "http://1.1.1.1/config-image";
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === initial) return Response.redirect("http://127.0.0.1/secret", 302);
+      throw new Error("blocked hop must not be fetched");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(safeFetchBytes(initial)).rejects.toMatchObject({ status: 400, code: "unsafe_source_url" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });

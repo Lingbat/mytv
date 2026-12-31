@@ -2,18 +2,25 @@ import { providers } from "./vod-builtins";
 import type { Env } from "../env";
 import { HttpError } from "./http";
 import { validateSourceUrl } from "./safe-fetch";
+import { auditStatement } from "./audit";
 
 export const SOURCE_RATINGS = ["general", "mixed", "adult", "unknown"] as const;
 export type SourceRating = (typeof SOURCE_RATINGS)[number];
 export type VodRating = SourceRating;
+export const VOD_PLAYBACK_MODES = ["legacy-proxy", "strict-direct"] as const;
+export type VodPlaybackMode = (typeof VOD_PLAYBACK_MODES)[number];
 
 export interface DynamicSource {
   id: string;
   name: string;
   url: string;
+  /** First exact media host, retained for older readers. */
   mediaHost: string;
+  /** All exact media hosts for this source; mediaHost is always first. */
+  mediaHosts: string[];
   rating: SourceRating;
   enabled: boolean;
+  playbackMode: VodPlaybackMode;
   /** True only for adult/mixed sources opted into the PIN section. */
   privateEnabled: boolean;
 }
@@ -21,8 +28,19 @@ export interface DynamicSource {
 export interface DynamicSourceInput {
   name: string;
   url: string;
-  mediaHost: string;
+  /** Legacy single-host input; mediaHosts takes precedence when supplied. */
+  mediaHost?: string;
+  mediaHosts?: readonly string[] | string;
   rating: SourceRating;
+  playbackMode?: VodPlaybackMode;
+  enabled?: boolean;
+}
+
+export interface DynamicSourceAudit {
+  actorId: string | null;
+  action: string;
+  targetType: string | null;
+  detail: (source: DynamicSource) => unknown;
 }
 
 export interface VodSourcePatch {
@@ -32,6 +50,7 @@ export interface VodSourcePatch {
 }
 
 export const MAX_DYNAMIC_SOURCES = 20;
+export const MAX_MEDIA_HOSTS_PER_SOURCE = 4;
 
 /** Built-in MacCMS endpoints. Custom sources may not duplicate these. */
 const BUILTIN_VOD_ENDPOINTS = Object.values(providers).map(source => source.base);
@@ -55,6 +74,10 @@ function isRating(value: unknown): value is SourceRating {
   return typeof value === "string" && (SOURCE_RATINGS as readonly string[]).includes(value);
 }
 
+function isPlaybackMode(value: unknown): value is VodPlaybackMode {
+  return typeof value === "string" && (VOD_PLAYBACK_MODES as readonly string[]).includes(value);
+}
+
 function missingTable(error: unknown): boolean {
   return /no such table:[\s\S]*\bvod_sources\b/i.test(
     error instanceof Error ? error.message : String(error),
@@ -65,6 +88,70 @@ function missingPrivateTable(error: unknown): boolean {
   return /no such table:[\s\S]*\bprivate_vod_sources\b/i.test(
     error instanceof Error ? error.message : String(error),
   );
+}
+
+function missingPlaybackModeTable(error: unknown): boolean {
+  return /no such table:[\s\S]*\bvod_source_playback_modes\b/i.test(
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+function missingMediaHostsTable(error: unknown): boolean {
+  return /no such table:[\s\S]*\bvod_source_media_hosts\b/i.test(
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+async function playbackModeState(
+  env: Env,
+): Promise<{ available: boolean; modes: Map<string, VodPlaybackMode> }> {
+  try {
+    const result = await env.DB.prepare(
+      "SELECT source_id, playback_mode FROM vod_source_playback_modes",
+    ).all<{ source_id: string; playback_mode: string }>();
+    const modes = new Map<string, VodPlaybackMode>();
+    for (const row of result.results ?? []) {
+      if (typeof row.source_id !== "string") continue;
+      modes.set(
+        row.source_id,
+        row.playback_mode === "strict-direct" ? "strict-direct" : "legacy-proxy",
+      );
+    }
+    return { available: true, modes };
+  } catch (error) {
+    // Migration 0020 owns this table. Databases that only loaded older
+    // migrations keep the implicit legacy-proxy default.
+    if (missingPlaybackModeTable(error)) return { available: false, modes: new Map() };
+    throw error;
+  }
+}
+
+async function mediaHostsState(
+  env: Env,
+): Promise<{ available: boolean; bySource: Map<string, string[]> }> {
+  try {
+    const result = await env.DB.prepare(
+      `SELECT source_id, host
+       FROM vod_source_media_hosts
+       ORDER BY source_id ASC, created_at ASC, host ASC`,
+    ).all<{ source_id: string; host: string }>();
+    const bySource = new Map<string, string[]>();
+    for (const row of result.results ?? []) {
+      if (typeof row.source_id !== "string" || typeof row.host !== "string") continue;
+      const hosts = bySource.get(row.source_id) ?? [];
+      const host = row.host.trim().toLowerCase();
+      if (host && hosts.length < MAX_MEDIA_HOSTS_PER_SOURCE && !hosts.includes(host)) {
+        hosts.push(host);
+        bySource.set(row.source_id, hosts);
+      }
+    }
+    return { available: true, bySource };
+  } catch (error) {
+    // Migration 0021 owns this table. Older databases fall back to the
+    // primary media_host column for a single-host source.
+    if (missingMediaHostsTable(error)) return { available: false, bySource: new Map() };
+    throw error;
+  }
 }
 
 async function privateSourceState(env: Env): Promise<{ available: boolean; ids: Set<string> }> {
@@ -147,16 +234,11 @@ export function normalizeCatalogUrl(value: unknown): string {
 }
 
 /** Validate one exact public media hostname, allowing a trailing dot and :443. */
-export function normalizeCandidate(input: unknown): { url: string; mediaHost: string } {
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
-    throw new HttpError(400, "invalid_body", "请求内容格式错误");
-  }
-  const candidate = input as { url?: unknown; mediaHost?: unknown };
-  const url = normalizeCatalogUrl(candidate.url);
-  if (typeof candidate.mediaHost !== "string" || !candidate.mediaHost.trim()) {
+export function normalizeMediaHost(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
     throw invalid("请填写媒体主机白名单", "invalid_vod_media_host");
   }
-  const rawHost = candidate.mediaHost.trim().toLowerCase();
+  const rawHost = value.trim().toLowerCase();
   if (rawHost.length > 260 || rawHost.endsWith(":") || /[\s/@?#\\*,[\]]/.test(rawHost)) {
     throw invalid("媒体主机只填写一个精确域名或公网 IPv4", "invalid_vod_media_host");
   }
@@ -183,7 +265,7 @@ export function normalizeCandidate(input: unknown): { url: string; mediaHost: st
       throw invalid("媒体主机不能指向本机、内网或保留地址", "invalid_vod_media_host");
     }
     if (checked.hostname !== host) throw invalid("媒体主机格式无效", "invalid_vod_media_host");
-    return { url, mediaHost: host };
+    return host;
   }
   if (PUBLIC_SUFFIXES.has(host) || !DNS_NAME.test(host) || host.split(".").some(label => label.length > 63)) {
     throw invalid("媒体主机需填写具体的公网域名", "invalid_vod_media_host");
@@ -194,7 +276,41 @@ export function normalizeCandidate(input: unknown): { url: string; mediaHost: st
   } catch {
     throw invalid("媒体主机不能指向本机、内网或保留地址", "invalid_vod_media_host");
   }
-  return { url, mediaHost: host };
+  return host;
+}
+
+/** Validate 1–4 exact public media hostnames, dedupe in input order. */
+export function normalizeMediaHosts(value: unknown): string[] {
+  const values = typeof value === "string" ? [value] : value;
+  if (!Array.isArray(values) || values.length < 1 || values.length > MAX_MEDIA_HOSTS_PER_SOURCE) {
+    throw invalid(
+      `媒体主机需填写 1–${MAX_MEDIA_HOSTS_PER_SOURCE} 个精确域名或公网 IPv4`,
+      "invalid_vod_media_host",
+    );
+  }
+  const hosts: string[] = [];
+  for (const item of values) {
+    const host = normalizeMediaHost(item);
+    if (!hosts.includes(host)) hosts.push(host);
+  }
+  return hosts;
+}
+
+/** Validate one canonical catalogue candidate with a legacy or multi-host whitelist. */
+export function normalizeCandidate(input: unknown): {
+  url: string;
+  mediaHost: string;
+  mediaHosts: string[];
+} {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new HttpError(400, "invalid_body", "请求内容格式错误");
+  }
+  const candidate = input as { url?: unknown; mediaHost?: unknown; mediaHosts?: unknown };
+  const url = normalizeCatalogUrl(candidate.url);
+  const mediaHosts = normalizeMediaHosts(
+    candidate.mediaHosts !== undefined ? candidate.mediaHosts : candidate.mediaHost,
+  );
+  return { url, mediaHost: mediaHosts[0], mediaHosts };
 }
 
 /** Playback whitelist is exact; subdomains require their own explicit approval. */
@@ -221,15 +337,40 @@ type DynamicRow = {
   enabled: number;
 };
 
-function toDynamic(row: DynamicRow, privateEnabled = false): DynamicSource {
+function orderedMediaHosts(primary: unknown, stored: readonly unknown[] = []): string[] {
+  const hosts: string[] = [];
+  const add = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const host = value.trim().toLowerCase();
+    if (!host || hosts.includes(host)) return;
+    hosts.push(host);
+  };
+  add(primary);
+  for (const host of stored) {
+    if (hosts.length >= MAX_MEDIA_HOSTS_PER_SOURCE) break;
+    add(host);
+  }
+  return hosts;
+}
+
+function toDynamic(
+  row: DynamicRow,
+  privateEnabled = false,
+  playbackMode: VodPlaybackMode = "legacy-proxy",
+  storedHosts: readonly unknown[] = [],
+): DynamicSource {
   const rating = isRating(row.rating) ? row.rating : "unknown";
+  const mediaHosts = orderedMediaHosts(row.media_host, storedHosts);
+  if (mediaHosts.length === 0) mediaHosts.push(row.media_host);
   return {
     id: row.id,
     name: row.name,
     url: row.url,
-    mediaHost: row.media_host,
+    mediaHost: mediaHosts[0],
+    mediaHosts,
     rating,
     enabled: Number(row.enabled) === 1 && rating === "general",
+    playbackMode,
     privateEnabled: Boolean(privateEnabled) && (rating === "adult" || rating === "mixed"),
   };
 }
@@ -242,8 +383,17 @@ export async function listDynamic(env: Env): Promise<DynamicSource[]> {
        FROM vod_sources ORDER BY created_at ASC, id ASC`,
     ).all<DynamicRow>();
     if (!result.results?.length) return [];
-    const privateIds = await privateSourceIds(env);
-    return result.results.map(row => toDynamic(row, privateIds.has(row.id)));
+    const [privateIds, playback, hosts] = await Promise.all([
+      privateSourceIds(env),
+      playbackModeState(env),
+      mediaHostsState(env),
+    ]);
+    return result.results.map(row => toDynamic(
+      row,
+      privateIds.has(row.id),
+      playback.modes.get(row.id) ?? "legacy-proxy",
+      hosts.bySource.get(row.id) ?? [],
+    ));
   } catch (error) {
     if (missingTable(error)) return [];
     throw error;
@@ -258,15 +408,47 @@ export async function getDynamic(env: Env, id: string): Promise<DynamicSource | 
        FROM vod_sources WHERE id = ? LIMIT 1`,
     ).bind(id).first<DynamicRow>();
     if (!row) return null;
-    const privateIds = await privateSourceIds(env);
-    return toDynamic(row, privateIds.has(id));
+    const [privateIds, playback, hosts] = await Promise.all([
+      privateSourceIds(env),
+      playbackModeState(env),
+      mediaHostsState(env),
+    ]);
+    return toDynamic(
+      row,
+      privateIds.has(id),
+      playback.modes.get(id) ?? "legacy-proxy",
+      hosts.bySource.get(id) ?? [],
+    );
   } catch (error) {
     if (missingTable(error)) return null;
     throw error;
   }
 }
 
-export async function createDynamic(env: Env, input: DynamicSourceInput): Promise<DynamicSource> {
+export async function createDynamic(
+  env: Env,
+  input: DynamicSourceInput,
+  audit?: DynamicSourceAudit,
+): Promise<DynamicSource> {
+  const playbackMode = input.playbackMode ?? "legacy-proxy";
+  if (!isPlaybackMode(playbackMode)) {
+    throw invalid("播放模式必须为 legacy-proxy 或 strict-direct", "invalid_playback_mode");
+  }
+  const mediaHosts = normalizeMediaHosts(
+    input.mediaHosts !== undefined ? input.mediaHosts : input.mediaHost,
+  );
+  const mediaHost = mediaHosts[0];
+  if (playbackMode === "strict-direct" && input.rating !== "general") {
+    throw invalid("浏览器直连来源仅支持 general 分级", "vod_source_not_general");
+  }
+  const enabled = input.enabled ?? false;
+  if (typeof enabled !== "boolean") {
+    throw invalid("enabled 必须为布尔值", "invalid_enabled");
+  }
+  if (enabled && input.rating !== "general") {
+    throw invalid("非普通分级来源不能直接启用", "vod_source_not_general");
+  }
+
   const existing = await listDynamic(env);
   if (existing.length >= MAX_DYNAMIC_SOURCES) {
     throw new HttpError(409, "vod_source_limit", `最多添加 ${MAX_DYNAMIC_SOURCES} 个自定义点播源`);
@@ -283,6 +465,35 @@ export async function createDynamic(env: Env, input: DynamicSourceInput): Promis
     throw new HttpError(409, "vod_source_duplicate", "该点播源地址已存在（包含内置源）");
   }
 
+  if (playbackMode === "strict-direct") {
+    const playback = await playbackModeState(env);
+    if (!playback.available) {
+      throw new HttpError(
+        503,
+        "vod_registry_unavailable",
+        "播放模式数据表尚未迁移，请先完成数据库升级",
+      );
+    }
+  }
+
+  // Migration 0021 is required for multi-host sources and for strict-direct
+  // storage when the table is available. A single-host source on an older DB
+  // keeps the original primary-column fallback.
+  let hostTable: { available: boolean; bySource: Map<string, string[]> } = {
+    available: false,
+    bySource: new Map(),
+  };
+  if (playbackMode === "strict-direct" || mediaHosts.length > 1) {
+    hostTable = await mediaHostsState(env);
+    if (mediaHosts.length > 1 && !hostTable.available) {
+      throw new HttpError(
+        503,
+        "vod_registry_unavailable",
+        "媒体主机数据表尚未迁移，请先完成数据库升级",
+      );
+    }
+  }
+
   const used = new Set(existing.map(source => source.id));
   const ids: string[] = [];
   for (const first of ["x", "y", "z"]) {
@@ -291,36 +502,148 @@ export async function createDynamic(env: Env, input: DynamicSourceInput): Promis
   const now = Date.now();
   for (const id of ids) {
     if (used.has(id)) continue;
+    const cleanupSource = () => env.DB.prepare(
+      "DELETE FROM vod_sources WHERE id = ? AND created_at = ?",
+    ).bind(id, now).run().catch(() => {});
     try {
-      const result = await env.DB.prepare(
+      const source: DynamicSource = {
+        id,
+        name: input.name,
+        url: input.url,
+        mediaHost,
+        mediaHosts,
+        rating: input.rating,
+        enabled,
+        playbackMode,
+        privateEnabled: false,
+      };
+      const insert = env.DB.prepare(
         `INSERT INTO vod_sources
            (id, name, url, media_host, rating, enabled, created_at, updated_at)
-         SELECT ?, ?, ?, ?, ?, 0, ?, ?
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?
          WHERE (SELECT COUNT(*) FROM vod_sources) < ?`,
       ).bind(
         id,
         input.name,
         input.url,
-        input.mediaHost,
+        mediaHost,
         input.rating,
+        enabled ? 1 : 0,
         now,
         now,
         MAX_DYNAMIC_SOURCES,
-      ).run();
-      if ((result.meta.changes ?? 0) === 0) {
+      );
+      const statements: D1PreparedStatement[] = [insert];
+      let modeIndex = -1;
+      if (playbackMode === "strict-direct") {
+        modeIndex = statements.length;
+        statements.push(env.DB.prepare(
+          `INSERT INTO vod_source_playback_modes
+             (source_id, playback_mode, created_at, updated_at)
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM vod_sources
+              WHERE id = ? AND created_at = ? AND updated_at = ?
+                AND rating = ? AND enabled = ?
+           )`,
+        ).bind(
+          id, playbackMode, now, now,
+          id, now, now, input.rating, enabled ? 1 : 0,
+        ));
+      }
+      const hostIndexes: number[] = [];
+      if (hostTable.available) {
+        for (const host of mediaHosts) {
+          hostIndexes.push(statements.length);
+          statements.push(env.DB.prepare(
+            `INSERT INTO vod_source_media_hosts
+               (source_id, host, created_at, updated_at)
+             SELECT ?, ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM vod_sources
+                WHERE id = ? AND created_at = ? AND updated_at = ? AND media_host = ?
+             )`,
+          ).bind(id, host, now, now, id, now, now, mediaHost));
+        }
+      }
+      let auditIndex = -1;
+      if (audit) {
+        auditIndex = statements.length;
+        const guardParts = [
+          "EXISTS (SELECT 1 FROM vod_sources WHERE id = ? AND created_at = ? AND updated_at = ? AND media_host = ?)",
+        ];
+        const guardParams: unknown[] = [id, now, now, mediaHost];
+        if (playbackMode === "strict-direct") {
+          guardParts.push(
+            "EXISTS (SELECT 1 FROM vod_source_playback_modes WHERE source_id = ? AND playback_mode = ? AND created_at = ? AND updated_at = ?)",
+          );
+          guardParams.push(id, playbackMode, now, now);
+        }
+        if (hostIndexes.length > 0) {
+          guardParts.push(
+            "(SELECT COUNT(*) FROM vod_source_media_hosts WHERE source_id = ? AND created_at = ? AND updated_at = ?) = ?",
+          );
+          guardParams.push(id, now, now, mediaHosts.length);
+        }
+        statements.push(auditStatement(
+          env,
+          audit.actorId,
+          audit.action,
+          audit.targetType,
+          id,
+          audit.detail(source),
+          { sql: guardParts.join(" AND "), params: guardParams },
+        ));
+      }
+
+      const results = statements.length === 1
+        ? [await insert.run()]
+        : await env.DB.batch(statements);
+      const result = results[0];
+      if (Number(result?.meta?.changes ?? 0) === 0) {
         throw new HttpError(409, "vod_source_limit", `最多添加 ${MAX_DYNAMIC_SOURCES} 个自定义点播源`);
       }
-      return {
-        id,
-        name: input.name,
-        url: input.url,
-        mediaHost: input.mediaHost,
-        rating: input.rating,
-        enabled: false,
-        privateEnabled: false,
-      };
+      if (modeIndex >= 0 && Number(results[modeIndex]?.meta?.changes ?? 0) !== 1) {
+        // Defensive cleanup for a trigger that silently suppresses the mode
+        // insert; normal SQL failures roll the whole batch back.
+        await cleanupSource();
+        throw new HttpError(
+          503,
+          "vod_registry_unavailable",
+          "播放模式数据表写入失败，请先完成数据库升级",
+        );
+      }
+      for (const hostIndex of hostIndexes) {
+        if (Number(results[hostIndex]?.meta?.changes ?? 0) !== 1) {
+          await cleanupSource();
+          throw new HttpError(
+            503,
+            "vod_registry_unavailable",
+            "媒体主机数据表写入失败，请先完成数据库升级",
+          );
+        }
+      }
+      if (auditIndex >= 0 && Number(results[auditIndex]?.meta?.changes ?? 0) !== 1) {
+        await cleanupSource();
+        throw new HttpError(500, "vod_source_audit_failed", "点播源审计写入失败，请重试");
+      }
+      return source;
     } catch (error) {
       if (error instanceof HttpError) throw error;
+      if (missingMediaHostsTable(error)) {
+        throw new HttpError(
+          503,
+          "vod_registry_unavailable",
+          "媒体主机数据表尚未迁移，请先完成数据库升级",
+        );
+      }
+      if (missingPlaybackModeTable(error)) {
+        throw new HttpError(
+          503,
+          "vod_registry_unavailable",
+          "播放模式数据表尚未迁移，请先完成数据库升级",
+        );
+      }
       if (missingTable(error)) {
         throw new HttpError(503, "vod_registry_unavailable", "点播源数据表尚未迁移，请先完成数据库升级");
       }
@@ -333,6 +656,19 @@ export async function createDynamic(env: Env, input: DynamicSourceInput): Promis
     }
   }
   throw new HttpError(409, "vod_source_limit", `最多添加 ${MAX_DYNAMIC_SOURCES} 个自定义点播源`);
+}
+
+export function assertStrictDirectPatchAllowed(
+  playbackMode: VodPlaybackMode,
+  patch: Pick<VodSourcePatch, "rating" | "privateEnabled">,
+): void {
+  if (playbackMode !== "strict-direct") return;
+  if (patch.rating !== undefined && patch.rating !== "general") {
+    throw invalid("浏览器直连来源仅支持 general 分级", "vod_source_not_general");
+  }
+  if (patch.privateEnabled === true) {
+    throw invalid("浏览器直连来源不能开启隐私专区", "vod_source_not_private");
+  }
 }
 
 export async function patchDynamic(
@@ -351,6 +687,10 @@ export async function patchDynamic(
   const rating = patch.rating === undefined
     ? current.rating
     : normalizeRating(patch.rating);
+  assertStrictDirectPatchAllowed(current.playbackMode, {
+    rating: patch.rating,
+    privateEnabled: patch.privateEnabled,
+  });
   const ratingChanged = rating !== current.rating;
   if (patch.enabled === true && rating !== "general") {
     throw invalid("非普通分级来源不能通过普通启用开关开放", "vod_source_not_general");
@@ -442,8 +782,10 @@ export async function patchDynamic(
     name: current.name,
     url: current.url,
     mediaHost: current.mediaHost,
+    mediaHosts: current.mediaHosts,
     rating,
     enabled,
+    playbackMode: current.playbackMode,
     privateEnabled,
   };
 }

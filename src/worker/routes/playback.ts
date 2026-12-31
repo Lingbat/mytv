@@ -9,6 +9,7 @@ import { requireAuth, requireCsrf } from "../lib/session";
 import { requirePrivateGrant } from "../lib/privacy";
 import { getSettings } from "../lib/settings";
 import { projectPlaybackPlan, type PlaybackPlan } from "../lib/media-contract";
+import { getDynamic, hostAllowedByMediaHost, MAX_MEDIA_HOSTS_PER_SOURCE } from "../lib/vod-registry";
 import type { AuthContext } from "../types";
 import {
   assertDailyBudget,
@@ -56,6 +57,9 @@ interface ChannelLookupRow {
   source_type: string;
   source_enabled: number;
   active_version_id: string | null;
+  playback_mode?: string | null;
+  media_host?: string | null;
+  media_hosts?: unknown;
 }
 
 export const PLAY_BODY_LIMIT = 16_384;
@@ -163,6 +167,48 @@ function resolveLine(raw: unknown): PlaybackResource | null {
   };
 }
 
+interface StrictDirectLine {
+  url: string;
+  kind: "hls" | "progressive";
+}
+
+/** Revalidate a strict-direct line immediately before returning it to a browser. */
+export function resolveStrictDirectLine(
+  raw: unknown,
+  mediaHosts: unknown,
+): StrictDirectLine | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const hosts = typeof mediaHosts === "string"
+    ? [mediaHosts]
+    : Array.isArray(mediaHosts) ? mediaHosts : [];
+  if (hosts.length < 1 || hosts.length > MAX_MEDIA_HOSTS_PER_SOURCE) return null;
+  if (hosts.some(host => typeof host !== "string" || !host)) return null;
+  const line = raw as Record<string, unknown>;
+  if (typeof line.url !== "string" || line.url.length > MAX_LINE_URL_LENGTH) return null;
+  if (line.kind !== "hls" && line.kind !== "progressive") return null;
+  if (line.headers !== undefined) {
+    if (!line.headers || typeof line.headers !== "object" || Array.isArray(line.headers)) {
+      return null;
+    }
+    if (Object.keys(line.headers as Record<string, unknown>).length > 0) return null;
+  }
+  const urlText = line.url.trim();
+  if (!urlText) return null;
+  let url: URL;
+  try {
+    url = new URL(urlText);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  if (!(hosts as string[]).some(host => hostAllowedByMediaHost(url.hostname, host))) return null;
+  return { url: url.toString(), kind: line.kind };
+}
+
+function strictDirectUnavailable(): HttpError {
+  return new HttpError(403, "strict_direct_unavailable", "该来源当前无法直连播放，请切换其他来源");
+}
+
 async function issuePlayback(
   env: Env,
   auth: AuthContext,
@@ -198,8 +244,6 @@ async function issuePlayback(
 async function handlePlay(request: Request, env: Env): Promise<Response> {
   const auth = await requireAuth(request, env);
   await requireCsrf(request, auth);
-  // Fail with 503 before creating a lease if the Worker secrets are missing.
-  assertPlaybackConfigured(env);
 
   const body = await readJson<PlayBody>(request, PLAY_BODY_LIMIT);
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -247,6 +291,8 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
 
   /* --------------------------- 统一音频开播 --------------------------- */
   if (isAudio) {
+    // Fail with 503 before creating a lease if the Worker secrets are missing.
+    assertPlaybackConfigured(env);
     if (channelId !== undefined) {
       throw new HttpError(400, "invalid_play_request", "频道与音频标识不能同时提交");
     }
@@ -294,9 +340,17 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
   // vodRow(..., privateMode) then enforces privateEnabled + adult/mixed, so a
   // general source can never obtain a grant-bound token.
   const grantId = privateMode ? await requirePrivateGrant(env, auth) : null;
-  const [settings, usage, row] = await Promise.all([
+  // Check the stored mode before vodRow() fetches the CMS or builds a legacy
+  // playback plan. A strict-direct source can never be a private proxy source.
+  if (vod && privateMode) {
+    const sourceKey = channelIdText.slice(4).split("-")[0];
+    if (/^[xyz][a-z]$/.test(sourceKey)) {
+      const source = await getDynamic(env, sourceKey);
+      if (source?.playbackMode === "strict-direct") throw strictDirectUnavailable();
+    }
+  }
+  const [settings, row] = await Promise.all([
     getSettings(env),
-    getDailyUsage(env, auth.user.id, Date.now()),
     vod ? vodRow(channelIdText,env,privateMode) : env.DB.prepare(
     `SELECT
        sc.id, sc.name, sc.version_id, sc.channel_index, sc.lines_json,
@@ -310,7 +364,29 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
     .first<ChannelLookupRow>(),
   ]);
 
-  if (!settings.proxyEnabled) {
+  // A strict-direct source must never fall through to issuePlayback(): that
+  // would mint a proxy token and consume a lease for media the browser is
+  // supposed to load directly. Private-mode strict-direct rows are rejected
+  // immediately, before proxy configuration or concurrency checks.
+  if (vod && privateMode && row?.playback_mode === "strict-direct") {
+    throw strictDirectUnavailable();
+  }
+
+  const directEligible = Boolean(
+    row &&
+    vod &&
+    !privateMode &&
+    row.source_type === "vod" &&
+    Number(row.source_enabled) === 1 &&
+    row.active_version_id === row.version_id &&
+    row.playback_mode === "strict-direct",
+  );
+
+  // Browser-direct playback consumes no proxy budget or token. Legacy paths
+  // keep their existing configuration and proxy checks unchanged.
+  if (!directEligible) assertPlaybackConfigured(env);
+
+  if (!directEligible && !settings.proxyEnabled) {
     throw new HttpError(403, "proxy_disabled", "代理播放已被管理员关闭");
   }
 
@@ -338,13 +414,44 @@ async function handlePlay(request: Request, env: Env): Promise<Response> {
   if (lineIndex >= parsedLines.length) {
     throw new HttpError(404, "line_not_found", "所选线路不存在，请切换其他线路");
   }
+
+  const now = Date.now();
+  if (directEligible) {
+    const directLine = resolveStrictDirectLine(
+      parsedLines[lineIndex],
+      row?.media_hosts ?? row?.media_host,
+    );
+    if (!directLine) throw strictDirectUnavailable();
+    const leaseId = await claimPlaybackLease(env, {
+      userId: auth.user.id,
+      sessionHash: auth.sessionHash,
+      versionId: row!.version_id,
+      channelIndex: row!.channel_index,
+      lineIndex,
+      suppliedLeaseId,
+      sessionExpiresAt: auth.session.expires_at,
+      maxConcurrent: settings.maxConcurrent,
+      now,
+    });
+    const leaseExpiresAt = Math.min(now + LEASE_IDLE_TTL_MS, auth.session.expires_at);
+    return json({
+      mode: "direct",
+      leaseId,
+      lineCount: parsedLines.length,
+      kind: directLine.kind,
+      format: directLine.kind,
+      url: directLine.url,
+      leaseExpiresAt,
+    });
+  }
+
   const line = resolveLine(parsedLines[lineIndex]);
   if (!line) {
     throw new HttpError(404, "line_unavailable", "所选线路暂不可用，请切换其他线路");
   }
 
-  const now = Date.now();
   // Signing checks the daily budgets read-only; proxy counts real requests.
+  const usage = await getDailyUsage(env, auth.user.id, now);
   assertDailyBudget(usage, settings);
 
   const plan: PlaybackPlan = {

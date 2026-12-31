@@ -5,6 +5,7 @@ import { requireAuth } from "../lib/session";
 import { requirePrivateGrant } from "../lib/privacy";
 import { derivePrivacyGrantBinding } from "../lib/privacy-binding";
 import { readTextLimited } from "../lib/upstream";
+import { parseCms } from "../lib/cms-format";
 
 import { disabledSources } from "../lib/provider-settings";
 
@@ -66,12 +67,23 @@ async function resolveCatalogue(
 export async function mediaPolicy(key: string, env: Env, privateMode = false) {
   const source = await resolveCatalogue(key, env, privateMode);
   if (typeof source === "string") return vodHost;
+  if (source.playbackMode === "strict-direct") {
+    throw new HttpError(403, "strict_direct_unavailable", "该来源仅支持浏览器直连播放，不能经代理访问");
+  }
+  const hosts = Array.isArray(source.mediaHosts) && source.mediaHosts.length
+    ? source.mediaHosts
+    : [source.mediaHost];
   return (u: URL) => u.protocol === "https:" && !u.username && !u.password &&
-    !u.port && u.hostname === source.mediaHost;
+    !u.port && hosts.some(host => host.toLowerCase() === u.hostname.toLowerCase());
 }
 
 function mediaMatch(src:Catalogue,hostname:string){
-  if(typeof src!=="string")return src.mediaHost===hostname;
+  if(typeof src!=="string"){
+    const hosts = Array.isArray(src.mediaHosts) && src.mediaHosts.length
+      ? src.mediaHosts
+      : [src.mediaHost];
+    return hosts.some(host => host.toLowerCase() === hostname.toLowerCase());
+  }
   if(src==="md")return /^(play|bf)\.modujx1[0-7]\.com$/.test(hostname);
   if(src==="hn")return hostname==="hn.bfvvs.com";
   if(src==="bd")return /^(?:ts)?b[23]\.bdzybf22\.com$/.test(hostname);
@@ -103,10 +115,18 @@ export function episodes(src:Catalogue, raw:unknown) {
       if(split<0 && typeof src==="string")continue;
       try{
         const u=new URL(entry.slice(split+1).trim().replace(/&amp;/gi, "&"));
+        const kind=/\.m3u8$/i.test(u.pathname)
+          ? "hls"
+          : typeof src!=="string" && src.playbackMode==="strict-direct" && /\.mp4$/i.test(u.pathname)
+            ? "progressive"
+            : null;
         if(u.protocol!=="https:" || u.username || u.password ||
           !mediaMatch(src,u.hostname) ||
-          (u.port && !(src==="iq" && u.port==="65")) || !/\.m3u8$/i.test(u.pathname))continue;
-        items.push({label:split<0 ? "正片" : clean(entry.slice(0,split),36)||"正片",url:u.href});
+          (u.port && !(src==="iq" && u.port==="65")) || !kind)continue;
+        const item={label:split<0 ? "正片" : clean(entry.slice(0,split),36)||"正片",url:u.href};
+        // Built-in providers keep their historical two-field item shape.
+        // Dynamic entries carry an explicit kind for playback selection.
+        items.push(typeof src==="string" ? item : {...item,kind});
       }catch{continue}
     }
     if(items.length)return items;
@@ -250,7 +270,11 @@ async function load(src:Catalogue,params:Record<string,string>){
     if (typeof src !== "string") await assertSafeUrl(u.href, true);
     const res=await fetch(u,{redirect:"manual",signal:controller.signal});
     if(!res.ok){console.error("vod_source_http_failure",key,kind,res.status);throw unavailable();}
-    const data=JSON.parse(await readTextLimited(res,3*1024*1024));
+    const text=await readTextLimited(res,3*1024*1024);
+    const leading=text.replace(/^\uFEFF/,"").trimStart();
+    // Explicit XML CMS endpoints use the bounded strict parser. JSON keeps the
+    // historical 3 MiB response boundary and JSON.parse behavior.
+    const data=leading.startsWith("<")?parseCms(text):JSON.parse(text);
     if(!Array.isArray(data.list))throw unavailable();
     const rows:Row[]=data.list.slice(0,40);
     const list=rows.filter(r=>r&&typeof r==="object").map(r=>normalize(src,r)).filter(v=>v!==null);
@@ -308,8 +332,13 @@ async function related(v:Film,env:Env,privateMode=false){
 }
 export async function vodRow(channelId:string,env:Env,privateMode=false){
   const id=channelId.slice(4),v=await one(id,env,privateMode);
+  const dynamic=/^[xyz][a-z]$/.test(v.sourceId) ? await getDynamic(env,v.sourceId) : null;
+  const mediaHosts=dynamic?.mediaHosts??[];
   return {id,version_id:channelId,active_version_id:channelId,channel_index:0,
-    source_type:"vod",source_enabled:1,lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"hls"})))};
+    source_type:"vod",source_enabled:1,playback_mode:dynamic?.playbackMode??"legacy-proxy",
+    media_host:mediaHosts[0]??dynamic?.mediaHost??null,
+    media_hosts:mediaHosts,
+    lines_json:JSON.stringify(v.items.map(x=>({url:x.url,kind:"kind" in x ? x.kind : "hls"})))};
 }
 // The client receives stable IDs and capabilities only. API addresses and
 // media policy stay on the server, and every lookup resolves permissions anew.
@@ -318,11 +347,12 @@ async function sourceDirectory(env: Env, privateMode = false) {
   if (privateMode) {
     const custom = await availablePrivateDynamic(env);
     return json({
-      sources: custom.map(({id, name}) => ({
+      sources: custom.map(({id, name, playbackMode}) => ({
         id,
         name,
         builtin: false,
         private: true,
+        playbackMode,
         adapter: "maccms",
         capabilities,
       })),
@@ -331,7 +361,7 @@ async function sourceDirectory(env: Env, privateMode = false) {
   const [disabled, custom] = await Promise.all([disabledSources(env), availableDynamic(env)]);
   const entries = [
     ...sources.filter(id => !disabled.includes(id)).map(id => ({id, name: providers[id].label, builtin: true})),
-    ...custom.map(({id, name}) => ({id, name, builtin: false})),
+    ...custom.map(({id, name, playbackMode}) => ({id, name, builtin: false, playbackMode})),
   ];
   return json({sources: entries.map(row => ({...row, adapter: "maccms", capabilities}))});
 }

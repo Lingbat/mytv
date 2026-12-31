@@ -6,6 +6,32 @@ import { sourcesRoutes } from "../../src/worker/routes/sources";
 const path = "/api/admin/sources/inspect";
 const remote = { inputKind: "url", remoteUrl: "https://1.1.1.1/index.json" };
 
+const ascii = (value: string): Uint8Array => new TextEncoder().encode(value);
+
+function concat(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const output = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const part of parts) {
+    output.set(part, offset);
+    offset += part.length;
+  }
+  return output;
+}
+
+function jpegWithTail(config: string): Uint8Array<ArrayBuffer> {
+  const image = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+  const encoded = Buffer.from(config, "utf8").toString("base64");
+  return concat(image, ascii(" \n**"), ascii(encoded));
+}
+
+function dohResponse(url: URL): Response {
+  return Response.json({
+    Status: 0,
+    Answer: url.searchParams.get("type") === "A" ? [{ type: 1, data: "93.184.216.34" }] : [],
+  });
+}
+
 function run(body: unknown, { role = "admin", method = "POST", csrf = "test-csrf" } = {}) {
   // Only the session query is allowed: no default-source setup or other storage.
   const env = {
@@ -95,6 +121,205 @@ describe("POST /api/admin/sources/inspect", () => {
     }
   });
 
+  it("reads a public HTTP config with an IDN host and no file suffix", async () => {
+    const input = "http://中文.example/config";
+    const normalized = new URL(input).href;
+    vi.mocked(fetch).mockImplementation(async (request: RequestInfo | URL) => {
+      const url = new URL(String(request));
+      if (url.hostname === "cloudflare-dns.com") {
+        return Response.json({
+          Status: 0,
+          Answer: url.searchParams.get("type") === "A" ? [{ type: 1, data: "93.184.216.34" }] : [],
+        });
+      }
+      if (url.href === normalized) {
+        return Response.json({
+          name: "HTTP 配置",
+          urls: [{ name: "子仓", url: "./sub/config" }],
+        });
+      }
+      throw new Error("unexpected fetch " + url.href);
+    });
+    const response = await run({ ...remote, remoteUrl: input });
+    expect(await response?.json()).toMatchObject({
+      format: "multi",
+      name: "HTTP 配置",
+      entries: [{ kind: "subscription", name: "子仓", url: "http://xn--fiq228c.example/sub/config" }],
+    });
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toContain(normalized);
+  });
+
+  it("reads a fixed preset through safeFetchBytes and returns preset metadata", async () => {
+    const presetUrl = new URL("http://www.饭太硬.net/tv").href;
+    const config = `// 饭太硬路由夹具\n${JSON.stringify({
+      name: "饭太硬路由夹具",
+      sites: [{ name: "站点", type: 1, api: "https://1.1.1.1/provide/vod/" }],
+    })}`;
+    vi.mocked(fetch).mockImplementation(async (request: RequestInfo | URL) => {
+      const url = new URL(String(request));
+      if (url.hostname === "cloudflare-dns.com") return dohResponse(url);
+      if (url.href === presetUrl) {
+        return new Response(jpegWithTail(config), {
+          status: 200,
+          headers: { "content-type": "image/x-ms-bmp" },
+        });
+      }
+      throw new Error("unexpected fetch " + url.href);
+    });
+    const response = await run({ inputKind: "preset", presetKey: "fantaiying" });
+    expect(response?.headers.get("cache-control")).toBe("no-store");
+    expect(await response?.json()).toMatchObject({
+      format: "tvbox",
+      name: "饭太硬路由夹具",
+      preset: {
+        key: "fantaiying",
+        group: "饭太硬",
+        name: "饭太硬",
+        parser: "image-tail-base64-jsonc",
+      },
+      entries: [{ kind: "cms", name: "站点" }],
+    });
+    const targetCalls = vi.mocked(fetch).mock.calls
+      .map(([input]) => String(input))
+      .filter((url) => !url.startsWith("https://cloudflare-dns.com/"));
+    expect(targetCalls).toEqual([presetUrl]);
+  });
+
+  it("reads the FatCat HTTP portal, follows its HTTPS redirect and lists entries without recursion", async () => {
+    const httpPortal = new URL("http://肥猫.net/").href;
+    const httpsPortal = new URL("https://肥猫.net/").href;
+    const html = [
+      "<html><body>",
+      '<button class="card-copy" data-copy="https://cfg.example/main.json"><h3>肥猫主用</h3></button>',
+      '<button class="card-copy" data-copy="https://cfg.example/backup.gif"><h3>肥猫备用</h3></button>',
+      '<button class="card-copy" data-copy="http://127.0.0.1/ignored"><h3>其他品牌</h3></button>',
+      "</body></html>",
+    ].join("");
+    vi.mocked(fetch).mockImplementation(async (request: RequestInfo | URL) => {
+      const url = new URL(String(request));
+      if (url.hostname === "cloudflare-dns.com") return dohResponse(url);
+      if (url.href === httpPortal) return Response.redirect(httpsPortal, 302);
+      if (url.href === httpsPortal) {
+        return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+      throw new Error("unexpected fetch " + url.href);
+    });
+    const response = await run({ inputKind: "preset", presetKey: "feimao" });
+    expect(await response?.json()).toMatchObject({
+      format: "multi",
+      name: "肥猫",
+      preset: { key: "feimao", group: "肥猫", name: "肥猫", parser: "html-portal" },
+      warnings: [expect.stringContaining("未自动递归")],
+      entries: [
+        { kind: "subscription", name: "肥猫主用", url: "https://cfg.example/main.json" },
+        { kind: "subscription", name: "肥猫备用", url: "https://cfg.example/backup.gif" },
+      ],
+    });
+    const targetCalls = vi.mocked(fetch).mock.calls
+      .map(([input]) => String(input))
+      .filter((url) => !url.startsWith("https://cloudflare-dns.com/"));
+    expect(targetCalls).toEqual([httpPortal, httpsPortal]);
+  });
+
+  it("rejects missing or unknown preset keys before any fetch", async () => {
+    await expect(run({ inputKind: "preset", presetKey: "missing" }))
+      .rejects.toMatchObject({ status: 400, code: "invalid_preset_key" });
+    await expect(run({ inputKind: "preset" }))
+      .rejects.toMatchObject({ status: 400, code: "invalid_preset_key" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("recognizes a FatCat HTML portal returned by an ordinary URL and lists entries without recursion", async () => {
+    const remoteUrl = "http://1.1.1.1/fatcat-alias";
+    const html = [
+      "<html><body>",
+      '<button class="card-copy" data-copy="https://cfg.example/main-one.json"><h3>肥猫主用一</h3></button>',
+      '<button class="card-copy" data-copy="https://cfg.example/main-two.json"><h3>肥猫主用二</h3></button>',
+      '<button class="card-copy" data-copy="https://cfg.example/backup.gif"><h3>肥猫备用</h3></button>',
+      '<button class="card-copy" data-copy="http://127.0.0.1/ignored"><h3>小盒子</h3></button>',
+      "</body></html>",
+    ].join("");
+    vi.mocked(fetch).mockImplementation(async (request: RequestInfo | URL) => {
+      if (String(request) === remoteUrl) {
+        return new Response(html, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      throw new Error("unexpected fetch " + String(request));
+    });
+    const response = await run({ ...remote, remoteUrl });
+    expect(await response?.json()).toMatchObject({
+      format: "multi",
+      name: "肥猫",
+      warnings: [expect.stringContaining("未自动递归")],
+      entries: [
+        { kind: "subscription", name: "肥猫主用一", url: "https://cfg.example/main-one.json" },
+        { kind: "subscription", name: "肥猫主用二", url: "https://cfg.example/main-two.json" },
+        { kind: "subscription", name: "肥猫备用", url: "https://cfg.example/backup.gif" },
+      ],
+    });
+    expect(vi.mocked(fetch).mock.calls.map(([input]) => String(input))).toEqual([remoteUrl]);
+  });
+
+  it("matches an https fixed host+path but fetches the requested https URL with the preset parser", async () => {
+    const requested = "https://xhztv.top/4k.json";
+    const text = [
+      "// 4K 顶部注释",
+      "{",
+      '  // 注释里的孤立引号 " 不应影响后续字符串修复',
+      '  "name": "HTTPS 4K",',
+      '  "sites": [',
+      '    {"name": "4K站点", "type": 1, "api": "https://1.1.1.1/provide/vod/", "ext": "第一行',
+      '第二行"}',
+      "  ]",
+      "}",
+    ].join("\n");
+    vi.mocked(fetch).mockImplementation(async (request: RequestInfo | URL) => {
+      const url = new URL(String(request));
+      if (url.hostname === "cloudflare-dns.com") return dohResponse(url);
+      if (url.href === requested) {
+        return new Response(text, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error("unexpected fetch " + url.href);
+    });
+    const response = await run({ ...remote, remoteUrl: requested });
+    expect(await response?.json()).toMatchObject({
+      format: "tvbox",
+      name: "HTTPS 4K",
+      preset: { key: "xiaohezi-4k", group: "小盒子", parser: "jsonc-loose-newlines" },
+      entries: [{ kind: "cms", name: "4K站点" }],
+    });
+    const targetCalls = vi.mocked(fetch).mock.calls
+      .map(([input]) => String(input))
+      .filter((url) => !url.startsWith("https://cloudflare-dns.com/"));
+    expect(targetCalls).toEqual([requested]);
+    expect(targetCalls).not.toContain("http://xhztv.top/4k.json");
+  });
+
+  it("loads an HTTP child config returned by a multi-repo parent", async () => {
+    const parent = "http://1.1.1.1/release/config";
+    const child = "http://8.8.8.8/release/sub/config";
+    vi.mocked(fetch).mockImplementation(async (request: RequestInfo | URL) => {
+      const href = String(request);
+      if (href === parent) return Response.json({ urls: [{ name: "child", url: child }] });
+      if (href === child) {
+        return Response.json({ sites: [{ name: "site", type: 1, api: "https://cms.example/api.php/provide/vod/" }] });
+      }
+      throw new Error("unexpected fetch " + href);
+    });
+    const parentResponse = await run({ ...remote, remoteUrl: parent });
+    expect(await parentResponse?.json()).toMatchObject({
+      entries: [{ kind: "subscription", name: "child", url: child }],
+    });
+    const childResponse = await run({ ...remote, remoteUrl: child });
+    expect(await childResponse?.json()).toMatchObject({
+      format: "tvbox",
+      entries: [{ kind: "cms", name: "site" }],
+    });
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([parent, child]);
+  });
+
   it("converts a GitHub blob plugin page to Raw and returns read-only metadata", async () => {
     const blob = "https://github.com/leizhicheng00000/hghub-multi-source/blob/main/plugins/porna91.js";
     const raw = "https://raw.githubusercontent.com/leizhicheng00000/hghub-multi-source/main/plugins/porna91.js";
@@ -115,14 +340,16 @@ describe("POST /api/admin/sources/inspect", () => {
     expect(requested).not.toContain(blob);
   });
 
-  it("rejects incorrect payload types, non-HTTPS URLs and restricted addresses", async () => {
+  it("rejects incorrect payload types, restricted addresses and HTTP MacCMS endpoints", async () => {
     for (const input of [
       { inputKind: "upload", text: "unused" },
       { inputKind: "text", text: 4 },
       { inputKind: "url" },
-      { ...remote, remoteUrl: "http://repo.example/index.json" },
+      { ...remote, remoteUrl: "http://127.0.0.1/list" },
       { ...remote, remoteUrl: "https://127.0.0.1/list" },
     ]) await expect(run(input)).rejects.toMatchObject({ status: 400 });
+    await expect(run({ ...remote, remoteUrl: "http://cms.example/api.php/provide/vod/" }))
+      .rejects.toMatchObject({ status: 422, code: "invalid_subscription" });
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -134,16 +361,15 @@ describe("POST /api/admin/sources/inspect", () => {
   });
 });
 
-describe("safeFetchText HTTPS policy", () => {
-  it.each(["http://repo.example/list.json", "https://192.168.1.1/list.json"])(
-    "rejects a later redirect to %s before resolving or fetching it", async location => {
-      vi.mocked(fetch)
-        .mockResolvedValueOnce(Response.redirect("https://8.8.8.8/first"))
-        .mockResolvedValueOnce(Response.redirect(location));
-      await expect(run(remote)).rejects.toMatchObject({ code: "unsafe_source_url" });
-      expect(fetch).toHaveBeenCalledTimes(2);
-    },
-  );
+describe("subscription config HTTP policy", () => {
+  it("revalidates every redirect hop and rejects a private IP before fetching it", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.redirect("http://8.8.8.8/first"))
+      .mockResolvedValueOnce(Response.redirect("http://127.0.0.1/private"));
+    await expect(run({ ...remote, remoteUrl: "http://1.1.1.1/config" }))
+      .rejects.toMatchObject({ status: 400, code: "unsafe_source_url" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
 
   it("keeps HTTP available for the existing live playlist importer", async () => {
     const url = "http://1.1.1.1/list.txt";

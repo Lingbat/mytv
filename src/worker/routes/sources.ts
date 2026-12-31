@@ -6,7 +6,9 @@ import { analyzeLivePlaylist, getLiveSourceContributions } from "../lib/live-sou
 import { countGroups, parsePlaylist } from "../lib/playlist";
 import { safeFetchText, validateSourceUrl } from "../lib/safe-fetch";
 import { requireAdmin, requireCsrf } from "../lib/session";
-import { inspectionUrl, inspectSource, isCmsEndpoint } from "../lib/source-inspect";
+import { inspectSource } from "../lib/source-inspect";
+import { inspectSubscriptionPreset } from "../lib/subscription-presets";
+import { inspectRemoteSubscription } from "../lib/subscriptions";
 import {
   createSourceWithVersion,
   ensureDefaultSource,
@@ -173,22 +175,21 @@ async function loadLiveSourceForWrite(env: Env, id: string): Promise<SourceRow> 
 /** Inspect one administrator-selected document. Never follow child entries. */
 async function handleInspect(request: Request): Promise<Response> {
   const body = asRecord(await readJson<unknown>(request, MAX_BODY_BYTES));
+  if (body.inputKind === "preset") {
+    if (typeof body.presetKey !== "string" || !body.presetKey.trim()) {
+      throw new HttpError(400, "invalid_preset_key", "请选择固定入口");
+    }
+    const loaded = await inspectSubscriptionPreset(body.presetKey.trim());
+    return json(loaded.inspection);
+  }
   if (body.inputKind === "text" && typeof body.text === "string") {
     return json(inspectSource(body.text));
   }
   if (body.inputKind !== "url" || typeof body.remoteUrl !== "string") {
     throw new HttpError(400, "invalid_field", "请提供订阅网址或文本");
   }
-  const original = validateSourceUrl(body.remoteUrl);
-  const target = inspectionUrl(original);
-  if (isCmsEndpoint(target)) return json(inspectSource(target.href));
-  const { text, finalUrl } = await safeFetchText(target.href, { httpsOnly: true });
-  const result = inspectSource(text, finalUrl);
-  if (target !== original) {
-    result.rawUrl = target.href;
-    result.warnings.unshift("已将 GitHub 文件页面转换为 Raw 原文地址");
-  }
-  return json(result);
+  const loaded = await inspectRemoteSubscription(body.remoteUrl);
+  return json(loaded.inspection);
 }
 
 async function handlePreview(request: Request, env: Env): Promise<Response> {

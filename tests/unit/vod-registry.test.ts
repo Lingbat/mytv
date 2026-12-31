@@ -6,8 +6,11 @@ import { HttpError } from "../../src/worker/lib/http";
 import { sha256Hex } from "../../src/worker/lib/crypto";
 import {
   createDynamic,
+  getDynamic,
   listDynamic,
   normalizeCandidate,
+  normalizeMediaHosts,
+  patchDynamic,
 } from "../../src/worker/lib/vod-registry";
 import { vodAdminRoutes } from "../../src/worker/routes/vod-admin";
 
@@ -46,6 +49,19 @@ class SqliteD1 {
       },
     };
     return statement;
+  }
+
+  async batch(statements: Array<{ run: () => Promise<{ meta: { changes: number } }> }>) {
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      this.database.exec("COMMIT");
+      return results;
+    } catch (error) {
+      try { this.database.exec("ROLLBACK"); } catch { /* ignore rollback failure */ }
+      throw error;
+    }
   }
 }
 
@@ -130,6 +146,7 @@ describe("候选规范化", () => {
     })).toEqual({
       url: "https://cms.example/api.php/provide/vod/",
       mediaHost: "cdn.example",
+      mediaHosts: ["cdn.example"],
     });
     expect(normalizeCandidate({
       url: "https://cms.example/provide/vod/",
@@ -137,6 +154,7 @@ describe("候选规范化", () => {
     })).toEqual({
       url: "https://cms.example/provide/vod/",
       mediaHost: "1.1.1.1",
+      mediaHosts: ["1.1.1.1"],
     });
     expect(normalizeCandidate({
       url: "https://cms.example./provide/vod",
@@ -144,6 +162,7 @@ describe("候选规范化", () => {
     })).toEqual({
       url: "https://cms.example/provide/vod/",
       mediaHost: "cdn.example",
+      mediaHosts: ["cdn.example"],
     });
     expect(normalizeCandidate({
       url: "https://cms.example/custom/api.php/provide/vod",
@@ -207,7 +226,40 @@ describe("候选规范化", () => {
   it("媒体主机仅允许省略端口或显式 HTTPS 默认端口 443", () => {
     const url = "https://cms.example/api.php/provide/vod/";
     expect(normalizeCandidate({ url, mediaHost: "cdn.example:443" }))
-      .toEqual({ url, mediaHost: "cdn.example" });
+      .toEqual({ url, mediaHost: "cdn.example", mediaHosts: ["cdn.example"] });
+  });
+
+  it("normalizeMediaHosts 支持单值或 1–4 数组，逐项校验、去重并保留顺序", () => {
+    expect(normalizeMediaHosts(" CDN.Example.:443 ")).toEqual(["cdn.example"]);
+    expect(normalizeMediaHosts([
+      "cdn2.example",
+      "CDN.Example.:443",
+      "cdn2.example",
+      "cdn3.example",
+    ])).toEqual(["cdn2.example", "cdn.example", "cdn3.example"]);
+    expect(normalizeMediaHosts([
+      "cdn1.example", "cdn2.example", "cdn3.example", "cdn4.example",
+    ])).toHaveLength(4);
+    for (const value of [
+      [],
+      ["cdn1.example", "cdn2.example", "cdn3.example", "cdn4.example", "cdn5.example"],
+      ["cdn.example", "*.example.com"],
+      ["cdn.example", "cdn.example:8443"],
+      [123],
+    ]) {
+      expect(() => normalizeMediaHosts(value)).toThrow(HttpError);
+    }
+
+    const url = "https://cms.example/api.php/provide/vod/";
+    expect(normalizeCandidate({
+      url,
+      mediaHost: "ignored.example",
+      mediaHosts: ["first.example", "second.example", "first.example"],
+    })).toEqual({
+      url,
+      mediaHost: "first.example",
+      mediaHosts: ["first.example", "second.example"],
+    });
   });
 });
 
@@ -252,8 +304,10 @@ describe("动态源存储与迁移约束", () => {
         name: "未知源",
         url: "https://a.example/api.php/provide/vod/",
         mediaHost: "a.example",
+        mediaHosts: ["a.example"],
         rating: "unknown",
         enabled: false,
+        playbackMode: "legacy-proxy",
         privateEnabled: false,
       },
       {
@@ -261,11 +315,233 @@ describe("动态源存储与迁移约束", () => {
         name: "普通源",
         url: "https://b.example/api.php/provide/vod/",
         mediaHost: "b.example",
+        mediaHosts: ["b.example"],
         rating: "general",
         enabled: true,
+        playbackMode: "legacy-proxy",
         privateEnabled: false,
       },
     ]);
+    await expect(getDynamic(env, "xb")).resolves.toMatchObject({
+      id: "xb",
+      playbackMode: "legacy-proxy",
+    });
+  });
+
+  it("0020 可重复执行，旧库缺模式表时稳定降级为 legacy-proxy", async () => {
+    db.prepare(
+      `INSERT INTO vod_sources
+         (id, name, url, media_host, rating, enabled, created_at, updated_at)
+       VALUES ('xa', '旧库来源', 'https://cms.example/api.php/provide/vod/', 'cdn.example', 'general', 1, 1, 1)`,
+    ).run();
+
+    await expect(getDynamic(env, "xa")).resolves.toMatchObject({
+      playbackMode: "legacy-proxy",
+    });
+    await expect(listDynamic(env)).resolves.toMatchObject([
+      { id: "xa", playbackMode: "legacy-proxy" },
+    ]);
+
+    const migration = readFileSync("migrations/0020_vod_source_playback_modes.sql", "utf8");
+    expect(() => db.exec(migration)).not.toThrow();
+    expect(() => db.exec(migration)).not.toThrow();
+
+    const columns = (db.prepare("PRAGMA table_info(vod_source_playback_modes)").all() as Array<{ name: string }>)
+      .map(column => column.name);
+    expect(columns).toEqual(["source_id", "playback_mode", "created_at", "updated_at"]);
+
+    db.prepare(
+      `INSERT INTO vod_source_playback_modes (source_id, playback_mode, created_at, updated_at)
+       VALUES ('xa', 'strict-direct', 2, 2)`,
+    ).run();
+    await expect(getDynamic(env, "xa")).resolves.toMatchObject({
+      playbackMode: "strict-direct",
+    });
+    expect(() => db.prepare(
+      `INSERT INTO vod_source_playback_modes (source_id, playback_mode, created_at, updated_at)
+       VALUES ('xa', 'legacy-proxy', 2, 2)`,
+    ).run()).toThrow(/CHECK constraint failed|UNIQUE constraint failed/);
+  });
+
+  it("0021 可重复执行，多主机读取始终把 media_host 放第一并级联删除", async () => {
+    db.prepare(
+      `INSERT INTO vod_sources
+         (id, name, url, media_host, rating, enabled, created_at, updated_at)
+       VALUES ('xa', '多主机来源', 'https://cms.example/provide/vod/', 'cdn-primary.example', 'general', 1, 1, 1)`,
+    ).run();
+    await expect(getDynamic(env, "xa")).resolves.toMatchObject({
+      mediaHost: "cdn-primary.example",
+      mediaHosts: ["cdn-primary.example"],
+    });
+
+    const migration = readFileSync("migrations/0021_vod_source_media_hosts.sql", "utf8");
+    expect(() => db.exec(migration)).not.toThrow();
+    expect(() => db.exec(migration)).not.toThrow();
+    const columns = (db.prepare("PRAGMA table_info(vod_source_media_hosts)").all() as Array<{
+      name: string;
+      pk: number;
+    }>);
+    expect(columns.map(column => column.name)).toEqual([
+      "source_id", "host", "created_at", "updated_at",
+    ]);
+    expect(columns.filter(column => column.pk > 0).map(column => column.name))
+      .toEqual(["source_id", "host"]);
+
+    db.prepare(
+      `INSERT INTO vod_source_media_hosts (source_id, host, created_at, updated_at)
+       VALUES ('xa', 'cdn-primary.example', 1, 1), ('xa', 'cdn2.example', 2, 2)`,
+    ).run();
+    await expect(getDynamic(env, "xa")).resolves.toMatchObject({
+      mediaHost: "cdn-primary.example",
+      mediaHosts: ["cdn-primary.example", "cdn2.example"],
+    });
+    await expect(listDynamic(env)).resolves.toMatchObject([{
+      id: "xa",
+      mediaHost: "cdn-primary.example",
+      mediaHosts: ["cdn-primary.example", "cdn2.example"],
+    }]);
+
+    db.prepare("DELETE FROM vod_sources WHERE id = 'xa'").run();
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_source_media_hosts").get())
+      .toEqual({ count: 0 });
+  });
+
+  it("strict-direct 创建要求 0020，失败时不留半成品；enabled 必须为 general", async () => {
+    await expect(createDynamic(env, {
+      name: "缺少迁移",
+      url: "https://direct.example/api.php/provide/vod/",
+      mediaHost: "media.example",
+      rating: "general",
+      playbackMode: "strict-direct",
+      enabled: true,
+    })).rejects.toMatchObject({ status: 503, code: "vod_registry_unavailable" });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_sources").get()).toEqual({ count: 0 });
+
+    db.exec(readFileSync("migrations/0020_vod_source_playback_modes.sql", "utf8"));
+    const created = await createDynamic(env, {
+      name: "直连来源",
+      url: "https://direct.example/api.php/provide/vod/",
+      mediaHost: "media.example",
+      rating: "general",
+      playbackMode: "strict-direct",
+      enabled: true,
+    });
+    expect(created).toMatchObject({
+      id: "xa",
+      playbackMode: "strict-direct",
+      enabled: true,
+    });
+    expect(db.prepare(
+      "SELECT playback_mode FROM vod_source_playback_modes WHERE source_id = ?",
+    ).get("xa")).toEqual({ playback_mode: "strict-direct" });
+
+    await expect(createDynamic(env, {
+      name: "非法启用",
+      url: "https://restricted.example/api.php/provide/vod/",
+      mediaHost: "restricted.example",
+      rating: "mixed",
+      playbackMode: "strict-direct",
+      enabled: true,
+    })).rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
+    await expect(createDynamic(env, {
+      name: "非普通直连",
+      url: "https://restricted.example/api.php/provide/vod/",
+      mediaHost: "restricted.example",
+      rating: "mixed",
+      playbackMode: "strict-direct",
+      enabled: false,
+    })).rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_sources").get()).toEqual({ count: 1 });
+
+    const legacy = await createDynamic(env, {
+      name: "旧流程来源",
+      url: "https://legacy.example/api.php/provide/vod/",
+      mediaHost: "legacy.example",
+      rating: "general",
+    });
+    expect(legacy).toMatchObject({ playbackMode: "legacy-proxy", enabled: false });
+    expect(db.prepare(
+      "SELECT COUNT(*) AS count FROM vod_source_playback_modes WHERE source_id = ?",
+    ).get(legacy.id)).toEqual({ count: 0 });
+
+    await expect(patchDynamic(env, created.id, { rating: "mixed" }))
+      .rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
+    await expect(patchDynamic(env, created.id, { rating: "adult" }))
+      .rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
+    await expect(patchDynamic(env, created.id, { privateEnabled: true }))
+      .rejects.toMatchObject({ status: 400, code: "vod_source_not_private" });
+    await expect(callAdmin(`/api/admin/vod-sources/${created.id}`, "PATCH", { rating: "mixed" }))
+      .rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
+    await expect(callAdmin(`/api/admin/vod-sources/${created.id}`, "PATCH", { privateEnabled: true }))
+      .rejects.toMatchObject({ status: 400, code: "vod_source_not_private" });
+    expect(db.prepare("SELECT rating, enabled FROM vod_sources WHERE id = ?").get(created.id))
+      .toEqual({ rating: "general", enabled: 1 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM audit_log").get()).toEqual({ count: 0 });
+
+    const patched = await patchDynamic(env, created.id, { enabled: false });
+    expect(patched).toMatchObject({ playbackMode: "strict-direct", enabled: false });
+    expect(db.prepare(
+      "SELECT playback_mode FROM vod_source_playback_modes WHERE source_id = ?",
+    ).get(created.id)).toEqual({ playback_mode: "strict-direct" });
+  });
+
+  it("strict-direct 多主机缺 0021 时 503，单主机保持旧行为，建表后写入全部主机行", async () => {
+    db.exec(readFileSync("migrations/0020_vod_source_playback_modes.sql", "utf8"));
+    await expect(createDynamic(env, {
+      name: "缺迁移双主机",
+      url: "https://multi-missing.example/provide/vod/",
+      mediaHosts: ["first.example", "second.example"],
+      rating: "general",
+      playbackMode: "strict-direct",
+      enabled: true,
+    })).rejects.toMatchObject({ status: 503, code: "vod_registry_unavailable" });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_sources").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM vod_source_playback_modes").get())
+      .toEqual({ count: 0 });
+
+    const legacySingle = await createDynamic(env, {
+      name: "旧库单主机",
+      url: "https://single.example/provide/vod/",
+      mediaHost: "primary.example",
+      rating: "general",
+      playbackMode: "strict-direct",
+      enabled: true,
+    });
+    expect(legacySingle).toMatchObject({
+      mediaHost: "primary.example",
+      mediaHosts: ["primary.example"],
+      playbackMode: "strict-direct",
+    });
+    expect(() => db.prepare("SELECT COUNT(*) AS count FROM vod_source_media_hosts").get())
+      .toThrow(/no such table/);
+
+    db.exec(readFileSync("migrations/0021_vod_source_media_hosts.sql", "utf8"));
+    db.exec(readFileSync("migrations/0021_vod_source_media_hosts.sql", "utf8"));
+    const multi = await createDynamic(env, {
+      name: "双主机直连",
+      url: "https://multi.example/provide/vod/",
+      mediaHosts: ["first.example", "second.example"],
+      rating: "general",
+      playbackMode: "strict-direct",
+      enabled: true,
+    });
+    expect(multi).toMatchObject({
+      id: "xb",
+      mediaHost: "first.example",
+      mediaHosts: ["first.example", "second.example"],
+      playbackMode: "strict-direct",
+    });
+    expect(db.prepare(
+      `SELECT host FROM vod_source_media_hosts
+        WHERE source_id = ? ORDER BY created_at ASC, host ASC`,
+    ).all("xb")).toEqual([
+      { host: "first.example" },
+      { host: "second.example" },
+    ]);
+    await expect(getDynamic(env, "xb")).resolves.toMatchObject({
+      mediaHost: "first.example",
+      mediaHosts: ["first.example", "second.example"],
+    });
   });
 
   it("D1 CHECK 拒绝错误 ID、非法分级以及非 general 启用", () => {
@@ -422,6 +698,28 @@ describe("管理员动态片源路由", () => {
     })).rejects.toMatchObject({ status: 400, code: "vod_source_not_general" });
     expect(db.prepare("SELECT rating, enabled FROM vod_sources WHERE id = ?").get(source.id))
       .toEqual({ rating: "general", enabled: 1 });
+  });
+
+  it("现有 PATCH 不改写已有 strict-direct 播放模式", async () => {
+    db.exec(readFileSync("migrations/0020_vod_source_playback_modes.sql", "utf8"));
+    const source = await createDynamic(env, {
+      name: "直连源",
+      ...CANDIDATE,
+      rating: "general",
+      playbackMode: "strict-direct",
+      enabled: true,
+    });
+    const response = await callAdmin(`/api/admin/vod-sources/${source.id}`, "PATCH", {
+      playbackMode: "legacy-proxy",
+      enabled: false,
+    });
+    expect(response?.status).toBe(200);
+    await expect(response!.json()).resolves.toMatchObject({
+      source: { id: source.id, enabled: false, playbackMode: "strict-direct" },
+    });
+    expect(db.prepare(
+      "SELECT playback_mode FROM vod_source_playback_modes WHERE source_id = ?",
+    ).get(source.id)).toEqual({ playback_mode: "strict-direct" });
   });
 
   it("拒绝非法方法、编号、字段和不存在记录", async () => {

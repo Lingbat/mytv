@@ -5,6 +5,11 @@ import { HttpError, json, readJson, requireMethod } from "../lib/http";
 import { requireAdmin, requireCsrf } from "../lib/session";
 import { inspectSource } from "../lib/source-inspect";
 import {
+  getSubscriptionPreset,
+  inspectSubscriptionPreset,
+  listSubscriptionPresets,
+} from "../lib/subscription-presets";
+import {
   checkSelectedSubscriptionEntries,
   createSubscription,
   deleteSubscription,
@@ -29,6 +34,7 @@ const MAX_ACTION_BODY_BYTES = 32_768;
 
 type RouteMatch =
   | { kind: "list"; allowed: string[] }
+  | { kind: "presets"; allowed: string[] }
   | { kind: "item"; id: string; allowed: string[] }
   | { kind: "refresh"; id: string; allowed: string[] }
   | { kind: "rollback"; id: string; allowed: string[] }
@@ -38,6 +44,7 @@ function matchRoute(pathname: string): RouteMatch | null {
   if (pathname !== PREFIX && !pathname.startsWith(`${PREFIX}/`)) return null;
   const rest = pathname.slice(PREFIX.length);
   if (rest === "") return { kind: "list", allowed: ["GET", "POST"] };
+  if (rest === "/presets") return { kind: "presets", allowed: ["GET"] };
   const match = /^\/([^/]+)(?:\/(refresh|rollback|check))?$/.exec(rest);
   if (!match) return null;
   let id: string;
@@ -78,11 +85,18 @@ function parseName(value: unknown): string {
   return name;
 }
 
-function parseInputKind(value: unknown): SubscriptionInputKind {
-  if (value !== "url" && value !== "text") {
-    throw new HttpError(400, "invalid_input_kind", "inputKind 必须为 url 或 text");
+function parseInputKind(value: unknown): SubscriptionInputKind | "preset" {
+  if (value !== "url" && value !== "text" && value !== "preset") {
+    throw new HttpError(400, "invalid_input_kind", "inputKind 必须为 url、text 或 preset");
   }
   return value;
+}
+
+function parsePresetKey(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new HttpError(400, "invalid_preset_key", "请选择固定入口");
+  }
+  return value.trim();
 }
 
 function parseOptionalExpectedVersion(value: unknown): number | undefined {
@@ -181,29 +195,45 @@ async function handleCreate(
   auth: AuthContext,
 ): Promise<Response> {
   const body = asRecord(await readJson<unknown>(request, MAX_CREATE_BODY_BYTES));
-  const name = parseName(body.name);
   const inputKind = parseInputKind(body.inputKind);
   const idempotencyKey = parseOptionalIdempotencyKey(body.idempotencyKey);
 
+  let name: string;
   let remoteUrl: string | null = null;
   let inspection: SubscriptionDetail["inspection"];
-  if (inputKind === "url") {
+  let storedInputKind: SubscriptionInputKind;
+  if (inputKind === "preset") {
+    const presetKey = parsePresetKey(body.presetKey);
+    const preset = getSubscriptionPreset(presetKey);
+    if (!preset) {
+      throw new HttpError(400, "invalid_preset_key", "固定入口不存在");
+    }
+    name = body.name === undefined ? preset.name : parseName(body.name);
+    const loaded = await inspectSubscriptionPreset(preset);
+    remoteUrl = preset.url;
+    inspection = loaded.inspection;
+    storedInputKind = "url";
+  } else if (inputKind === "url") {
+    name = parseName(body.name);
     if (typeof body.remoteUrl !== "string" || !body.remoteUrl.trim()) {
       throw new HttpError(400, "invalid_subscription_url", "请填写远程订阅地址");
     }
     const loaded = await inspectRemoteSubscription(body.remoteUrl.trim());
     remoteUrl = loaded.remoteUrl;
     inspection = loaded.inspection;
+    storedInputKind = "url";
   } else {
+    name = parseName(body.name);
     if (typeof body.text !== "string") {
       throw new HttpError(400, "invalid_field", "请提供订阅文本内容");
     }
     inspection = inspectSource(body.text);
+    storedInputKind = "text";
   }
 
   const subscription = await createSubscription(env, {
     name,
-    inputKind,
+    inputKind: storedInputKind,
     remoteUrl,
     inspection,
     createdBy: auth.user.id,
@@ -278,6 +308,7 @@ async function handleCheck(
  * 管理员订阅管理路由：
  *
  *   GET    /api/admin/subscriptions
+ *   GET    /api/admin/subscriptions/presets
  *   POST   /api/admin/subscriptions
  *   GET    /api/admin/subscriptions/:id
  *   POST   /api/admin/subscriptions/:id/refresh
@@ -301,6 +332,10 @@ export async function subscriptionsRoutes(
   const auth = await requireAdmin(request, env);
   if (method !== "GET") await requireCsrf(request, auth);
 
+  if (match.kind === "presets") {
+    return json({ presets: listSubscriptionPresets() });
+  }
+
   if (match.kind === "list") {
     if (method === "GET") {
       const url = new URL(request.url);
@@ -311,6 +346,7 @@ export async function subscriptionsRoutes(
       return json({
         subscriptions: page.subscriptions,
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        presets: listSubscriptionPresets(),
       });
     }
     return handleCreate(request, env, auth);

@@ -32,6 +32,8 @@ import { radioAdminRoutes } from "./routes/radio-admin";
 import { sourceConfigSyncRoutes } from "./routes/source-config-sync";
 import { playbackRoutes } from "./routes/playback";
 import { proxyRoutes } from "./routes/proxy";
+import { listDynamic, MAX_DYNAMIC_SOURCES } from "./lib/vod-registry";
+import { withRuntimeStrictDirectCsp } from "./lib/runtime-csp";
 
 declare const __MYTV_TUXIAOBEI__: boolean;
 
@@ -86,6 +88,52 @@ function isMutating(method: string): boolean {
   return method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
 }
 
+async function enabledStrictDirectMediaHosts(env: Env): Promise<string[]> {
+  try {
+    const sources = await listDynamic(env);
+    return sources
+      .filter(source =>
+        source.enabled
+        && source.rating === "general"
+        && source.playbackMode === "strict-direct")
+      .slice(0, MAX_DYNAMIC_SOURCES)
+      .flatMap(source =>
+        Array.isArray(source.mediaHosts) && source.mediaHosts.length
+          ? source.mediaHosts
+          : [source.mediaHost]);
+  } catch {
+    // Static HTML shells must stay available when the registry is unavailable;
+    // CSP stays fail-closed at the baseline in that case.
+    return [];
+  }
+}
+
+async function withRuntimeHtmlCsp(
+  request: Request,
+  env: Env,
+  response: Response,
+): Promise<Response> {
+  if (request.method.toUpperCase() !== "GET") return response;
+  const contentType = (response.headers.get("content-type") || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (contentType !== "text/html") return response;
+
+  const hosts = await enabledStrictDirectMediaHosts(env);
+  const existing = response.headers.get("content-security-policy");
+  const policy = withRuntimeStrictDirectCsp(existing, hosts);
+  if (existing === policy) return response;
+
+  const headers = new Headers(response.headers);
+  headers.set("Content-Security-Policy", policy);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -112,7 +160,8 @@ export default {
       // In production Workers Static Assets handles these requests unless
       // run_worker_first matches an API/proxy path. This fallback keeps local
       // previews and direct asset binding calls working the same way.
-      return env.ASSETS.fetch(request);
+      const response = await env.ASSETS.fetch(request);
+      return withRuntimeHtmlCsp(request, env, response);
     } catch (error) {
       return handleError(error);
     }

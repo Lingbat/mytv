@@ -88,6 +88,7 @@ describe("static subscription inspection", () => {
       expect(normalizeCatalogUrl(endpoint!.url.href)).toBe(expectedUrl);
     }
     expect(resolveCmsEndpoint(new URL(xml + "?at=json&ac=list"))).toBeNull();
+    expect(resolveCmsEndpoint(new URL("http://cms.example/api.php/provide/vod/"))).toBeNull();
     expect(resolveCmsEndpoint(new URL("https://port.example:8443/api.php/provide/vod/at/xml/"))).toBeNull();
     expect(inspectSource(api + "?format=xml&ac=list&token=secret")).toMatchObject({
       format: "cms",
@@ -166,6 +167,100 @@ describe("static subscription inspection", () => {
     }
   });
 
+  it("expands HTTP parent relative and absolute child configs without fetching", () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => { throw new Error("unexpected fetch"); });
+    try {
+      const result = inspect({
+        name: "HTTP 多仓",
+        urls: [
+          { name: "相对子仓", url: "./sub/catalog" },
+          { name: "HTTP 子仓", url: "http://child.example/entry" },
+        ],
+        storeHouse: [{ sourceName: "存储子仓", sourceUrl: "http://store.example/list" }],
+      }, "http://repo.example/release/config");
+      expect(result).toMatchObject({
+        name: "HTTP 多仓",
+        format: "multi",
+        entries: [
+          { kind: "subscription", name: "相对子仓", url: "http://repo.example/release/sub/catalog" },
+          { kind: "subscription", name: "HTTP 子仓", url: "http://child.example/entry" },
+          { kind: "subscription", name: "存储子仓", url: "http://store.example/list" },
+        ],
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("supports UTF-8 BOM and JSONC comments without stripping URLs inside strings", () => {
+    const nameWithCommentMarkers = "https://keep.example//path /*literal*/";
+    const jsonc = [
+      "\uFEFF// 顶部注释",
+      "{",
+      "  /* 块注释：字段仍按 JSON 解析 */",
+      `  "name": ${JSON.stringify(nameWithCommentMarkers)},`,
+      '  "sites": [',
+      `    {"name": "站点", "type": 1, "api": "${api}"}, // 行内注释`,
+      "  ],",
+      '  "urls": [',
+      '    {"name": "子仓", "url": "http://child.example/config"}, // 尾逗号前的注释',
+      "  ],",
+      "}",
+    ].join("\n");
+    const result = inspectSource(jsonc, "http://parent.example/release/config");
+    expect(result).toMatchObject({
+      name: nameWithCommentMarkers,
+      format: "multi",
+      entries: [
+        { kind: "subscription", name: "子仓", url: "http://child.example/config" },
+        { kind: "cms", name: "站点", url: api },
+      ],
+    });
+  });
+
+  it("keeps raw control-character repair opt-in for preset parsers only", () => {
+    const broken = [
+      "{",
+      '  // 行注释里的孤立引号 " 不应被当作字符串起点',
+      '  /* 块注释里的引号 " 也不应影响后续字符串修复 */',
+      '  "name": "第一行',
+      '第二行\t第三行",',
+      '  "sites": [{"name": "站点", "type": 1, "api": "https://1.1.1.1/provide/vod/"}]',
+      "}",
+    ].join("\n");
+    expect(() => inspectSource(broken, base)).toThrowError(
+      expect.objectContaining({ status: 422, code: "invalid_subscription" }),
+    );
+    const repaired = inspectSource(broken, base, {
+      repairRawStringControls: true,
+    });
+    expect(repaired).toMatchObject({
+      format: "tvbox",
+      name: "第一行第二行第三行",
+      entries: [{ kind: "cms", name: "站点" }],
+    });
+  });
+
+  it("reports clear failures for invalid JSON and unclosed JSONC comments", () => {
+    expect(() => inspectSource('{"sites": [')).toThrow(/JSON 格式错误/);
+    expect(() => inspectSource('{"sites": [] /* unclosed')).toThrow(/JSON 注释未闭合/);
+  });
+
+  it("keeps HTTP sites, lives and plugins unsupported and explains the HTTPS boundary", () => {
+    const result = inspect({
+      sites: [{ name: "HTTP 站点", type: 1, api: "http://cms.example/api.php/provide/vod/" }],
+      lives: [{ name: "HTTP 直播", url: "http://live.example/list.m3u" }],
+      plugins: [{ name: "HTTP 插件", url: "http://plugin.example/plugin.js", version: "1.0.0" }],
+    }, "http://parent.example/config");
+    expect(result.entries).toHaveLength(3);
+    for (const entry of result.entries) {
+      expect(entry).toMatchObject({ kind: "unsupported", url: "" });
+      expect(entry.reason).toContain("HTTPS");
+      expect(entry.reason).toContain("HTTP 仅用于读取订阅配置");
+    }
+  });
+
   it("recognizes HPP metadata, never evaluating code or exposing plugin bodies", () => {
     const item = { name: "示例", id: "demo", version: "1.2.3", url: "plugins/hello.js", code: "throw new Error('NO')" };
     const result = inspect({ plugins: [item] }, base);
@@ -235,7 +330,7 @@ describe("static subscription inspection", () => {
   });
 
   it.each([
-    "http://cdn.example/one.json", "https://127.1/one.json", "https://[::1]/",
+    "http://127.0.0.1/one.json", "https://127.1/one.json", "https://[::1]/",
     "//192.168.1.1/file", "https://user:secret@repo.example/file", "javascript:void(0)",
     "https://router.lan/file", "file:///tmp/data", "https://10.0.0.8",
   ])("does not emit a blocked reference %s", url => {
@@ -246,8 +341,14 @@ describe("static subscription inspection", () => {
   });
 
   it("rejects invalid bases and disallowed direct endpoints", () => {
-    expect(() => inspect({ urls: ["list.json"] }, "http://source.example/")).toThrow(HttpError);
+    expect(inspect({ urls: ["list.json"] }, "http://source.example/").entries[0]).toMatchObject({
+      kind: "subscription",
+      url: "http://source.example/list.json",
+    });
+    expect(() => inspect({ urls: ["list.json"] }, "http://localhost/")).toThrow(HttpError);
     expect(() => inspect({ urls: ["list.json"] }, "https://localhost/")).toThrow(HttpError);
+    expect(() => inspectSource("http://cms.example/api.php/provide/vod/"))
+      .toThrow(/HTTP MacCMS 点播接口仍不支持/);
     expect(() => inspectSource("https://127.1/api.php/provide/vod/")).toThrow(HttpError);
     expect(() => inspectSource("https://cms.example:8443/api.php/provide/vod/at/xml/")).toThrow(HttpError);
   });

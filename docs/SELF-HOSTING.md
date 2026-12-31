@@ -232,7 +232,7 @@ npx wrangler d1 migrations list DB --remote
 
 ### 静态资源与 `_routes.json`
 
-仓库自带 `public/_routes.json`，构建后位于 `dist/pages/_routes.json`：只有 `/api/*` 和 `/p/*` 会进入 `_worker.js`，其余静态文件（HTML、JS、CSS、Service Worker、图标等）由 Cloudflare Pages 直接提供，不触发 Functions，也不占 Workers Free 的每日请求额度。客户端路由（`/live`、`/vod`、`/admin` 等）继续由 Pages 的 SPA `index.html` 回退处理。不要随意把 `/assets/*` 或页面路由加进 include，否则它们又会消耗 Function 请求。`/api/*` 中包含登录、同步、AI 和 TMDB 图片代理，仍会消耗额度；应用内“今日代理请求”只统计 `/p/*`。
+仓库自带 `public/_routes.json`，构建后位于 `dist/pages/_routes.json`：`include` 为 `/*`，并排除 `/assets/*`、`/icons/*`、`/examples/*`、`/plugins/*`、`/favicon.svg`、`/site.webmanifest`、`/sw.js`、`/quickjs-LICENSE.txt`。这样 `/`、`/live`、`/vod`、`/admin` 等 HTML/SPA 导航会进入 `_worker.js`，用于按当前启用的 strict-direct 来源把精确 HTTPS 媒体主机注入运行时 CSP；静态脚本、样式、图标和示例媒体仍由 Cloudflare Pages 直接提供，不触发 Functions。完整 HTML 页面导航会计入 Pages Functions 请求，客户端 SPA 内切换不会额外触发；请把它计入 Workers Free 的每日 100,000 次额度。`/api/*` 中包含登录、同步、AI 和 TMDB 图片代理，仍会消耗额度；应用内“今日代理请求”只统计 `/p/*`。
 
 Cloudflare Workers Free 的 100,000 次/日是**整个 Cloudflare 账号合计**的 Workers + Pages Functions 请求（UTC 零点重置），不是每个站点各 10 万；静态资源（不计入 Functions 的请求）免费且不限量。若要多站点合计超过 10 万，需要升级 Workers Paid 或拆分账号。仓库里的 A/B 两站当前各分配 55,000 与 44,000 的应用内 `/p/*` 日预算，仅作为示例，自部署请按需要调整。
 

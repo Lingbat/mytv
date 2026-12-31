@@ -76,6 +76,7 @@ const SHELL_ASSETS = [
   '/assets/hpp-center.css',
   '/assets/hghub-panel.css',
   '/assets/hls-policy.js',
+  '/assets/direct-media.js',
   '/assets/hghub-panel.js',
   '/assets/hghub-library.js',
   '/assets/privacy-auto-lock.js',

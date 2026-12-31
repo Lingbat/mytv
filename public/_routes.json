@@ -1,5 +1,14 @@
 {
   "version": 1,
-  "include": ["/api/*", "/p/*"],
-  "exclude": []
+  "include": ["/*"],
+  "exclude": [
+    "/assets/*",
+    "/icons/*",
+    "/examples/*",
+    "/plugins/*",
+    "/favicon.svg",
+    "/site.webmanifest",
+    "/sw.js",
+    "/quickjs-LICENSE.txt"
+  ]
 }

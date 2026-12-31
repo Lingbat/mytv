@@ -4,14 +4,24 @@ import { auditStatement, writeAudit } from "./audit";
 import { base64UrlToBytes, bytesToBase64Url } from "./crypto";
 import { HttpError } from "./http";
 import { readHppMeta } from "./hpp-meta";
-import { safeFetchText, validateSourceUrl } from "./safe-fetch";
+import { MAX_FETCH_BYTES, safeFetchBytes, safeFetchText } from "./safe-fetch";
 import {
   inspectionUrl,
   inspectSource,
   isCmsEndpoint,
   normalizeSourceCapability,
+  validateSubscriptionConfigUrl,
   type SourceInspection,
 } from "./source-inspect";
+import {
+  decodeImageTailConfig,
+  findSubscriptionPresetByUrl,
+  inspectSubscriptionPresetUrl,
+  isFatCatPortalHtml,
+  isImagePayload,
+  parseFatCatPortal,
+} from "./subscription-presets";
+import { decodeRemoteText } from "./text-encoding";
 import { checkVod, type VodCheckResult } from "./vod-check";
 
 export const MAX_SUBSCRIPTION_VERSIONS = 10;
@@ -286,23 +296,46 @@ async function readSummaryByIdempotencyKey(
 
 /**
  * Resolve and inspect one remote subscription level. GitHub blob pages are
- * mapped to Raw before fetching. Only HTTP(S) fetches of this single document
- * happen here; child subscriptions, CMS endpoints and HPP scripts are never
- * recursively fetched.
+ * mapped to Raw before fetching. Public HTTP(S) config reads are allowed and
+ * every redirect is revalidated for SSRF and the config-only HTTP policy;
+ * child subscriptions, CMS endpoints and HPP scripts are never recursively
+ * fetched or executed.
  */
 export async function inspectRemoteSubscription(rawUrl: string): Promise<RemoteInspection> {
-  const original = validateSourceUrl(rawUrl);
-  if (original.protocol !== "https:") {
-    throw new HttpError(400, "unsafe_source_url", "订阅地址只接受 HTTPS");
-  }
+  const original = validateSubscriptionConfigUrl(rawUrl);
   const target = inspectionUrl(original);
+
+  // Fixed entries are recognized by host+port+path so create-with-URL and
+  // refresh reuse the dedicated parser. Matching only selects the parser:
+  // fetch the exact target URL and never rewrite its protocol or path.
+  const preset = findSubscriptionPresetByUrl(target.href) ?? findSubscriptionPresetByUrl(original.href);
+  if (preset) return inspectSubscriptionPresetUrl(preset, target.href);
 
   if (isCmsEndpoint(target)) {
     return { remoteUrl: target.href, inspection: inspectSource(target.href) };
   }
 
-  const fetched = await safeFetchText(target.href, { httpsOnly: true });
-  const inspection = inspectSource(fetched.text, fetched.finalUrl ?? target.href);
+  const fetched = await safeFetchBytes(target.href, {
+    maxBytes: MAX_FETCH_BYTES,
+    validateUrl: (url) => {
+      validateSubscriptionConfigUrl(url.href);
+    },
+  });
+  const finalUrl = fetched.finalUrl ?? target.href;
+  let inspection: SourceInspection;
+  if (isImagePayload(fetched.bytes, fetched.contentType)) {
+    // Covers image-tail configs such as the FatCat backup entry when that URL
+    // is opened directly (and never fetches its children automatically).
+    inspection = inspectSource(decodeImageTailConfig(fetched.bytes), finalUrl);
+  } else {
+    const decoded = decodeRemoteText(fetched.bytes, fetched.contentType);
+    // Some FatCat “主用一/主用二” aliases return the same HTML portal rather
+    // than a config document. Reuse the static portal parser so direct URL
+    // analysis shows its entries without recursively fetching any child URL.
+    inspection = isFatCatPortalHtml(decoded.text)
+      ? parseFatCatPortal(decoded.text, finalUrl)
+      : inspectSource(decoded.text, finalUrl);
+  }
   if (target.href !== original.href) {
     inspection.rawUrl = target.href;
     inspection.warnings.unshift("已将 GitHub 文件页面转换为 Raw 原文地址");

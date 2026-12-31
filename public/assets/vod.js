@@ -1,4 +1,5 @@
 import {hlsPolicy} from './hls-policy.js';
+import {normalizeDirectGrant} from './direct-media.js';
 import {mountHgHubPanel} from './hghub-panel.js';
 import {probeBackup,sourceHealth,bufferSeconds,backendHealthScore,compareHealthScore,pickPreferredAggregateEntry} from './vod-recovery.js';
 import {canRecoverMedia} from './failover-match.js';
@@ -25,6 +26,9 @@ const H='vodHistory',F='vodFav',G='vodGroup',Q='vodSearch',L='vodLine';
 const text=x=>typeof x==='string';
 const TUXIAOBEI_SOURCE='tuxiaobei';
 const TUXIAOBEI_ORIGIN='https://resource-cdn.tuxiaobei.com';
+const DIRECT_MEDIA_ERROR='当前来源为浏览器直连，媒体 CORS、HTTPS、格式或网络不支持；不会自动回退代理';
+const DIRECT_GRANT_ERROR='当前来源为浏览器直连，播放凭据无效；不会自动回退代理';
+const DIRECT_RENEW_INTERVAL_MS=45000;
 const tuxiaobeiEnabled=()=>typeof document!=='undefined'&&document.documentElement?.dataset?.tuxiaobei==='1';
 const tuxiaobeiDirectUrl=value=>{
   if(!text(value))return '';
@@ -4885,6 +4889,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     const diagnosis=box('vrecovery-log');
 
     let transferred=handoff?.warm||null;
+    let directPlayback=false;
     const stage=box('vstage',video,status,box('vactions',speed,
       v.episodes.length>1&&skipField('跳过片头','head'),v.episodes.length>1&&skipField('跳过片尾','tail')),diagnosis,retryBar);
     stage.hidden=true;
@@ -4942,6 +4947,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         }
       }
       const token=++playing,started=Date.now();
+      directPlayback=false;
       cleanupPlayback?.();cleanupPlayback=null;
       const attempt={detailId:id,token,key:requestKey};
       activeAttempt=attempt;
@@ -4951,6 +4957,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       // prefetch: a manual pick, source fallback or 403 renewal clears it.
       const warm=transferred||takePrefetch(n,!switched&&!renewed);
       transferred=null;
+      let direct=null;
       if(!renewed&&!switched)tried=new Set([source]);
       save?.();save=null;player?.destroy();player=null;
       playingCache?.clear();playingCache=null;
@@ -4973,6 +4980,33 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       let prefetchStableSince=0,prefetchAttempted=false,prefetchWaiting=false;
       let networkRetry=null, retriedStartup=false;
       let watchedTime=Number.isFinite(Number(time))?Math.max(0,Number(time)):0;
+      let directRenewTimer=null;
+      const clearDirectRenew=()=>{
+        if(directRenewTimer!==null){clearTimeout(directRenewTimer);directRenewTimer=null}
+      };
+      const scheduleDirectRenew=()=>{
+        clearDirectRenew();
+        if(!directPlayback||handled||!lease||!current())return;
+        const expectedLease=lease;
+        directRenewTimer=setTimeout(()=>{
+          directRenewTimer=null;
+          if(!current()||directPlayback!==true||handled||lease!==expectedLease)return;
+          // api() is apiRequest, which attaches the session CSRF token to this POST.
+          Promise.resolve().then(()=>api('/api/play/renew',{
+            method:'POST',redirectOn401:false,body:{leaseId:expectedLease},
+          })).then(()=>{
+            if(current()&&!handled&&directPlayback&&lease===expectedLease)scheduleDirectRenew();
+          }).catch(e=>{
+            if(!current()||handled||!directPlayback||lease!==expectedLease)return;
+            if(e?.status===403||e?.code==='lease_invalid'){
+              failure(403,'direct',DIRECT_GRANT_ERROR);
+              return;
+            }
+            // Ordinary network/5xx failures stay silent and retry on the next 45s tick.
+            scheduleDirectRenew();
+          });
+        },DIRECT_RENEW_INTERVAL_MS);
+      };
       const clearTimers=()=>{
         if(networkRetry!==null){clearTimeout(networkRetry);networkRetry=null}
         if(startup!==null){clearTimeout(startup);startup=null}
@@ -5009,7 +5043,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       let probe=null,probeTimer=null,probeCount=0;
       let failedSegment=null;
       let restricted=false;
-      const canTry=()=>current()&&!restricted&&canWarm&&auto.checked&&lease&&!closed&&!document.hidden&&
+      const canTry=()=>current()&&!directPlayback&&!restricted&&canWarm&&auto.checked&&lease&&!closed&&!document.hidden&&
         !privateView?.isActive()&&!catalog.active&&!video.ended&&!video.seeking&&
         !window.navigator?.connection?.saveData&&Number.isFinite(video.duration)&&video.duration>0&&
         switchCount<2&&backups.some(o=>!tried.has(o.id));
@@ -5039,7 +5073,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         return slot.promise;
       }
       function scheduleProbe(){
-        if(!reported||handled||probeTimer!==null||probe||!canTry()||video.paused)return;
+        if(directPlayback||!reported||handled||probeTimer!==null||probe||!canTry()||video.paused)return;
         const before=video.currentTime;
         probeTimer=setTimeout(()=>{
           probeTimer=null;
@@ -5058,6 +5092,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         if(!video.paused&&!document.hidden&&video.readyState>=3)prefetchStableSince=Date.now();
       };
       cleanupPlayback=()=>{
+        clearDirectRenew();
         interruptPrefetchScheduling();
         document.removeEventListener('visibilitychange',onPrefetchVisibility);
         connection?.removeEventListener?.('change',onPrefetchConnectionChange);
@@ -5083,7 +5118,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       const showFailure=(reason='error',message='')=>{
         if(!current())return;
         if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
-        diagnose(reason==='stall'?'持续卡顿':reason==='decode'?'解码失败':reason==='segment'?'分片失败':reason==='forbidden'?'授权失败':'播放失败');
+        diagnose(reason==='stall'?'持续卡顿':reason==='decode'?'解码失败':reason==='segment'?'分片失败':reason==='forbidden'?'授权失败':reason==='direct'?'直连失败':'播放失败');
         const at=position();
         if(detailContext&&detailContext.mode==='play')detailContext.time=at.time;
         syncCurrentSnapshot();
@@ -5093,7 +5128,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         retryPlayback={episode:n,time:at.time};
         retry.dataset.vodEpisode=String(n);
         retry.disabled=false;retry.hidden=false;retryBar.hidden=false;
-        const label=reason==='forbidden'?'播放授权失败':reason==='startup'?'首帧加载超时（'+startupStage+'）':reason==='stall'?'播放长时间卡顿':message||({network:'媒体网络请求失败',decode:'媒体解码失败',segment:'媒体分片加载失败'}[reason]||'当前片源播放失败');
+        const label=directPlayback?(message||DIRECT_MEDIA_ERROR):reason==='forbidden'?'播放授权失败':reason==='startup'?'首帧加载超时（'+startupStage+'）':reason==='stall'?'播放长时间卡顿':message||({network:'媒体网络请求失败',decode:'媒体解码失败',segment:'媒体分片加载失败'}[reason]||'当前片源播放失败');
         status.textContent=label+(at.time>=0.5?'，已保留 '+clock(at.time)+' 进度':'')+'，请重试本集。';
       };
       const retryKey=v.id+'\0'+n;
@@ -5112,6 +5147,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
         return true;
       };
       async function recover(reason,message){
+        if(directPlayback){showFailure(reason,reason==='direct'?(message||DIRECT_GRANT_ERROR):DIRECT_MEDIA_ERROR);return}
         const expectedLease=lease;
         const at=watchedTime;
         status.textContent='当前线路中断，正在核对备用来源和故障分片…';
@@ -5136,7 +5172,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
       }
       const failure=(code=0,reason='error',message='')=>{
         if(!current()||handled)return;
-        handled=true;clearTimers();
+        handled=true;clearTimers();clearDirectRenew();
+        if(directPlayback){
+          showFailure(reason,reason==='direct'?(message||DIRECT_GRANT_ERROR):DIRECT_MEDIA_ERROR);
+          return;
+        }
         if(code===403&&!renewed){
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
           void play(n,watchedTime,switched,true,'none');
@@ -5192,6 +5232,11 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
             grant=await api('/api/play',{method:'POST',body:{channelId:'vod:'+v.id,lineIndex:n,leaseId:lease}});
           }catch(e){
             if(!current())return;
+            if(e?.code==='strict_direct_unavailable'){
+              directPlayback=true;
+              failure(403,'direct',text(e?.message)?e.message:DIRECT_GRANT_ERROR);
+              return;
+            }
             failure(0,e?.status===403?'forbidden':'error',text(e?.message)?e.message:'');
             return;
           }
@@ -5201,6 +5246,12 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           return;
         }
         lease=grant.leaseId;
+        if(grant&&grant.mode==='direct'){
+          directPlayback=true;
+          direct=normalizeDirectGrant(grant);
+          if(!direct){failure(0,'direct',DIRECT_GRANT_ERROR);return}
+          scheduleDirectRenew();
+        }
         let last=0,lastTime=-1,lastEnded=false;
         save=()=>{
           const at=Number(video.currentTime)||0;
@@ -5232,7 +5283,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           if(Number.isFinite(video.currentTime)){watchedTime=video.currentTime;if(detailContext&&detailContext.mode==='play')detailContext.time=video.currentTime||0}
           const tail=seconds(skip.tail);
           const remaining=video.duration-video.currentTime-(tail<video.duration/2?tail:0);
-          if(!probe&&!handled&&n+1<v.episodes.length){
+          if(!directPlayback&&!probe&&!handled&&n+1<v.episodes.length){
             if(prefetch&&!isPrefetchUsable(prefetch,{episode:n+1,leaseId:lease,now:Date.now()})){disposePrefetch();prefetchAttempted=false}
             const healthyFor=prefetchStableSince ? Date.now()-prefetchStableSince : 0;
             const scheduleReady=canSchedulePrefetch({
@@ -5241,7 +5292,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
               waiting:prefetchWaiting,saveData:!!window.navigator?.connection?.saveData,
             });
             if(prefetchAbort&&(!scheduleReady||video.dataset.stopAtEnd==='1'))interruptPrefetchScheduling();
-            if(!prefetch&&!prefetchAbort&&!prefetchAttempted&&scheduleReady&&shouldPrefetchNext({episodeIndex:n,episodeCount:v.episodes.length,remaining,
+            if(!directPlayback&&!prefetch&&!prefetchAbort&&!prefetchAttempted&&scheduleReady&&shouldPrefetchNext({episodeIndex:n,episodeCount:v.episodes.length,remaining,
               paused:video.paused,stopAtEnd:video.dataset.stopAtEnd==='1',saveData:!!window.navigator?.connection?.saveData})){
               prefetchAttempted=true;startPrefetch(n+1);
             }
@@ -5293,7 +5344,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           prefetchWaiting=true;interruptPrefetchScheduling();
           if(handled||video.paused)return;
           if(mediaReady&&Number(video.currentTime)>0.25)watchedTime=Number(video.currentTime);
-          if(!reported)scheduleStartup();else {if(!video.seeking&&video.readyState<3)waitingSince??=Date.now();scheduleStall();scheduleProbe();}
+          if(!reported)scheduleStartup();else {if(!video.seeking&&video.readyState<3)waitingSince??=Date.now();scheduleStall();if(!directPlayback)scheduleProbe();}
         };
         video.onwaiting=waiting;video.onstalled=waiting;
         video.onerror=()=>failure(0,video.error?.code===3?'decode':video.error?.code===2?'network':'error');
@@ -5313,10 +5364,13 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
           });
         };
         scheduleStartup();
-        if(window.Hls?.isSupported()){
+        const mediaUrl=directPlayback?(direct?direct.url:''):(warm?warm.grant.url:grant.url);
+        if(directPlayback&&direct?.kind==='progressive'){
+          video.src=direct.url;run();
+        }else if(window.Hls?.isSupported()){
           const Hls=window.Hls;
           const config={startPosition:time||0,...hlsPolicy({target:bufferTarget,warm:Boolean(warm)})};
-          if(warm){
+          if(warm&&!directPlayback){
             const loaders=createPrefetchLoaders(Hls,warm.cache,{baseUrl:location.href,strict:switched});
             config.loader=loaders.loader;config.pLoader=loaders.pLoader;config.fLoader=loaders.fLoader;
             // hls.js would auto-load the first level as soon as the manifest is
@@ -5337,11 +5391,12 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
             if([401,402,403,407,429].includes(code))restricted=true;
             if(!canRecoverMedia({status:code,reason}))discardProbe();
             if(d.fatal){
+              if(directPlayback){failure(0,'direct',DIRECT_MEDIA_ERROR);return}
               const part=segment?'媒体分片':/^manifest/.test(d.details||'')?'播放清单':/^level/.test(d.details||'')?'线路清单':reason==='decode'?'媒体解码':'媒体';
               const hint=part+'加载失败'+(Number.isInteger(code)&&code>=100&&code<600?'（HTTP '+code+'）':'');
               const transient=d.type==='networkError' && [0,408,500,502,503,504].includes(code)
                 && /^(manifest|level|frag)Load(Error|TimeOut)$/.test(d.details||'');
-              if(transient&&!restricted&&!reported&&!pausedByUser&&!warm&&!document.hidden){
+              if(transient&&!restricted&&!reported&&!pausedByUser&&!warm&&!document.hidden&&!directPlayback){
                 if(networkRetry!==null)return;
                 if(!retriedStartup){
                   retriedStartup=true;
@@ -5349,28 +5404,28 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
                   networkRetry=setTimeout(()=>{
                     networkRetry=null;
                     if(!current()||handled||reported||pausedByUser||player!==inst)return;
-                    try{inst.loadSource(grant.url)}catch{failure(code,reason,hint)}
+                    try{inst.loadSource(mediaUrl)}catch{failure(code,reason,hint)}
                   },800);
                   return;
                 }
               }
               failure(code,reason,hint);
             }
-            else if(segment&&canRecoverMedia({status:code,reason}))scheduleProbe();
+            else if(!directPlayback&&segment&&canRecoverMedia({status:code,reason}))scheduleProbe();
           });
           inst.on(window.Hls.Events.MANIFEST_PARSED,(_,data)=>{
             if(!current()||handled)return;
             scheduleStartup('清单已解析，等待媒体分片');
-            if(warm){
+            if(warm&&!directPlayback){
               const level=findLevelIndex(data?.levels,warm.variantUrl||warm.mediaUrl,location.href);
               if(level>=0)inst.startLevel=level;
               if(current())inst.startLoad(time||0);
             }
             run();
           });
-          inst.attachMedia(video);inst.loadSource(warm?warm.grant.url:grant.url);
+          inst.attachMedia(video);inst.loadSource(mediaUrl);
         }else{
-          video.src=(warm?warm.grant.url:grant.url);run();
+          video.src=mediaUrl;run();
         }
       }catch(e){
         if(!current())return;
@@ -5382,6 +5437,7 @@ export function mountVod(root,h,api,uid,sync,catalog={}){
     // master → cheapest variant → media playlist → init/key → first segments
     // through the same-origin /p proxy. Silent on every failure.
     function startPrefetch(episode){
+      if(directPlayback)return;
       const task=++prefetchTask,controller=new AbortController();
       prefetchAbort?.abort();prefetchAbort=controller;
       const expectedLease=lease;

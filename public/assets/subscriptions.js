@@ -2,6 +2,7 @@ const MAX_INPUT_BYTES = 1024 * 1024;
 const MAX_NAME_LENGTH = 80;
 const MAX_KEYWORD_LENGTH = 80;
 const MAX_CHECKS = 5;
+const MAX_MEDIA_HOSTS = 4;
 const PAGE_SIZE = 25;
 
 const FORMAT_LABELS = {
@@ -62,10 +63,35 @@ function subscriptionInputPayload(value) {
     throw new Error('订阅内容超过 1 MiB，请拆分后再保存。');
   }
   if (/^https?:\/\//i.test(text) && !/[\r\n]/.test(text)) {
-    if (!/^https:\/\//i.test(text)) throw new Error('远程订阅只接受 HTTPS 地址。');
     return { inputKind: 'url', remoteUrl: text };
   }
   return { inputKind: 'text', text };
+}
+
+const MEDIA_HOST_NAME = /^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const MEDIA_HOST_IPV4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+export function parseMediaHostsInput(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return { hosts: [], error: '请填写媒体主机。' };
+  const parts = raw.split(/[\s,，]+/).map(part => part.trim()).filter(Boolean);
+  if (!parts.length) return { hosts: [], error: '请填写媒体主机。' };
+  const hosts = [];
+  for (const part of parts) {
+    const host = part.toLowerCase().replace(/\.$/, '').replace(/:443$/, '');
+    if (!host || host.includes('*') || /[\/@?#\\[\]\s:]/.test(host)
+        || (!MEDIA_HOST_NAME.test(host) && !MEDIA_HOST_IPV4.test(host))) {
+      return {
+        hosts: [],
+        error: '媒体主机格式无效，请填写精确域名或公网 IPv4，用逗号或空格分隔。',
+      };
+    }
+    if (!hosts.includes(host)) hosts.push(host);
+  }
+  if (hosts.length > MAX_MEDIA_HOSTS) {
+    return { hosts: [], error: '媒体主机最多填写 ' + MAX_MEDIA_HOSTS + ' 个。' };
+  }
+  return { hosts, error: '' };
 }
 
 function finiteNumber(value, fallback = 0) {
@@ -126,9 +152,35 @@ function normalizeEntry(entry) {
   return normalized;
 }
 
+const PRESET_STRING_FIELDS = ['key', 'group', 'name', 'parser'];
+
+export function normalizePreset(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const preset = {};
+  for (const field of PRESET_STRING_FIELDS) {
+    if (typeof value[field] !== 'string') continue;
+    const text = safeSourceText(value[field]);
+    if (text) preset[field] = text;
+  }
+  return Object.keys(preset).length ? preset : null;
+}
+
+function normalizePresetOption(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const key = typeof value.key === 'string' ? value.key.trim() : '';
+  const name = typeof value.name === 'string' ? safeSourceText(value.name) : '';
+  if (!key || !name) return null;
+  return {
+    key,
+    group: typeof value.group === 'string' ? safeSourceText(value.group) : '',
+    name,
+    description: typeof value.description === 'string' ? safeSourceText(value.description) : '',
+  };
+}
+
 function normalizeInspection(value) {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  return {
+  const inspection = {
     format: typeof source.format === 'string' ? source.format : '',
     name: typeof source.name === 'string' && source.name.trim() ? source.name : '订阅快照',
     entries: Array.isArray(source.entries)
@@ -140,6 +192,9 @@ function normalizeInspection(value) {
     rawUrl: typeof source.rawUrl === 'string' ? source.rawUrl : '',
     singlePlugin: source.singlePlugin === true,
   };
+  const preset = normalizePreset(source.preset);
+  if (preset) inspection.preset = preset;
+  return inspection;
 }
 
 function normalizeDetail(value, summary) {
@@ -190,6 +245,15 @@ export function hostOf(value) {
     return /^(https?):$/.test(url.protocol) ? url.hostname : '';
   } catch {
     return '';
+  }
+}
+
+function isHttpsUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
   }
 }
 
@@ -476,6 +540,9 @@ export function mountSubscriptions(root, options = {}) {
   let listLoadFailed = false;
   let listSeq = 0;
   let nextCursor = '';
+  let presets = [];
+  let presetBusyKey = '';
+  let presetButtonState = [];
   let saving = false;
   let detailId = '';
   let detail = null;
@@ -484,6 +551,7 @@ export function mountSubscriptions(root, options = {}) {
   let detailSeq = 0;
   let actionKey = '';
   let checkBusy = false;
+  const importBusyKeys = new Set();
   let pendingSaveKey = '';
   let pendingSaveFingerprint = '';
   const originalInputs = new Map();
@@ -566,8 +634,13 @@ export function mountSubscriptions(root, options = {}) {
     h('h4', {}, '已保存的订阅'),
     listRefreshButton);
   const listSection = h('div', { class: 'vod-source-manager' }, listHead, listElement, loadMoreButton);
+  const presetSection = h('div', {
+    id: 'subscription-presets',
+    class: 'vod-source-manager subscription-presets',
+    hidden: true,
+  });
 
-  card.replaceChildren(header, saveForm, errorElement, noticeElement, listSection);
+  card.replaceChildren(header, saveForm, errorElement, noticeElement, presetSection, listSection);
 
   function setError(text = '') {
     errorElement.textContent = text;
@@ -610,6 +683,52 @@ export function mountSubscriptions(root, options = {}) {
     else items.unshift(next);
   }
 
+  function renderPresets() {
+    presetButtonState = [];
+    if (!presets.length) {
+      presetSection.hidden = true;
+      presetSection.replaceChildren();
+      return;
+    }
+    presetSection.hidden = false;
+    const rows = presets.map(preset => {
+      const busy = presetBusyKey === preset.key;
+      const button = createButton(
+        h,
+        busy ? '接入中…' : preset.name,
+        'btn btn-soft btn-sm subscription-preset-button',
+        {
+          title: preset.description || undefined,
+          'data-preset-key': preset.key,
+        },
+        () => { void connectPreset(preset); },
+      );
+      presetButtonState.push({ preset, button });
+      return h('div', {
+        class: 'subscription-preset-item',
+        'data-preset-group': preset.group || '',
+      },
+        button,
+        preset.group ? h('span', { class: 'badge badge-muted' }, preset.group) : null,
+        preset.description ? h('p', { class: 'field-hint' }, preset.description) : null);
+    });
+    presetSection.replaceChildren(
+      h('div', { class: 'vod-source-list-head' },
+        h('div', {},
+          h('h4', {}, '固定订阅入口'),
+          h('p', { class: 'field-hint' }, '一键接入后读取配置快照；只读取配置、不执行插件脚本，HTTP 媒体仍不支持。'))),
+      h('div', { id: 'subscription-preset-list', class: 'subscription-preset-list' }, ...rows));
+    syncPresetButtons();
+  }
+
+  function syncPresetButtons() {
+    for (const item of presetButtonState) {
+      const busy = presetBusyKey === item.preset.key;
+      item.button.disabled = Boolean(presetBusyKey);
+      item.button.textContent = busy ? '接入中…' : item.preset.name;
+    }
+  }
+
   function liveCandidate(summary, inspection, entry) {
     const rawPlaylist = inspection.format === 'm3u' || inspection.format === 'txt';
     const saved = originalInputs.get(summary.id) || '';
@@ -632,6 +751,49 @@ export function mountSubscriptions(root, options = {}) {
       else setNotice(successMessage);
     } catch (error) {
       if (current()) setError(failureLabel + '：' + errorText(error, '请稍后重试。'));
+    }
+  }
+
+  async function importVodSource(summary, entry, index, mediaHostInput, button) {
+    const key = summary.id + ':' + index;
+    if (importBusyKeys.has(key)) return;
+    const parsedHosts = parseMediaHostsInput(stringValue(mediaHostInput));
+    if (parsedHosts.error) {
+      setError('导入点播源失败：' + parsedHosts.error);
+      return;
+    }
+    clearMessages();
+    importBusyKeys.add(key);
+    if (button) {
+      button.disabled = true;
+      button.textContent = '导入中…';
+    }
+    try {
+      const response = await apiRequest('/api/admin/vod-sources/import', {
+        method: 'POST',
+        body: {
+          subscriptionId: summary.id,
+          entryIndex: index,
+          mediaHosts: parsedHosts.hosts,
+          name: entry.name,
+        },
+      });
+      if (!current()) return;
+      const source = response && response.source;
+      if (!source || typeof source !== 'object' || Array.isArray(source)
+          || typeof source.id !== 'string' || !source.id.trim()
+          || typeof source.name !== 'string' || !source.name.trim()) {
+        throw new Error('导入结果响应格式不正确。');
+      }
+      setNotice('已导入点播源‘' + safeSourceText(source.name) + '’，可在点播页来源中选择（浏览器直连）；当前已打开页面需刷新后才能使用新增直连媒体白名单。');
+    } catch (error) {
+      if (current()) setError('导入点播源失败：' + errorText(error, '请稍后重试。'));
+    } finally {
+      importBusyKeys.delete(key);
+      if (button) {
+        button.disabled = false;
+        button.textContent = '导入为点播源';
+      }
     }
   }
 
@@ -691,13 +853,54 @@ export function mountSubscriptions(root, options = {}) {
     infoChildren.push(h('p', { class: 'field-hint subscription-dependency' }, dependencyNote(entry)));
     infoChildren.push(h('p', { class: 'field-hint' }, sourceNextStep(entry)));
     if (flags.length) infoChildren.push(h('div', { class: 'preview-chips' }, ...flags));
+    if (entry.kind === 'cms' && isHttpsUrl(entry.url)) {
+      const hostInput = h('input', {
+        type: 'text',
+        name: 'mediaHosts',
+        placeholder: 'cdn.example.com, cdn2.example.com',
+        autocomplete: 'off',
+        'data-entry-index': String(index),
+        'data-import-media-host': 'true',
+        'aria-label': '媒体主机（最多 4 个）：' + displayName,
+      });
+      let importButton;
+      importButton = createButton(
+        h,
+        '导入为点播源',
+        'btn btn-soft btn-sm',
+        {
+          'data-entry-index': String(index),
+          'data-import-vod-source': 'true',
+          'aria-label': '导入为点播源：' + displayName,
+        },
+        () => { void importVodSource(summary, entry, index, hostInput, importButton); },
+      );
+      const importForm = h('form', {
+        class: 'subscription-import-form',
+        novalidate: true,
+        autocomplete: 'off',
+        'data-entry-index': String(index),
+        on: {
+          submit: event => {
+            safePreventDefault(event);
+            void importVodSource(summary, entry, index, hostInput, importButton);
+          },
+        },
+      }, hostInput, importButton);
+      infoChildren.push(h('div', {
+        class: 'subscription-import',
+        'data-entry-index': String(index),
+      },
+        h('p', { class: 'field-hint' }, '最多填写 4 个媒体域名，用逗号或空格分隔，例如 cdn.example.com, cdn2.example.com；仅 HTTPS，导入后浏览器直连，不走 /p/ 代理'),
+        importForm));
+    }
     const info = h('div', { class: 'inspection-info' }, ...infoChildren);
     const rowChildren = [];
     if (checkbox) rowChildren.push(checkbox);
     rowChildren.push(h('span', { class: 'chip' }, SOURCE_KIND_LABELS[category]), info);
 
     if (category === 'subscription' && typeof options.inspectSaved === 'function'
-        && /^https:\/\/[^\s]+$/i.test(entry.url)) {
+        && /^https?:\/\/[^\s]+$/i.test(entry.url)) {
       rowChildren.push(createButton(h, '分析此仓', 'btn btn-soft btn-sm',
         { 'aria-label': '分析此仓：' + displayName }, () => options.inspectSaved(entry.url)));
     } else if (category === 'live') {
@@ -873,6 +1076,9 @@ export function mountSubscriptions(root, options = {}) {
       : h('p', { class: 'field-hint' }, '当前快照没有可展示的条目。');
 
     const warnings = inspection.warnings.map(warning => h('p', { class: 'field-hint' }, safeSourceText(warning)));
+    const presetBadge = inspection.preset && inspection.preset.name
+      ? h('span', { class: 'badge badge-muted' }, '固定入口 · ' + safeSourceText(inspection.preset.name))
+      : null;
     const detailElement = h('div', {
       class: 'subscription-detail',
       'data-detail-for': summary.id,
@@ -880,6 +1086,7 @@ export function mountSubscriptions(root, options = {}) {
     },
       h('div', { class: 'preview-head' },
         h('h4', { class: 'preview-title' }, safeSourceText(data.name) + ' · 快照 v' + data.version),
+        presetBadge,
         h('span', { class: 'badge badge-muted' }, formatLabel(inspection.format || summary.format))),
       h('p', { class: 'field-hint' },
         '共 ' + entries.length + ' 个条目' + (eligibleCount ? '，其中 ' + eligibleCount + ' 个可检测。' : '。')
@@ -995,6 +1202,10 @@ export function mountSubscriptions(root, options = {}) {
       const next = response.subscriptions.map(normalizeSummary).filter(Boolean);
       items = next;
       nextCursor = typeof response.nextCursor === 'string' ? response.nextCursor : '';
+      presets = Array.isArray(response.presets)
+        ? response.presets.map(normalizePresetOption).filter(Boolean)
+        : [];
+      renderPresets();
       const matchingDetail = detail ? items.find(item => item.id === detail.id) : null;
       const matchingLoading = detailLoadingId
         ? items.find(item => item.id === detailLoadingId)
@@ -1113,6 +1324,71 @@ export function mountSubscriptions(root, options = {}) {
         saving = false;
         saveButton.disabled = false;
         saveButton.textContent = '保存当前订阅';
+      }
+    }
+  }
+
+  async function connectPreset(preset) {
+    if (presetBusyKey) return;
+    const name = String(preset && preset.name || '').trim();
+    const key = String(preset && preset.key || '').trim();
+    if (!name) {
+      setError('接入固定入口失败：固定入口名称不能为空。');
+      return;
+    }
+    if (!key) {
+      setError('接入固定入口失败：固定入口标识不能为空。');
+      return;
+    }
+    clearMessages();
+    presetBusyKey = key;
+    syncPresetButtons();
+    try {
+      const response = await apiRequest('/api/admin/subscriptions', {
+        method: 'POST',
+        body: {
+          name,
+          inputKind: 'preset',
+          presetKey: key,
+          idempotencyKey: 'preset:' + key,
+        },
+      });
+      if (!current()) return;
+      const rawSummary = response && response.subscription;
+      if (!rawSummary || typeof rawSummary !== 'object' || Array.isArray(rawSummary)) {
+        throw new Error('接入结果响应格式不正确。');
+      }
+      if (typeof rawSummary.name !== 'string' || !rawSummary.name.trim()) {
+        throw new Error('接入结果缺少有效的订阅名称。');
+      }
+      const created = normalizeSummary(rawSummary);
+      if (!created) throw new Error('接入结果响应格式不正确。');
+      supersedeListLoad();
+      replaceItem(created);
+      detailSeq += 1;
+      detailId = '';
+      detail = null;
+      detailLoadingId = '';
+      detailRequestVersion = 0;
+      checkBusy = false;
+      renderList();
+      await toggleDetail(created);
+      if (!current()) return;
+      if (!errorElement.hidden) {
+        setError('接入固定入口失败：' + (errorElement.textContent || '无法读取订阅快照。'));
+        return;
+      }
+      if (detailId !== created.id || !detail) {
+        setError('接入固定入口失败：未能展开最新解析快照，请刷新后重试。');
+        return;
+      }
+      setNotice('已接入固定入口“' + safeSourceText(created.name) + '”，并展开解析快照。');
+    } catch (error) {
+      if (current()) setError('接入固定入口失败：' + errorText(error, '请稍后重试。'));
+    } finally {
+      if (current()) {
+        presetBusyKey = '';
+        syncPresetButtons();
       }
     }
   }
