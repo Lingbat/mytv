@@ -143,6 +143,10 @@ class FakeDocument extends FakeNode {
   querySelector() {
     return null;
   }
+
+  querySelectorAll() {
+    return [];
+  }
 }
 
 function h(tag: string, attrs?: Record<string, any> | null, ...children: unknown[]) {
@@ -1165,6 +1169,95 @@ describe("mountAudioDock", () => {
       const button = new FakeNode("button");
       press(button);
       expect(fake.api.pause).toHaveBeenCalledTimes(1);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("lets Space fall through to the active video player instead of hijacking playback", () => {
+    const fakeDoc = new FakeDocument();
+    const video = { isConnected: true, readyState: 2, closest: () => null };
+    (fakeDoc as any).querySelectorAll = () => [video];
+    const { fake, mounted } = mount(state(), { document: fakeDoc }, { immediate: true });
+    try {
+      const press = () => {
+        const event = new Event("keydown", { cancelable: true });
+        Object.defineProperty(event, "code", { value: "Space" });
+        Object.defineProperty(event, "key", { value: " " });
+        fakeDoc.dispatchEvent(event);
+        return event;
+      };
+      const playing = press();
+      expect(fake.api.pause).not.toHaveBeenCalled();
+      expect(fake.api.play).not.toHaveBeenCalled();
+      expect(playing.defaultPrevented).toBe(false);
+
+      fake.emit({ status: "paused" });
+      const paused = press();
+      expect(fake.api.play).not.toHaveBeenCalled();
+      expect(fake.api.pause).not.toHaveBeenCalled();
+      expect(paused.defaultPrevented).toBe(false);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("keeps Space toggling audio when video is not ready yet, hidden, or detached", () => {
+    const fakeDoc = new FakeDocument();
+    let videos: any[] = [{ isConnected: true, readyState: 0, closest: () => null }];
+    (fakeDoc as any).querySelectorAll = () => videos;
+    const { fake, mounted } = mount(state(), { document: fakeDoc }, { immediate: true });
+    try {
+      const press = () => {
+        const event = new Event("keydown", { cancelable: true });
+        Object.defineProperty(event, "code", { value: "Space" });
+        Object.defineProperty(event, "key", { value: " " });
+        fakeDoc.dispatchEvent(event);
+        return event;
+      };
+
+      const notReady = press();
+      expect(fake.api.pause).toHaveBeenCalledTimes(1);
+      expect(notReady.defaultPrevented).toBe(true);
+
+      videos = [{ isConnected: true, readyState: 2, closest: () => ({}) }];
+      fake.emit({ status: "paused" });
+      const hidden = press();
+      expect(fake.api.play).toHaveBeenCalledTimes(1);
+      expect(hidden.defaultPrevented).toBe(true);
+
+      videos = [{ isConnected: false, readyState: 2, closest: () => null }];
+      fake.emit({ status: "playing" });
+      const detached = press();
+      expect(fake.api.pause).toHaveBeenCalledTimes(2);
+      expect(detached.defaultPrevented).toBe(true);
+    } finally {
+      mounted.destroy();
+    }
+  });
+
+  it("ignores Space for idle and unsupported audio states so restored queues are not activated", () => {
+    const fakeDoc = new FakeDocument();
+    const { fake, mounted } = mount(state(radio(), { status: "idle" }), { document: fakeDoc }, { immediate: true });
+    try {
+      const press = () => {
+        const event = new Event("keydown", { cancelable: true });
+        Object.defineProperty(event, "code", { value: "Space" });
+        Object.defineProperty(event, "key", { value: " " });
+        fakeDoc.dispatchEvent(event);
+        return event;
+      };
+
+      const idle = press();
+      expect(fake.api.play).not.toHaveBeenCalled();
+      expect(fake.api.pause).not.toHaveBeenCalled();
+      expect(idle.defaultPrevented).toBe(false);
+
+      fake.emit({ status: "unsupported" });
+      const unsupported = press();
+      expect(fake.api.play).not.toHaveBeenCalled();
+      expect(fake.api.pause).not.toHaveBeenCalled();
+      expect(unsupported.defaultPrevented).toBe(false);
     } finally {
       mounted.destroy();
     }

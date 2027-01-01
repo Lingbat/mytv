@@ -793,19 +793,49 @@ describe("createAudioSession", () => {
     expect(session.getState().current.id).toBe("rst_c");
   });
 
-  it("suspends for video by pausing, clearing media, and releasing immediately", async () => {
+  it("suspends for video by stopping audio, clearing the current item, and releasing immediately", async () => {
     const harness = createHarness();
-    const { session, audio, releaseLease, resolveStream } = harness;
-    await session.playItem(radio());
+    const { session, audio, mediaSession, releaseLease, resolveStream } = harness;
+    const first = radio();
+    const second = radio({ id: "rst_2", title: "第二台" });
+    await session.setQueue([first, second], 0);
+    await session.playItem(first);
+    mediaSession.metadata = { title: "视频标题" };
+
     await session.suspendForVideo();
 
-    expect(session.getState().status).toBe("paused");
+    const state = session.getState();
+    expect(state.status).toBe("idle");
+    expect(state.current).toBeNull();
+    expect(state.streamId).toBe("");
+    expect(state.errorCode).toBeUndefined();
+    expect(state.queue.map((item: any) => item.id)).toEqual(["rst_1", "rst_2"]);
+    expect(state.index).toBe(0);
     expect(releaseLease).toHaveBeenCalledWith("lease-rst_1-str_1", { keepalive: false });
     expect(audio.pause).toHaveBeenCalled();
     expect(audio.src).toBe("");
+    // Video owns the Media Session metadata; suspending audio must not clear it.
+    expect(mediaSession.metadata).toEqual({ title: "视频标题" });
 
+    // An explicit user restart resumes from the retained queue without a lease.
     await session.play();
     expect(resolveStream.mock.calls[resolveStream.mock.calls.length - 1][1].leaseId).toBeNull();
+    expect(session.getState()).toMatchObject({ status: "playing", current: { id: "rst_1" } });
+  });
+
+  it("makes suspendForVideo a no-op when audio is already idle with no current item or lease", async () => {
+    const harness = createHarness();
+    const { session, audio, releaseLease } = harness;
+    await session.suspendForVideo();
+    expect(session.getState()).toMatchObject({ status: "idle", current: null });
+    expect(releaseLease).not.toHaveBeenCalled();
+    expect(audio.pause).not.toHaveBeenCalled();
+
+    await session.playItem(radio());
+    await session.suspendForVideo();
+    expect(releaseLease).toHaveBeenCalledTimes(1);
+    await session.suspendForVideo();
+    expect(releaseLease).toHaveBeenCalledTimes(1);
   });
 
   it("configures Hls with capLevelToPlayerSize false and falls back to native HLS", async () => {

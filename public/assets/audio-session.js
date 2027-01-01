@@ -1808,8 +1808,7 @@ export function createAudioSession(options = {}) {
 
   async function suspendForVideo() {
     if (destroyed) return;
-    readTimeFromAudio();
-    if (isSeekableMusic() && currentTime > 0) pendingSeek = currentTime;
+    if (!current && status === 'idle' && !heldLeaseId) return;
     generation += 1;
     clearRetryTimer();
     clearPauseTimer();
@@ -1821,11 +1820,22 @@ export function createAudioSession(options = {}) {
     clearPositionState();
     const lease = heldLeaseId;
     heldLeaseId = null;
+    // Video owns playback now: drop the audio current item so the dock hides
+    // and Space/Media Session cannot resurrect a stale radio queue entry.
+    // `queue` and `index` stay intact for an explicit user restart from the
+    // radio/music page; Media Session metadata is left to the video player.
+    current = null;
+    currentStreamId = '';
+    pendingSeek = null;
+    currentTime = 0;
+    positionItemId = '';
     lineIndex = null;
     lineCount = null;
     expiresAt = null;
     retryCount = 0;
-    setStatus(current && status !== 'idle' ? 'paused' : 'idle');
+    errorCode = '';
+    mediaMime = '';
+    setStatus('idle');
     emit();
     await releaseLeaseSafe(lease, false);
   }

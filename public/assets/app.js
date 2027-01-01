@@ -449,6 +449,7 @@ let musicLibrary = null;
 let musicCollections = null;
 let musicEntityLikes = null;
 let audioDockCleanup = null;
+let audioVideoOwnershipBound = false;
 let activeVideoStop = null;
 
 function loadHppCenterModule() {
@@ -580,6 +581,7 @@ function ensureAudioDock() {
   const root = document.getElementById('audio-dock-root');
   if (!root) return;
   ensureAudioLibrary();
+  bindVideoPlaybackOwnership();
   audioDockCleanup = mountAudioDock(root, h, ensureAudioSession(), {
     getLibrary: ensureDockLibrary,
     onOpenSongDetail: (track, trigger) => openMusicAction({ type: 'song', track, trigger }),
@@ -602,6 +604,16 @@ function ensureAudioDock() {
     },
     loadLyrics: (trackId) => apiRequest('/api/music/lyric/' + encodeURIComponent(trackId)),
   });
+}
+
+function bindVideoPlaybackOwnership() {
+  if (audioVideoOwnershipBound || typeof document === 'undefined') return;
+  audioVideoOwnershipBound = true;
+  document.addEventListener('playing', event => {
+    const target = event && event.target;
+    if (!target || String(target.tagName || '').toUpperCase() !== 'VIDEO') return;
+    void Promise.resolve(audioSession?.suspendForVideo?.()).catch(() => {});
+  }, true);
 }
 
 function clearAuth({preserveLiveCatalog = false} = {}) {

@@ -170,3 +170,58 @@ describe("0.14.3.2 电台来源编辑、删除与电台 A/B 同步", () => {
     expect(store).toContain('existing_builtin_source');
   });
 });
+
+
+describe("媒体所有权互斥：视频播放时音频让出所有权", () => {
+  const audioSessionSource = read("public/assets/audio-session.js");
+  const audioDockSource = read("public/assets/audio-dock.js");
+
+  it("app.js 在文档捕获阶段监听 video 的 playing 并调用 suspendForVideo", () => {
+    const start = app.indexOf("addEventListener('playing'");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const listener = app.slice(start, start + 420);
+    expect(listener).toContain("tagName");
+    expect(listener).toContain("'VIDEO'");
+    expect(listener).toContain("suspendForVideo");
+    expect(listener).toMatch(/,\s*true\s*\)/);
+    const dockStart = app.indexOf("function ensureAudioDock()");
+    const ownerStart = app.indexOf("function bindVideoPlaybackOwnership", dockStart);
+    expect(dockStart).toBeGreaterThanOrEqual(0);
+    expect(ownerStart).toBeGreaterThan(dockStart);
+    expect(app.slice(dockStart, ownerStart)).toContain("bindVideoPlaybackOwnership()");
+    expect(app).toContain("let audioVideoOwnershipBound = false;");
+  });
+
+  it("audio-session.js 的 suspendForVideo 清空 current 并回到 idle，不保留可被空格恢复的音频所有权", () => {
+    const start = audioSessionSource.indexOf("async function suspendForVideo()");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const body = audioSessionSource.slice(start, audioSessionSource.indexOf("\n  function destroy(", start));
+    expect(body).toContain("current = null");
+    expect(body).toContain("currentStreamId = ''");
+    expect(body).toContain("pendingSeek = null");
+    expect(body).toContain("positionItemId = ''");
+    expect(body).toContain("setStatus('idle')");
+    expect(body).toContain("releaseLeaseSafe(lease, false)");
+    expect(body).not.toContain("setStatus(current && status !== 'idle' ? 'paused' : 'idle')");
+    expect(body).not.toContain("updateMediaMetadata()");
+  });
+
+  it("audio-dock.js 的空格快捷键在 idle/unsupported 或视频活动时让位", () => {
+    const helperStart = audioDockSource.indexOf("function hasActiveVideoPlayback(");
+    expect(helperStart).toBeGreaterThanOrEqual(0);
+    const helper = audioDockSource.slice(helperStart, helperStart + 520);
+    expect(helper).toContain("querySelectorAll('video')");
+    expect(helper).toContain("isConnected");
+    expect(helper).toContain("closest('[hidden]')");
+    expect(helper).toContain("readyState");
+
+    const start = audioDockSource.indexOf("function handleSpaceShortcut(");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const body = audioDockSource.slice(start, audioDockSource.indexOf("\n  function createMiniPlayer(", start));
+    expect(body).toContain("hasActiveVideoPlayback(targetDoc)");
+    expect(body).toContain("'idle'");
+    expect(body).toContain("'unsupported'");
+    expect(body.indexOf("hasActiveVideoPlayback(targetDoc)"))
+      .toBeLessThan(body.indexOf("event.preventDefault"));
+  });
+});

@@ -366,6 +366,22 @@ function setSessionVolume(session, value) {
   return false;
 }
 
+function hasActiveVideoPlayback(targetDoc) {
+  if (!targetDoc || typeof targetDoc.querySelectorAll !== 'function') return false;
+  try {
+    const videos = targetDoc.querySelectorAll('video');
+    if (!videos) return false;
+    for (const video of Array.from(videos)) {
+      if (!video || video.isConnected === false) continue;
+      if (typeof video.closest === 'function' && video.closest('[hidden]')) continue;
+      if (Number(video.readyState) > 0) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
  * Mount the cross-page global audio dock.
  *
@@ -1183,8 +1199,10 @@ export function mountAudioDock(root, h, session, options = {}) {
     if (targetDoc && typeof targetDoc.querySelector === 'function' && targetDoc.querySelector('dialog[open]')) return;
     const state = readSessionState(session);
     if (!isObject(state.current)) return;
-    if (typeof event.preventDefault === 'function') event.preventDefault();
     const status = normalizeStatus(state.status);
+    if (status === 'idle' || status === 'unsupported') return;
+    if (hasActiveVideoPlayback(targetDoc)) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
     if (status === 'playing' || status === 'buffering' || status === 'reconnecting') {
       invokeSession(session, 'pause');
     } else {

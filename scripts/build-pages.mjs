@@ -20,7 +20,7 @@ const NORMAL_SW_CACHE_PREFIX = "const CACHE_PREFIX = 'mytv-shell-';";
 const PILOT_SW_CACHE_PREFIX = "const CACHE_PREFIX = 'mytv-shell-pilot-';";
 const DIRECT_PILOT_SHELL_ASSET = "  '/assets/app.js',\n";
 const NORMAL_SHELL_CACHE_ASSIGNMENT =
-  "const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r46';";
+  "const SHELL_CACHE = CACHE_PREFIX + 'v' + PWA_VERSION + '-r47';";
 const DIRECT_PILOT_APP_BOOTSTRAP =
   "import {installDirectPilot} from './direct-pilot.js'; installDirectPilot({getAuth:()=>authState,Hls:window.Hls});\n";
 const MAX_CSP_LINE_LENGTH = 4096;
