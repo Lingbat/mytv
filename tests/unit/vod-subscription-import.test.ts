@@ -395,6 +395,66 @@ describe("固定订阅 CMS 条目导入", () => {
     ).get()).toEqual({ count: 1 });
   });
 
+  it("内置 bd 同地址 CMS 全部失败时使用已验证映射兜底并记录 fallback 审计", async () => {
+    const builtinUrl = providers.bd.base;
+    const expectedHosts = [
+      "b3.bdzybf22.com",
+      "tsb3.bdzybf22.com",
+      "b2.bdzybf22.com",
+      "vod6.bdzybf11.com",
+    ];
+    addSubscription("sub-bd-fallback", [
+      { kind: "cms", name: "百度", url: builtinUrl },
+    ]);
+    safeFetchTextMock.mockRejectedValue(new Error("upstream unavailable"));
+
+    const response = await callAdmin(IMPORT_PATH, "POST", {
+      subscriptionId: "sub-bd-fallback",
+      entryIndex: 0,
+    });
+
+    expect(response?.status).toBe(201);
+    await expect(response!.json()).resolves.toMatchObject({
+      source: {
+        id: "xa",
+        url: normalizeCatalogUrl(builtinUrl),
+        mediaHost: expectedHosts[0],
+        mediaHosts: expectedHosts,
+        playbackMode: "strict-direct",
+        rating: "general",
+        enabled: true,
+      },
+    });
+    expect(db.prepare(
+      `SELECT subscription_id, entry_key, entry_index
+         FROM vod_source_links WHERE source_id = 'xa'`,
+    ).get()).toEqual({
+      subscription_id: "sub-bd-fallback",
+      entry_key: catalogUrlKey(builtinUrl),
+      entry_index: 0,
+    });
+    expect(db.prepare(
+      "SELECT host FROM vod_source_media_hosts WHERE source_id = 'xa' ORDER BY created_at ASC, host ASC",
+    ).all().map((row) => (row as { host: string }).host).sort()).toEqual([...expectedHosts].sort());
+    const audit = db.prepare(
+      "SELECT detail FROM audit_log WHERE action = 'vod_source.import'",
+    ).get() as { detail: string };
+    expect(JSON.parse(audit.detail)).toEqual({
+      subscriptionId: "sub-bd-fallback",
+      entryIndex: 0,
+      sourceId: "xa",
+      name: "百度",
+      playbackMode: "strict-direct",
+      enabled: true,
+      discovery: "auto",
+      hostCount: 4,
+      fallback: true,
+    });
+    for (const host of expectedHosts) expect(audit.detail).not.toContain(host);
+    expect(audit.detail).not.toContain("api.apibdzy.com");
+    expect(safeFetchTextMock).toHaveBeenCalledTimes(2);
+  });
+
   it("自动发现失败时返回 422 且不创建来源、关联或审计", async () => {
     addSubscription("sub-unresolved", [
       { kind: "cms", name: "无法解析片库", url: "https://cms.example/provide/vod/" },

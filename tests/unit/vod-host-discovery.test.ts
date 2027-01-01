@@ -30,15 +30,22 @@ vi.mock("../../src/worker/lib/safe-fetch", async (importOriginal) => {
 });
 
 import { HttpError } from "../../src/worker/lib/http";
+import { providers } from "../../src/worker/lib/vod-builtins";
 import { discoverVodMediaHosts } from "../../src/worker/lib/vod-host-discovery";
 
 const API = "https://cms.example/api.php/provide/vod/";
 const SECRET = "sig=do-not-leak";
+const KNOWN_BAIDU_HOSTS = [
+  "b3.bdzybf22.com",
+  "tsb3.bdzybf22.com",
+  "b2.bdzybf22.com",
+  "vod6.bdzybf11.com",
+];
 const CMS_OPTIONS = {
   httpsOnly: true,
   maxRedirects: 0,
   maxBytes: 3 * 1024 * 1024,
-  timeoutMs: 4_000,
+  timeoutMs: 12_000,
 };
 const HLS_OPTIONS = {
   httpsOnly: true,
@@ -159,6 +166,45 @@ describe("discoverVodMediaHosts", () => {
     expect(JSON.stringify(result)).not.toContain("https://");
   });
 
+  it("puts a manifest-confirmed host second ahead of secondary metadata hosts", async () => {
+    mocks.safeFetchText.mockImplementation(async (url) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === "cms.example") {
+        return cms([{
+          vod_play_url: [
+            `一$https://b3.bdzybf22.com/live/index.m3u8?${SECRET}`,
+            `二$https://vod6.bdzybf11.com/live/index.m3u8?${SECRET}`,
+            `三$https://b2.bdzybf22.com/live/index.m3u8?${SECRET}`,
+          ].join("#"),
+        }]);
+      }
+      if (parsed.hostname === "b3.bdzybf22.com") {
+        return manifest(
+          ["#EXTM3U", "#EXTINF:4,", `https://tsb3.bdzybf22.com/seg/one.ts?${SECRET}`].join("\n"),
+          url,
+        );
+      }
+      throw new HttpError(502, "source_fetch_timeout", `timeout ${url}?${SECRET}`);
+    });
+
+    const result = await discoverVodMediaHosts({ url: API });
+
+    expect(result.metadataHosts).toEqual([
+      "b3.bdzybf22.com",
+      "vod6.bdzybf11.com",
+      "b2.bdzybf22.com",
+    ]);
+    expect(result.manifestHosts).toEqual(["tsb3.bdzybf22.com"]);
+    expect(result.mediaHosts).toEqual([
+      "b3.bdzybf22.com",
+      "tsb3.bdzybf22.com",
+      "vod6.bdzybf11.com",
+      "b2.bdzybf22.com",
+    ]);
+    expect(result.manifestsRead).toBe(1);
+    expect(result.fallback).toBeUndefined();
+  });
+
   it("follows one master variant, discovers URI attribute hosts and never fetches segments or recurses", async () => {
     mocks.safeFetchText.mockImplementation(async (url) => {
       const parsed = new URL(url);
@@ -252,9 +298,69 @@ describe("discoverVodMediaHosts", () => {
     expect(requested).toEqual(["cms.example", "a.example", "v.example", "b.example"]);
     expect(result.metadataHosts).toEqual(["a.example", "b.example", "c.example"]);
     expect(result.manifestHosts).toEqual(["v.example", "cdn-b.example"]);
-    expect(result.mediaHosts).toEqual(["a.example", "b.example", "c.example", "v.example"]);
+    expect(result.mediaHosts).toEqual(["a.example", "v.example", "cdn-b.example", "b.example"]);
     expect(result.manifestsRead).toBe(3);
     expect(mocks.safeFetchSample).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the verified Baidu media hosts when both CMS reads fail", async () => {
+    mocks.safeFetchText.mockRejectedValue(
+      new HttpError(502, "source_fetch_failed", `upstream failed ${providers.bd.base}?${SECRET}`),
+    );
+
+    const result = await discoverVodMediaHosts({ url: providers.bd.base });
+
+    expect(result).toEqual({
+      mediaHosts: KNOWN_BAIDU_HOSTS,
+      metadataHosts: [],
+      manifestHosts: [],
+      manifestsRead: 0,
+      fallback: true,
+    });
+    expect(mocks.safeFetchText).toHaveBeenCalledTimes(2);
+    expect(mocks.safeFetchText.mock.calls.every(([url]) =>
+      new URL(url).hostname === "api.apibdzy.com")).toBe(true);
+    expect(mocks.safeFetchSample).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).not.toContain("do-not-leak");
+    expect(JSON.stringify(result)).not.toContain("https://");
+  });
+
+  it("merges verified Baidu hosts ahead of secondary metadata when manifest confirmation fails", async () => {
+    mocks.safeFetchText.mockImplementation(async (url) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === "api.apibdzy.com") {
+        return cms([{
+          vod_play_url: [
+            `正片$https://b3.bdzybf22.com/live/index.m3u8?${SECRET}`,
+            `备用$https://vod6.bdzybf11.com/live/index.m3u8?${SECRET}`,
+            `备用二$https://b2.bdzybf22.com/live/index.m3u8?${SECRET}`,
+          ].join("#"),
+        }]);
+      }
+      throw new HttpError(502, "source_fetch_timeout", `timeout ${url}?${SECRET}`);
+    });
+
+    const result = await discoverVodMediaHosts({ url: providers.bd.base });
+
+    expect(result).toEqual({
+      mediaHosts: [
+        "b3.bdzybf22.com",
+        "tsb3.bdzybf22.com",
+        "b2.bdzybf22.com",
+        "vod6.bdzybf11.com",
+      ],
+      metadataHosts: [
+        "b3.bdzybf22.com",
+        "vod6.bdzybf11.com",
+        "b2.bdzybf22.com",
+      ],
+      manifestHosts: [],
+      manifestsRead: 0,
+      fallback: true,
+    });
+    expect(result.mediaHosts[1]).toBe("tsb3.bdzybf22.com");
+    expect(mocks.safeFetchText).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(result)).not.toContain("do-not-leak");
   });
 
   it("throws a redacted 422 error when all manifest reads fail", async () => {
@@ -328,21 +434,21 @@ describe("discoverVodMediaHosts", () => {
     expect(mocks.safeFetchSample).not.toHaveBeenCalled();
   });
 
-  it("returns a redacted 502 when both CMS metadata requests fail", async () => {
-    mocks.safeFetchText.mockRejectedValue(
-      new HttpError(
-        502,
-        "source_dns_unavailable",
-        `DoH lookup failed for ${API}?${SECRET}`,
-      ),
-    );
+  it("returns a redacted diagnostic 502 when both CMS metadata requests fail", async () => {
+    mocks.safeFetchText.mockImplementation(async (url) => {
+      const parsed = new URL(url);
+      if (parsed.searchParams.get("ac") === "detail") {
+        throw new HttpError(502, "source_dns_unavailable", `DoH lookup failed for ${url}?${SECRET}`);
+      }
+      throw new HttpError(504, "source_fetch_timeout", `upstream timeout ${url}?${SECRET}`);
+    });
 
     const error = await caughtError(discoverVodMediaHosts({ url: API }));
 
     expect(error.status).toBe(502);
     expect(error.code).toBe("vod_media_host_unresolved");
     expect(error.message).toBe(
-      "读取该来源 CMS 元数据失败，无法自动确认媒体主机，请稍后重试",
+      "读取该来源 CMS 元数据失败（域名安全预检暂不可用、请求超时），请稍后重试",
     );
     expect(error.details).toBeUndefined();
     expect(error.message).not.toContain("do-not-leak");
@@ -354,6 +460,23 @@ describe("discoverVodMediaHosts", () => {
     expect(mocks.safeFetchText.mock.calls[0][1]).toEqual(CMS_OPTIONS);
     expect(mocks.safeFetchText.mock.calls[1][1]).toEqual(CMS_OPTIONS);
     expect(mocks.safeFetchSample).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates CMS failure reasons and maps parse errors safely", async () => {
+    mocks.safeFetchText.mockRejectedValue(
+      new HttpError(502, "source_dns_unavailable", `DoH failed ${API}?${SECRET}`),
+    );
+    const duplicate = await caughtError(discoverVodMediaHosts({ url: API }));
+    expect(duplicate.message).toBe(
+      "读取该来源 CMS 元数据失败（域名安全预检暂不可用），请稍后重试",
+    );
+    expect(duplicate.message).not.toContain("do-not-leak");
+
+    mocks.safeFetchText.mockResolvedValue({ text: "{not-json", finalUrl: "" });
+    const parseError = await caughtError(discoverVodMediaHosts({ url: API }));
+    expect(parseError.status).toBe(502);
+    expect(parseError.message).toBe("读取该来源 CMS 元数据失败（响应解析失败），请稍后重试");
+    expect(parseError.message).not.toContain("not-json");
   });
 
   it("retries videolist once when detail returns zero rows", async () => {

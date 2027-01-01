@@ -5,6 +5,12 @@ import { decodeRemoteText } from "../../src/worker/lib/text-encoding";
 
 const PUBLIC_V4 = "93.184.216.34";
 
+type DohProvider = "cloudflare" | "google";
+
+function isDohHost(hostname: string): boolean {
+  return hostname === "cloudflare-dns.com" || hostname === "dns.google";
+}
+
 function dohJson(type: "A" | "AAAA", data?: string[]) {
   if (type === "A") {
     return Response.json({
@@ -18,11 +24,17 @@ function dohJson(type: "A" | "AAAA", data?: string[]) {
   });
 }
 
-function stubDns(handler: (type: "A" | "AAAA", host: string) => Response | Promise<Response>) {
+function stubDns(
+  handler: (type: "A" | "AAAA", host: string, provider: DohProvider) => Response | Promise<Response>,
+) {
   return vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
-    if (url.hostname === "cloudflare-dns.com") {
-      return handler((url.searchParams.get("type") as "A" | "AAAA") ?? "A", url.searchParams.get("name") ?? "");
+    if (isDohHost(url.hostname)) {
+      return handler(
+        (url.searchParams.get("type") as "A" | "AAAA") ?? "A",
+        url.searchParams.get("name") ?? "",
+        url.hostname === "dns.google" ? "google" : "cloudflare",
+      );
     }
     throw new Error("unexpected target fetch " + url.hostname);
   });
@@ -69,7 +81,7 @@ describe("fail-closed DNS/SSRF protection", () => {
   ])("rejects the host and never fetches it when DoH returns %s", async (_label, response) => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") return response();
+      if (isDohHost(url.hostname)) return response();
       throw new Error("blocked target should not be fetched");
     });
     vi.stubGlobal("fetch", fetcher);
@@ -78,7 +90,7 @@ describe("fail-closed DNS/SSRF protection", () => {
       status: 502,
       code: "source_dns_unavailable",
     });
-    expect(fetcher.mock.calls.every(([input]) => new URL(String(input)).hostname === "cloudflare-dns.com"))
+    expect(fetcher.mock.calls.every(([input]) => isDohHost(new URL(String(input)).hostname)))
       .toBe(true);
   });
 
@@ -86,7 +98,7 @@ describe("fail-closed DNS/SSRF protection", () => {
     vi.useFakeTimers();
     const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") {
+      if (isDohHost(url.hostname)) {
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
         });
@@ -99,18 +111,91 @@ describe("fail-closed DNS/SSRF protection", () => {
       status: 502,
       code: "source_dns_unavailable",
     });
-    await vi.advanceTimersByTimeAsync(1_300);
+    await vi.advanceTimersByTimeAsync(2_600);
     await assertion;
     expect(fetcher.mock.calls.filter(([input]) =>
       new URL(String(input)).hostname === "doh-timeout.example")).toHaveLength(0);
+    expect(fetcher.mock.calls.some(([input]) =>
+      new URL(String(input)).hostname === "dns.google")).toBe(true);
   });
 
   it("rejects a hostname when either the A or AAAA DNS query is unavailable", async () => {
-    vi.stubGlobal("fetch", stubDns((type) => (
+    const fetcher = stubDns((type) => (
       type === "A" ? dohJson("A") : new Response("unavailable", { status: 503 })
-    )));
+    ));
+    vi.stubGlobal("fetch", fetcher);
     await expect(assertSafeUrl("https://doh-partial-failure.example/file.json"))
       .rejects.toMatchObject({ status: 502, code: "source_dns_unavailable" });
+    expect(fetcher.mock.calls.some(([input]) =>
+      new URL(String(input)).hostname === "dns.google")).toBe(true);
+  });
+
+  it("uses dns.google fallback when Cloudflare DoH is unavailable", async () => {
+    const target = "https://doh-fallback.example/list.txt";
+    let targetRequests = 0;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.hostname === "cloudflare-dns.com") return new Response("{}", { status: 503 });
+      if (url.hostname === "dns.google") {
+        return dohJson(url.searchParams.get("type") as "A" | "AAAA");
+      }
+      if (url.href === target) {
+        targetRequests += 1;
+        return new Response("ok", { status: 200 });
+      }
+      throw new Error("unexpected host " + url.hostname);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(assertSafeUrl(target, true)).resolves.toMatchObject({ hostname: "doh-fallback.example" });
+    expect(targetRequests).toBe(0);
+    expect(fetcher.mock.calls.filter(([input]) =>
+      new URL(String(input)).hostname === "dns.google")).toHaveLength(2);
+    await expect(safeFetchText(target, { httpsOnly: true })).resolves.toMatchObject({ text: "ok" });
+    expect(targetRequests).toBe(1);
+  });
+
+  it("does not call the backup DoH when the primary answer is private", async () => {
+    const fetcher = stubDns((type, _host, provider) => {
+      if (provider === "google") throw new Error("backup DoH must not be called");
+      return dohJson(type, type === "A" ? ["127.0.0.1"] : []);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(assertSafeUrl("https://doh-primary-private.example/file.json"))
+      .rejects.toMatchObject({ status: 400, code: "unsafe_source_url" });
+    expect(fetcher.mock.calls.filter(([input]) =>
+      new URL(String(input)).hostname === "dns.google")).toHaveLength(0);
+  });
+
+  it("rejects when the primary DoH is unavailable and the backup returns a private address", async () => {
+    const fetcher = stubDns((type, _host, provider) => (
+      provider === "cloudflare"
+        ? new Response("unavailable", { status: 503 })
+        : dohJson(type, type === "A" ? ["10.0.0.8"] : [])
+    ));
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(assertSafeUrl("https://doh-backup-private.example/file.json"))
+      .rejects.toMatchObject({ status: 400, code: "unsafe_source_url" });
+    expect(fetcher.mock.calls.some(([input]) =>
+      new URL(String(input)).hostname === "dns.google")).toBe(true);
+  });
+
+  it("fails closed when both DoH providers are unavailable", async () => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (isDohHost(url.hostname)) return new Response("{}", { status: 503 });
+      throw new Error("target must not be fetched");
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(assertSafeUrl("https://doh-both-unavailable.example/file.json"))
+      .rejects.toMatchObject({ status: 502, code: "source_dns_unavailable" });
+    const hosts = fetcher.mock.calls.map(([input]) => new URL(String(input)).hostname);
+    expect(hosts).toContain("cloudflare-dns.com");
+    expect(hosts).toContain("dns.google");
+    expect(hosts).not.toContain("doh-both-unavailable.example");
   });
 
   it("rejects private, documentation and IPv6 ULA answers", async () => {
@@ -132,7 +217,7 @@ describe("fail-closed DNS/SSRF protection", () => {
     const target = "https://dns-v4-only.example/list.txt";
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") return dohJson(url.searchParams.get("type") as "A" | "AAAA");
+      if (isDohHost(url.hostname)) return dohJson(url.searchParams.get("type") as "A" | "AAAA");
       if (url.hostname === "dns-v4-only.example") return new Response("ok", { status: 200 });
       throw new Error("unexpected host");
     });
@@ -143,6 +228,8 @@ describe("fail-closed DNS/SSRF protection", () => {
       finalUrl: target,
     });
     expect(fetcher.mock.calls.some(([input]) => String(input) === target)).toBe(true);
+    expect(fetcher.mock.calls.some(([input]) =>
+      new URL(String(input)).hostname === "dns.google")).toBe(false);
   });
 
   it("rejects private IP literals for HTTP config reads too", async () => {
@@ -206,7 +293,7 @@ describe("caller URL validation before fetch", () => {
     expect(validateSourceUrl(input).href).toBe(normalized);
     const fetcher = vi.fn(async (request: RequestInfo | URL) => {
       const url = new URL(String(request));
-      if (url.hostname === "cloudflare-dns.com") {
+      if (isDohHost(url.hostname)) {
         return dohJson(url.searchParams.get("type") as "A" | "AAAA");
       }
       if (url.href === normalized) return new Response("ok", { status: 200 });
@@ -302,7 +389,7 @@ describe("explicit remote text decoding", () => {
     const body = utf16Bytes('<?xml version="1.0" encoding="utf-16"?><rss><name>中文</name></rss>', true);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") return dohJson(url.searchParams.get("type") as "A" | "AAAA");
+      if (isDohHost(url.hostname)) return dohJson(url.searchParams.get("type") as "A" | "AAAA");
       return new Response(body, { status: 200, headers: { "content-type": "application/xml" } });
     }));
     await expect(safeFetchText(`https://${host}/api.php/provide/vod/?at=xml`, { httpsOnly: true }))

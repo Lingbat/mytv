@@ -128,6 +128,10 @@ function film(id: number, name: string, pic = "", backdrop = "") {
 
 interface FetchCall { url: URL; init?: RequestInit }
 
+function isDohHost(hostname: string): boolean {
+  return hostname === "cloudflare-dns.com" || hostname === "dns.google";
+}
+
 function publicDnsResponse(url: URL): Response {
   return Response.json({
     Answer: url.searchParams.get("type") === "A"
@@ -144,7 +148,7 @@ function stubFetch(
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     calls.push({ url, init });
-    if (url.hostname === "cloudflare-dns.com") return dns(url);
+    if (isDohHost(url.hostname)) return dns(url);
     return respond(url, init);
   }));
   return calls;
@@ -293,12 +297,12 @@ describe("私密点播同源图片代理", () => {
     ]) {
       expect(await tokenPath({ url: unsafe }), unsafe).toBe("");
     }
-    expect(calls.filter(call => call.url.hostname !== "cloudflare-dns.com")).toHaveLength(0);
+    expect(calls.filter(call => !isDohHost(call.url.hostname))).toHaveLength(0);
 
     const blockedToken = await tokenPath({ url: "https://dns-to-localhost.example/poster.jpg" });
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") {
+      if (isDohHost(url.hostname)) {
         return Response.json({
           Answer: url.searchParams.get("type") === "A" ? [{ type: 1, data: "127.0.0.1" }] : [],
         });
@@ -418,7 +422,7 @@ describe("私密点播同源图片代理", () => {
     let imageRequests = 0;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") return new Response("{}", { status: 503 });
+      if (isDohHost(url.hostname)) return new Response("{}", { status: 503 });
       imageRequests += 1;
       throw new Error("must not fetch image after DoH failure");
     }));
@@ -429,7 +433,7 @@ describe("私密点播同源图片代理", () => {
     const emptyPath = await tokenPath({ url: "https://doh-empty.example/poster.jpg" });
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") return Response.json({ Answer: [] });
+      if (isDohHost(url.hostname)) return Response.json({ Answer: [] });
       imageRequests += 1;
       throw new Error("must not fetch image without a public DNS answer");
     }));
@@ -444,7 +448,7 @@ describe("私密点播同源图片代理", () => {
     let imageRequests = 0;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
-      if (url.hostname === "cloudflare-dns.com") {
+      if (isDohHost(url.hostname)) {
         return Response.json({
           Answer: url.searchParams.get("type") === "A"
             ? [{ type: 1, data: resolvedPrivate ? "10.0.0.8" : "93.184.216.34" }]
@@ -501,7 +505,7 @@ describe("私密点播同源图片代理", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       pageCalls.push(url);
-      if (url.hostname === "cloudflare-dns.com") return publicDnsResponse(url);
+      if (isDohHost(url.hostname)) return publicDnsResponse(url);
       if (url.hostname === "cms.example") {
         if (url.searchParams.get("ac") === "list") return Response.json({ class: [{ type_id: 102, type_name: "成人" }] });
         return Response.json({ page: 1, pagecount: 1, list: [film(7, "私密影片", poster, backdrop)] });

@@ -3,6 +3,7 @@ import { HttpError } from "./http";
 import { safeFetchText } from "./safe-fetch";
 import {
   MAX_MEDIA_HOSTS_PER_SOURCE,
+  catalogUrlKey,
   normalizeCatalogUrl,
   normalizeMediaHost,
 } from "./vod-registry";
@@ -12,6 +13,7 @@ export interface VodHostDiscoveryResult {
   metadataHosts: string[];
   manifestHosts: string[];
   manifestsRead: number;
+  fallback?: boolean;
 }
 
 type CmsRow = Record<string, unknown>;
@@ -29,7 +31,7 @@ interface ManifestRead {
 // Real MacCMS detail lists can exceed 256 KiB; align with the 3 MiB catalogue
 // response boundary used by routes/vod.ts. HLS manifests keep their 64 KiB cap.
 const CMS_MAX_BYTES = 3 * 1024 * 1024;
-const CMS_TIMEOUT_MS = 4_000;
+const CMS_TIMEOUT_MS = 12_000;
 const HLS_MAX_BYTES = 64 * 1024;
 const HLS_TIMEOUT_MS = 3_500;
 const MAX_CMS_ROWS = 40;
@@ -39,15 +41,91 @@ const MAX_MANIFEST_REQUESTS = 3;
 const NO_MEDIA_MESSAGE = "CMS 未返回可自动识别的 HTTPS m3u8/mp4 播放地址";
 const MANIFEST_UNRESOLVED_MESSAGE =
   "已从 CMS 获取播放地址，但读取 HLS 清单确认媒体主机失败，请稍后重试";
-const CMS_READ_FAILED_MESSAGE =
-  "读取该来源 CMS 元数据失败，无法自动确认媒体主机，请稍后重试";
+
+const CMS_FAILURE_MESSAGES = {
+  source_dns_unavailable: "域名安全预检暂不可用",
+  source_fetch_timeout: "请求超时",
+  source_fetch_failed: "源站请求失败",
+  playlist_too_large: "响应超过大小上限",
+  too_many_redirects: "源站重定向已拒绝",
+  unsafe_source_url: "地址未通过安全校验",
+  invalid_source_url: "地址未通过安全校验",
+  response_parse_failed: "响应解析失败",
+} as const;
+
+type CmsFailureCode = keyof typeof CMS_FAILURE_MESSAGES;
+
+// Only add mappings backed by verified live evidence. 百度 C09 is shared by
+// 老刘备 and 小马 and is the only verified mapping today.
+const KNOWN_VOD_MEDIA_HOSTS = new Map<string, readonly string[]>([
+  [
+    catalogUrlKey("https://api.apibdzy.com/api.php/provide/vod/"),
+    [
+      "b3.bdzybf22.com",
+      "tsb3.bdzybf22.com",
+      "b2.bdzybf22.com",
+      "vod6.bdzybf11.com",
+    ],
+  ],
+]);
 
 function unresolved(message: string): HttpError {
   return new HttpError(422, "vod_media_host_unresolved", message);
 }
 
-function cmsReadFailed(): HttpError {
-  return new HttpError(502, "vod_media_host_unresolved", CMS_READ_FAILED_MESSAGE);
+function cmsFailureCode(error: unknown): CmsFailureCode {
+  if (error instanceof HttpError) {
+    switch (error.code) {
+      case "source_dns_unavailable":
+        return "source_dns_unavailable";
+      case "source_fetch_timeout":
+        return "source_fetch_timeout";
+      case "source_fetch_failed":
+        return "source_fetch_failed";
+      case "playlist_too_large":
+        return "playlist_too_large";
+      case "too_many_redirects":
+        return "too_many_redirects";
+      case "unsafe_source_url":
+        return "unsafe_source_url";
+      case "invalid_source_url":
+        return "invalid_source_url";
+    }
+  }
+  return "response_parse_failed";
+}
+
+function cmsReadFailed(errors: readonly unknown[]): HttpError {
+  const mappedCodes = errors.map(cmsFailureCode);
+  const codes = [...new Set(mappedCodes.length > 0 ? mappedCodes : ["response_parse_failed" as const])];
+  const reasons = [...new Set(codes.map((code) => CMS_FAILURE_MESSAGES[code]))];
+  console.error("vod_host_discovery_cms_failed", JSON.stringify({ reasons: codes }));
+  return new HttpError(
+    502,
+    "vod_media_host_unresolved",
+    `读取该来源 CMS 元数据失败（${reasons.join("、")}），请稍后重试`,
+  );
+}
+
+function knownMediaHostsForCatalog(base: string): string[] {
+  let configured: readonly string[] | undefined;
+  try {
+    configured = KNOWN_VOD_MEDIA_HOSTS.get(catalogUrlKey(base));
+  } catch {
+    return [];
+  }
+  if (!configured) return [];
+  const hosts: string[] = [];
+  for (const candidate of configured) {
+    if (hosts.length >= MAX_MEDIA_HOSTS_PER_SOURCE) break;
+    try {
+      const host = normalizeMediaHost(candidate);
+      if (!hosts.includes(host)) hosts.push(host);
+    } catch {
+      /* ignore invalid static entries instead of trusting malformed config */
+    }
+  }
+  return hosts;
 }
 
 function decodePlayUrl(value: string): string {
@@ -130,17 +208,23 @@ async function fetchCmsRowsOnce(
   }
 }
 
-async function fetchCmsRows(base: string): Promise<CmsRow[]> {
+interface CmsLookup {
+  rows: CmsRow[] | null;
+  errors: unknown[];
+}
+
+async function fetchCmsRows(base: string): Promise<CmsLookup> {
   const detail = await fetchCmsRowsOnce(cmsRequestUrl(base, "detail"));
-  if (detail.rows !== null && detail.rows.length > 0) return detail.rows;
+  if (detail.rows !== null && detail.rows.length > 0) return { rows: detail.rows, errors: [] };
 
   // Some MacCMS deployments only return catalogues for videolist. Retry once,
   // even when the first request failed. If both reads fail, surface a redacted
-  // 502 instead of misreporting a metadata outage as "no media candidates".
+  // diagnostic instead of misreporting a metadata outage as "no media
+  // candidates".
   const videolist = await fetchCmsRowsOnce(cmsRequestUrl(base, "videolist"));
-  if (videolist.rows !== null) return videolist.rows;
-  if (detail.rows !== null) return detail.rows;
-  throw cmsReadFailed();
+  if (videolist.rows !== null) return { rows: videolist.rows, errors: [] };
+  if (detail.rows !== null) return { rows: detail.rows, errors: [] };
+  return { rows: null, errors: [detail.error, videolist.error] };
 }
 
 function parseManifestLines(text: unknown): string[] | null {
@@ -172,11 +256,42 @@ function firstVariantUri(lines: string[]): string | null {
   return null;
 }
 
+function orderMediaHosts(
+  metadataHosts: string[],
+  manifestHosts: string[],
+  fallbackHosts: string[] = [],
+): string[] {
+  const ordered: string[] = [];
+  const add = (host: string): void => {
+    if (ordered.length >= MAX_MEDIA_HOSTS_PER_SOURCE || ordered.includes(host)) return;
+    ordered.push(host);
+  };
+  if (metadataHosts[0]) add(metadataHosts[0]);
+  for (const host of manifestHosts) add(host);
+  for (const host of fallbackHosts) add(host);
+  for (const host of metadataHosts.slice(1)) add(host);
+  return ordered;
+}
+
 export async function discoverVodMediaHosts(options: {
   url: string;
 }): Promise<VodHostDiscoveryResult> {
   const base = normalizeCatalogUrl(options?.url);
-  const rows = await fetchCmsRows(base);
+  const knownHosts = knownMediaHostsForCatalog(base);
+  const cms = await fetchCmsRows(base);
+  if (cms.rows === null) {
+    if (knownHosts.length > 0) {
+      return {
+        mediaHosts: [...knownHosts],
+        metadataHosts: [],
+        manifestHosts: [],
+        manifestsRead: 0,
+        fallback: true,
+      };
+    }
+    throw cmsReadFailed(cms.errors);
+  }
+  const rows = cms.rows;
 
   const metadataHosts: string[] = [];
   const firstManifestByHost = new Map<string, string>();
@@ -279,17 +394,20 @@ export async function discoverVodMediaHosts(options: {
   }
 
   if (manifestsRead < 1 || manifestHosts.length < 1) {
+    if (knownHosts.length > 0) {
+      return {
+        mediaHosts: orderMediaHosts(metadataHosts, manifestHosts, knownHosts),
+        metadataHosts,
+        manifestHosts,
+        manifestsRead,
+        fallback: true,
+      };
+    }
     throw unresolved(MANIFEST_UNRESOLVED_MESSAGE);
   }
 
-  const mediaHosts = [...metadataHosts];
-  for (const host of manifestHosts) {
-    if (mediaHosts.length >= MAX_MEDIA_HOSTS_PER_SOURCE) break;
-    if (!mediaHosts.includes(host)) mediaHosts.push(host);
-  }
-
   return {
-    mediaHosts,
+    mediaHosts: orderMediaHosts(metadataHosts, manifestHosts),
     metadataHosts,
     manifestHosts,
     manifestsRead,

@@ -139,11 +139,17 @@ async function importSource(request: Request, env: Env, auth: AuthContext) {
   const catalogUrl = normalizeCatalogUrl(entry.url);
   const manualHostsProvided = body.mediaHosts !== undefined || body.mediaHost !== undefined;
   const discoveryMode = manualHostsProvided ? "manual" : "auto";
-  const mediaHosts = manualHostsProvided
-    ? normalizeMediaHosts(
+  let mediaHosts: string[];
+  let discoveryFallback = false;
+  if (manualHostsProvided) {
+    mediaHosts = normalizeMediaHosts(
       body.mediaHosts !== undefined ? body.mediaHosts : body.mediaHost,
-    )
-    : (await discoverVodMediaHosts({ url: catalogUrl })).mediaHosts;
+    );
+  } else {
+    const discovery = await discoverVodMediaHosts({ url: catalogUrl });
+    mediaHosts = discovery.mediaHosts;
+    discoveryFallback = discovery.fallback === true;
+  }
   const name = normalizeVodSourceName(body.name !== undefined ? body.name : entry.name);
   const source = await createDynamic(env, {
     name,
@@ -171,6 +177,7 @@ async function importSource(request: Request, env: Env, auth: AuthContext) {
       enabled: created.enabled,
       discovery: discoveryMode,
       hostCount: created.mediaHosts.length,
+      ...(discoveryFallback ? { fallback: true } : {}),
     }),
   });
   return json({ source }, 201);

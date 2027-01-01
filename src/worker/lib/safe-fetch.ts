@@ -338,11 +338,20 @@ function cacheDns(host: string, blocked: boolean): void {
   dnsCache.set(host, { expiresAt: Date.now() + DNS_CACHE_TTL_MS, blocked });
 }
 
-async function fetchDoHJson(host: string, type: "A" | "AAAA"): Promise<unknown | null> {
+const DOH_PROVIDERS = [
+  { hostname: "cloudflare-dns.com", path: "/dns-query" },
+  { hostname: "dns.google", path: "/resolve" },
+] as const;
+
+async function fetchDoHJson(
+  provider: (typeof DOH_PROVIDERS)[number],
+  host: string,
+  type: "A" | "AAAA",
+): Promise<unknown | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DNS_TIMEOUT_MS);
   try {
-    const url = `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`;
+    const url = `https://${provider.hostname}${provider.path}?name=${encodeURIComponent(host)}&type=${type}`;
     const response = await fetch(url, {
       method: "GET",
       headers: { accept: "application/dns-json", "user-agent": DEFAULT_USER_AGENT },
@@ -397,6 +406,14 @@ function classifyDohAnswer(data: unknown, type: "A" | "AAAA"): DohAnswerState {
   return sawAddress ? "allowed" : "empty";
 }
 
+async function lookupDohFamily(host: string, type: "A" | "AAAA"): Promise<DohAnswerState> {
+  for (const provider of DOH_PROVIDERS) {
+    const state = classifyDohAnswer(await fetchDoHJson(provider, host, type), type);
+    if (state !== "unavailable") return state;
+  }
+  return "unavailable";
+}
+
 function dnsUnavailable(): HttpError {
   return new HttpError(
     502,
@@ -406,7 +423,8 @@ function dnsUnavailable(): HttpError {
 }
 
 /**
- * Ask Cloudflare DoH whether a hostname resolves to a restricted address.
+ * Ask the primary DoH whether a hostname resolves to a restricted address,
+ * falling back to the secondary provider only when the primary is unavailable.
  * Fail closed on DoH errors, partial family failures, malformed answers and a
  * hostname with no public A/AAAA answer. A successful empty answer for one
  * family is allowed only when the other family produced a public address.
@@ -414,11 +432,10 @@ function dnsUnavailable(): HttpError {
 async function hostnameResolvesToBlocked(host: string, useCache = true): Promise<boolean> {
   const cached = useCache ? dnsCache.get(host) : undefined;
   if (cached && cached.expiresAt > Date.now()) return cached.blocked;
-  const results = await Promise.all([fetchDoHJson(host, "A"), fetchDoHJson(host, "AAAA")]);
-  const states: DohAnswerState[] = [
-    classifyDohAnswer(results[0], "A"),
-    classifyDohAnswer(results[1], "AAAA"),
-  ];
+  const states = await Promise.all([
+    lookupDohFamily(host, "A"),
+    lookupDohFamily(host, "AAAA"),
+  ]);
   if (states.includes("blocked")) {
     if (useCache) cacheDns(host, true);
     return true;
