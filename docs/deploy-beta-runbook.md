@@ -162,6 +162,28 @@ CLOUDFLARE_ACCOUNT_ID=<CLOUDFLARE_ACCOUNT_ID> ./node_modules/.bin/wrangler deplo
 4. **本地验证。** `npm run typecheck`、`npm test -- --maxWorkers=3`（199 个测试文件 / 2876 项全通过）、`npm run build:pages:beta` 均通过；本地测试与只读核对不能替代 beta 真实验收。
 5. **边界。** 2027-01-01 边缘诊断未能复现失败（DoH 5/45/5 ms，CMS 122 ms/167,932 字节，`safeFetchText` 4 s 与 12 s 均 179–193 ms 成功，倾向瞬时上游/网络波动）；真实管理员导入、自动解析保存、`/vod` 选择、搜索→详情→选集→直连播放、45 秒续租、主机变更后 CSP 自动更新与每日 cron 实际调度仍**待用户在 beta 重试验收**。运行时 CSP 仍是启用来源的全局精确主机并集，不是逐来源隔离；TVBox Spider 仍不可运行。
 
+## 2027-01-01 播放所有权修复部署记录
+
+2027-01-01 播放所有权修复提交 `0ae9f5856fe169c2affa5ed83ff8218b09718a1c`（`fix(playback): give video exclusive media ownership over audio dock`）已推送 `origin/dev` 并仅部署 beta；A/main、A 站与 A D1 未触碰，未新增 D1 迁移，Pages 自动部署保持关闭。
+
+### 已部署事实（只读核对）
+
+- **beta Pages（`mytv-beta`）：** 部署 `3fd0acdf-74ba-43f1-91eb-37a1e9a57357`，commit `0ae9f58`、`branch=dev`、production，URL `https://3fd0acdf.mytv-beta.pages.dev` / `https://mytv-beta.pages.dev`。D1 仍为 `4b6473f2-7b24-43cd-8604-6ebf3e114d13`，服务绑定仍为 `HGHUB_BRIDGE`/`LX_RESOLVER`。
+- **壳缓存：** `public/sw.js` 与 `scripts/build-pages.mjs` 的 `SHELL_CACHE` 由 `-r46` 升至 `-r47`，`PWA_VERSION` 不变。
+- **线上只读核对：** `/sw.js` 的 `SHELL_CACHE` 含 `-r47`；`/assets/audio-session.js` 含 `suspendForVideo` 新逻辑（`Video owns playback now`）；`/assets/audio-dock.js` 含 `hasActiveVideoPlayback`；`/assets/app.js` 含 `bindVideoPlaybackOwnership`；`/vod` 返回 200 且 CSP 正常；`/api/auth/setup-status` 返回 200。
+
+### 本地验证
+
+`npm run typecheck`、`npm test -- --maxWorkers=3`（199 个测试文件 / 2883 项全通过）、`npm run build:pages:beta` 均通过。
+
+本地 Playwright 回归使用真实 `public/` 前端与拦截 mock（非 beta）：`python3 scripts/check-radio-library-browser.py` 12 项 PASS；`python3 scripts/check-music-browser.py` 33 项 PASS；一次性跨媒体脚本 7 项 PASS——视频 playing 后 Dock 隐藏并进入 idle、音频 `/api/play`/`stop` 释放租约、按空格不生成新 `audioType=/api/play` 且 `defaultPrevented=false`、存在视频时再点电台可恢复电台播放、移除视频后空格恢复电台暂停/播放、hidden 视频不影响音频空格。临时脚本已删除。
+
+### 未验证边界
+
+1. beta 线上真实浏览器跨媒体交互尚未验收；本地 Playwright 结果为拦截 mock 回归。
+2. 未用真实 `/live`、`/vod` 控制器验证“音频开播主动停止视频”的完整链路，仅核对代码中存在 `onBeforePlay → activeVideoStop()`。
+3. 未验证真实媒体设备、自动播放策略与 Safari/iOS。
+
 ## 2026-12-27 错绑事件记录与防止复发
 
 本次操作中曾误在仓库根目录执行 `wrangler pages deploy`，Wrangler 读取了根 `wrangler.jsonc`（A 配置）而不是 `wrangler.beta.jsonc`，导致一次临时部署把 B 项目的 D1 绑定改成了 A D1，并移除了服务绑定。发现后已立即用只含 B 配置的临时目录重新部署，恢复：

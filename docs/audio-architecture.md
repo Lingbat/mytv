@@ -169,12 +169,28 @@ session.destroy()                        // 退出登录、账号切换、页面
 
 ## 4. 互斥与生命周期
 
-- 影视开播：先调用 `audioSession.suspendForVideo()` 暂停音频并释放冲突租约，再由影视
-  播放器申请自己的租约。
-- 电台/音乐开播：先暂停并清理当前影视实例，再调用音频会话解析播放地址。
+- 影视开播：`ensureAudioDock()` 一次性注册 document 捕获阶段 `playing` 监听
+  （`audioVideoOwnershipBound` 防重复），任意 VIDEO 播放事件都会调用
+  `audioSession?.suspendForVideo?.()`，覆盖直播、点播、HPP、HGhub 与兔小贝自建 video。
+  `suspendForVideo()` 停止音频、释放租约并清空 `current`（`status='idle'`，重置
+  `currentStreamId`/`pendingSeek`/`currentTime`/`positionItemId` 等），保留 `queue`/`index`
+  供用户在电台/音乐页显式重播；不清空视频刚设置的 Media Session 元数据（不调用
+  `updateMediaMetadata`）。原有 `reportPlaybackStart` 与 `/api/play` 预 suspend 保留。
+- 全局空格与缩略播放器所有权：`audio-dock.js` 的 `hasActiveVideoPlayback(doc)` 在存在
+  已连接、无 hidden 祖先且 `readyState > 0` 的视频时视为有活动视频；
+  `handleSpaceShortcut` 遇到 `idle`/unsupported 或存在活动视频时直接返回且不
+  `preventDefault`，把空格交给视频播放器；其余 `playing`/`buffering`/`reconnecting`/
+  `paused` 行为不变。`current` 为 `null` 时 Dock 隐藏并关闭迷你窗。
+- 电台/音乐开播：通过 `onBeforePlay → activeVideoStop()` 暂停并清理当前影视实例，再调用
+  音频会话解析播放地址。
 - 路由切换：只销毁页面视图；`AudioSession` 与全局 `AudioDock` 不属于 `viewCleanup`。
 - 退出登录、401、账号切换、PIN 锁定：立即 `stop()` + 释放租约 + 清空队列与媒体元数据。
 - `pagehide`：停止重连定时器，并用 keepalive 释放当前租约；不把令牌写入本地存储。
+
+2027-01-01 播放所有权修复（`0ae9f58`，beta 已部署）：修复视频播放期间 AudioDock 仍保留
+`current` 且其 document `keydown` 监听早于视频播放器注册的问题——此前按空格会先
+`preventDefault` 并触发音频播放，经 `onBeforePlay → activeVideoStop()` 停掉视频；现由视频
+独占媒体所有权，音频让位且空格不再被 Dock 抢占。
 
 ## 5. 0.14 分阶段落地
 
